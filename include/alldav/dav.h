@@ -105,6 +105,9 @@ void dav_sync_changes_free(dav_sync_changes_t *c);
 typedef struct {
     char *tag;
     dav_prop_list_t props;
+    /* supported-calendar-component-set as comma list ("VEVENT,VTODO"),
+       NULL when the backend does not constrain components. */
+    char *supported_components;
 } dav_collection_info_t;
 
 void dav_collection_info_init(dav_collection_info_t *i);

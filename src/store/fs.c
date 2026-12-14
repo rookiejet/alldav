@@ -1632,6 +1632,9 @@ static dav_err_t vdir_collection_info(dav_store_t *s, const char *path,
         } else if (strcmp(k, "calendar-order") == 0 && entries[i].is_string) {
             dav_props_add(&out->props, "C:calendar-order", DAV_NS_CALDAV, "calendar-order",
                           strdup(v));
+        } else if (strcmp(k, "supported-calendar-component-set") == 0 && entries[i].is_string) {
+            free(out->supported_components);
+            out->supported_components = strdup(v);
         } else if (strcmp(k, "description") == 0 && entries[i].is_string) {
             dav_props_add(&out->props, "C:calendar-description", DAV_NS_CALDAV,
                           "calendar-description", strdup(v));

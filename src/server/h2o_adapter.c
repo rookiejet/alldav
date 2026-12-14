@@ -14,6 +14,7 @@
  * the loop thread must not block on dispatch.
  *
  * Usage: alldavd-h2o <root-dir> <port> [mount-prefix]
+ * Env: ALLDAV_UID=<uid> selects the vdir store for that principal.
  * Plain HTTP on loopback for now; TLS (picotls/OpenSSL) follows the same
  * accept_ctx wiring as the upstream simple.c example.
  */
@@ -113,6 +114,49 @@ static adapter_gen_t *make_generator(dav_response_t *resp) {
     return ag;
 }
 
+/* ---- Basic-auth test stub (adapters only; real LDAP auth is the
+ * daemon's libdavauth in a later phase). Enabled when
+ * ALLDAV_BASIC_USER is set. Constant-time-ish compare is unnecessary
+ * for a loopback test stub; the parsed credential is checked here and
+ * never reaches the core. */
+static bool basic_ok(const dav_request_t *req) {
+    const char *want_u = getenv("ALLDAV_BASIC_USER");
+    if (!want_u || !want_u[0])
+        return true;
+    const char *want_p = getenv("ALLDAV_BASIC_PASS");
+    const char *auth = dav_request_header(req, "Authorization");
+    if (!auth || strncasecmp(auth, "Basic ", 6) != 0)
+        return false;
+    const char *b64 = auth + 6;
+    static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    char decoded[512];
+    size_t dn = 0;
+    uint32_t acc = 0;
+    int nbits = 0;
+    for (const char *p = b64; *p && dn + 1 < sizeof(decoded); p++) {
+        const char *hit = strchr(tbl, *p);
+        if (!hit)
+            break;
+        acc = (acc << 6) | (uint32_t)(hit - tbl);
+        nbits += 6;
+        if (nbits >= 8) {
+            nbits -= 8;
+            decoded[dn++] = (char)((acc >> nbits) & 0xFF);
+        }
+    }
+    decoded[dn] = '\0';
+    char *colon = strchr(decoded, ':');
+    if (!colon)
+        return false;
+    *colon = '\0';
+    return strcmp(decoded, want_u) == 0 && strcmp(colon + 1, want_p ? want_p : "") == 0;
+}
+
+static bool basic_enabled(void) {
+    const char *u = getenv("ALLDAV_BASIC_USER");
+    return u && u[0];
+}
+
 static int dav_on_req(h2o_handler_t *self, h2o_req_t *req) {
     (void)self;
     dav_request_t dreq;
@@ -174,7 +218,12 @@ static int dav_on_req(h2o_handler_t *self, h2o_req_t *req) {
 
     dav_response_t resp;
     dav_response_init(&resp);
-    (void)dav_dispatch(g_store, &dreq, "", &resp);
+    if (basic_enabled() && !basic_ok(&dreq)) {
+        resp.status = 401;
+        dav_response_set_header(&resp, "WWW-Authenticate", "Basic realm=\"alldav\"");
+    } else {
+        (void)dav_dispatch(g_store, &dreq, g_mount, &resp);
+    }
     dav_request_free(&dreq);
 
     int status = resp.status ? resp.status : 500;
@@ -270,7 +319,9 @@ int main(int argc, char **argv) {
     if (argc >= 4)
         g_mount = argv[3];
     dav_err_t err = DAV_OK;
-    g_store = dav_store_open_fs(argv[1], &err);
+    const char *uid = getenv("ALLDAV_UID");
+    g_store = (uid && uid[0]) ? dav_store_open_vdir(argv[1], uid, &err)
+                              : dav_store_open_fs(argv[1], &err);
     if (!g_store) {
         fprintf(stderr, "cannot open store %s (err %d)\n", argv[1], (int)err);
         return 1;

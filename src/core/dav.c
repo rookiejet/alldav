@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #define _DEFAULT_SOURCE 1
 #include "alldav/dav.h"
+#include "internal.h"
 #include <ctype.h>
 #include <errno.h>
 #include <stdio.h>
@@ -121,6 +122,7 @@ void dav_collection_info_free(dav_collection_info_t *i) {
     if (!i)
         return;
     free(i->tag);
+    free(i->supported_components);
     dav_props_free(&i->props);
     memset(i, 0, sizeof(*i));
 }
@@ -467,8 +469,99 @@ static int add_live_prop(dav_prop_list_t *l, const char *qname, const char *loca
     return dav_props_add(l, qname, DAV_NS, local, value);
 }
 
-static int collect_live_props(dav_store_t *store, const dav_meta_t *meta, dav_prop_list_t *out) {
-    (void)store;
+/* Maximum member size advertised for CalDAV/CardDAV collections
+ * (org.freeassociation... no: RFC 4791 max-resource-size, octets). */
+#define DAV_CAL_MAX_RESOURCE_SIZE 10485760ULL
+
+static int add_live_prop_ns(dav_prop_list_t *l, const char *qname, const char *ns,
+                            const char *local, char *value) {
+    return dav_props_add(l, qname, ns, local, value);
+}
+
+/* supported-report-set fragment for a resource kind:
+ * 0=principal, 1=calendar collection, 2=addressbook, 3=generic col, 4=file */
+static char *report_set_fragment(int kind) {
+    ad_buf_t b;
+    ad_buf_init(&b);
+    const char *reps_dav[] = {"principal-property-search", NULL};
+    const char *reps_cal[] = {"sync-collection", "calendar-multiget", "calendar-query", "free-busy",
+                              NULL};
+    const char *reps_card[] = {"sync-collection", "addressbook-multiget", "addressbook-query",
+                               NULL};
+    const char *reps_gen[] = {"sync-collection", NULL};
+    const char *const *reps = kind == 0   ? reps_dav
+                              : kind == 1 ? reps_cal
+                              : kind == 2 ? reps_card
+                                          : reps_gen;
+    for (size_t i = 0; reps[i]; i++) {
+        ad_buf_append_str(&b, "<D:supported-report><D:report><D:");
+        ad_buf_append_str(&b, reps[i]);
+        ad_buf_append_str(&b, "/></D:report></D:supported-report>");
+    }
+    return b.data ? b.data : xstrdup("");
+}
+
+static char *comp_set_fragment(const char *comma_list) {
+    /* default set when backend does not constrain */
+    static const char *const def[] = {"VEVENT", "VTODO", "VJOURNAL", "VFREEBUSY", NULL};
+    ad_buf_t b;
+    ad_buf_init(&b);
+    if (comma_list && comma_list[0]) {
+        char *copy = xstrdup(comma_list);
+        if (!copy) {
+            ad_buf_free(&b);
+            return NULL;
+        }
+        char *save = NULL;
+        for (char *tok = strtok_r(copy, ",", &save); tok; tok = strtok_r(NULL, ",", &save)) {
+            while (*tok == ' ')
+                tok++;
+            ad_buf_append_str(&b, "<C:comp xmlns:C=\"");
+            ad_buf_append_str(&b, DAV_NS_CALDAV);
+            ad_buf_append_str(&b, "\" name=\"");
+            ad_buf_append_str(&b, tok);
+            ad_buf_append_str(&b, "\"/>");
+        }
+        free(copy);
+    } else {
+        for (size_t i = 0; def[i]; i++) {
+            ad_buf_append_str(&b, "<C:comp xmlns:C=\"");
+            ad_buf_append_str(&b, DAV_NS_CALDAV);
+            ad_buf_append_str(&b, "\" name=\"");
+            ad_buf_append_str(&b, def[i]);
+            ad_buf_append_str(&b, "\"/>");
+        }
+    }
+    return b.data ? b.data : xstrdup("");
+}
+
+static char *href_wrap(const char *href) {
+    ad_buf_t b;
+    ad_buf_init(&b);
+    ad_buf_append_str(&b, "<D:href>");
+    ad_buf_append_str(&b, href);
+    ad_buf_append_str(&b, "</D:href>");
+    return b.data ? b.data : NULL;
+}
+
+static int collect_live_props(dav_store_t *store, const char *mount, const dav_meta_t *meta,
+                              dav_prop_list_t *out) {
+    const bool caldav = (store->caps & DAV_CAP_CALDAV) != 0;
+    const bool carddav = (store->caps & DAV_CAP_CARDDAV) != 0;
+    const bool is_principal =
+        caldav && meta->kind == DAV_RES_COLLECTION && strcmp(meta->path, "/") == 0;
+    /* backend collection info (tag + flat props), when available */
+    dav_collection_info_t info;
+    dav_collection_info_init(&info);
+    bool have_info = false;
+    if ((caldav || carddav) && meta->kind == DAV_RES_COLLECTION && store->ops->collection_info) {
+        if (store->ops->collection_info(store, meta->path, &info) == DAV_OK)
+            have_info = true;
+    }
+    const char *tag = have_info && info.tag ? info.tag : "";
+    const bool is_calendar = strcmp(tag, "VCALENDAR") == 0;
+    const bool is_addressbook = strcmp(tag, "VADDRESSBOOK") == 0;
+
     {
         ad_buf_t b;
         ad_buf_init(&b);
@@ -477,6 +570,7 @@ static int collect_live_props(dav_store_t *store, const dav_meta_t *meta, dav_pr
         ad_buf_free(&b);
         if (!v || add_live_prop(out, "D:getetag", "getetag", v) != 0) {
             free(v);
+            dav_collection_info_free(&info);
             return -1;
         }
     }
@@ -486,6 +580,7 @@ static int collect_live_props(dav_store_t *store, const dav_meta_t *meta, dav_pr
         char *v = xstrdup(meta->kind == DAV_RES_FILE ? buf : "0");
         if (!v || add_live_prop(out, "D:getcontentlength", "getcontentlength", v) != 0) {
             free(v);
+            dav_collection_info_free(&info);
             return -1;
         }
     }
@@ -493,24 +588,59 @@ static int collect_live_props(dav_store_t *store, const dav_meta_t *meta, dav_pr
         char *v = http_date_from_ns(meta->mtime_ns);
         if (!v || add_live_prop(out, "D:getlastmodified", "getlastmodified", v) != 0) {
             free(v);
+            dav_collection_info_free(&info);
             return -1;
         }
     }
     {
-        const char *v = meta->kind == DAV_RES_COLLECTION ? "<D:collection/>" : "";
-        char *vv = xstrdup(v);
+        ad_buf_t b;
+        ad_buf_init(&b);
+        if (meta->kind == DAV_RES_COLLECTION)
+            ad_buf_append_str(&b, "<D:collection/>");
+        if (is_calendar) {
+            ad_buf_append_str(&b, "<C:calendar xmlns:C=\"");
+            ad_buf_append_str(&b, DAV_NS_CALDAV);
+            ad_buf_append_str(&b, "\"/>");
+        }
+        if (is_addressbook) {
+            ad_buf_append_str(&b, "<CR:addressbook xmlns:CR=\"");
+            ad_buf_append_str(&b, DAV_NS_CARDDAV);
+            ad_buf_append_str(&b, "\"/>");
+        }
+        char *vv = b.data ? b.data : xstrdup("");
         if (!vv || add_live_prop(out, "D:resourcetype", "resourcetype", vv) != 0) {
             free(vv);
+            dav_collection_info_free(&info);
             return -1;
         }
     }
     {
-        /* displayname = basename */
-        size_t bl = 0;
-        const char *bn = ad_path_basename(meta->path, &bl);
-        char *v = xstrndup(bn, bl);
+        /* displayname: backend value wins over the basename */
+        const char *dn = NULL;
+        if (have_info)
+            for (size_t i = 0; i < info.props.nprops; i++)
+                if (strcmp(info.props.props[i].local, "displayname") == 0 &&
+                    strcmp(info.props.props[i].ns_uri, DAV_NS) == 0) {
+                    dn = info.props.props[i].value;
+                    break;
+                }
+        char *v = NULL;
+        if (dn) {
+            v = xstrdup(dn);
+        } else if (is_principal && store->ops->owner_id) {
+            char *uid = NULL;
+            if (store->ops->owner_id(store, &uid) == DAV_OK) {
+                v = uid;
+            }
+        }
+        if (!v) {
+            size_t bl = 0;
+            const char *bn = ad_path_basename(meta->path, &bl);
+            v = xstrndup(bn, bl);
+        }
         if (!v || add_live_prop(out, "D:displayname", "displayname", v) != 0) {
             free(v);
+            dav_collection_info_free(&info);
             return -1;
         }
     }
@@ -518,14 +648,147 @@ static int collect_live_props(dav_store_t *store, const dav_meta_t *meta, dav_pr
         char *v = xstrdup(meta->content_type ? meta->content_type : "");
         if (!v || add_live_prop(out, "D:getcontenttype", "getcontenttype", v) != 0) {
             free(v);
+            dav_collection_info_free(&info);
             return -1;
         }
     }
+    /* remaining backend collection props (calendar-timezone etc.),
+       skipping the displayname handled above */
+    if (have_info) {
+        for (size_t i = 0; i < info.props.nprops; i++) {
+            dav_prop_t *pi = &info.props.props[i];
+            if (strcmp(pi->local, "displayname") == 0 && strcmp(pi->ns_uri, DAV_NS) == 0)
+                continue;
+            char *v = xstrdup(pi->value ? pi->value : "");
+            if (!v) {
+                dav_collection_info_free(&info);
+                return -1;
+            }
+            /* qname here is display-only; write_response re-prefixes */
+            if (dav_props_add(out, pi->qname, pi->ns_uri, pi->local, v) != 0) {
+                free(v);
+                dav_collection_info_free(&info);
+                return -1;
+            }
+        }
+    }
+    if (caldav || carddav) {
+        char buf[40];
+        snprintf(buf, sizeof(buf), "%llu", (unsigned long long)DAV_CAL_MAX_RESOURCE_SIZE);
+        char *v = xstrdup(buf);
+        if (!v || add_live_prop_ns(out, "C:max-resource-size", DAV_NS_CALDAV, "max-resource-size",
+                                   v) != 0) {
+            free(v);
+            dav_collection_info_free(&info);
+            return -1;
+        }
+        int rkind = is_principal ? 0 : is_calendar ? 1 : is_addressbook ? 2 : 3;
+        if (meta->kind == DAV_RES_COLLECTION) {
+            v = report_set_fragment(rkind);
+            if (!v || add_live_prop_ns(out, "D:supported-report-set", DAV_NS,
+                                       "supported-report-set", v) != 0) {
+                free(v);
+                dav_collection_info_free(&info);
+                return -1;
+            }
+        }
+    }
+    if (caldav && (is_principal || is_calendar)) {
+        char *v = comp_set_fragment(have_info ? info.supported_components : NULL);
+        if (!v || add_live_prop_ns(out, "C:supported-calendar-component-set", DAV_NS_CALDAV,
+                                   "supported-calendar-component-set", v) != 0) {
+            free(v);
+            dav_collection_info_free(&info);
+            return -1;
+        }
+        ad_buf_t b;
+        ad_buf_init(&b);
+        ad_buf_append_str(&b, "<C:calendar-data xmlns:C=\"");
+        ad_buf_append_str(&b, DAV_NS_CALDAV);
+        ad_buf_append_str(&b, "\" content-type=\"text/calendar\" version=\"2.0\"/>");
+        v = b.data ? b.data : NULL;
+        if (!v || add_live_prop_ns(out, "C:supported-calendar-data", DAV_NS_CALDAV,
+                                   "supported-calendar-data", v) != 0) {
+            free(v);
+            dav_collection_info_free(&info);
+            return -1;
+        }
+    }
+    if (carddav && (is_principal || is_addressbook)) {
+        ad_buf_t b;
+        ad_buf_init(&b);
+        ad_buf_append_str(&b, "<CR:address-data xmlns:CR=\"");
+        ad_buf_append_str(&b, DAV_NS_CARDDAV);
+        ad_buf_append_str(&b, "\" content-type=\"text/vcard\" version=\"3.0\"/>"
+                              "<CR:address-data xmlns:CR=\"");
+        ad_buf_append_str(&b, DAV_NS_CARDDAV);
+        ad_buf_append_str(&b, "\" content-type=\"text/vcard\" version=\"4.0\"/>");
+        char *v = b.data ? b.data : NULL;
+        if (!v || add_live_prop_ns(out, "CR:supported-address-data", DAV_NS_CARDDAV,
+                                   "supported-address-data", v) != 0) {
+            free(v);
+            dav_collection_info_free(&info);
+            return -1;
+        }
+    }
+    if ((store->caps & DAV_CAP_SYNC_TOKENS) && meta->kind == DAV_RES_COLLECTION && !is_principal &&
+        store->ops->sync_token_current) {
+        char *tok = NULL;
+        if (store->ops->sync_token_current(store, meta->path, &tok) == DAV_OK && tok) {
+            if (add_live_prop_ns(out, "D:getctag", DAV_NS, "getctag", tok) != 0)
+                free(tok);
+        }
+    }
+    if (is_principal) {
+        char *home = dav_href_for(mount, "/", true);
+        if (home) {
+            char *v = href_wrap(home);
+            if (v &&
+                add_live_prop(out, "D:current-user-principal", "current-user-principal", v) != 0)
+                free(v);
+            v = href_wrap(home);
+            if (v && add_live_prop(out, "D:principal-URL", "principal-URL", v) != 0)
+                free(v);
+            if (caldav) {
+                v = href_wrap(home);
+                if (v && add_live_prop_ns(out, "C:calendar-home-set", DAV_NS_CALDAV,
+                                          "calendar-home-set", v) != 0)
+                    free(v);
+            }
+            if (carddav) {
+                v = href_wrap(home);
+                if (v && add_live_prop_ns(out, "CR:addressbook-home-set", DAV_NS_CARDDAV,
+                                          "addressbook-home-set", v) != 0)
+                    free(v);
+            }
+            free(home);
+        }
+        if (caldav && store->ops->owner_id) {
+            char *uid = NULL;
+            if (store->ops->owner_id(store, &uid) == DAV_OK && uid) {
+                ad_buf_t b;
+                ad_buf_init(&b);
+                ad_buf_append_str(&b, "<D:href>mailto:");
+                ad_buf_append_str(&b, uid);
+                ad_buf_append_str(&b, "@localhost</D:href>");
+                free(uid);
+                char *v = b.data ? b.data : xstrdup("");
+                if (!v || add_live_prop_ns(out, "C:calendar-user-address-set", DAV_NS_CALDAV,
+                                           "calendar-user-address-set", v) != 0) {
+                    free(v);
+                    dav_collection_info_free(&info);
+                    return -1;
+                }
+            }
+        }
+    }
+    dav_collection_info_free(&info);
     return 0;
 }
 
-static int collect_all_props(dav_store_t *store, const dav_meta_t *meta, dav_prop_list_t *out) {
-    if (collect_live_props(store, meta, out) != 0)
+static int collect_all_props(dav_store_t *store, const char *mount, const dav_meta_t *meta,
+                             dav_prop_list_t *out) {
+    if (collect_live_props(store, mount, meta, out) != 0)
         return -1;
     if ((store->caps & DAV_CAP_DEAD_PROPS) && store->ops->props_get_all) {
         dav_prop_list_t dead;
@@ -560,15 +823,15 @@ static int collect_all_props(dav_store_t *store, const dav_meta_t *meta, dav_pro
 
 /* ---------------- XML response helpers ---------------- */
 
-static int w_open(ad_xmlw_t *w, const char *q) { return ad_xmlw_element_open(w, q, NULL); }
-static int w_close(ad_xmlw_t *w, const char *q) { return ad_xmlw_element_close(w, q); }
-static int w_empty(ad_xmlw_t *w, const char *q) { return ad_xmlw_element_empty(w, q, NULL); }
-static int w_text_elem(ad_xmlw_t *w, const char *q, const char *text) {
-    if (w_open(w, q) != 0)
+int davw_open(ad_xmlw_t *w, const char *q) { return ad_xmlw_element_open(w, q, NULL); }
+int davw_close(ad_xmlw_t *w, const char *q) { return ad_xmlw_element_close(w, q); }
+int davw_empty(ad_xmlw_t *w, const char *q) { return ad_xmlw_element_empty(w, q, NULL); }
+int davw_text_elem(ad_xmlw_t *w, const char *q, const char *text) {
+    if (davw_open(w, q) != 0)
         return -1;
     if (ad_xmlw_text(w, text) != 0)
         return -1;
-    return w_close(w, q);
+    return davw_close(w, q);
 }
 
 /* Write one <D:response> for meta with the selected props.
@@ -687,13 +950,13 @@ static int write_response(ad_xmlw_t *w, const char *mount, const dav_meta_t *met
                 (void)dav_ns_slot_for(slots, &nslots, 16, c->ns_uri);
         }
     }
-    if (w_open(w, "D:response") != 0)
+    if (davw_open(w, "D:response") != 0)
         goto done;
-    if (w_text_elem(w, "D:href", href) != 0)
+    if (davw_text_elem(w, "D:href", href) != 0)
         goto done;
     if (!wanted) {
         /* allprop: single 200 propstat with everything */
-        if (w_open(w, "D:propstat") != 0)
+        if (davw_open(w, "D:propstat") != 0)
             goto done;
         if (w_open_prop(w, slots, nslots) != 0)
             goto done;
@@ -703,25 +966,25 @@ static int write_response(ad_xmlw_t *w, const char *mount, const dav_meta_t *met
                 char qb[1200];
                 const char *dq = dav_display_qname(p, slots, &nslots, qb, sizeof(qb));
                 if (propname_only) {
-                    if (w_empty(w, dq) != 0)
+                    if (davw_empty(w, dq) != 0)
                         goto done;
                 } else if (p->value && p->value[0]) {
                     if (p->value[0] == '<') {
-                        if (w_open(w, dq) != 0 || ad_xmlw_raw(w, p->value) != 0 ||
-                            w_close(w, dq) != 0)
+                        if (davw_open(w, dq) != 0 || ad_xmlw_raw(w, p->value) != 0 ||
+                            davw_close(w, dq) != 0)
                             goto done;
                     } else {
-                        if (w_text_elem(w, dq, p->value) != 0)
+                        if (davw_text_elem(w, dq, p->value) != 0)
                             goto done;
                     }
                 } else {
-                    if (w_empty(w, dq) != 0)
+                    if (davw_empty(w, dq) != 0)
                         goto done;
                 }
             }
         }
-        if (w_close(w, "D:prop") != 0 || w_text_elem(w, "D:status", "HTTP/1.1 200 OK") != 0 ||
-            w_close(w, "D:propstat") != 0)
+        if (davw_close(w, "D:prop") != 0 || davw_text_elem(w, "D:status", "HTTP/1.1 200 OK") != 0 ||
+            davw_close(w, "D:propstat") != 0)
             goto done;
     } else {
         /* named props: split found (200) / notfound (404) */
@@ -741,7 +1004,7 @@ static int write_response(ad_xmlw_t *w, const char *mount, const dav_meta_t *met
             (void)f;
         }
         if (any200) {
-            if (w_open(w, "D:propstat") != 0 || w_open_prop(w, slots, nslots) != 0)
+            if (davw_open(w, "D:propstat") != 0 || w_open_prop(w, slots, nslots) != 0)
                 goto done;
             {
                 for (ad_xml_node_t *c = wanted->first_child; c; c = c->next_sibling) {
@@ -757,27 +1020,28 @@ static int write_response(ad_xmlw_t *w, const char *mount, const dav_meta_t *met
                     char qb[1200];
                     const char *dq = dav_display_qname(f, slots, &nslots, qb, sizeof(qb));
                     if (propname_only) {
-                        if (w_empty(w, dq) != 0)
+                        if (davw_empty(w, dq) != 0)
                             goto done;
                     } else if (f->value && f->value[0] == '<') {
-                        if (w_open(w, dq) != 0 || ad_xmlw_raw(w, f->value) != 0 ||
-                            w_close(w, dq) != 0)
+                        if (davw_open(w, dq) != 0 || ad_xmlw_raw(w, f->value) != 0 ||
+                            davw_close(w, dq) != 0)
                             goto done;
                     } else if (f->value && f->value[0]) {
-                        if (w_text_elem(w, dq, f->value) != 0)
+                        if (davw_text_elem(w, dq, f->value) != 0)
                             goto done;
                     } else {
-                        if (w_empty(w, dq) != 0)
+                        if (davw_empty(w, dq) != 0)
                             goto done;
                     }
                 }
             }
-            if (w_close(w, "D:prop") != 0 || w_text_elem(w, "D:status", "HTTP/1.1 200 OK") != 0 ||
-                w_close(w, "D:propstat") != 0)
+            if (davw_close(w, "D:prop") != 0 ||
+                davw_text_elem(w, "D:status", "HTTP/1.1 200 OK") != 0 ||
+                davw_close(w, "D:propstat") != 0)
                 goto done;
         }
         if (any404) {
-            if (w_open(w, "D:propstat") != 0 || w_open_prop(w, slots, nslots) != 0)
+            if (davw_open(w, "D:propstat") != 0 || w_open_prop(w, slots, nslots) != 0)
                 goto done;
             for (ad_xml_node_t *c = wanted->first_child; c; c = c->next_sibling) {
                 bool found = false;
@@ -790,22 +1054,23 @@ static int write_response(ad_xmlw_t *w, const char *mount, const dav_meta_t *met
                 if (!found) {
                     char qb[1200];
                     const char *dq = dav_wanted_display_qname(c, slots, &nslots, qb, sizeof(qb));
-                    if (w_empty(w, dq) != 0)
+                    if (davw_empty(w, dq) != 0)
                         goto done;
                 }
             }
-            if (w_close(w, "D:prop") != 0 ||
-                w_text_elem(w, "D:status", "HTTP/1.1 404 Not Found") != 0 ||
-                w_close(w, "D:propstat") != 0)
+            if (davw_close(w, "D:prop") != 0 ||
+                davw_text_elem(w, "D:status", "HTTP/1.1 404 Not Found") != 0 ||
+                davw_close(w, "D:propstat") != 0)
                 goto done;
         }
         if (!any200 && !any404) {
-            if (w_open(w, "D:propstat") != 0 || w_empty(w, "D:prop") != 0 ||
-                w_text_elem(w, "D:status", "HTTP/1.1 200 OK") != 0 || w_close(w, "D:propstat") != 0)
+            if (davw_open(w, "D:propstat") != 0 || davw_empty(w, "D:prop") != 0 ||
+                davw_text_elem(w, "D:status", "HTTP/1.1 200 OK") != 0 ||
+                davw_close(w, "D:propstat") != 0)
                 goto done;
         }
     }
-    if (w_close(w, "D:response") != 0)
+    if (davw_close(w, "D:response") != 0)
         goto done;
     rc = 0;
 done:
@@ -815,12 +1080,13 @@ done:
 
 /* ---------------- method handlers ---------------- */
 
-static dav_err_t err_resp(dav_response_t *resp, int status, const char *precond_qname) {
+dav_err_t dav_err_resp(dav_response_t *resp, int status, const char *precond_qname) {
     resp->status = status;
     free(resp->reason);
     resp->reason = xstrdup(dav_reason_for_status(status));
     if (precond_qname) {
-        const char *attrs[] = {"xmlns:D", "DAV:", NULL};
+        const char *attrs[] = {"xmlns:D",  "DAV:",         "xmlns:C", DAV_NS_CALDAV,
+                               "xmlns:CR", DAV_NS_CARDDAV, NULL};
         ad_xmlw_t w;
         ad_xmlw_init(&w, &resp->body);
         (void)w;
@@ -841,13 +1107,30 @@ static dav_err_t handle_options(dav_store_t *store, const dav_request_t *req,
                                 dav_response_t *resp) {
     (void)req;
     resp->status = 200;
-    const char *dav = "1, 2, 3";
-    /* LOCK arrives in phase 3; advertise honestly for now. */
-    (void)store;
-    (void)dav;
-    dav_response_set_header(resp, "DAV", "1, 2, 3");
-    dav_response_set_header(
-        resp, "Allow", "OPTIONS, GET, HEAD, PUT, DELETE, MKCOL, COPY, MOVE, PROPFIND, PROPPATCH");
+    /* Advertise what this store actually supports (DESIGN §6). LOCK
+       (class 2/3) arrives in phase 3; the base tokens stay for litmus
+       continuity, feature tokens are capability-gated. */
+    ad_buf_t dav;
+    ad_buf_init(&dav);
+    ad_buf_append_str(&dav, "1, 2, 3");
+    if (store->caps & DAV_CAP_SYNC_TOKENS)
+        ad_buf_append_str(&dav, ", sync-token");
+    if (store->caps & DAV_CAP_CALDAV)
+        ad_buf_append_str(&dav, ", calendar-access");
+    if (store->caps & DAV_CAP_CARDDAV)
+        ad_buf_append_str(&dav, ", addressbook");
+    dav_response_set_header(resp, "DAV", dav.data ? dav.data : "1, 2, 3");
+    ad_buf_free(&dav);
+    ad_buf_t allow;
+    ad_buf_init(&allow);
+    ad_buf_append_str(&allow, "OPTIONS, GET, HEAD, PUT, DELETE, MKCOL, COPY, MOVE, "
+                              "PROPFIND, PROPPATCH");
+    if (store->caps & DAV_CAP_CALDAV)
+        ad_buf_append_str(&allow, ", MKCALENDAR");
+    if (store->caps & (DAV_CAP_CALDAV | DAV_CAP_CARDDAV | DAV_CAP_SYNC_TOKENS))
+        ad_buf_append_str(&allow, ", REPORT");
+    dav_response_set_header(resp, "Allow", allow.data ? allow.data : "");
+    ad_buf_free(&allow);
     dav_response_set_header(resp, "MS-Author-Via", "DAV");
     return DAV_OK;
 }
@@ -888,7 +1171,7 @@ static dav_err_t handle_get_head(dav_store_t *store, const dav_request_t *req, b
     dav_err_t e = store->ops->stat(store, req->path, &meta);
     if (e != DAV_OK) {
         dav_meta_free(&meta);
-        return err_resp(resp, dav_status_for_err(e), e == DAV_ERR_NOTFOUND ? NULL : NULL);
+        return dav_err_resp(resp, dav_status_for_err(e), e == DAV_ERR_NOTFOUND ? NULL : NULL);
     }
     if (meta.kind == DAV_RES_COLLECTION) {
         /* GET on collection: no body by default (207 is for PROPFIND).
@@ -924,7 +1207,7 @@ static dav_err_t handle_get_head(dav_store_t *store, const dav_request_t *req, b
            falling back to full body is wrong per spec; return 416. */
         if (strchr(spec, ',') != NULL) {
             dav_meta_free(&meta);
-            return err_resp(resp, 416, "D:invalid-range");
+            return dav_err_resp(resp, 416, "D:invalid-range");
         }
         long long a = -1, b = -1;
         bool ok = false;
@@ -941,7 +1224,7 @@ static dav_err_t handle_get_head(dav_store_t *store, const dav_request_t *req, b
         }
         if (!ok || a < 0 || (uint64_t)a >= meta.size || b < a) {
             dav_meta_free(&meta);
-            return err_resp(resp, 416, "D:invalid-range");
+            return dav_err_resp(resp, 416, "D:invalid-range");
         }
         start = (uint64_t)a;
         end = (uint64_t)b;
@@ -990,7 +1273,7 @@ static dav_err_t handle_get_head(dav_store_t *store, const dav_request_t *req, b
         dav_meta_free(&m2);
         if (orc != 0 || fd < 0) {
             dav_meta_free(&meta);
-            return err_resp(resp, dav_status_for_err(oe != DAV_OK ? oe : DAV_ERR_IO), NULL);
+            return dav_err_resp(resp, dav_status_for_err(oe != DAV_OK ? oe : DAV_ERR_IO), NULL);
         }
         resp->file_fd = fd;
         resp->file_off = start;
@@ -1011,7 +1294,7 @@ static dav_err_t handle_get_head(dav_store_t *store, const dav_request_t *req, b
     if (e != DAV_OK) {
         ad_buf_free(&whole);
         dav_meta_free(&meta);
-        return err_resp(resp, dav_status_for_err(e), NULL);
+        return dav_err_resp(resp, dav_status_for_err(e), NULL);
     }
     if (want_len > 0 && start < whole.len) {
         size_t avail = whole.len - (size_t)start;
@@ -1078,7 +1361,7 @@ static dav_err_t handle_put(dav_store_t *store, const dav_request_t *req, dav_re
         bool pok = (pe == DAV_OK && pm.kind == DAV_RES_COLLECTION);
         dav_meta_free(&pm);
         if (!pok) {
-            return err_resp(resp, 409, "D:parent-not-found");
+            return dav_err_resp(resp, 409, "D:parent-not-found");
         }
     }
     dav_meta_t out;
@@ -1086,7 +1369,7 @@ static dav_err_t handle_put(dav_store_t *store, const dav_request_t *req, dav_re
     e = store->ops->write_new(store, req->path, req->body ? req->body : "", req->body_len, &out);
     if (e != DAV_OK) {
         dav_meta_free(&out);
-        return err_resp(resp, dav_status_for_err(e), NULL);
+        return dav_err_resp(resp, dav_status_for_err(e), NULL);
     }
     resp->status = existed ? 204 : 201;
     if (out.etag)
@@ -1132,28 +1415,202 @@ static dav_err_t handle_delete(dav_store_t *store, const dav_request_t *req, dav
     if (e == DAV_OK)
         resp->status = 204;
     else
-        return err_resp(resp, dav_status_for_err(e), NULL);
+        return dav_err_resp(resp, dav_status_for_err(e), NULL);
     return DAV_OK;
 }
 
-static dav_err_t handle_mkcol(dav_store_t *store, const dav_request_t *req, dav_response_t *resp) {
-    /* MKCOL with a body: RFC 4918 says 415 if body unsupported. Some clients
-       send an empty body; litmus mkcol_with_body expects refusal when body
-       present. Accept empty/absent, reject non-empty. */
-    if (req->has_body && req->body_len > 0) {
-        resp->status = 415;
-        return DAV_OK;
+/* Append a JSON-escaped string (no surrounding quotes) to b. */
+static void json_escape_into(ad_buf_t *b, const char *s) {
+    for (const char *p = s; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        switch (c) {
+        case '"':
+            ad_buf_append_str(b, "\\\"");
+            break;
+        case '\\':
+            ad_buf_append_str(b, "\\\\");
+            break;
+        case '\n':
+            ad_buf_append_str(b, "\\n");
+            break;
+        case '\r':
+            ad_buf_append_str(b, "\\r");
+            break;
+        case '\t':
+            ad_buf_append_str(b, "\\t");
+            break;
+        default:
+            if (c < 0x20) {
+                char tmp[8];
+                snprintf(tmp, sizeof(tmp), "\\u%04x", c);
+                ad_buf_append_str(b, tmp);
+            } else {
+                ad_buf_append_char(b, (char)c);
+            }
+        }
     }
+}
+
+/* Node text (first text run) or NULL. */
+static const char *node_text(const ad_xml_node_t *n) { return n && n->text ? n->text : NULL; }
+
+/* Parse an MKCOL/MKCALENDAR property body:
+ *   <mkcol|mkcalendar><set><prop>…props…</prop></set></mkcol|…>
+ * Extracts scalars we persist (displayname/timezone/color/order/
+ * description), the supported-component-set list, and resourcetype
+ * markers. Returns 0 ok, -1 no usable body. */
+typedef struct {
+    bool has_body;
+    bool want_calendar;
+    bool want_addressbook;
+    char *displayname;
+    char *timezone;
+    char *color;
+    char *order;
+    char *description;
+    char *comp_set; /* comma list or NULL */
+    bool comp_set_invalid;
+} mkcol_body_t;
+
+static void mkcol_body_free(mkcol_body_t *b) {
+    free(b->displayname);
+    free(b->timezone);
+    free(b->color);
+    free(b->order);
+    free(b->description);
+    free(b->comp_set);
+    memset(b, 0, sizeof(*b));
+}
+
+static int parse_mkcol_body(const dav_request_t *req, mkcol_body_t *out) {
+    memset(out, 0, sizeof(*out));
+    if (!req->has_body || req->body_len == 0)
+        return 0;
+    out->has_body = true;
+    ad_xml_tree_t tree;
+    memset(&tree, 0, sizeof(tree));
+    if (ad_xml_parse(req->body, req->body_len, NULL, &tree, NULL) != 0)
+        return -1;
+    const ad_xml_node_t *root = tree.root;
+    int rc = -1;
+    const ad_xml_node_t *propn = NULL;
+    /* <set><prop> under mkcol/mkcalendar root */
+    for (const ad_xml_node_t *c = root ? root->first_child : NULL; c; c = c->next_sibling) {
+        if (strcmp(c->local, "set") == 0) {
+            propn = ad_xml_child(c, "prop");
+            break;
+        }
+        if (strcmp(c->local, "prop") == 0) {
+            propn = c;
+            break;
+        }
+    }
+    if (!propn) {
+        /* bare <prop> root? */
+        if (root && strcmp(root->local, "prop") == 0)
+            propn = root;
+        else
+            goto done;
+    }
+    for (const ad_xml_node_t *pr = propn->first_child; pr; pr = pr->next_sibling) {
+        const char *loc = pr->local;
+        if (strcmp(loc, "resourcetype") == 0) {
+            for (const ad_xml_node_t *rt = pr->first_child; rt; rt = rt->next_sibling) {
+                if (strcmp(rt->ns_uri, DAV_NS_CALDAV) == 0 && strcmp(rt->local, "calendar") == 0)
+                    out->want_calendar = true;
+                if (strcmp(rt->ns_uri, DAV_NS_CARDDAV) == 0 &&
+                    strcmp(rt->local, "addressbook") == 0)
+                    out->want_addressbook = true;
+            }
+        } else if (strcmp(loc, "displayname") == 0) {
+            free(out->displayname);
+            out->displayname = node_text(pr) ? xstrdup(node_text(pr)) : NULL;
+        } else if (strcmp(loc, "calendar-timezone") == 0) {
+            free(out->timezone);
+            out->timezone = node_text(pr) ? xstrdup(node_text(pr)) : NULL;
+        } else if (strcmp(loc, "calendar-color") == 0) {
+            free(out->color);
+            out->color = node_text(pr) ? xstrdup(node_text(pr)) : NULL;
+        } else if (strcmp(loc, "calendar-order") == 0) {
+            free(out->order);
+            out->order = node_text(pr) ? xstrdup(node_text(pr)) : NULL;
+        } else if (strcmp(loc, "calendar-description") == 0) {
+            free(out->description);
+            out->description = node_text(pr) ? xstrdup(node_text(pr)) : NULL;
+        } else if (strcmp(loc, "supported-calendar-component-set") == 0) {
+            ad_buf_t b;
+            ad_buf_init(&b);
+            static const char *const valid[] = {"VEVENT", "VTODO", "VJOURNAL", "VFREEBUSY", NULL};
+            for (const ad_xml_node_t *cp = pr->first_child; cp; cp = cp->next_sibling) {
+                if (strcmp(cp->local, "comp") != 0)
+                    continue;
+                const char *name = NULL;
+                for (size_t ai = 0; ai < cp->nattr; ai++)
+                    if (strcmp(cp->attr_qname[ai], "name") == 0)
+                        name = cp->attr_value[ai];
+                if (!name || !name[0])
+                    continue;
+                bool ok = false;
+                for (size_t vi = 0; valid[vi]; vi++)
+                    if (strcmp(name, valid[vi]) == 0)
+                        ok = true;
+                if (!ok) {
+                    out->comp_set_invalid = true;
+                    continue;
+                }
+                if (b.len > 0)
+                    ad_buf_append_char(&b, ',');
+                ad_buf_append_str(&b, name);
+            }
+            free(out->comp_set);
+            out->comp_set = b.data ? b.data : xstrdup("");
+        }
+    }
+    rc = 0;
+done:
+    ad_xml_free(&tree);
+    return rc;
+}
+
+/* Build the .Radicale.props extra-JSON pairs for a typed collection. */
+static char *mkcol_extra_json(const mkcol_body_t *b) {
+    ad_buf_t out;
+    ad_buf_init(&out);
+    bool first = true;
+    struct {
+        const char *key;
+        const char *val;
+    } kv[] = {{"displayname", b->displayname}, {"calendar-timezone", b->timezone},
+              {"calendar-color", b->color},    {"calendar-order", b->order},
+              {"description", b->description}, {"supported-calendar-component-set", b->comp_set}};
+    for (size_t i = 0; i < sizeof(kv) / sizeof(kv[0]); i++) {
+        if (!kv[i].val || !kv[i].val[0])
+            continue;
+        if (!first)
+            ad_buf_append_char(&out, ',');
+        first = false;
+        ad_buf_append_char(&out, '"');
+        ad_buf_append_str(&out, kv[i].key);
+        ad_buf_append_str(&out, "\":\"");
+        json_escape_into(&out, kv[i].val);
+        ad_buf_append_char(&out, '"');
+    }
+    return out.data ? out.data : xstrdup(" ");
+}
+
+/* Shared MKCOL/MKCALENDAR tail: existence + parent checks, then the
+ * backend mkcol_ex (or plain mkcol). */
+static dav_err_t mkcol_finish(dav_store_t *store, const dav_request_t *req, dav_response_t *resp,
+                              const char *tag, const char *extra_json) {
     dav_meta_t meta;
     dav_meta_init(&meta);
     dav_err_t e = store->ops->stat(store, req->path, &meta);
     if (e == DAV_OK) {
         dav_meta_free(&meta);
-        resp->status = 405; /* exists */
+        resp->status = 405;
         return DAV_OK;
     }
     dav_meta_free(&meta);
-    /* parent must exist (409) */
     {
         char parent[DAV_MAX_PATH];
         size_t bl = 0;
@@ -1163,11 +1620,11 @@ static dav_err_t handle_mkcol(dav_store_t *store, const dav_request_t *req, dav_
             parent[0] = '/';
             parent[1] = '\0';
         } else {
-            size_t n = plen - 1;
-            if (n >= sizeof(parent))
-                n = sizeof(parent) - 1;
-            memcpy(parent, req->path, n);
-            parent[n] = '\0';
+            size_t nn = plen - 1;
+            if (nn >= sizeof(parent))
+                nn = sizeof(parent) - 1;
+            memcpy(parent, req->path, nn);
+            parent[nn] = '\0';
         }
         dav_meta_t pm;
         dav_meta_init(&pm);
@@ -1175,13 +1632,87 @@ static dav_err_t handle_mkcol(dav_store_t *store, const dav_request_t *req, dav_
         bool pok = (pe == DAV_OK && pm.kind == DAV_RES_COLLECTION);
         dav_meta_free(&pm);
         if (!pok)
-            return err_resp(resp, 409, "D:parent-not-found");
+            return dav_err_resp(resp, 409, "D:parent-not-found");
     }
-    e = store->ops->mkcol(store, req->path);
+    if (tag && store->ops->mkcol_ex)
+        e = store->ops->mkcol_ex(store, req->path, tag, extra_json);
+    else if (store->ops->mkcol_ex && extra_json)
+        e = store->ops->mkcol_ex(store, req->path, tag, extra_json);
+    else
+        e = store->ops->mkcol(store, req->path);
     if (e != DAV_OK)
-        return err_resp(resp, dav_status_for_err(e), NULL);
+        return dav_err_resp(resp, dav_status_for_err(e), NULL);
     resp->status = 201;
     return DAV_OK;
+}
+
+static dav_err_t handle_mkcol(dav_store_t *store, const dav_request_t *req, dav_response_t *resp) {
+    if (req->has_body && req->body_len > 0) {
+        /* Extended MKCOL (typed collections) only on capable stores;
+           otherwise RFC 4918 refusal as before (litmus mkcol_with_body). */
+        mkcol_body_t b;
+        bool capable = (store->caps & (DAV_CAP_CALDAV | DAV_CAP_CARDDAV)) != 0;
+        if (!capable) {
+            resp->status = 415;
+            return DAV_OK;
+        }
+        if (parse_mkcol_body(req, &b) != 0) {
+            mkcol_body_free(&b);
+            resp->status = 415;
+            return DAV_OK;
+        }
+        dav_err_t rc;
+        if (b.want_calendar && (store->caps & DAV_CAP_CALDAV)) {
+            if (b.comp_set_invalid) {
+                mkcol_body_free(&b);
+                return dav_err_resp(resp, 403, "C:valid-calendar-object-resource");
+            }
+            char *extra = mkcol_extra_json(&b);
+            rc = mkcol_finish(store, req, resp, "VCALENDAR", extra);
+            free(extra);
+        } else if (b.want_addressbook && (store->caps & DAV_CAP_CARDDAV)) {
+            char *extra = mkcol_extra_json(&b);
+            rc = mkcol_finish(store, req, resp, "VADDRESSBOOK", extra);
+            free(extra);
+        } else if (b.has_body && (b.displayname || b.want_calendar || b.want_addressbook)) {
+            /* a recognisable property body aimed at a feature this
+               store does not offer */
+            mkcol_body_free(&b);
+            resp->status = 403;
+            return DAV_OK;
+        } else {
+            mkcol_body_free(&b);
+            resp->status = 415;
+            return DAV_OK;
+        }
+        mkcol_body_free(&b);
+        return rc;
+    }
+    return mkcol_finish(store, req, resp, NULL, NULL);
+}
+
+static dav_err_t handle_mkcalendar(dav_store_t *store, const dav_request_t *req,
+                                   dav_response_t *resp) {
+    if (!(store->caps & DAV_CAP_CALDAV)) {
+        resp->status = 501;
+        dav_response_set_header(resp, "DAV", "1, 2, 3");
+        return DAV_OK;
+    }
+    mkcol_body_t b;
+    if (parse_mkcol_body(req, &b) != 0) {
+        mkcol_body_free(&b);
+        resp->status = 400;
+        return DAV_OK;
+    }
+    if (b.comp_set_invalid) {
+        mkcol_body_free(&b);
+        return dav_err_resp(resp, 403, "C:valid-calendar-object-resource");
+    }
+    char *extra = mkcol_extra_json(&b);
+    dav_err_t rc = mkcol_finish(store, req, resp, "VCALENDAR", extra);
+    free(extra);
+    mkcol_body_free(&b);
+    return rc;
 }
 
 static bool parse_destination(const dav_request_t *req, char *out, size_t outcap) {
@@ -1198,7 +1729,6 @@ static bool parse_destination(const dav_request_t *req, char *out, size_t outcap
     }
     return dav_normalize_path(path, out, outcap) == 0;
 }
-
 static bool parent_exists(dav_store_t *store, const char *path) {
     char parent[DAV_MAX_PATH];
     size_t bl = 0;
@@ -1240,7 +1770,7 @@ static dav_err_t handle_copy_move(dav_store_t *store, const dav_request_t *req, 
     dav_err_t e = store->ops->stat(store, req->path, &smeta);
     if (e != DAV_OK) {
         dav_meta_free(&smeta);
-        return err_resp(resp, dav_status_for_err(e), NULL);
+        return dav_err_resp(resp, dav_status_for_err(e), NULL);
     }
     bool src_coll = (smeta.kind == DAV_RES_COLLECTION);
     dav_meta_free(&smeta);
@@ -1255,7 +1785,7 @@ static dav_err_t handle_copy_move(dav_store_t *store, const dav_request_t *req, 
         return DAV_OK;
     }
     if (!parent_exists(store, dst)) {
-        return err_resp(resp, 409, "D:parent-not-found");
+        return dav_err_resp(resp, 409, "D:parent-not-found");
     }
     /* destination inside source collection -> 403 */
     if (src_coll) {
@@ -1291,7 +1821,7 @@ static dav_err_t handle_copy_move(dav_store_t *store, const dav_request_t *req, 
         e = store->ops->copy(store, req->path, dst, overwrite, depth);
     }
     if (e != DAV_OK)
-        return err_resp(resp, dav_status_for_err(e), NULL);
+        return dav_err_resp(resp, dav_status_for_err(e), NULL);
     resp->status = dst_exists ? 204 : 201;
     return DAV_OK;
 }
@@ -1342,7 +1872,7 @@ static dav_err_t handle_propfind(dav_store_t *store, const dav_request_t *req, c
         if (has_tree)
             ad_xml_free(&tree);
         dav_meta_free(&meta);
-        return err_resp(resp, 404, NULL);
+        return dav_err_resp(resp, 404, NULL);
     }
     /* Depth handling */
     const char *dh = dav_request_header(req, "Depth");
@@ -1382,7 +1912,7 @@ static dav_err_t handle_propfind(dav_store_t *store, const dav_request_t *req, c
     {
         dav_prop_list_t all;
         dav_props_init(&all);
-        if (collect_all_props(store, &meta, &all) != 0 ||
+        if (collect_all_props(store, mount, &meta, &all) != 0 ||
             write_response(&w, mount, &meta, &all, (allprop ? NULL : prop_node),
                            propname_only && !allprop) != 0) {
             dav_props_free(&all);
@@ -1402,7 +1932,7 @@ static dav_err_t handle_propfind(dav_store_t *store, const dav_request_t *req, c
             for (size_t i = 0; i < nk; i++) {
                 dav_prop_list_t all;
                 dav_props_init(&all);
-                if (collect_all_props(store, &kids[i], &all) != 0 ||
+                if (collect_all_props(store, mount, &kids[i], &all) != 0 ||
                     write_response(&w, mount, &kids[i], &all, (allprop ? NULL : prop_node),
                                    propname_only && !allprop) != 0) {
                     /* skip broken child rather than failing the listing */
@@ -1414,7 +1944,7 @@ static dav_err_t handle_propfind(dav_store_t *store, const dav_request_t *req, c
         }
     }
     dav_meta_free(&meta);
-    (void)w_close(&w, "D:multistatus");
+    (void)davw_close(&w, "D:multistatus");
     if (has_tree)
         ad_xml_free(&tree);
     if (ad_xmlw_done(&w) != 0) {
@@ -1454,7 +1984,7 @@ static dav_err_t handle_proppatch(dav_store_t *store, const dav_request_t *req,
     if (e != DAV_OK) {
         dav_meta_free(&meta);
         ad_xml_free(&tree);
-        return err_resp(resp, 404, NULL);
+        return dav_err_resp(resp, 404, NULL);
     }
     dav_meta_free(&meta);
     bool caps_ok = (store->caps & DAV_CAP_DEAD_PROPS) && store->ops->props_set;
@@ -1586,23 +2116,23 @@ static dav_err_t handle_proppatch(dav_store_t *store, const dav_request_t *req,
         dav_meta_free(&m2);
         href = dav_href_for(NULL, req->path, iscoll);
     }
-    if (w_open(&w, "D:response") == 0 && href) {
-        (void)w_text_elem(&w, "D:href", href);
+    if (davw_open(&w, "D:response") == 0 && href) {
+        (void)davw_text_elem(&w, "D:href", href);
         for (size_t i = 0; i < nres; i++) {
             char stbuf[64];
             snprintf(stbuf, sizeof(stbuf), "HTTP/1.1 %d %s", results[i].status,
                      dav_reason_for_status(results[i].status));
-            (void)w_open(&w, "D:propstat");
-            (void)w_open(&w, "D:prop");
-            (void)w_empty(&w, results[i].qname);
-            (void)w_close(&w, "D:prop");
-            (void)w_text_elem(&w, "D:status", stbuf);
-            (void)w_close(&w, "D:propstat");
+            (void)davw_open(&w, "D:propstat");
+            (void)davw_open(&w, "D:prop");
+            (void)davw_empty(&w, results[i].qname);
+            (void)davw_close(&w, "D:prop");
+            (void)davw_text_elem(&w, "D:status", stbuf);
+            (void)davw_close(&w, "D:propstat");
         }
-        (void)w_close(&w, "D:response");
+        (void)davw_close(&w, "D:response");
     }
     free(href);
-    (void)w_close(&w, "D:multistatus");
+    (void)davw_close(&w, "D:multistatus");
     for (size_t i = 0; i < nres; i++)
         free(results[i].qname);
     free(results);
@@ -1625,13 +2155,13 @@ dav_err_t dav_dispatch(dav_store_t *store, const dav_request_t *req, const char 
         size_t bl = 0;
         const char *bn = ad_path_basename(req->path, &bl);
         if (bl > 0 && bn[0] == '.') {
-            return err_resp(resp, 404, NULL);
+            return dav_err_resp(resp, 404, NULL);
         }
         /* any dot segment in the middle is also managed/invisible */
         for (const char *p = req->path; *p; p++) {
             if (*p == '/' && p[1] == '.') {
                 /* "/.x" segment start */
-                return err_resp(resp, 404, NULL);
+                return dav_err_resp(resp, 404, NULL);
             }
         }
     }
@@ -1655,8 +2185,9 @@ dav_err_t dav_dispatch(dav_store_t *store, const dav_request_t *req, const char 
         return handle_propfind(store, req, mount_prefix, resp);
     if (strcmp(m, "PROPPATCH") == 0)
         return handle_proppatch(store, req, resp);
-    if (strcmp(m, "LOCK") == 0 || strcmp(m, "UNLOCK") == 0 || strcmp(m, "REPORT") == 0 ||
-        strcmp(m, "MKCALENDAR") == 0) {
+    if (strcmp(m, "MKCALENDAR") == 0)
+        return handle_mkcalendar(store, req, resp);
+    if (strcmp(m, "LOCK") == 0 || strcmp(m, "UNLOCK") == 0 || strcmp(m, "REPORT") == 0) {
         resp->status = 501;
         dav_response_set_header(resp, "DAV", "1, 2, 3");
         return DAV_OK;
