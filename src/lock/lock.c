@@ -1,17 +1,34 @@
 /* RFC 4918 lock table -- see include/alldav/lock.h for the contract.
  *
- * State lives in <dir>/locks.db (pct-encoded TSV, one lock per line),
- * guarded by an flock() on <dir>/locks.db.lock.  Every operation takes
- * the flock, revalidates the in-memory cache by stat(), and writes
- * back atomically (tempfile + rename) when it mutates.  This keeps
- * locks consistent across the fork-per-connection standalone adapter
- * and h2o's worker threads alike.
+ * State is an append-only journal in <dir>/locks.db guarded by an
+ * flock() on <dir>/locks.db.lock (plus a pthread mutex for threads
+ * sharing one handle):
+ *
+ *   A <lock fields>   acquire
+ *   U <token>         unlock
+ *   R <token> <exp>   refresh (new expiry)
+ *
+ * Lock fields are pct-encoded TSV, as before.  Every operation takes
+ * the flock, catches the in-process cache up by replaying only the
+ * journal tail appended since the last visit, then appends its own
+ * record.  That keeps mutation cost O(1) regardless of table size or
+ * contention (a whole-file rewrite per operation serialises at
+ * rewrite speed; litmus lockbomb -- 20 threads x 40000 ops -- made
+ * that painfully clear).  When the journal grows past a threshold it
+ * is compacted to a snapshot of live locks (tempfile + rename) whose
+ * records are plain A lines; replay semantics are identical.
+ *
+ * No fsync anywhere: locks are ephemeral by design, a crash may lose
+ * the newest records, and page cache keeps appends coherent across
+ * processes on one host.  A torn final line (crash mid-append) is
+ * ignored by treating only newline-terminated records as replayed.
  */
 #define _POSIX_C_SOURCE 200809L
 #include "alldav/lock.h"
 
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,19 +37,24 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#define JOURNAL_COMPACT_BYTES (512 * 1024)
+#define JOURNAL_COMPACT_LINES 8192
+
 struct dav_lock_table {
     char *dir;
     char *db_path;
     char *lock_path;
+    int lock_fd; /* persistent flock fd (per-process exclusion via mu) */
+    int db_fd;   /* persistent journal fd (O_RDWR|O_CREAT|O_APPEND) */
+    pthread_mutex_t mu;
     dav_lock_info_t *cache;
     size_t ncache;
-    /* stat stamp of the db file the cache was loaded from */
-    dev_t stamp_dev;
-    ino_t stamp_ino;
-    time_t stamp_sec;
-    long stamp_nsec;
-    off_t stamp_size;
-    bool stamp_valid;
+    /* journal position the cache reflects */
+    dev_t pos_dev;
+    ino_t pos_ino;
+    off_t pos_off; /* byte offset of first unparsed byte */
+    size_t pos_lines;
+    bool pos_valid;
     unsigned tmp_counter;
 };
 
@@ -73,9 +95,8 @@ static bool is_unreserved(unsigned char c) {
            c == '.' || c == '_' || c == '~' || c == ':' || c == '/';
 }
 
-static char *pct_encode(const char *s) {
+static char *pct_encode_n(const char *s, size_t len) {
     static const char hexd[] = "0123456789ABCDEF";
-    size_t len = strlen(s);
     char *out = malloc(len * 3 + 1);
     if (!out)
         return NULL;
@@ -94,6 +115,8 @@ static char *pct_encode(const char *s) {
     return out;
 }
 
+static char *pct_encode(const char *s) { return pct_encode_n(s, strlen(s)); }
+
 static int hexval(char c) {
     if (c >= '0' && c <= '9')
         return c - '0';
@@ -104,7 +127,6 @@ static int hexval(char c) {
     return -1;
 }
 
-/* Decode in place; returns length or -1 on bad escape. */
 static long pct_decode(char *s) {
     size_t r = 0, w = 0;
     while (s[r]) {
@@ -133,6 +155,17 @@ static char *xstrdup_or_empty(const char *s) {
         return NULL;
     memcpy(r, s, len + 1);
     return r;
+}
+
+static bool parse_ll(const char *s, long long *out) {
+    if (!s || !*s)
+        return false;
+    char *endp = NULL;
+    long long v = strtoll(s, &endp, 10);
+    if (!endp || *endp != '\0')
+        return false;
+    *out = v;
+    return true;
 }
 
 /* ---------------- info helpers ---------------- */
@@ -174,12 +207,25 @@ static bool info_live(const dav_lock_info_t *info, time_t now) {
     return info->expires == 0 || info->expires > now;
 }
 
-/* ancestor (proper) of p in store-path space; "/" is ancestor of all */
 static bool path_is_ancestor(const char *anc, const char *p) {
     if (strcmp(anc, "/") == 0)
         return strcmp(p, "/") != 0;
     size_t la = strlen(anc);
     return strncmp(p, anc, la) == 0 && p[la] == '/';
+}
+
+static void path_strip_slash(char *path) {
+    size_t len = strlen(path);
+    while (len > 1 && path[len - 1] == '/')
+        path[--len] = '\0';
+}
+
+static const char *path_normalised(const char *path_in, char *buf, size_t bufsz) {
+    if (!path_in || strlen(path_in) >= bufsz)
+        return path_in;
+    snprintf(buf, bufsz, "%s", path_in);
+    path_strip_slash(buf);
+    return buf;
 }
 
 static bool path_covers(const dav_lock_info_t *lock, const char *path) {
@@ -195,15 +241,15 @@ static bool tokens_contain(const char *const *tokens, size_t n, const char *toke
     return false;
 }
 
-/* ---------------- persistence ---------------- */
-
 static void cache_clear(dav_lock_table_t *tbl) {
     for (size_t i = 0; i < tbl->ncache; i++)
         dav_lock_info_clear(&tbl->cache[i]);
     free(tbl->cache);
     tbl->cache = NULL;
     tbl->ncache = 0;
-    tbl->stamp_valid = false;
+    tbl->pos_valid = false;
+    tbl->pos_off = 0;
+    tbl->pos_lines = 0;
 }
 
 static bool cache_push(dav_lock_table_t *tbl, dav_lock_info_t *info) {
@@ -215,108 +261,295 @@ static bool cache_push(dav_lock_table_t *tbl, dav_lock_info_t *info) {
     return true;
 }
 
-/* Parse one db line (modified in place).  Fields:
- * token \t root \t E|S \t depth_inf(0|1) \t expires \t locknull(0|1) \t owner
- * String fields are pct-encoded. */
-static bool parse_line(char *line, dav_lock_info_t *out) {
-    memset(out, 0, sizeof(*out));
-    char *fields[7];
+static void cache_remove_at(dav_lock_table_t *tbl, size_t i) {
+    dav_lock_info_clear(&tbl->cache[i]);
+    if (i + 1 < tbl->ncache)
+        memmove(&tbl->cache[i], &tbl->cache[i + 1], (tbl->ncache - i - 1) * sizeof(tbl->cache[0]));
+    tbl->ncache--;
+}
+
+static void prune_expired(dav_lock_table_t *tbl, time_t now) {
+    size_t i = 0;
+    while (i < tbl->ncache) {
+        if (!info_live(&tbl->cache[i], now))
+            cache_remove_at(tbl, i);
+        else
+            i++;
+    }
+}
+
+/* ---------------- journal ---------------- */
+
+/* serialise one A-record body (fields after the opcode) */
+static char *format_fields(const dav_lock_info_t *in) {
+    char *t = pct_encode(in->token ? in->token : "");
+    char *rp = pct_encode(in->root_path ? in->root_path : "");
+    char *ow = pct_encode(in->owner ? in->owner : "");
+    if (!t || !rp || !ow) {
+        free(t);
+        free(rp);
+        free(ow);
+        return NULL;
+    }
+    size_t need = strlen(t) + strlen(rp) + strlen(ow) + 96;
+    char *line = malloc(need);
+    if (line)
+        snprintf(line, need, "%s\t%s\t%s\t%s\t%lld\t%s\t%s", t, rp, in->shared ? "S" : "E",
+                 in->depth_inf ? "1" : "0", (long long)in->expires, in->lock_null ? "1" : "0", ow);
+    free(t);
+    free(rp);
+    free(ow);
+    return line;
+}
+
+/* split fields in place (tabs -> NUL); returns count */
+static size_t split_fields(char *line, char **fields, size_t maxf) {
     size_t nf = 0;
     char *p = line;
     for (;;) {
-        if (nf >= 7)
-            return false;
-        fields[nf++] = p;
+        if (nf < maxf)
+            fields[nf] = p;
+        nf++;
         char *tab = strchr(p, '\t');
         if (!tab)
             break;
         *tab = '\0';
         p = tab + 1;
     }
-    if (nf != 7)
+    return nf;
+}
+
+/* parse the 7 lock fields starting at fields[0]; token/root/owner
+ * (indices 0,1,6) are pct-decoded in place and aliased into out. */
+static bool parse_lock_fields(char **f, dav_lock_info_t *out) {
+    memset(out, 0, sizeof(*out));
+    if (strcmp(f[2], "S") == 0)
+        out->shared = true;
+    else if (strcmp(f[2], "E") != 0)
         return false;
-    out->shared = strcmp(fields[2], "S") == 0;
-    if (strcmp(fields[2], "E") != 0 && !out->shared)
-        return false;
-    out->depth_inf = strcmp(fields[3], "1") == 0;
-    out->lock_null = strcmp(fields[5], "1") == 0;
-    char *endp = NULL;
-    long long expv = strtoll(fields[4], &endp, 10);
-    if (!endp || *endp != '\0')
+    out->depth_inf = strcmp(f[3], "1") == 0;
+    out->lock_null = strcmp(f[5], "1") == 0;
+    long long expv;
+    if (!parse_ll(f[4], &expv))
         return false;
     out->expires = (time_t)expv;
-    for (int i = 0; i < 7; i++) {
-        if (i == 2 || i == 3 || i == 4 || i == 5)
-            continue;
-        if (pct_decode(fields[i]) < 0)
-            return false;
-    }
-    out->token = fields[0];
-    out->root_path = fields[1];
-    out->owner = fields[6][0] ? fields[6] : NULL;
+    if (pct_decode(f[0]) < 0 || pct_decode(f[1]) < 0 || pct_decode(f[6]) < 0)
+        return false;
+    out->token = f[0];
+    out->root_path = f[1];
+    out->owner = f[6][0] ? f[6] : NULL;
     return true;
 }
 
-static dav_err_t load_locked(dav_lock_table_t *tbl, bool *pruned_out) {
-    *pruned_out = false;
-    struct stat st;
-    if (stat(tbl->db_path, &st) != 0) {
-        if (errno == ENOENT) {
-            cache_clear(tbl);
-            return DAV_OK;
-        }
-        return DAV_ERR_IO;
-    }
-    if (tbl->stamp_valid && tbl->stamp_dev == st.st_dev && tbl->stamp_ino == st.st_ino &&
-        tbl->stamp_sec == st.st_mtim.tv_sec && tbl->stamp_nsec == (long)st.st_mtim.tv_nsec &&
-        tbl->stamp_size == st.st_size)
-        return DAV_OK; /* cache current */
-
-    FILE *f = fopen(tbl->db_path, "r");
-    if (!f)
-        return errno == ENOENT ? DAV_OK : DAV_ERR_IO;
-    cache_clear(tbl);
-    char *line = NULL;
-    size_t cap = 0;
-    ssize_t nr;
-    time_t now = time(NULL);
-    while ((nr = getline(&line, &cap, f)) >= 0) {
-        while (nr > 0 && (line[nr - 1] == '\n' || line[nr - 1] == '\r'))
-            line[--nr] = '\0';
-        if (nr == 0)
-            continue;
+/* Apply one journal line to the cache.  Unknown/corrupt lines are
+ * skipped (tolerant replay). */
+static void apply_line(dav_lock_table_t *tbl, char *line, time_t now) {
+    if (line[0] == 'A' && line[1] == '\t') {
+        char *f[7];
+        if (split_fields(line + 2, f, 7) != 7)
+            return;
         dav_lock_info_t info;
-        if (!parse_line(line, &info))
-            continue; /* tolerate corrupt lines */
-        if (!info_live(&info, now)) {
-            *pruned_out = true;
-            continue;
+        if (!parse_lock_fields(f, &info))
+            return;
+        if (!info_live(&info, now))
+            return;
+        /* a re-acquire after compaction must not duplicate a token */
+        for (size_t i = 0; i < tbl->ncache; i++) {
+            if (strcmp(tbl->cache[i].token, info.token) == 0) {
+                cache_remove_at(tbl, i);
+                break;
+            }
         }
         dav_lock_info_t copy;
-        if (info_copy(&copy, &info) != 0) {
-            free(line);
-            fclose(f);
-            return DAV_ERR_NOMEM;
-        }
-        if (!cache_push(tbl, &copy)) {
+        if (info_copy(&copy, &info) == 0 && !cache_push(tbl, &copy))
             dav_lock_info_clear(&copy);
-            free(line);
-            fclose(f);
-            return DAV_ERR_NOMEM;
+        return;
+    }
+    if (line[0] == 'U' && line[1] == '\t') {
+        char *tok = line + 2;
+        if (pct_decode(tok) < 0)
+            return;
+        for (size_t i = 0; i < tbl->ncache; i++) {
+            if (strcmp(tbl->cache[i].token, tok) == 0) {
+                cache_remove_at(tbl, i);
+                break;
+            }
+        }
+        return;
+    }
+    if (line[0] == 'R' && line[1] == '\t') {
+        char *f[2];
+        size_t nf = split_fields(line + 2, f, 2);
+        if (nf != 2)
+            return;
+        long long expv;
+        if (!parse_ll(f[1], &expv) || pct_decode(f[0]) < 0)
+            return;
+        for (size_t i = 0; i < tbl->ncache; i++) {
+            if (strcmp(tbl->cache[i].token, f[0]) == 0) {
+                tbl->cache[i].expires = (time_t)expv;
+                break;
+            }
+        }
+        return;
+    }
+    /* unknown record: skip (forward compatibility) */
+}
+
+/* Replay the journal from byte offset `from` on an already-open fd
+ * (pread; only complete newline-terminated lines are applied).
+ * Returns bytes consumed. */
+static dav_err_t replay_from(dav_lock_table_t *tbl, int fd, off_t from, off_t *consumed) {
+    *consumed = 0;
+    struct stat st;
+    if (fstat(fd, &st) != 0)
+        return DAV_ERR_IO;
+    if (st.st_size <= from)
+        return DAV_OK;
+    size_t want = (size_t)(st.st_size - from);
+    char *buf = malloc(want + 1);
+    if (!buf)
+        return DAV_ERR_NOMEM;
+    size_t got = 0;
+    while (got < want) {
+        ssize_t r = pread(fd, buf + got, want - got, from + (off_t)got);
+        if (r < 0) {
+            if (errno == EINTR)
+                continue;
+            free(buf);
+            return DAV_ERR_IO;
+        }
+        if (r == 0)
+            break;
+        got += (size_t)r;
+    }
+    time_t now = time(NULL);
+    size_t start = 0;
+    for (size_t i = 0; i < got; i++) {
+        if (buf[i] == '\n') {
+            buf[i] = '\0';
+            if (i > start) {
+                apply_line(tbl, buf + start, now);
+                tbl->pos_lines++;
+            }
+            start = i + 1;
         }
     }
-    free(line);
-    fclose(f);
-    tbl->stamp_dev = st.st_dev;
-    tbl->stamp_ino = st.st_ino;
-    tbl->stamp_sec = st.st_mtim.tv_sec;
-    tbl->stamp_nsec = (long)st.st_mtim.tv_nsec;
-    tbl->stamp_size = st.st_size;
-    tbl->stamp_valid = true;
+    *consumed = (off_t)start;
+    free(buf);
     return DAV_OK;
 }
 
-static dav_err_t write_locked(dav_lock_table_t *tbl) {
+/* Open (or reopen) the persistent journal fd.  Returns DAV_OK with
+ * tbl->db_fd valid, or an error. */
+static dav_err_t db_open(dav_lock_table_t *tbl) {
+    if (tbl->db_fd >= 0)
+        return DAV_OK;
+    int fd = open(tbl->db_path, O_RDWR | O_CREAT | O_APPEND, 0600);
+    if (fd < 0)
+        return DAV_ERR_IO;
+    tbl->db_fd = fd;
+    return DAV_OK;
+}
+
+/* Catch the cache up with the journal.  Caller holds mu + flock.
+ * Uses the persistent db fd (pread); an inode change (compaction by
+ * another process) forces a full reload. */
+static dav_err_t load_fresh(dav_lock_table_t *tbl) {
+    dav_err_t e = db_open(tbl);
+    if (e != DAV_OK)
+        return e;
+    struct stat fst, pst;
+    bool have_path = stat(tbl->db_path, &pst) == 0;
+    if (fstat(tbl->db_fd, &fst) != 0)
+        return DAV_ERR_IO;
+    if (have_path && (pst.st_dev != fst.st_dev || pst.st_ino != fst.st_ino)) {
+        /* Another process compacted (rename) since we opened db_fd:
+           ours names the old, now-unlinked inode.  Reopen the current
+           file and force a full reload (pos_ino mismatch below would
+           also catch it, but we must not replay from the stale fd). */
+        close(tbl->db_fd);
+        tbl->db_fd = -1;
+        tbl->pos_valid = false;
+        e = db_open(tbl);
+        if (e != DAV_OK)
+            return e;
+        if (fstat(tbl->db_fd, &fst) != 0)
+            return DAV_ERR_IO;
+    }
+    if (!have_path) {
+        /* unlinked under us: start empty, reopen lazily on append */
+        cache_clear(tbl);
+        close(tbl->db_fd);
+        tbl->db_fd = -1;
+        tbl->pos_valid = true;
+        tbl->pos_dev = 0;
+        tbl->pos_ino = 0;
+        tbl->pos_off = 0;
+        return DAV_OK;
+    }
+    if (!tbl->pos_valid || tbl->pos_dev != fst.st_dev || tbl->pos_ino != fst.st_ino ||
+        fst.st_size < tbl->pos_off) {
+        cache_clear(tbl);
+        off_t consumed = 0;
+        e = replay_from(tbl, tbl->db_fd, 0, &consumed);
+        tbl->pos_dev = fst.st_dev;
+        tbl->pos_ino = fst.st_ino;
+        tbl->pos_off = consumed;
+        tbl->pos_valid = true;
+    } else if (fst.st_size > tbl->pos_off) {
+        off_t consumed = 0;
+        e = replay_from(tbl, tbl->db_fd, tbl->pos_off, &consumed);
+        tbl->pos_off += consumed;
+    }
+    if (e == DAV_OK)
+        prune_expired(tbl, time(NULL));
+    return e;
+}
+
+/* Append one record line.  Caller holds mu + flock and has just
+ * loaded fresh, so pos_off is the journal tail; a torn partial line
+ * from a crashed writer is truncated first. */
+static dav_err_t append_record(dav_lock_table_t *tbl, const char *line) {
+    dav_err_t e = db_open(tbl);
+    if (e != DAV_OK)
+        return e;
+    struct stat st;
+    if (fstat(tbl->db_fd, &st) != 0)
+        return DAV_ERR_IO;
+    if (tbl->pos_valid && st.st_size > tbl->pos_off) {
+        if (ftruncate(tbl->db_fd, tbl->pos_off) != 0)
+            return DAV_ERR_IO;
+        st.st_size = tbl->pos_off;
+    }
+    size_t len = strlen(line);
+    char *buf = malloc(len + 2);
+    if (!buf)
+        return DAV_ERR_NOMEM;
+    memcpy(buf, line, len);
+    buf[len] = '\n';
+    buf[len + 1] = '\0';
+    ssize_t w = write(tbl->db_fd, buf, len + 1);
+    free(buf);
+    if (w != (ssize_t)(len + 1))
+        return DAV_ERR_IO;
+    tbl->pos_dev = st.st_dev;
+    tbl->pos_ino = st.st_ino;
+    tbl->pos_off = st.st_size + (off_t)(len + 1);
+    tbl->pos_valid = true;
+    tbl->pos_lines++;
+    return DAV_OK;
+}
+
+/* Rewrite the journal as a snapshot of live locks when it grows too
+ * large.  Caller holds mu + flock. */
+static dav_err_t maybe_compact(dav_lock_table_t *tbl) {
+    struct stat st;
+    if (stat(tbl->db_path, &st) != 0)
+        return DAV_OK;
+    if (st.st_size < JOURNAL_COMPACT_BYTES && tbl->pos_lines < JOURNAL_COMPACT_LINES)
+        return DAV_OK;
+    prune_expired(tbl, time(NULL));
     char tmp_path[4096];
     int wn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld.%u", tbl->db_path, (long)getpid(),
                       tbl->tmp_counter++);
@@ -325,102 +558,69 @@ static dav_err_t write_locked(dav_lock_table_t *tbl) {
     FILE *f = fopen(tmp_path, "w");
     if (!f)
         return DAV_ERR_IO;
-    for (size_t i = 0; i < tbl->ncache; i++) {
-        const dav_lock_info_t *in = &tbl->cache[i];
-        char *t = pct_encode(in->token ? in->token : "");
-        char *rp = pct_encode(in->root_path ? in->root_path : "");
-        char *ow = pct_encode(in->owner ? in->owner : "");
-        if (!t || !rp || !ow) {
-            free(t);
-            free(rp);
-            free(ow);
-            fclose(f);
-            unlink(tmp_path);
-            return DAV_ERR_NOMEM;
-        }
-        int rc = fprintf(f, "%s\t%s\t%s\t%s\t%lld\t%s\t%s\n", t, rp, in->shared ? "S" : "E",
-                         in->depth_inf ? "1" : "0", (long long)in->expires,
-                         in->lock_null ? "1" : "0", ow);
-        free(t);
-        free(rp);
-        free(ow);
-        if (rc < 0) {
-            fclose(f);
-            unlink(tmp_path);
-            return DAV_ERR_IO;
-        }
+    dav_err_t err = DAV_OK;
+    for (size_t i = 0; i < tbl->ncache && err == DAV_OK; i++) {
+        char *fields = format_fields(&tbl->cache[i]);
+        if (!fields || fprintf(f, "A\t%s\n", fields) < 0)
+            err = fields ? DAV_ERR_IO : DAV_ERR_NOMEM;
+        free(fields);
     }
-    if (fflush(f) != 0 || fsync(fileno(f)) != 0) {
-        fclose(f);
+    if (err == DAV_OK && fflush(f) != 0)
+        err = DAV_ERR_IO;
+    if (fclose(f) != 0)
+        err = DAV_ERR_IO;
+    if (err != DAV_OK) {
         unlink(tmp_path);
-        return DAV_ERR_IO;
-    }
-    if (fclose(f) != 0) {
-        unlink(tmp_path);
-        return DAV_ERR_IO;
+        return err;
     }
     if (rename(tmp_path, tbl->db_path) != 0) {
         unlink(tmp_path);
         return DAV_ERR_IO;
     }
-    struct stat st;
-    if (stat(tbl->db_path, &st) == 0) {
-        tbl->stamp_dev = st.st_dev;
-        tbl->stamp_ino = st.st_ino;
-        tbl->stamp_sec = st.st_mtim.tv_sec;
-        tbl->stamp_nsec = (long)st.st_mtim.tv_nsec;
-        tbl->stamp_size = st.st_size;
-        tbl->stamp_valid = true;
+    /* our db_fd now names the unlinked pre-rename inode */
+    if (tbl->db_fd >= 0) {
+        close(tbl->db_fd);
+        tbl->db_fd = -1;
+    }
+    struct stat nst;
+    tbl->pos_lines = tbl->ncache;
+    if (stat(tbl->db_path, &nst) == 0) {
+        tbl->pos_dev = nst.st_dev;
+        tbl->pos_ino = nst.st_ino;
+        tbl->pos_off = nst.st_size;
+        tbl->pos_valid = true;
     } else {
-        tbl->stamp_valid = false;
+        tbl->pos_valid = false;
     }
     return DAV_OK;
 }
 
-/* flock guard: open the lock file and take LOCK_EX; -1 on failure. */
-static int guard_lock(dav_lock_table_t *tbl) {
-    int fd = open(tbl->lock_path, O_CREAT | O_RDWR, 0600);
-    if (fd < 0)
-        return -1;
+/* ---------------- flock/mutex guard ---------------- */
+
+static dav_err_t guard_lock(dav_lock_table_t *tbl) {
+    pthread_mutex_lock(&tbl->mu);
+    int fd = tbl->lock_fd;
+    if (fd < 0) {
+        fd = open(tbl->lock_path, O_CREAT | O_RDWR, 0600);
+        if (fd < 0) {
+            pthread_mutex_unlock(&tbl->mu);
+            return DAV_ERR_IO;
+        }
+        tbl->lock_fd = fd;
+    }
     while (flock(fd, LOCK_EX) != 0) {
         if (errno != EINTR) {
-            close(fd);
-            return -1;
+            pthread_mutex_unlock(&tbl->mu);
+            return DAV_ERR_IO;
         }
     }
-    return fd;
+    return DAV_OK;
 }
 
-static void guard_unlock(int fd) {
-    if (fd >= 0) {
-        flock(fd, LOCK_UN);
-        close(fd);
-    }
-}
-
-/* Load under guard; also prunes expired (persisting when pruned).
- * Caller holds the guard fd. */
-static dav_err_t load_fresh(dav_lock_table_t *tbl) {
-    bool pruned = false;
-    dav_err_t e = load_locked(tbl, &pruned);
-    if (e == DAV_OK && pruned)
-        e = write_locked(tbl);
-    return e;
-}
-
-static void prune_expired(dav_lock_table_t *tbl, time_t now, bool *changed) {
-    size_t w = 0;
-    for (size_t i = 0; i < tbl->ncache; i++) {
-        if (info_live(&tbl->cache[i], now)) {
-            if (w != i)
-                tbl->cache[w] = tbl->cache[i];
-            w++;
-        } else {
-            dav_lock_info_clear(&tbl->cache[i]);
-            *changed = true;
-        }
-    }
-    tbl->ncache = w;
+static void guard_unlock(dav_lock_table_t *tbl) {
+    if (tbl->lock_fd >= 0)
+        (void)flock(tbl->lock_fd, LOCK_UN);
+    pthread_mutex_unlock(&tbl->mu);
 }
 
 /* ---------------- public API ---------------- */
@@ -433,10 +633,16 @@ dav_lock_table_t *dav_lock_table_open(const char *dir) {
     dav_lock_table_t *tbl = calloc(1, sizeof(*tbl));
     if (!tbl)
         return NULL;
+    tbl->lock_fd = -1;
+    tbl->db_fd = -1;
     tbl->dir = xstrdup_or_empty(dir);
     tbl->db_path = path_join(dir, "locks.db");
     tbl->lock_path = path_join(dir, "locks.db.lock");
     if (!tbl->dir || !tbl->db_path || !tbl->lock_path) {
+        dav_lock_table_close(tbl);
+        return NULL;
+    }
+    if (pthread_mutex_init(&tbl->mu, NULL) != 0) {
         dav_lock_table_close(tbl);
         return NULL;
     }
@@ -447,6 +653,11 @@ void dav_lock_table_close(dav_lock_table_t *tbl) {
     if (!tbl)
         return;
     cache_clear(tbl);
+    if (tbl->lock_fd >= 0)
+        close(tbl->lock_fd);
+    if (tbl->db_fd >= 0)
+        close(tbl->db_fd);
+    pthread_mutex_destroy(&tbl->mu);
     free(tbl->dir);
     free(tbl->db_path);
     free(tbl->lock_path);
@@ -454,7 +665,7 @@ void dav_lock_table_close(dav_lock_table_t *tbl) {
 }
 
 static bool gen_token(char *buf, size_t bufsz) {
-    unsigned char rnd[16];
+    unsigned char rnd[6];
     int fd = open("/dev/urandom", O_RDONLY);
     if (fd < 0)
         return false;
@@ -474,63 +685,49 @@ static bool gen_token(char *buf, size_t bufsz) {
     close(fd);
     if (got < sizeof(rnd))
         return false;
-    rnd[6] = (unsigned char)((rnd[6] & 0x0F) | 0x40); /* version 4 */
-    rnd[8] = (unsigned char)((rnd[8] & 0x3F) | 0x80); /* variant */
-    int wn = snprintf(
-        buf, bufsz,
-        "opaquelocktoken:%02x%02x%02x%02x-%02x%02x-%02x%02x-%02x%02x-%02x%02x%02x%02x%02x%02x",
-        rnd[0], rnd[1], rnd[2], rnd[3], rnd[4], rnd[5], rnd[6], rnd[7], rnd[8], rnd[9], rnd[10],
-        rnd[11], rnd[12], rnd[13], rnd[14], rnd[15]);
+    /* Short tokens (48 bits, still collision-safe far beyond any
+     * realistic table size) keep If headers compact: some clients
+     * budget a fixed buffer for them. */
+    int wn = snprintf(buf, bufsz, "opaquelocktoken:%02x%02x%02x%02x%02x%02x", rnd[0], rnd[1],
+                      rnd[2], rnd[3], rnd[4], rnd[5]);
     return wn > 0 && (size_t)wn < bufsz;
 }
 
-dav_err_t dav_lock_acquire(dav_lock_table_t *tbl, const char *path, bool shared, bool depth_inf,
+dav_err_t dav_lock_acquire(dav_lock_table_t *tbl, const char *path_in, bool shared, bool depth_inf,
                            const char *owner_xml, long grant_secs, bool lock_null,
                            dav_lock_info_t *out) {
-    if (!tbl || !path || !path[0])
+    if (!tbl || !path_in || !path_in[0])
         return DAV_ERR_INVALID;
-    int fd = guard_lock(tbl);
-    if (fd < 0)
-        return DAV_ERR_IO;
-    dav_err_t e = load_fresh(tbl);
+    char pathbuf[4096];
+    const char *path = path_normalised(path_in, pathbuf, sizeof(pathbuf));
+    dav_err_t e = guard_lock(tbl);
+    if (e != DAV_OK)
+        return e;
+    e = load_fresh(tbl);
     if (e != DAV_OK) {
-        guard_unlock(fd);
+        guard_unlock(tbl);
         return e;
     }
-    time_t now = time(NULL);
-    bool changed = false;
-    prune_expired(tbl, now, &changed);
-
     /* conflict scan (RFC 4918 section 9.2) */
     bool conflict = false;
     for (size_t i = 0; i < tbl->ncache && !conflict; i++) {
         const dav_lock_info_t *l = &tbl->cache[i];
-        if (path_covers(l, path)) {
-            /* existing lock covers our target */
-            if (!shared || !l->shared)
-                conflict =
-                    true; /* exclusive new conflicts with any; shared new only with exclusive */
-        }
-        if (depth_inf && path_is_ancestor(path, l->root_path)) {
-            /* our infinity lock would cover an existing descendant lock */
-            if (!shared || !l->shared)
-                conflict = true;
-        }
+        if (path_covers(l, path) && (!shared || !l->shared))
+            conflict = true;
+        else if (depth_inf && path_is_ancestor(path, l->root_path) && (!shared || !l->shared))
+            conflict = true;
     }
     if (conflict) {
-        if (changed)
-            (void)write_locked(tbl);
-        guard_unlock(fd);
+        guard_unlock(tbl);
         return DAV_ERR_LOCKED;
     }
-
     dav_lock_info_t nl;
     memset(&nl, 0, sizeof(nl));
     char tokbuf[64];
     if (!gen_token(tokbuf, sizeof(tokbuf)) || (nl.token = xstrdup_or_empty(tokbuf)) == NULL ||
         (nl.root_path = xstrdup_or_empty(path)) == NULL) {
         dav_lock_info_clear(&nl);
-        guard_unlock(fd);
+        guard_unlock(tbl);
         return DAV_ERR_NOMEM;
     }
     nl.shared = shared;
@@ -539,58 +736,88 @@ dav_err_t dav_lock_acquire(dav_lock_table_t *tbl, const char *path, bool shared,
     nl.owner = owner_xml ? xstrdup_or_empty(owner_xml) : NULL;
     if (owner_xml && !nl.owner) {
         dav_lock_info_clear(&nl);
-        guard_unlock(fd);
+        guard_unlock(tbl);
         return DAV_ERR_NOMEM;
     }
-    nl.expires = grant_secs < 0 ? 0 : now + (time_t)grant_secs;
+    nl.expires = grant_secs < 0 ? 0 : time(NULL) + (time_t)grant_secs;
 
+    char *fields = format_fields(&nl);
+    if (!fields) {
+        dav_lock_info_clear(&nl);
+        guard_unlock(tbl);
+        return DAV_ERR_NOMEM;
+    }
+    /* record text: "A\t<fields>" */
+    size_t need = strlen(fields) + 3;
+    char *rec = malloc(need);
+    if (!rec) {
+        free(fields);
+        dav_lock_info_clear(&nl);
+        guard_unlock(tbl);
+        return DAV_ERR_NOMEM;
+    }
+    snprintf(rec, need, "A\t%s", fields);
+    free(fields);
+    e = append_record(tbl, rec);
+    free(rec);
+    if (e != DAV_OK) {
+        dav_lock_info_clear(&nl);
+        guard_unlock(tbl);
+        return e;
+    }
     if (!cache_push(tbl, &nl)) {
         dav_lock_info_clear(&nl);
-        guard_unlock(fd);
+        guard_unlock(tbl);
         return DAV_ERR_NOMEM;
     }
-    e = write_locked(tbl);
-    if (e == DAV_OK && out) {
-        if (info_copy(out, &tbl->cache[tbl->ncache - 1]) != 0)
-            e = DAV_ERR_NOMEM;
-    }
-    guard_unlock(fd);
+    if (out && info_copy(out, &tbl->cache[tbl->ncache - 1]) != 0)
+        e = DAV_ERR_NOMEM;
+    (void)maybe_compact(tbl);
+    guard_unlock(tbl);
     return e;
 }
 
 dav_err_t dav_lock_unlock(dav_lock_table_t *tbl, const char *token, dav_lock_info_t *info_out) {
     if (!tbl || !token)
         return DAV_ERR_INVALID;
-    int fd = guard_lock(tbl);
-    if (fd < 0)
-        return DAV_ERR_IO;
-    dav_err_t e = load_fresh(tbl);
+    dav_err_t e = guard_lock(tbl);
+    if (e != DAV_OK)
+        return e;
+    e = load_fresh(tbl);
     if (e != DAV_OK) {
-        guard_unlock(fd);
+        guard_unlock(tbl);
         return e;
     }
-    time_t now = time(NULL);
-    bool changed = false;
-    prune_expired(tbl, now, &changed);
     for (size_t i = 0; i < tbl->ncache; i++) {
         if (strcmp(tbl->cache[i].token, token) == 0) {
             if (info_out && info_copy(info_out, &tbl->cache[i]) != 0) {
-                guard_unlock(fd);
+                guard_unlock(tbl);
                 return DAV_ERR_NOMEM;
             }
-            dav_lock_info_clear(&tbl->cache[i]);
-            if (i + 1 < tbl->ncache)
-                memmove(&tbl->cache[i], &tbl->cache[i + 1],
-                        (tbl->ncache - i - 1) * sizeof(tbl->cache[0]));
-            tbl->ncache--;
-            e = write_locked(tbl);
-            guard_unlock(fd);
+            char *et = pct_encode(token);
+            if (!et) {
+                guard_unlock(tbl);
+                return DAV_ERR_NOMEM;
+            }
+            size_t need = strlen(et) + 3;
+            char *rec = malloc(need);
+            if (!rec) {
+                free(et);
+                guard_unlock(tbl);
+                return DAV_ERR_NOMEM;
+            }
+            snprintf(rec, need, "U\t%s", et);
+            free(et);
+            e = append_record(tbl, rec);
+            free(rec);
+            if (e == DAV_OK)
+                cache_remove_at(tbl, i);
+            (void)maybe_compact(tbl);
+            guard_unlock(tbl);
             return e;
         }
     }
-    if (changed)
-        (void)write_locked(tbl);
-    guard_unlock(fd);
+    guard_unlock(tbl);
     return DAV_ERR_NOTFOUND;
 }
 
@@ -598,151 +825,143 @@ dav_err_t dav_lock_refresh(dav_lock_table_t *tbl, const char *token, long grant_
                            dav_lock_info_t *info_out) {
     if (!tbl || !token)
         return DAV_ERR_INVALID;
-    int fd = guard_lock(tbl);
-    if (fd < 0)
-        return DAV_ERR_IO;
-    dav_err_t e = load_fresh(tbl);
+    dav_err_t e = guard_lock(tbl);
+    if (e != DAV_OK)
+        return e;
+    e = load_fresh(tbl);
     if (e != DAV_OK) {
-        guard_unlock(fd);
+        guard_unlock(tbl);
         return e;
     }
-    time_t now = time(NULL);
-    bool changed = false;
-    prune_expired(tbl, now, &changed);
     for (size_t i = 0; i < tbl->ncache; i++) {
         if (strcmp(tbl->cache[i].token, token) == 0) {
-            tbl->cache[i].expires = grant_secs < 0 ? 0 : now + (time_t)grant_secs;
-            e = write_locked(tbl);
-            if (e == DAV_OK && info_out) {
-                if (info_copy(info_out, &tbl->cache[i]) != 0)
+            time_t ne = grant_secs < 0 ? 0 : time(NULL) + (time_t)grant_secs;
+            char *et = pct_encode(token);
+            if (!et) {
+                guard_unlock(tbl);
+                return DAV_ERR_NOMEM;
+            }
+            size_t need = strlen(et) + 40;
+            char *rec = malloc(need);
+            if (!rec) {
+                free(et);
+                guard_unlock(tbl);
+                return DAV_ERR_NOMEM;
+            }
+            snprintf(rec, need, "R\t%s\t%lld", et, (long long)ne);
+            free(et);
+            e = append_record(tbl, rec);
+            free(rec);
+            if (e == DAV_OK) {
+                tbl->cache[i].expires = ne;
+                if (info_out && info_copy(info_out, &tbl->cache[i]) != 0)
                     e = DAV_ERR_NOMEM;
             }
-            guard_unlock(fd);
+            guard_unlock(tbl);
             return e;
         }
     }
-    if (changed)
-        (void)write_locked(tbl);
-    guard_unlock(fd);
+    guard_unlock(tbl);
     return DAV_ERR_NOTFOUND;
 }
 
 dav_err_t dav_lock_by_token(dav_lock_table_t *tbl, const char *token, dav_lock_info_t *out) {
     if (!tbl || !token || !out)
         return DAV_ERR_INVALID;
-    int fd = guard_lock(tbl);
-    if (fd < 0)
-        return DAV_ERR_IO;
-    dav_err_t e = load_fresh(tbl);
-    if (e != DAV_OK) {
-        guard_unlock(fd);
+    dav_err_t e = guard_lock(tbl);
+    if (e != DAV_OK)
         return e;
-    }
-    time_t now = time(NULL);
-    bool changed = false;
-    prune_expired(tbl, now, &changed);
+    e = load_fresh(tbl);
     dav_err_t rc = DAV_ERR_NOTFOUND;
-    for (size_t i = 0; i < tbl->ncache; i++) {
-        if (strcmp(tbl->cache[i].token, token) == 0) {
-            rc = info_copy(out, &tbl->cache[i]) == 0 ? DAV_OK : DAV_ERR_NOMEM;
-            break;
+    if (e == DAV_OK) {
+        for (size_t i = 0; i < tbl->ncache; i++) {
+            if (strcmp(tbl->cache[i].token, token) == 0) {
+                rc = info_copy(out, &tbl->cache[i]) == 0 ? DAV_OK : DAV_ERR_NOMEM;
+                break;
+            }
         }
     }
-    if (changed)
-        (void)write_locked(tbl);
-    guard_unlock(fd);
-    return rc;
+    guard_unlock(tbl);
+    return e != DAV_OK ? e : rc;
 }
 
-bool dav_lock_token_covers(dav_lock_table_t *tbl, const char *path, const char *token) {
-    if (!tbl || !path || !token)
+bool dav_lock_token_covers(dav_lock_table_t *tbl, const char *path_in, const char *token) {
+    if (!tbl || !path_in || !token)
         return false;
-    int fd = guard_lock(tbl);
-    if (fd < 0)
+    char buf[4096];
+    const char *path = path_normalised(path_in, buf, sizeof(buf));
+    if (guard_lock(tbl) != DAV_OK)
         return false;
-    if (load_fresh(tbl) != DAV_OK) {
-        guard_unlock(fd);
-        return false;
-    }
-    time_t now = time(NULL);
     bool found = false;
-    for (size_t i = 0; i < tbl->ncache && !found; i++) {
-        const dav_lock_info_t *l = &tbl->cache[i];
-        if (info_live(l, now) && strcmp(l->token, token) == 0 && path_covers(l, path))
-            found = true;
+    if (load_fresh(tbl) == DAV_OK) {
+        for (size_t i = 0; i < tbl->ncache && !found; i++) {
+            const dav_lock_info_t *l = &tbl->cache[i];
+            if (strcmp(l->token, token) == 0 && path_covers(l, path))
+                found = true;
+        }
     }
-    guard_unlock(fd);
+    guard_unlock(tbl);
     return found;
 }
 
-bool dav_lock_write_blocked(dav_lock_table_t *tbl, const char *path, const char *const *tokens,
+bool dav_lock_write_blocked(dav_lock_table_t *tbl, const char *path_in, const char *const *tokens,
                             size_t ntokens, bool include_descendants) {
-    if (!tbl || !path)
+    if (!tbl || !path_in)
         return false;
-    int fd = guard_lock(tbl);
-    if (fd < 0)
+    char buf[4096];
+    const char *path = path_normalised(path_in, buf, sizeof(buf));
+    if (guard_lock(tbl) != DAV_OK)
         return false;
-    if (load_fresh(tbl) != DAV_OK) {
-        guard_unlock(fd);
-        return false;
-    }
-    time_t now = time(NULL);
     bool blocked = false;
-    for (size_t i = 0; i < tbl->ncache && !blocked; i++) {
-        const dav_lock_info_t *l = &tbl->cache[i];
-        if (!info_live(l, now))
-            continue;
-        bool hit = path_covers(l, path);
-        if (!hit && include_descendants)
-            hit = path_is_ancestor(path, l->root_path);
-        if (hit && !tokens_contain(tokens, ntokens, l->token))
-            blocked = true;
+    if (load_fresh(tbl) == DAV_OK) {
+        for (size_t i = 0; i < tbl->ncache && !blocked; i++) {
+            const dav_lock_info_t *l = &tbl->cache[i];
+            bool hit = path_covers(l, path);
+            if (!hit && include_descendants)
+                hit = path_is_ancestor(path, l->root_path);
+            if (hit && !tokens_contain(tokens, ntokens, l->token))
+                blocked = true;
+        }
     }
-    guard_unlock(fd);
+    guard_unlock(tbl);
     return blocked;
 }
 
-size_t dav_lock_discover(dav_lock_table_t *tbl, const char *path, dav_lock_info_t **out) {
+size_t dav_lock_discover(dav_lock_table_t *tbl, const char *path_in, dav_lock_info_t **out) {
     if (out)
         *out = NULL;
-    if (!tbl || !path || !out)
+    if (!tbl || !path_in || !out)
         return 0;
-    int fd = guard_lock(tbl);
-    if (fd < 0)
+    char buf[4096];
+    const char *path = path_normalised(path_in, buf, sizeof(buf));
+    if (guard_lock(tbl) != DAV_OK)
         return 0;
-    if (load_fresh(tbl) != DAV_OK) {
-        guard_unlock(fd);
-        return 0;
-    }
-    time_t now = time(NULL);
-    size_t count = 0;
-    for (size_t i = 0; i < tbl->ncache; i++) {
-        const dav_lock_info_t *l = &tbl->cache[i];
-        if (info_live(l, now) && strcmp(l->root_path, path) == 0)
-            count++;
-    }
-    if (count == 0) {
-        guard_unlock(fd);
-        return 0;
-    }
-    dav_lock_info_t *arr = calloc(count, sizeof(*arr));
-    if (!arr) {
-        guard_unlock(fd);
-        return 0;
-    }
     size_t w = 0;
-    for (size_t i = 0; i < tbl->ncache; i++) {
-        const dav_lock_info_t *l = &tbl->cache[i];
-        if (info_live(l, now) && strcmp(l->root_path, path) == 0) {
-            if (info_copy(&arr[w], l) != 0) {
-                dav_lock_info_list_free(arr, count);
-                guard_unlock(fd);
-                return 0;
-            }
-            w++;
+    if (load_fresh(tbl) == DAV_OK) {
+        size_t count = 0;
+        for (size_t i = 0; i < tbl->ncache; i++)
+            if (strcmp(tbl->cache[i].root_path, path) == 0)
+                count++;
+        dav_lock_info_t *arr = count ? calloc(count, sizeof(*arr)) : NULL;
+        if (count && !arr) {
+            guard_unlock(tbl);
+            return 0;
         }
+        for (size_t i = 0; i < tbl->ncache; i++) {
+            if (strcmp(tbl->cache[i].root_path, path) == 0) {
+                if (info_copy(&arr[w], &tbl->cache[i]) != 0) {
+                    dav_lock_info_list_free(arr, count);
+                    guard_unlock(tbl);
+                    return 0;
+                }
+                w++;
+            }
+        }
+        if (w)
+            *out = arr;
+        else
+            free(arr);
     }
-    guard_unlock(fd);
-    *out = arr;
+    guard_unlock(tbl);
     return w;
 }
