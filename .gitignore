@@ -9,3 +9,7 @@ build*/
 # vendored deps (submodules/tarballs; not tracked)
 deps/
 !deps/.gitkeep
+
+# litmus runtime artifacts
+debug.log
+child.log
