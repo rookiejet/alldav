@@ -55,3 +55,21 @@ same host and build must either explain the trade-off in its commit
 message or fix the regression before merge. Network-level baselines
 (vs Radicale/Nextcloud) require a separate load harness and are not
 claimed by these numbers.
+
+## Gate results (2026-12-14)
+
+- Fuzz (clang libFuzzer, 60 s each, seed corpora from RFC-style
+  request bodies): `fuzz-xml` 136,519,608 execs, `fuzz-uri`
+  107,067,055 execs, no crashes.
+- TSan build (`-fsanitize=thread`) on the full unit suite: 7/7
+  clean, no reports. The engine serialises per store today; TSan
+  value arrives with the worker-pool adapter.
+- `gcc -fanalyzer`: clean on `tests/bench/bench_dav.c` and
+  `src/nextcloud/nextcloud.c` after fixing one uninitialised-response
+  path in the bench harness.
+- `clang-tidy` (bugprone/cert/security reading level): remaining
+  findings are pre-existing classes (reserved feature-test macros,
+  signed bitwise shifts in hex encoding, discarded snprintf
+  returns). Tracked as baseline noise; new files must not add
+  findings outside these classes.
+

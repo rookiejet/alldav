@@ -42,12 +42,19 @@ static dav_err_t do_req(const char *method, const char *path, const char *body,
     dav_request_t req;
     dav_request_init(&req);
     req.method = method;
+    /* resp is always initialised, even on early failure paths, so
+     * callers may safely inspect and free it unconditionally */
+    dav_response_init(resp);
     char norm[DAV_MAX_PATH];
-    if (dav_normalize_path(path, norm, sizeof(norm)) != 0)
+    if (dav_normalize_path(path, norm, sizeof(norm)) != 0) {
+        dav_request_free(&req);
         return DAV_ERR_INVALID;
+    }
     req.path = strdup(norm);
-    if (!req.path)
+    if (!req.path) {
+        dav_request_free(&req);
         return DAV_ERR_NOMEM;
+    }
     for (size_t i = 0; i < nhdrs; i++) {
         const char *colon = strchr(hdrs[i], ':');
         if (!colon)
@@ -65,7 +72,6 @@ static dav_err_t do_req(const char *method, const char *path, const char *body,
         req.body_len = strlen(body);
         req.has_body = true;
     }
-    dav_response_init(resp);
     dav_err_t e = dav_dispatch(g_store, &req, "/dav", resp);
     if (resp->file_fd >= 0 && resp->file_len > 0) {
         (void)lseek(resp->file_fd, (off_t)resp->file_off, SEEK_SET);
