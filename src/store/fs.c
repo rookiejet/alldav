@@ -140,7 +140,10 @@ static int resolve_parent(fs_impl_t *im, char **segs, int n, dav_err_t *err) {
 /* The target dir itself for reads/lists. Caller closes. */
 static int resolve_dir(fs_impl_t *im, char **segs, int n, dav_err_t *err) {
     if (n == 0) {
-        int fd = dup(im->root_fd);
+        /* fresh open, not dup: dup shares the file offset with root_fd,
+           so a previous fdopendir/readdir would leave the shared offset
+           past entries the next listing must see */
+        int fd = openat(im->root_fd, ".", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         if (fd < 0)
             *err = DAV_ERR_IO;
         return fd;
