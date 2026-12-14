@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #define _DEFAULT_SOURCE 1
 #include "alldav/dav.h"
+#include "alldav/lock.h"
 #include "alldav/vdir.h"
 #include <dirent.h>
 #include <errno.h>
@@ -1269,6 +1270,10 @@ static dav_err_t fs_props_set(dav_store_t *s, const char *path, const char *qnam
 
 static void fs_close(dav_store_t *s) {
     fs_impl_t *im = (fs_impl_t *)s->impl;
+    if (s->locks) {
+        dav_lock_table_close(s->locks);
+        s->locks = NULL;
+    }
     if (!im)
         return;
     close(im->root_fd);
@@ -1775,6 +1780,15 @@ dav_store_t *dav_store_open_fs(const char *root, dav_err_t *err_out) {
     s->ops = &fs_ops;
     s->impl = im;
     s->caps = DAV_CAP_RANGES | DAV_CAP_DEAD_PROPS;
+    {
+        char lockdir[4296];
+        int wn = snprintf(lockdir, sizeof(lockdir), "%s/.alldav.d", im->root);
+        if (wn > 0 && (size_t)wn < sizeof(lockdir)) {
+            s->locks = dav_lock_table_open(lockdir);
+            if (s->locks)
+                s->caps |= DAV_CAP_LOCKS;
+        }
+    }
     return s;
 }
 

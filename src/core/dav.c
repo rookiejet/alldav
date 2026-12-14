@@ -352,6 +352,8 @@ int dav_status_for_err(dav_err_t err) {
         return 501;
     case DAV_ERR_BADTOKEN:
         return 403;
+    case DAV_ERR_LOCKED:
+        return 423;
     default:
         return 500;
     }

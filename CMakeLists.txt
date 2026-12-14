@@ -65,6 +65,14 @@ target_include_directories(vdir PUBLIC include)
 target_link_libraries(vdir PUBLIC alldav-util davxml)
 alldav_harden(vdir)
 
+# RFC 4918 lock table (file-backed, flock-guarded).
+add_library(lockdav STATIC
+  src/lock/lock.c
+)
+target_include_directories(lockdav PUBLIC include)
+target_link_libraries(lockdav PUBLIC alldav-util)
+alldav_harden(lockdav)
+
 # libical (optional but expected): backs libadical. When absent, the
 # CalDAV/CardDAV libraries are skipped and core advertises no calendar
 # capabilities.
@@ -104,6 +112,11 @@ if(ALLDAV_BUILD_TESTS)
   target_link_libraries(test-util PRIVATE alldav-util)
 alldav_harden(test-util)
   add_test(NAME util COMMAND test-util)
+
+  add_executable(test-lock tests/unit/test_lock.c)
+  target_link_libraries(test-lock PRIVATE lockdav)
+alldav_harden(test-lock)
+  add_test(NAME lock COMMAND test-lock)
 
   add_executable(test-xml tests/unit/test_xml.c)
   target_link_libraries(test-xml PRIVATE davxml)
@@ -150,7 +163,7 @@ if(ALLDAV_HAVE_ICAL)
   target_compile_definitions(davcore PRIVATE ALLDAV_HAVE_ICAL=1)
 endif()
 target_include_directories(davcore PUBLIC include)
-target_link_libraries(davcore PUBLIC alldav-util davxml vdir)
+target_link_libraries(davcore PUBLIC alldav-util davxml vdir lockdav)
 alldav_harden(davcore)
 
 add_executable(alldavd-standalone src/server/standalone.c)

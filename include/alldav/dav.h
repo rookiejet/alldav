@@ -37,7 +37,8 @@ typedef enum {
     DAV_ERR_IO,         /* -> 500 */
     DAV_ERR_NOMEM,      /* -> 500 */
     DAV_ERR_NOSUPP,     /* feature not offered by this store -> 501 */
-    DAV_ERR_BADTOKEN    /* sync token mismatch -> 403 + valid-sync-token */
+    DAV_ERR_BADTOKEN,   /* sync token mismatch -> 403 + valid-sync-token */
+    DAV_ERR_LOCKED      /* lock conflict -> 423 */
 } dav_err_t;
 
 typedef enum { DAV_RES_FILE = 0, DAV_RES_COLLECTION = 1 } dav_res_kind_t;
@@ -157,10 +158,13 @@ typedef struct {
     void (*close)(dav_store_t *s);
 } dav_store_ops_t;
 
+typedef struct dav_lock_table dav_lock_table_t;
+
 struct dav_store {
     const dav_store_ops_t *ops;
     void *impl;
     uint32_t caps;
+    dav_lock_table_t *locks; /* RFC 4918 lock table (liblockdav), may be NULL */
 };
 
 #define DAV_CAP_RANGES 0x01u
