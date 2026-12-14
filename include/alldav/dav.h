@@ -18,6 +18,8 @@
  */
 
 #define DAV_NS "DAV:"
+#define DAV_NS_CALDAV "urn:ietf:params:xml:ns:caldav"
+#define DAV_NS_CARDDAV "urn:ietf:params:xml:ns:carddav"
 #define DAV_MAX_PROPS 512
 #define DAV_MAX_PROP_VALUE (64 * 1024)
 #define DAV_MAX_PATH 4096
@@ -33,7 +35,9 @@ typedef enum {
     DAV_ERR_RANGE,      /* -> 416 */
     DAV_ERR_TOO_LARGE,  /* -> 413 */
     DAV_ERR_IO,         /* -> 500 */
-    DAV_ERR_NOMEM       /* -> 500 */
+    DAV_ERR_NOMEM,      /* -> 500 */
+    DAV_ERR_NOSUPP,     /* feature not offered by this store -> 501 */
+    DAV_ERR_BADTOKEN    /* sync token mismatch -> 403 + valid-sync-token */
 } dav_err_t;
 
 typedef enum { DAV_RES_FILE = 0, DAV_RES_COLLECTION = 1 } dav_res_kind_t;
@@ -77,6 +81,35 @@ typedef struct {
 void dav_meta_init(dav_meta_t *m);
 void dav_meta_free(dav_meta_t *m);
 
+/* One sync change (RFC 6578): member href relative to the collection
+ * (basename for flat vdir collections). etag NULL when deleted. */
+typedef struct {
+    char *href;
+    char *etag;
+    bool deleted;
+} dav_sync_change_t;
+
+typedef struct {
+    dav_sync_change_t *items;
+    size_t count;
+    char *token; /* new sync token (owned) */
+    bool truncated;
+} dav_sync_changes_t;
+
+void dav_sync_changes_free(dav_sync_changes_t *c);
+
+/* Collection metadata from backend-specific sidecar files
+ * (.Radicale.props for vdir). tag is "VCALENDAR"/"VADDRESSBOOK"/"" for
+ * a generic collection; props are the flat live properties the core
+ * should surface (displayname handled by core unless present here). */
+typedef struct {
+    char *tag;
+    dav_prop_list_t props;
+} dav_collection_info_t;
+
+void dav_collection_info_init(dav_collection_info_t *i);
+void dav_collection_info_free(dav_collection_info_t *i);
+
 /* Store operations. Paths are normalised absolute DAV paths rooted at the
  * mount ("/" is the store root collection). Implementations must reject
  * managed dotfiles and parent escapes (core already normalises/clamps). */
@@ -103,6 +136,21 @@ typedef struct {
     dav_err_t (*props_get_all)(dav_store_t *s, const char *path, dav_prop_list_t *out);
     dav_err_t (*props_set)(dav_store_t *s, const char *path, const char *qname, const char *ns_uri,
                            const char *local, const char *value /* NULL deletes */);
+    /* Sync-token support (DAV_CAP_SYNC_TOKENS): token may be NULL/""
+       for initial sync; bad token -> DAV_ERR_BADTOKEN. */
+    dav_err_t (*sync_token_current)(dav_store_t *s, const char *path, char **token_out);
+    dav_err_t (*sync_since)(dav_store_t *s, const char *path, const char *token, size_t limit,
+                            dav_sync_changes_t *out);
+    /* Collection classification + backend props ("" tag when unknown). */
+    dav_err_t (*collection_info)(dav_store_t *s, const char *path, dav_collection_info_t *out);
+    /* mkcol with backend tag/extra JSON (NULL = plain mkcol). */
+    dav_err_t (*mkcol_ex)(dav_store_t *s, const char *path, const char *tag,
+                          const char *extra_json_pairs);
+    /* Principal owner id for address synthesis (NULL when none). */
+    dav_err_t (*owner_id)(dav_store_t *s, char **out);
+    /* Member write/delete hooks for journalled stores: called by core
+       PUT/DELETE paths after the fs-level mutation succeeds where the
+       store needs to journal (vdir). NULL = not journalled. */
     void (*close)(dav_store_t *s);
 } dav_store_ops_t;
 
@@ -115,6 +163,9 @@ struct dav_store {
 #define DAV_CAP_RANGES 0x01u
 #define DAV_CAP_DEAD_PROPS 0x02u
 #define DAV_CAP_LOCKS 0x04u
+#define DAV_CAP_SYNC_TOKENS 0x08u
+#define DAV_CAP_CALDAV 0x10u
+#define DAV_CAP_CARDDAV 0x20u
 
 typedef struct {
     char *name;  /* header name (original case) */

@@ -103,6 +103,28 @@ int dav_props_set(dav_prop_list_t *l, const char *qname, const char *ns_uri, con
 
 void dav_meta_init(dav_meta_t *m) { memset(m, 0, sizeof(*m)); }
 
+void dav_sync_changes_free(dav_sync_changes_t *c) {
+    if (!c)
+        return;
+    for (size_t i = 0; i < c->count; i++) {
+        free(c->items[i].href);
+        free(c->items[i].etag);
+    }
+    free(c->items);
+    free(c->token);
+    memset(c, 0, sizeof(*c));
+}
+
+void dav_collection_info_init(dav_collection_info_t *i) { memset(i, 0, sizeof(*i)); }
+
+void dav_collection_info_free(dav_collection_info_t *i) {
+    if (!i)
+        return;
+    free(i->tag);
+    dav_props_free(&i->props);
+    memset(i, 0, sizeof(*i));
+}
+
 void dav_meta_free(dav_meta_t *m) {
     if (!m)
         return;
@@ -332,6 +354,10 @@ int dav_status_for_err(dav_err_t err) {
         return 500;
     case DAV_ERR_NOMEM:
         return 500;
+    case DAV_ERR_NOSUPP:
+        return 501;
+    case DAV_ERR_BADTOKEN:
+        return 403;
     default:
         return 500;
     }

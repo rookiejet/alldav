@@ -46,6 +46,9 @@ static prop_t *props_find(props_t *p, const char *key) {
     return NULL;
 }
 
+static int load_collection_props(ad_vdir_t *v, const char *uid, const char *col, props_t *out,
+                                 char **cdir_out);
+
 static int props_set(props_t *p, const char *key, const char *val, bool is_string) {
     prop_t *e = props_find(p, key);
     if (e) {
@@ -442,6 +445,84 @@ static int save_props_file(const char *dirpath, props_t *p) {
     free(finalp);
     ad_buf_free(&b);
     return r;
+}
+
+int ad_vdir_collection_props(ad_vdir_t *v, const char *uid, const char *collection,
+                             ad_vdir_prop_entry_t **out, size_t *nout) {
+    if (!v || !uid || !collection || !out || !nout)
+        return AD_VDIR_ERR_INVALID;
+    *out = NULL;
+    *nout = 0;
+    props_t props;
+    char *cdir = NULL;
+    int r = load_collection_props(v, uid, collection, &props, &cdir);
+    if (r != AD_VDIR_OK)
+        return r;
+    free(cdir);
+    ad_vdir_prop_entry_t *arr = calloc(props.n ? props.n : 1, sizeof(*arr));
+    if (!arr) {
+        props_free(&props);
+        return AD_VDIR_ERR_NOMEM;
+    }
+    for (size_t i = 0; i < props.n; i++) {
+        arr[i].key = strdup(props.props[i].key);
+        arr[i].value = strdup(props.props[i].raw ? props.props[i].raw : "");
+        arr[i].is_string = props.props[i].is_string;
+        if (!arr[i].key || !arr[i].value) {
+            ad_vdir_prop_entries_free(arr, i + 1);
+            props_free(&props);
+            return AD_VDIR_ERR_NOMEM;
+        }
+    }
+    *out = arr;
+    *nout = props.n;
+    props_free(&props);
+    return AD_VDIR_OK;
+}
+
+void ad_vdir_prop_entries_free(ad_vdir_prop_entry_t *v, size_t n) {
+    if (!v)
+        return;
+    for (size_t i = 0; i < n; i++) {
+        free(v[i].key);
+        free(v[i].value);
+    }
+    free(v);
+}
+
+int ad_vdir_set_collection_prop(ad_vdir_t *v, const char *uid, const char *collection,
+                                const char *key, const char *value) {
+    if (!v || !uid || !collection || !key)
+        return AD_VDIR_ERR_INVALID;
+    props_t props;
+    char *cdir = NULL;
+    int r = load_collection_props(v, uid, collection, &props, &cdir);
+    if (r != AD_VDIR_OK)
+        return r;
+    bool existed = false;
+    for (size_t i = 0; i < props.n; i++)
+        if (strcmp(props.props[i].key, key) == 0)
+            existed = true;
+    if (!value) {
+        for (size_t i = 0; i < props.n; i++) {
+            if (strcmp(props.props[i].key, key) == 0) {
+                free(props.props[i].key);
+                free(props.props[i].raw);
+                memmove(&props.props[i], &props.props[i + 1], (props.n - i - 1) * sizeof(prop_t));
+                props.n--;
+                break;
+            }
+        }
+    } else if (props_set(&props, key, value, true) != 0) {
+        props_free(&props);
+        free(cdir);
+        return AD_VDIR_ERR_NOMEM;
+    }
+    (void)existed;
+    int sr = save_props_file(cdir, &props);
+    props_free(&props);
+    free(cdir);
+    return sr == 0 ? AD_VDIR_OK : AD_VDIR_ERR_IO;
 }
 
 void ad_vdir_free_str(char *s) { free(s); }
@@ -1114,8 +1195,9 @@ static char *format_token(const char *inc, uint64_t seq) {
     return t;
 }
 
-/* Returns 0 ok, -1 malformed. inc_out is malloc'd inside token copy. */
-static int parse_token(const char *token, char **inc_out, uint64_t *seq_out) {
+/* Returns 0 ok, -1 malformed. inc_out is malloc'd inside token copy.
+ * Accepts the initial-sync paging form "{inc}:{headseq}~{offset}". */
+static int parse_token(const char *token, char **inc_out, uint64_t *seq_out, uint64_t *off_out) {
     const char *pfx = "urn:alldav:sync:";
     size_t plen = strlen(pfx);
     if (strncmp(token, pfx, plen) != 0)
@@ -1127,16 +1209,40 @@ static int parse_token(const char *token, char **inc_out, uint64_t *seq_out) {
     if (inclen == 0)
         return -1;
     const char *seqs = last + 1;
-    if (!*seqs)
+    char *tilde = strchr(seqs, '~');
+    size_t seqlen = tilde ? (size_t)(tilde - seqs) : strlen(seqs);
+    if (seqlen == 0)
         return -1;
-    for (const char *p = seqs; *p; p++)
-        if (*p < '0' || *p > '9')
+    for (size_t i = 0; i < seqlen; i++)
+        if (seqs[i] < '0' || seqs[i] > '9')
             return -1;
+    uint64_t off = 0;
+    if (tilde) {
+        const char *os = tilde + 1;
+        if (!*os)
+            return -1;
+        for (const char *q = os; *q; q++)
+            if (*q < '0' || *q > '9')
+                return -1;
+        off = (uint64_t)strtoull(os, NULL, 10);
+    }
     *inc_out = strndup(token + plen, inclen);
     if (!*inc_out)
         return -1;
     *seq_out = (uint64_t)strtoull(seqs, NULL, 10);
+    if (off_out)
+        *off_out = off;
     return 0;
+}
+
+static char *format_token_paged(const char *inc, uint64_t seq, uint64_t offset) {
+    size_t n = strlen("urn:alldav:sync:") + strlen(inc) + 48;
+    char *t = malloc(n);
+    if (!t)
+        return NULL;
+    snprintf(t, n, "urn:alldav:sync:%s:%llu~%llu", inc, (unsigned long long)seq,
+             (unsigned long long)offset);
+    return t;
 }
 
 int ad_vdir_current_token(ad_vdir_t *v, const char *uid, const char *collection, char **token_out) {
@@ -1202,25 +1308,37 @@ int ad_vdir_sync_since(ad_vdir_t *v, const char *uid, const char *collection, co
 
     bool full = (!token || token[0] == '\0');
     uint64_t from_seq = 0;
+    uint64_t list_off = 0;
+    bool paged = false;
     char *tok_inc = NULL;
     if (!full) {
-        if (!have_inc || have_inc[0] == '\0' || parse_token(token, &tok_inc, &from_seq) != 0 ||
-            strcmp(tok_inc, have_inc) != 0 || from_seq > head) {
+        if (!have_inc || have_inc[0] == '\0' ||
+            parse_token(token, &tok_inc, &from_seq, &list_off) != 0 ||
+            strcmp(tok_inc, have_inc) != 0) {
             free(tok_inc);
             free_journal(j, nj);
             props_free(&props);
             free(cdir);
             return AD_VDIR_ERR_BAD_TOKEN;
         }
+        paged = list_off > 0;
+        if (!paged && from_seq > head) {
+            free(tok_inc);
+            free_journal(j, nj);
+            props_free(&props);
+            free(cdir);
+            return AD_VDIR_ERR_BAD_TOKEN;
+        }
+        if (paged)
+            full = true; /* resume the listing dump at list_off */
     }
     free(tok_inc);
 
     ad_vdir_change_t *arr = NULL;
     size_t n = 0, cap = 0;
     if (full) {
-        /* Initial sync: every live member as an addition. The `limit`
-           paging contract only applies to incremental syncs (see header):
-           a truncated full sync could not be resumed from a journal seq. */
+        /* Initial sync (or a paged resume): live members as additions,
+           in listing order, honouring `limit` via resume tokens. */
         ad_vdir_listing_t lst;
         int lr = ad_vdir_list(v, uid, collection, &lst);
         if (lr != AD_VDIR_OK) {
@@ -1237,12 +1355,26 @@ int ad_vdir_sync_since(ad_vdir_t *v, const char *uid, const char *collection, co
             free(cdir);
             return AD_VDIR_ERR_NOMEM;
         }
-        for (size_t i = 0; i < lst.count; i++) {
-            arr[i].href = strdup(lst.items[i].href);
-            arr[i].etag = strdup(lst.items[i].etag ? lst.items[i].etag : "\"\"");
+        /* fname offset paging for RFC 6578 §3.6/3.7: a checkpoint token
+           ({head}~{offset}) resumes the listing dump; the final page
+           hands out the plain journal token at head. */
+        size_t begin = paged ? (size_t)list_off : 0;
+        if (begin > lst.count)
+            begin = lst.count;
+        size_t take = lst.count - begin;
+        if (limit > 0 && take > limit)
+            take = limit;
+        for (size_t i = 0; i < take; i++) {
+            size_t li = begin + i;
+            arr[i].href = strdup(lst.items[li].href);
+            arr[i].etag = strdup(lst.items[li].etag ? lst.items[li].etag : "\"\"");
             arr[i].deleted = false;
             arr[i].seq = 0;
             n++;
+        }
+        if (begin + take < lst.count) {
+            out->truncated = true;
+            out->resume_off = begin + take;
         }
         ad_vdir_listing_free(&lst);
         /* reflect last journal seq per href if known */
@@ -1306,6 +1438,7 @@ int ad_vdir_sync_since(ad_vdir_t *v, const char *uid, const char *collection, co
             }
             n = limit;
             out->seq = n ? arr[n - 1].seq : from_seq;
+            out->truncated = true;
         } else {
             out->seq = head;
         }
@@ -1322,7 +1455,9 @@ int ad_vdir_sync_since(ad_vdir_t *v, const char *uid, const char *collection, co
     }
     char *token_str = NULL;
     if (inc_copy)
-        token_str = format_token(inc_copy, out->seq);
+        token_str = out->truncated && out->resume_off > 0
+                        ? format_token_paged(inc_copy, out->seq, out->resume_off)
+                        : format_token(inc_copy, out->seq);
     /* An incremental sync against a valid token implies an incarnation
        exists; inc_copy can only be missing for a foreign/corrupt props
        file. Refuse rather than minting a token we cannot honour. */

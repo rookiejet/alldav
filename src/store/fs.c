@@ -22,10 +22,9 @@
  * before touching the filesystem.
  *
  * Metadata note: fs-backed resources use a strong etag derived from
- * identity fields (dev, ino, size, mtime); vdir members derive etags
- * from content SHA-256 in libvdir (used by the Cal/Card REPORT engine).
- * The fs adapter over the vdir tree uses the same identity etag, so
- * PROPFIND/GET are consistent within this layer; REPORT will reconcile.
+ * identity fields (dev, ino, size, mtime); vdir members use the
+ * content SHA-256 etag from libvdir so PROPFIND, GET and
+ * sync-collection all agree (fill_meta hashes vdir member files).
  */
 
 typedef struct {
@@ -263,7 +262,48 @@ static dav_err_t fill_meta(fs_impl_t *im, const char *path, dav_meta_t *out) {
     out->kind = S_ISDIR(st.st_mode) ? DAV_RES_COLLECTION : DAV_RES_FILE;
     out->size = (uint64_t)st.st_size;
     out->mtime_ns = (int64_t)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
-    out->etag = etag_for_stat(&st);
+    out->etag = NULL;
+    if (im->is_vdir && out->kind == DAV_RES_FILE && n == 2) {
+        /* vdir member: content-hash etag (matches libvdir/sync). Files
+           over the cap keep the identity etag rather than hashing
+           unbounded foreign content on every stat. */
+        if (st.st_size <= 64 * 1024 * 1024) {
+            dav_err_t perr = DAV_OK;
+            int pfd2 = resolve_parent(im, segs, n, &perr);
+            int mfd = pfd2 >= 0 ? openat(pfd2, segs[n - 1], O_RDONLY | O_NOFOLLOW | O_CLOEXEC) : -1;
+            if (mfd < 0 && pfd2 >= 0)
+                close(pfd2);
+            if (mfd >= 0) {
+                ad_sha256_ctx_t ctx;
+                ad_sha256_init(&ctx);
+                char buf[65536];
+                ssize_t rr;
+                bool bad = false;
+                while ((rr = read(mfd, buf, sizeof(buf))) > 0)
+                    ad_sha256_update(&ctx, (const unsigned char *)buf, (size_t)rr);
+                if (rr < 0)
+                    bad = true;
+                close(mfd);
+                close(pfd2);
+                if (!bad) {
+                    unsigned char digest[32];
+                    char hex[65];
+                    ad_sha256_final(&ctx, digest);
+                    for (int i = 0; i < 32; i++)
+                        snprintf(hex + i * 2, 3, "%02x", digest[i]);
+                    out->etag = malloc(67);
+                    if (out->etag) {
+                        out->etag[0] = '"';
+                        memcpy(out->etag + 1, hex, 64);
+                        out->etag[65] = '"';
+                        out->etag[66] = '\0';
+                    }
+                }
+            }
+        }
+    }
+    if (!out->etag)
+        out->etag = etag_for_stat(&st);
     out->content_type = strdup(out->kind == DAV_RES_FILE ? content_type_for(path) : "");
     free_split(segs, copy);
     if (!out->etag || !out->content_type)
@@ -1249,6 +1289,436 @@ static const dav_store_ops_t fs_ops = {
     .close = fs_close,
 };
 
+/* ---------------- vdir adapter (CalDAV/CardDAV over libvdir) ----------------
+ * Store root is the principal dir (collection-root/{uid}); depth-1 paths
+ * are collections, depth-2 paths are members. Members go through libvdir
+ * (journal + content etags + .Radicale.props); everything else keeps the
+ * plain fs behaviour. */
+
+static dav_err_t vdir_map_err(int r) {
+    switch (r) {
+    case AD_VDIR_OK:
+        return DAV_OK;
+    case AD_VDIR_ERR_NOTFOUND:
+        return DAV_ERR_NOTFOUND;
+    case AD_VDIR_ERR_EXISTS:
+        return DAV_ERR_EXISTS;
+    case AD_VDIR_ERR_BAD_TOKEN:
+        return DAV_ERR_BADTOKEN;
+    case AD_VDIR_ERR_INVALID:
+        return DAV_ERR_INVALID;
+    case AD_VDIR_ERR_NOMEM:
+        return DAV_ERR_NOMEM;
+    default:
+        return DAV_ERR_IO;
+    }
+}
+
+/* Split a vdir store path: returns segment count; segs/copy via split_path. */
+static int vdir_depth(const char *path, char ***segs_out, char **copy_out) {
+    return split_path(path, segs_out, copy_out);
+}
+
+static dav_err_t vdir_write_new(dav_store_t *s, const char *path, const char *data, size_t len,
+                                dav_meta_t *meta_out) {
+    fs_impl_t *im = (fs_impl_t *)s->impl;
+    char **segs = NULL, *copy = NULL;
+    int n = vdir_depth(path, &segs, &copy);
+    if (n == 2) {
+        char *etag = NULL;
+        int r = ad_vdir_write(im->vdir, im->uid, segs[0], segs[1], data, len, &etag);
+        free(etag);
+        free_split(segs, copy);
+        if (r != AD_VDIR_OK)
+            return vdir_map_err(r);
+        if (meta_out) {
+            dav_err_t e = fill_meta(im, path, meta_out);
+            return e;
+        }
+        return DAV_OK;
+    }
+    free_split(segs, copy);
+    return fs_write_new(s, path, data, len, meta_out);
+}
+
+static int rm_tree_path(const char *dirpath, int depth) {
+    if (depth > 12)
+        return -1;
+    DIR *d = opendir(dirpath);
+    if (!d)
+        return errno == ENOENT ? 0 : -1;
+    struct dirent *de;
+    int bad = 0;
+    while ((de = readdir(d)) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+            continue;
+        char child[4352];
+        int wn = snprintf(child, sizeof(child), "%s/%s", dirpath, de->d_name);
+        if (wn < 0 || (size_t)wn >= sizeof(child)) {
+            bad = 1;
+            continue;
+        }
+        struct stat st;
+        if (lstat(child, &st) != 0)
+            continue;
+        if (S_ISDIR(st.st_mode)) {
+            if (rm_tree_path(child, depth + 1) != 0)
+                bad = 1;
+        } else if (unlink(child) != 0) {
+            bad = 1;
+        }
+    }
+    closedir(d);
+    if (rmdir(dirpath) != 0)
+        bad = 1;
+    return bad ? -1 : 0;
+}
+
+static dav_err_t vdir_remove(dav_store_t *s, const char *path) {
+    fs_impl_t *im = (fs_impl_t *)s->impl;
+    char **segs = NULL, *copy = NULL;
+    int n = vdir_depth(path, &segs, &copy);
+    if (n == 2) {
+        int r = ad_vdir_delete(im->vdir, im->uid, segs[0], segs[1]);
+        free_split(segs, copy);
+        if (r == AD_VDIR_OK) {
+            sidecar_remove(im, path);
+            return DAV_OK;
+        }
+        return vdir_map_err(r);
+    }
+    if (n == 1) {
+        /* collection: purge backend sidecars so rmdir can succeed
+           (members were already removed by core recursion) */
+        ad_buf_t cp;
+        ad_buf_init(&cp);
+        ad_buf_append_str(&cp, im->root);
+        ad_buf_append_str(&cp, "/");
+        ad_buf_append_str(&cp, segs[0]);
+        if (cp.data) {
+            ad_buf_t pb;
+            ad_buf_init(&pb);
+            ad_buf_append_str(&pb, cp.data);
+            ad_buf_append_str(&pb, "/.Radicale.props");
+            if (pb.data)
+                (void)unlink(pb.data);
+            ad_buf_free(&pb);
+            ad_buf_init(&pb);
+            ad_buf_append_str(&pb, cp.data);
+            ad_buf_append_str(&pb, "/.Radicale.cache");
+            if (pb.data)
+                (void)rm_tree_path(pb.data, 0);
+            ad_buf_free(&pb);
+        }
+        ad_buf_free(&cp);
+        free_split(segs, copy);
+        dav_err_t e = fs_remove(s, path);
+        if (e == DAV_OK)
+            sidecar_remove(im, path);
+        return e;
+    }
+    free_split(segs, copy);
+    return fs_remove(s, path);
+}
+
+static dav_err_t vdir_mkcol_ex(dav_store_t *s, const char *path, const char *tag,
+                               const char *extra_json_pairs) {
+    fs_impl_t *im = (fs_impl_t *)s->impl;
+    char **segs = NULL, *copy = NULL;
+    int n = vdir_depth(path, &segs, &copy);
+    if (n == 0) {
+        free_split(segs, copy);
+        if (tag) {
+            int r = ad_vdir_create_collection(im->vdir, im->uid, "", tag, extra_json_pairs);
+            return vdir_map_err(r);
+        }
+        return DAV_ERR_EXISTS; /* principal always exists */
+    }
+    if (n == 1) {
+        /* libvdir create merges silently; existence is an error here */
+        dav_meta_t m;
+        dav_meta_init(&m);
+        dav_err_t e = fill_meta(im, path, &m);
+        dav_meta_free(&m);
+        if (e == DAV_OK) {
+            free_split(segs, copy);
+            return DAV_ERR_EXISTS;
+        }
+        int r =
+            ad_vdir_create_collection(im->vdir, im->uid, segs[0], tag ? tag : "", extra_json_pairs);
+        free_split(segs, copy);
+        return vdir_map_err(r);
+    }
+    free_split(segs, copy);
+    return fs_mkcol(s, path);
+}
+
+static dav_err_t vdir_mkcol(dav_store_t *s, const char *path) {
+    return vdir_mkcol_ex(s, path, NULL, NULL);
+}
+
+static dav_err_t vdir_move(dav_store_t *s, const char *src, const char *dst, bool overwrite) {
+    fs_impl_t *im = (fs_impl_t *)s->impl;
+    char **ssegs = NULL, *scopy = NULL, **dsegs = NULL, *dcopy = NULL;
+    int sn = split_path(src, &ssegs, &scopy);
+    int dn = split_path(dst, &dsegs, &dcopy);
+    dav_err_t rc;
+    if (sn == 2 && dn == 2) {
+        ad_buf_t content;
+        ad_buf_init(&content);
+        dav_meta_t m;
+        dav_meta_init(&m);
+        rc = fs_read_all(s, src, &content, &m);
+        dav_meta_free(&m);
+        if (rc == DAV_OK) {
+            char *etag = NULL;
+            int r = ad_vdir_write(im->vdir, im->uid, dsegs[0], dsegs[1],
+                                  content.data ? content.data : "", content.len, &etag);
+            free(etag);
+            rc = vdir_map_err(r);
+            if (rc == DAV_OK) {
+                sidecar_move(im, src, dst);
+                r = ad_vdir_delete(im->vdir, im->uid, ssegs[0], ssegs[1]);
+                if (r == AD_VDIR_OK)
+                    sidecar_remove(im, src);
+            }
+        }
+        ad_buf_free(&content);
+    } else if (sn == 1 && dn == 1) {
+        rc = fs_move(s, src, dst, overwrite);
+    } else {
+        rc = DAV_ERR_INVALID;
+    }
+    free_split(ssegs, scopy);
+    free_split(dsegs, dcopy);
+    return rc;
+}
+
+static dav_err_t vdir_copy(dav_store_t *s, const char *src, const char *dst, bool overwrite,
+                           int depth) {
+    fs_impl_t *im = (fs_impl_t *)s->impl;
+    char **ssegs = NULL, *scopy = NULL, **dsegs = NULL, *dcopy = NULL;
+    int sn = split_path(src, &ssegs, &scopy);
+    int dn = split_path(dst, &dsegs, &dcopy);
+    dav_err_t rc;
+    if (sn == 2 && dn == 2) {
+        ad_buf_t content;
+        ad_buf_init(&content);
+        dav_meta_t m;
+        dav_meta_init(&m);
+        rc = fs_read_all(s, src, &content, &m);
+        dav_meta_free(&m);
+        if (rc == DAV_OK) {
+            char *etag = NULL;
+            int r = ad_vdir_write(im->vdir, im->uid, dsegs[0], dsegs[1],
+                                  content.data ? content.data : "", content.len, &etag);
+            free(etag);
+            rc = vdir_map_err(r);
+            if (rc == DAV_OK)
+                (void)sidecar_copy(im, src, dst);
+        }
+        ad_buf_free(&content);
+    } else if (sn == 1 && dn == 1) {
+        rc = fs_copy(s, src, dst, overwrite, depth);
+        if (rc == DAV_OK && depth != 0) {
+            /* carry the collection tag/props file with the copy */
+            ad_buf_t sb, db;
+            ad_buf_init(&sb);
+            ad_buf_init(&db);
+            ad_buf_append_str(&sb, im->root);
+            ad_buf_append_str(&sb, src);
+            ad_buf_append_str(&sb, "/.Radicale.props");
+            ad_buf_append_str(&db, im->root);
+            ad_buf_append_str(&db, dst);
+            ad_buf_append_str(&db, "/.Radicale.props");
+            if (sb.data && db.data)
+                (void)copy_file_path(sb.data, db.data);
+            ad_buf_free(&sb);
+            ad_buf_free(&db);
+        }
+    } else {
+        rc = DAV_ERR_INVALID;
+    }
+    free_split(ssegs, scopy);
+    free_split(dsegs, dcopy);
+    return rc;
+}
+
+/* Collection-level DAV properties that Radicale keeps in .Radicale.props:
+ * PROPPATCH on collections routes these to libvdir so all readers agree. */
+static bool vdir_coll_prop_key(const char *ns_uri, const char *local, const char **key_out) {
+    if (strcmp(local, "displayname") == 0 && strcmp(ns_uri, DAV_NS) == 0) {
+        *key_out = "displayname";
+        return true;
+    }
+    if (strcmp(ns_uri, DAV_NS_CALDAV) == 0) {
+        if (strcmp(local, "calendar-timezone") == 0) {
+            *key_out = "calendar-timezone";
+            return true;
+        }
+        if (strcmp(local, "calendar-color") == 0) {
+            *key_out = "calendar-color";
+            return true;
+        }
+        if (strcmp(local, "calendar-order") == 0) {
+            *key_out = "calendar-order";
+            return true;
+        }
+        if (strcmp(local, "calendar-description") == 0) {
+            *key_out = "description";
+            return true;
+        }
+    }
+    return false;
+}
+
+static dav_err_t vdir_props_set(dav_store_t *s, const char *path, const char *qname,
+                                const char *ns_uri, const char *local, const char *value) {
+    fs_impl_t *im = (fs_impl_t *)s->impl;
+    const char *key = NULL;
+    if (vdir_coll_prop_key(ns_uri, local, &key)) {
+        char **segs = NULL, *copy = NULL;
+        int n = split_path(path, &segs, &copy);
+        if (n == 0 || n == 1) {
+            const char *coll = n == 1 ? segs[0] : "";
+            int r = ad_vdir_set_collection_prop(im->vdir, im->uid, coll, key, value);
+            free_split(segs, copy);
+            return vdir_map_err(r);
+        }
+        free_split(segs, copy);
+    }
+    (void)qname;
+    return fs_props_set(s, path, qname, ns_uri, local, value);
+}
+
+static dav_err_t vdir_collection_info(dav_store_t *s, const char *path,
+                                      dav_collection_info_t *out) {
+    fs_impl_t *im = (fs_impl_t *)s->impl;
+    dav_collection_info_init(out);
+    char **segs = NULL, *copy = NULL;
+    int n = split_path(path, &segs, &copy);
+    const char *coll = NULL;
+    if (n == 0)
+        coll = "";
+    else if (n == 1)
+        coll = segs[0];
+    else {
+        free_split(segs, copy);
+        out->tag = strdup("");
+        return out->tag ? DAV_OK : DAV_ERR_NOMEM;
+    }
+    ad_vdir_prop_entry_t *entries = NULL;
+    size_t nent = 0;
+    int r = ad_vdir_collection_props(im->vdir, im->uid, coll, &entries, &nent);
+    if (r != AD_VDIR_OK) {
+        free_split(segs, copy);
+        return vdir_map_err(r);
+    }
+    out->tag = strdup("");
+    for (size_t i = 0; i < nent; i++) {
+        const char *k = entries[i].key;
+        const char *v = entries[i].value;
+        if (strcmp(k, "tag") == 0 && entries[i].is_string) {
+            free(out->tag);
+            out->tag = strdup(v);
+        } else if (strcmp(k, "displayname") == 0 && entries[i].is_string) {
+            dav_props_add(&out->props, "D:displayname", DAV_NS, "displayname", strdup(v));
+        } else if (strcmp(k, "calendar-timezone") == 0 && entries[i].is_string) {
+            dav_props_add(&out->props, "C:calendar-timezone", DAV_NS_CALDAV, "calendar-timezone",
+                          strdup(v));
+        } else if (strcmp(k, "calendar-color") == 0 && entries[i].is_string) {
+            dav_props_add(&out->props, "C:calendar-color", DAV_NS_CALDAV, "calendar-color",
+                          strdup(v));
+        } else if (strcmp(k, "calendar-order") == 0 && entries[i].is_string) {
+            dav_props_add(&out->props, "C:calendar-order", DAV_NS_CALDAV, "calendar-order",
+                          strdup(v));
+        } else if (strcmp(k, "description") == 0 && entries[i].is_string) {
+            dav_props_add(&out->props, "C:calendar-description", DAV_NS_CALDAV,
+                          "calendar-description", strdup(v));
+        }
+    }
+    if (!out->tag)
+        out->tag = strdup("");
+    ad_vdir_prop_entries_free(entries, nent);
+    free_split(segs, copy);
+    return out->tag ? DAV_OK : DAV_ERR_NOMEM;
+}
+
+static dav_err_t vdir_sync_token_current(dav_store_t *s, const char *path, char **token_out) {
+    fs_impl_t *im = (fs_impl_t *)s->impl;
+    *token_out = NULL;
+    char **segs = NULL, *copy = NULL;
+    int n = split_path(path, &segs, &copy);
+    if (n != 1) {
+        free_split(segs, copy);
+        return n == 0 ? DAV_ERR_NOSUPP : DAV_ERR_INVALID;
+    }
+    int r = ad_vdir_current_token(im->vdir, im->uid, segs[0], token_out);
+    free_split(segs, copy);
+    return vdir_map_err(r);
+}
+
+static dav_err_t vdir_sync_since(dav_store_t *s, const char *path, const char *token, size_t limit,
+                                 dav_sync_changes_t *out) {
+    fs_impl_t *im = (fs_impl_t *)s->impl;
+    memset(out, 0, sizeof(*out));
+    char **segs = NULL, *copy = NULL;
+    int n = split_path(path, &segs, &copy);
+    if (n != 1) {
+        free_split(segs, copy);
+        return n == 0 ? DAV_ERR_NOSUPP : DAV_ERR_INVALID;
+    }
+    ad_vdir_changes_t ch;
+    int r = ad_vdir_sync_since(im->vdir, im->uid, segs[0], token, limit, &ch);
+    free_split(segs, copy);
+    if (r != AD_VDIR_OK)
+        return vdir_map_err(r);
+    out->items = calloc(ch.count ? ch.count : 1, sizeof(*out->items));
+    if (!out->items) {
+        ad_vdir_changes_free(&ch);
+        return DAV_ERR_NOMEM;
+    }
+    for (size_t i = 0; i < ch.count; i++) {
+        out->items[i].href = ch.items[i].href;
+        out->items[i].etag = ch.items[i].etag;
+        out->items[i].deleted = ch.items[i].deleted;
+        ch.items[i].href = NULL;
+        ch.items[i].etag = NULL;
+    }
+    out->count = ch.count;
+    out->token = ch.token;
+    ch.token = NULL;
+    out->truncated = ch.truncated;
+    ad_vdir_changes_free(&ch);
+    return DAV_OK;
+}
+
+static dav_err_t vdir_owner_id(dav_store_t *s, char **out) {
+    fs_impl_t *im = (fs_impl_t *)s->impl;
+    *out = im->uid ? strdup(im->uid) : NULL;
+    return *out ? DAV_OK : DAV_ERR_NOMEM;
+}
+
+static const dav_store_ops_t vdir_fs_ops = {
+    .stat = fs_stat,
+    .list = fs_list,
+    .read_all = fs_read_all,
+    .open_read = fs_open_read,
+    .write_new = vdir_write_new,
+    .mkcol = vdir_mkcol,
+    .remove = vdir_remove,
+    .move = vdir_move,
+    .copy = vdir_copy,
+    .props_get_all = fs_props_get_all,
+    .props_set = vdir_props_set,
+    .sync_token_current = vdir_sync_token_current,
+    .sync_since = vdir_sync_since,
+    .collection_info = vdir_collection_info,
+    .mkcol_ex = vdir_mkcol_ex,
+    .owner_id = vdir_owner_id,
+    .close = fs_close,
+};
+
 dav_store_t *dav_store_open_fs(const char *root, dav_err_t *err_out) {
     if (err_out)
         *err_out = DAV_OK;
@@ -1346,6 +1816,10 @@ dav_store_t *dav_store_open_vdir(const char *root, const char *uid, dav_err_t *e
     im->is_vdir = true;
     im->uid = strdup(uid);
     im->vdir = v;
+    s->ops = &vdir_fs_ops;
+    s->caps |= DAV_CAP_SYNC_TOKENS | DAV_CAP_CALDAV | DAV_CAP_CARDDAV;
+    /* principal-level .Radicale.props (displayname etc. may follow) */
+    (void)ad_vdir_create_collection(v, uid, "", "", NULL);
     return s;
 }
 

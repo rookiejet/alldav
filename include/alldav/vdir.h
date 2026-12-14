@@ -61,8 +61,10 @@ typedef struct {
 typedef struct {
     ad_vdir_change_t *items;
     size_t count;
-    uint64_t seq; /* seq the token should now carry */
-    char *token;  /* full new token string */
+    uint64_t seq;        /* seq the token should now carry */
+    char *token;         /* full new token string */
+    bool truncated;      /* more changes remain; follow `token` (RFC 6578 3.6) */
+    uint64_t resume_off; /* listing offset when truncated mid-initial-sync */
 } ad_vdir_changes_t;
 
 /* Extra keys this implementation writes into .Radicale.props (must be
@@ -106,9 +108,11 @@ int ad_vdir_delete(ad_vdir_t *v, const char *uid, const char *collection, const 
  * Sync-token operations.
  * ad_vdir_current_token: mint/return the token for the current journal head.
  * ad_vdir_sync_since: if token is NULL/"" -> full change set (all members as
- *   additions, seq = head). If token is a valid current-incarnation token ->
- *   changes after its seq. limit>0 caps returned changes (seq then points
- *   mid-journal; caller loops). Bad token -> AD_VDIR_ERR_BAD_TOKEN.
+ *   additions). If token is a valid current-incarnation token -> changes
+ *   after its seq. limit>0 caps returned changes and sets `truncated`;
+ *   the returned token resumes exactly where this batch stopped (for an
+ *   initial sync the token carries a listing offset until the final page,
+ *   then the plain journal token). Bad token -> AD_VDIR_ERR_BAD_TOKEN.
  */
 int ad_vdir_current_token(ad_vdir_t *v, const char *uid, const char *collection, char **token_out);
 int ad_vdir_sync_since(ad_vdir_t *v, const char *uid, const char *collection, const char *token,
@@ -119,6 +123,25 @@ void ad_vdir_free_str(char *s);
 
 /* Compute the strong etag string ("\"<hex>\"") for content. Caller frees. */
 char *ad_vdir_etag_for(const char *data, size_t len);
+
+/* Flat .Radicale.props entries for one collection (uid dir when
+ * collection==""). String values are decoded JSON strings; non-string
+ * values keep their raw JSON text with is_string=false. */
+typedef struct {
+    char *key;
+    char *value;
+    bool is_string;
+} ad_vdir_prop_entry_t;
+
+int ad_vdir_collection_props(ad_vdir_t *v, const char *uid, const char *collection,
+                             ad_vdir_prop_entry_t **out, size_t *nout);
+void ad_vdir_prop_entries_free(ad_vdir_prop_entry_t *v, size_t n);
+
+/* Set/delete one string key in a collection's .Radicale.props
+ * (value NULL deletes). Used by the DAV layer for calendar/displayname
+ * style properties so Radicale and alldav observe the same state. */
+int ad_vdir_set_collection_prop(ad_vdir_t *v, const char *uid, const char *collection,
+                                const char *key, const char *value);
 
 /* Managed-name test: any basename starting with '.' is store-internal. */
 bool ad_vdir_is_managed_name(const char *name);
