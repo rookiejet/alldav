@@ -18,6 +18,9 @@
  * Expect: 100-continue answered before the body is read.
  */
 #include "alldav/dav.h"
+#ifdef ALLDAV_HAVE_LIBCRYPTO
+#include "alldav/nextcloud.h"
+#endif
 #include <errno.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -35,6 +38,23 @@
 
 static dav_store_t *g_store;
 static const char *g_mount = "";
+#ifdef ALLDAV_HAVE_LIBCRYPTO
+/* Nextcloud mount (DESIGN s10), enabled with ALLDAV_NEXTCLOUD=1. The
+ * public prefix is /remote.php/dav; the nc options user restricts the
+ * files/{user} segment (ALLDAV_NC_USER). Per-connection children
+ * inherit these (fork snapshot). */
+static int g_nextcloud = 0;
+static dav_nextcloud_options_t g_nc_options = {"/remote.php/dav", NULL};
+
+static int dav_dispatch_or_nextcloud(dav_store_t *store, const dav_request_t *req,
+                                     const char *mount, dav_response_t *resp) {
+    if (g_nextcloud && dav_nextcloud_is_request(&g_nc_options, req))
+        (void)dav_nextcloud_dispatch(store, req, &g_nc_options, resp);
+    else
+        (void)dav_dispatch(store, req, mount, resp);
+    return 0;
+}
+#endif
 static volatile sig_atomic_t g_stop;
 
 static void on_sig(int sig) {
@@ -332,7 +352,11 @@ static int handle_conn(int fd) {
             resp.status = 401;
             dav_response_set_header(&resp, "WWW-Authenticate", "Basic realm=\"alldav\"");
         } else {
+#ifdef ALLDAV_HAVE_LIBCRYPTO
+            (void)dav_dispatch_or_nextcloud(g_store, &req, g_mount, &resp);
+#else
             (void)dav_dispatch(g_store, &req, g_mount, &resp);
+#endif
         }
         int status = resp.status ? resp.status : 500;
         bool head_only = strcmp(method, "HEAD") == 0;
@@ -437,6 +461,18 @@ int main(int argc, char **argv) {
        principal instead of the plain fs tree; the production daemon
        gets real config/auth in later phases. */
     const char *uid = getenv("ALLDAV_UID");
+#ifdef ALLDAV_HAVE_LIBCRYPTO
+    {
+        const char *nc = getenv("ALLDAV_NEXTCLOUD");
+        g_nextcloud = (nc && strcmp(nc, "1") == 0);
+        const char *ncu = getenv("ALLDAV_NC_USER");
+        if (ncu && ncu[0])
+            g_nc_options.user = ncu;
+        if (g_nextcloud)
+            fprintf(stderr, "alldavd-standalone nextcloud=on user=%s\n",
+                    g_nc_options.user ? g_nc_options.user : "(any)");
+    }
+#endif
     g_store =
         (uid && uid[0]) ? dav_store_open_vdir(root, uid, &err) : dav_store_open_fs(root, &err);
     if (!g_store) {

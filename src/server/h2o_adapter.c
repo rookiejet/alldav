@@ -19,6 +19,9 @@
  * accept_ctx wiring as the upstream simple.c example.
  */
 #include "alldav/dav.h"
+#ifdef ALLDAV_HAVE_LIBCRYPTO
+#include "alldav/nextcloud.h"
+#endif
 #include "h2o.h"
 #include "h2o/socket/evloop.h"
 #include <errno.h>
@@ -33,6 +36,11 @@
 
 static dav_store_t *g_store;
 static const char *g_mount = "";
+#ifdef ALLDAV_HAVE_LIBCRYPTO
+/* Nextcloud mount (DESIGN s10), enabled with ALLDAV_NEXTCLOUD=1. */
+static int g_nextcloud = 0;
+static dav_nextcloud_options_t g_nc_options = {"/remote.php/dav", NULL};
+#endif
 static h2o_globalconf_t g_config;
 static h2o_context_t g_ctx;
 static h2o_accept_ctx_t g_accept;
@@ -222,7 +230,12 @@ static int dav_on_req(h2o_handler_t *self, h2o_req_t *req) {
         resp.status = 401;
         dav_response_set_header(&resp, "WWW-Authenticate", "Basic realm=\"alldav\"");
     } else {
-        (void)dav_dispatch(g_store, &dreq, g_mount, &resp);
+#ifdef ALLDAV_HAVE_LIBCRYPTO
+        if (g_nextcloud && dav_nextcloud_is_request(&g_nc_options, &dreq))
+            (void)dav_nextcloud_dispatch(g_store, &dreq, &g_nc_options, &resp);
+        else
+#endif
+            (void)dav_dispatch(g_store, &dreq, g_mount, &resp);
     }
     dav_request_free(&dreq);
 
@@ -320,6 +333,18 @@ int main(int argc, char **argv) {
         g_mount = argv[3];
     dav_err_t err = DAV_OK;
     const char *uid = getenv("ALLDAV_UID");
+#ifdef ALLDAV_HAVE_LIBCRYPTO
+    {
+        const char *nc = getenv("ALLDAV_NEXTCLOUD");
+        g_nextcloud = (nc && strcmp(nc, "1") == 0);
+        const char *ncu = getenv("ALLDAV_NC_USER");
+        if (ncu && ncu[0])
+            g_nc_options.user = ncu;
+        if (g_nextcloud)
+            fprintf(stderr, "alldavd-h2o nextcloud=on user=%s\n",
+                    g_nc_options.user ? g_nc_options.user : "(any)");
+    }
+#endif
     g_store = (uid && uid[0]) ? dav_store_open_vdir(argv[1], uid, &err)
                               : dav_store_open_fs(argv[1], &err);
     if (!g_store) {
