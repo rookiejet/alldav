@@ -65,6 +65,39 @@ target_include_directories(vdir PUBLIC include)
 target_link_libraries(vdir PUBLIC alldav-util davxml)
 alldav_harden(vdir)
 
+# libical (optional but expected): backs libadical. When absent, the
+# CalDAV/CardDAV libraries are skipped and core advertises no calendar
+# capabilities.
+option(ALLDAV_USE_ICAL "Build libadical (needs libical)" ON)
+set(ALLDAV_HAVE_ICAL OFF)
+if(ALLDAV_USE_ICAL)
+  find_package(PkgConfig QUIET)
+  if(PkgConfig_FOUND)
+    pkg_check_modules(LIBICAL QUIET libical)
+  endif()
+  if(NOT LIBICAL_FOUND)
+    find_library(LIBICAL_LIB ical)
+    find_path(LIBICAL_INCLUDE ical.h PATH_SUFFIXES libical)
+    if(LIBICAL_LIB AND LIBICAL_INCLUDE)
+      set(LIBICAL_FOUND TRUE)
+      set(LIBICAL_INCLUDE_DIRS ${LIBICAL_INCLUDE})
+      set(LIBICAL_LIBRARIES ${LIBICAL_LIB})
+    endif()
+  endif()
+  if(LIBICAL_FOUND)
+    set(ALLDAV_HAVE_ICAL ON)
+    add_library(adical STATIC
+      src/ical/ical.c
+      src/ical/vcard.c
+    )
+    target_include_directories(adical PUBLIC include ${LIBICAL_INCLUDE_DIRS} /usr/include/libical)
+    target_link_libraries(adical PUBLIC alldav-util ${LIBICAL_LIBRARIES})
+    alldav_harden(adical)
+  else()
+    message(STATUS "libical not found: CalDAV/CardDAV disabled")
+  endif()
+endif()
+
 if(ALLDAV_BUILD_TESTS)
   enable_testing()
   add_executable(test-util tests/unit/test_util.c)
@@ -82,6 +115,13 @@ alldav_harden(test-xml)
 alldav_harden(test-vdir)
   add_test(NAME vdir COMMAND test-vdir
            WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+
+  if(ALLDAV_HAVE_ICAL)
+    add_executable(test-adical tests/unit/test_adical.c)
+    target_link_libraries(test-adical PRIVATE adical)
+    alldav_harden(test-adical)
+    add_test(NAME adical COMMAND test-adical)
+  endif()
 endif()
 
 if(ALLDAV_BUILD_FUZZ)

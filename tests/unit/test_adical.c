@@ -1,0 +1,189 @@
+#define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE 1
+#include "alldav/ical.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+static int failures = 0;
+static int checks = 0;
+#define CHECK(cond)                                                                                \
+    do {                                                                                           \
+        checks++;                                                                                  \
+        if (!(cond)) {                                                                             \
+            failures++;                                                                            \
+            printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);                                 \
+        }                                                                                          \
+    } while (0)
+
+static time_t T(const char *iso) {
+    /* "YYYYMMDDTHHMMSSZ" -> time_t via manual UTC math (mktime is TZ-based) */
+    int y, mo, d, h = 0, mi = 0, se = 0;
+    sscanf(iso, "%4d%2d%2dT%2d%2d%2d", &y, &mo, &d, &h, &mi, &se);
+    static const int mdays[] = {0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    long days = 0;
+    for (int yy = 1970; yy < y; yy++)
+        days += (yy % 4 == 0 && (yy % 100 != 0 || yy % 400 == 0)) ? 366 : 365;
+    int leap = (y % 4 == 0 && (y % 100 != 0 || y % 400 == 0)) ? 1 : 0;
+    for (int mm = 1; mm < mo; mm++)
+        days += mdays[mm] + (mm == 2 ? leap : 0);
+    days += d - 1;
+    return (time_t)(days * 86400LL + h * 3600 + mi * 60 + se);
+}
+
+static const char *CAL1 = "BEGIN:VCALENDAR\r\n"
+                          "VERSION:2.0\r\n"
+                          "PRODID:-//test//EN\r\n"
+                          "BEGIN:VEVENT\r\n"
+                          "UID:weekly-1@test\r\n"
+                          "DTSTAMP:20260101T000000Z\r\n"
+                          "DTSTART:20260105T100000Z\r\n"
+                          "DTEND:20260105T110000Z\r\n"
+                          "SUMMARY:Weekly Sync Meeting\r\n"
+                          "RRULE:FREQ=WEEKLY;COUNT=6\r\n"
+                          "EXDATE:20260119T100000Z\r\n"
+                          "BEGIN:VALARM\r\n"
+                          "TRIGGER:-PT15M\r\n"
+                          "ACTION:DISPLAY\r\n"
+                          "END:VALARM\r\n"
+                          "END:VEVENT\r\n"
+                          "BEGIN:VEVENT\r\n"
+                          "UID:weekly-1@test\r\n"
+                          "RECURRENCE-ID:20260126T100000Z\r\n"
+                          "DTSTAMP:20260101T000000Z\r\n"
+                          "DTSTART:20260126T140000Z\r\n"
+                          "DTEND:20260126T150000Z\r\n"
+                          "SUMMARY:Weekly Sync Meeting (moved)\r\n"
+                          "END:VEVENT\r\n"
+                          "BEGIN:VEVENT\r\n"
+                          "UID:once@test\r\n"
+                          "DTSTAMP:20260101T000000Z\r\n"
+                          "DTSTART:20260210T090000Z\r\n"
+                          "DTEND:20260210T093000Z\r\n"
+                          "SUMMARY:One Off\r\n"
+                          "END:VEVENT\r\n"
+                          "BEGIN:VTODO\r\n"
+                          "UID:todo1@test\r\n"
+                          "DTSTAMP:20260101T000000Z\r\n"
+                          "SUMMARY:Buy milk\r\n"
+                          "END:VTODO\r\n"
+                          "END:VCALENDAR\r\n";
+
+static const char *VCARD1 = "BEGIN:VCARD\r\n"
+                            "VERSION:4.0\r\n"
+                            "UID:urn:uuid:1234\r\n"
+                            "FN:Jane Q. Public\r\n"
+                            "N:Public;Jane;Q;;\r\n"
+                            "EMAIL;TYPE=work:jane@example.com\r\n"
+                            "TEL;TYPE=cell:+1-555-0100\r\n"
+                            "NOTE:A very long note that is folded\r\n"
+                            "  across lines here\r\n"
+                            "END:VCARD\r\n";
+
+int main(void) {
+    ad_ical_t *ical = NULL;
+    CHECK(ad_ical_parse(CAL1, strlen(CAL1), &ical) == 0);
+    CHECK(ical != NULL);
+    if (!ical)
+        return 1;
+    CHECK(ad_ical_ncomponents(ical) == 4);
+    CHECK(ad_ical_validate(ical, NULL) == 0);
+    CHECK(strcmp(ad_ical_uid(ical), "weekly-1@test") == 0);
+
+    const ad_ical_comp_t *weekly = ad_ical_component(ical, 0);
+    CHECK(strcmp(ad_ical_comp_kind(weekly), "VEVENT") == 0);
+
+    /* occurrence Jan 12 (2nd) overlaps its hour */
+    CHECK(ad_ical_comp_overlaps(weekly, T("20260112T103000Z"), T("20260112T104500Z")));
+    /* Jan 19 excluded by EXDATE */
+    CHECK(!ad_ical_comp_overlaps(weekly, T("20260119T100000Z"), T("20260119T110000Z")));
+    /* Jan 26 override moved to 14:00: morning window misses, afternoon hits */
+    CHECK(!ad_ical_comp_overlaps(weekly, T("20260126T100000Z"), T("20260126T110000Z")));
+    CHECK(ad_ical_comp_overlaps(weekly, T("20260126T140000Z"), T("20260126T150000Z")));
+    /* after COUNT=6 exhausted (last ~Feb 9) */
+    CHECK(!ad_ical_comp_overlaps(weekly, T("20260302T100000Z"), T("20260302T110000Z")));
+    /* envelope window catches Jan 12 */
+    CHECK(ad_ical_comp_overlaps(weekly, T("20260101T000000Z"), T("20260201T000000Z")));
+
+    /* alarm: trigger 15m before Jan 12 10:00 -> 09:45 */
+    CHECK(ad_ical_comp_alarm_overlaps(weekly, T("20260112T094500Z"), T("20260112T094600Z")));
+    CHECK(!ad_ical_comp_alarm_overlaps(weekly, T("20260112T100000Z"), T("20260112T110000Z")));
+
+    /* text match: SUMMARY caseless contains "sync meeting" */
+    CHECK(ad_ical_comp_text_matches(weekly, "SUMMARY", "sync meeting", true, AD_TEXT_CONTAINS));
+    CHECK(!ad_ical_comp_text_matches(weekly, "SUMMARY", "sync meeting", false, AD_TEXT_CONTAINS));
+    CHECK(
+        ad_ical_comp_text_matches(weekly, "SUMMARY", "Weekly Sync Meeting", false, AD_TEXT_EQUALS));
+    CHECK(ad_ical_comp_text_matches(weekly, NULL, "weekly-1@test", false, AD_TEXT_CONTAINS));
+    CHECK(ad_ical_comp_prop_defined(weekly, "RRULE", NULL));
+    CHECK(!ad_ical_comp_prop_defined(weekly, "LOCATION", NULL));
+
+    /* VTODO without DTSTART/DUE always overlaps */
+    const ad_ical_comp_t *todo = ad_ical_component(ical, 3);
+    CHECK(strcmp(ad_ical_comp_kind(todo), "VTODO") == 0);
+    CHECK(ad_ical_comp_overlaps(todo, T("20260101T000000Z"), T("20260102T000000Z")));
+
+    /* expand Jan window: instances Jan 5,12,26(moved); EXDATE drops 19th */
+    char *expanded = NULL;
+    int er = ad_ical_expand(ical, T("20260101T000000Z"), T("20260201T000000Z"), 10000, &expanded);
+    CHECK(er == 0);
+    CHECK(expanded != NULL);
+    if (expanded) {
+        CHECK(strstr(expanded, "DTSTART:20260105T100000Z") != NULL);
+        CHECK(strstr(expanded, "DTSTART:20260112T100000Z") != NULL);
+        CHECK(strstr(expanded, "DTSTART:20260119T100000Z") == NULL); /* EXDATE */
+        CHECK(strstr(expanded, "DTSTART:20260126T140000Z") != NULL); /* override */
+        CHECK(strstr(expanded, "RECURRENCE-ID:20260105T100000Z") != NULL);
+        CHECK(strstr(expanded, "RECURRENCE-ID:20260112T100000Z") != NULL);
+        CHECK(strstr(expanded, "(moved)") != NULL);
+        free(expanded);
+    }
+    /* expand cap */
+    expanded = NULL;
+    er = ad_ical_expand(ical, T("20260101T000000Z"), T("20260201T000000Z"), 2, &expanded);
+    CHECK(er == 1);
+
+    /* freebusy: Jan window -> weekly instances Jan 5,12 (+26 override), not 19th */
+    ad_buf_t fb;
+    ad_buf_init(&fb);
+    CHECK(ad_ical_comp_freebusy(weekly, T("20260101T000000Z"), T("20260201T000000Z"), &fb) == 0);
+    CHECK(fb.data != NULL && strstr(fb.data, "20260105T100000Z/20260105T110000Z") != NULL);
+    CHECK(strstr(fb.data, "20260112T100000Z/20260112T110000Z") != NULL);
+    CHECK(strstr(fb.data, "20260119T100000Z") == NULL);
+    CHECK(strstr(fb.data, "20260126T140000Z/20260126T150000Z") != NULL);
+    ad_buf_free(&fb);
+
+    ad_ical_free(ical);
+
+    /* invalid inputs */
+    ad_ical_t *bad = NULL;
+    CHECK(ad_ical_parse("not icalendar", 13, &bad) == -1 && bad == NULL);
+    CHECK(ad_ical_parse("BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\nBEGIN:VCALENDAR\r\n", 48, &bad) == -1);
+
+    /* missing UID fails validation */
+    const char *nouid = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\n"
+                        "DTSTART:20260101T000000Z\r\nSUMMARY:x\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    CHECK(ad_ical_parse(nouid, strlen(nouid), &ical) == 0);
+    CHECK(ad_ical_validate(ical, NULL) == -1);
+    ad_ical_free(ical);
+    ical = NULL;
+
+    /* vCard */
+    ad_vcard_t card;
+    CHECK(ad_vcard_parse(VCARD1, strlen(VCARD1), &card) == 0);
+    CHECK(strcmp(ad_vcard_first(&card, "FN"), "Jane Q. Public") == 0);
+    CHECK(strcmp(ad_vcard_first(&card, "EMAIL"), "jane@example.com") == 0);
+    CHECK(ad_vcard_text_matches(&card, "FN", "public", true, AD_TEXT_CONTAINS));
+    CHECK(ad_vcard_text_matches(&card, "EMAIL", "example.com", true, AD_TEXT_ENDSWITH));
+    CHECK(ad_vcard_prop_defined(&card, "TEL", "TYPE"));
+    CHECK(ad_vcard_param_matches(&card, "EMAIL", "TYPE", "work", true, AD_TEXT_EQUALS));
+    CHECK(!ad_vcard_param_matches(&card, "EMAIL", "TYPE", "home", true, AD_TEXT_EQUALS));
+    /* folding: NOTE joins with the continuation minus first space */
+    const char *note = ad_vcard_first(&card, "NOTE");
+    CHECK(note != NULL && strstr(note, "folded across lines") != NULL);
+    ad_vcard_free(&card);
+
+    printf("adical: %d checks, %d failures\n", checks, failures);
+    return failures ? 1 : 0;
+}
