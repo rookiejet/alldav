@@ -46,10 +46,11 @@ Notes:
   exits on SIGTERM (poll-driven accept loop).
 
 Verified baseline (2026-12-14, both adapters identical): `basic` 16/16,
-`http` 4/4, `copymove` 13/13, `props` 33/33 — 100%, zero warnings.
-`locks` is 7 passed / 5 failed / 28 skipped, all fails being `501` on LOCK
-(phase 3 work). PROPFIND Depth:infinity refusal is intentional (403,
-documented in DESIGN s6).
+`http` 4/4, `copymove` 13/13, `props` 33/33, `locks` 40/40 — 100%, zero
+warnings.  `lockbomb` passes on both adapters but is slow (~270-295s for
+800k lock/unlock ops; the journal flock serialises cross-process ops).
+PROPFIND Depth:infinity refusal is intentional (403, documented in
+DESIGN s6).
 
 ## caldav-server-tester runbook (phase 2)
 
