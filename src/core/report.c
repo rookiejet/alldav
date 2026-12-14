@@ -314,6 +314,7 @@ static dav_err_t report_sync_collection(dav_store_t *store, const dav_request_t 
 
 static dav_err_t report_multiget(dav_store_t *store, const dav_request_t *req, dav_response_t *resp,
                                  const char *mount, const ad_xml_node_t *root, bool is_calendar) {
+    (void)req;
     if (is_calendar && !(store->caps & DAV_CAP_CALDAV)) {
         resp->status = 501;
         return DAV_OK;

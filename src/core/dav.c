@@ -909,22 +909,8 @@ static const char *dav_wanted_display_qname(const ad_xml_node_t *c, dav_ns_slot_
 static int w_open_prop(ad_xmlw_t *w, dav_ns_slot_t *slots, size_t nslots) {
     if (nslots == 0)
         return ad_xmlw_element_open(w, "D:prop", NULL);
-    const char *attrs[40];
-    size_t na = 0;
-    char (*names)[16] = (char (*)[16])calloc(nslots, 16);
-    char (*vals)[1056] = (char (*)[1056])calloc(nslots, 1056);
-    if (!names || !vals) {
-        free(names);
-        free(vals);
-        return ad_xmlw_element_open(w, "D:prop", NULL);
-    }
-    /* keep buffers alive via static thread-local-ish*: w_open copies nothing;
-       attrs must outlive the call. Use heap copies freed by caller pattern:
-       simpler: emit raw instead. */
-    free(names);
-    free(vals);
-    (void)attrs;
-    (void)na;
+
+    /* emit raw: declarations must be on the element itself */
     if (ad_xmlw_raw(w, "<D:prop") != 0)
         return -1;
     for (size_t i = 0; i < nslots; i++) {
@@ -1184,7 +1170,7 @@ static dav_err_t handle_get_head(dav_store_t *store, const dav_request_t *req, b
     dav_err_t e = store->ops->stat(store, req->path, &meta);
     if (e != DAV_OK) {
         dav_meta_free(&meta);
-        return dav_err_resp(resp, dav_status_for_err(e), e == DAV_ERR_NOTFOUND ? NULL : NULL);
+        return dav_err_resp(resp, dav_status_for_err(e), NULL);
     }
     if (meta.kind == DAV_RES_COLLECTION) {
         /* GET on collection: no body by default (207 is for PROPFIND).
@@ -1266,8 +1252,6 @@ static dav_err_t handle_get_head(dav_store_t *store, const dav_request_t *req, b
         snprintf(buf, sizeof(buf), "bytes %llu-%llu/%llu", (unsigned long long)start,
                  (unsigned long long)end, (unsigned long long)meta.size);
         dav_response_set_header(resp, "Content-Range", buf);
-    }
-    if (!(store->caps & 0) && false) { /* placeholder: DAV_CAP_RANGES checked below */
     }
     if (is_head) {
         char buf[32];
@@ -2244,7 +2228,7 @@ static dav_err_t handle_propfind(dav_store_t *store, const dav_request_t *req, c
 }
 
 static dav_err_t handle_proppatch(dav_store_t *store, const dav_request_t *req,
-                                  dav_response_t *resp) {
+                                  dav_response_t *resp, const char *mount) {
     if (!(store->caps & DAV_CAP_DEAD_PROPS) || !store->ops->props_set) {
         /* Still answer 207 with per-prop 403s if a body was given. */
         if (!(req->has_body && req->body_len > 0)) {
@@ -2408,7 +2392,7 @@ static dav_err_t handle_proppatch(dav_store_t *store, const dav_request_t *req,
         const char *attrs[] = {"xmlns:D", "DAV:", NULL};
         (void)ad_xmlw_element_open(&w, "D:multistatus", attrs);
     }
-    char *href = dav_href_for(NULL, req->path, false);
+    char *href = dav_href_for(mount, req->path, false);
     /* href needs trailing slash if collection: re-derive */
     free(href);
     {
@@ -2418,7 +2402,7 @@ static dav_err_t handle_proppatch(dav_store_t *store, const dav_request_t *req,
         if (store->ops->stat(store, req->path, &m2) == DAV_OK)
             iscoll = (m2.kind == DAV_RES_COLLECTION);
         dav_meta_free(&m2);
-        href = dav_href_for(NULL, req->path, iscoll);
+        href = dav_href_for(mount, req->path, iscoll);
     }
     if (davw_open(&w, "D:response") == 0 && href) {
         (void)davw_text_elem(&w, "D:href", href);
@@ -2511,7 +2495,7 @@ dav_err_t dav_dispatch(dav_store_t *store, const dav_request_t *req, const char 
     if (strcmp(m, "PROPFIND") == 0)
         return handle_propfind(store, req, mount_prefix, resp);
     if (strcmp(m, "PROPPATCH") == 0)
-        return handle_proppatch(store, req, resp);
+        return handle_proppatch(store, req, resp, mount_prefix);
     if (strcmp(m, "MKCALENDAR") == 0)
         return handle_mkcalendar(store, req, resp);
     if (strcmp(m, "REPORT") == 0) {
