@@ -202,6 +202,13 @@ alldav_harden(test-nextcloud)
   add_test(NAME nextcloud COMMAND test-nextcloud WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
 endif()
 
+option(ALLDAV_BUILD_BENCH "Build micro-benchmarks" OFF)
+if(ALLDAV_BUILD_BENCH)
+  add_executable(bench-dav tests/bench/bench_dav.c)
+  target_link_libraries(bench-dav PRIVATE davcore)
+alldav_harden(bench-dav)
+endif()
+
 if(ALLDAV_BUILD_TESTS)
   add_executable(test-dav tests/unit/test_dav.c)
   target_link_libraries(test-dav PRIVATE davcore)
