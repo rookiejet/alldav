@@ -24,6 +24,10 @@ struct ad_ical {
     icalcomponent *root; /* VCALENDAR, owned */
     ad_ical_comp_t *views;
     size_t nviews;
+    /* Zones built from this calendar's VTIMEZONE components; values in
+       the tree may point at them, so they outlive root until free(). */
+    icaltimezone **zones;
+    size_t nzones;
 };
 
 /* ---------------- small helpers ---------------- */
@@ -460,6 +464,111 @@ static bool interval_overlaps(time_t s, time_t e, time_t start, time_t end) {
 
 /* ---------------- public API ---------------- */
 
+/* TZID parameter text, unquoted and without the "TZID=" prefix. */
+static char *tzid_param_value(icalproperty *prop) {
+    icalparameter *tzp = icalproperty_get_first_parameter(prop, ICAL_TZID_PARAMETER);
+    if (!tzp)
+        return NULL;
+    char *ps = icalparameter_as_ical_string_r(tzp);
+    if (!ps)
+        return NULL;
+    const char *v = ps;
+    const char *eq = strchr(ps, '=');
+    if (eq)
+        v = eq + 1;
+    while (*v == '"' || *v == '\'' || *v == ' ' || *v == '\t')
+        v++;
+    size_t len = strlen(v);
+    while (len > 0 &&
+           (v[len - 1] == '"' || v[len - 1] == '\'' || v[len - 1] == ' ' || v[len - 1] == '\t'))
+        len--;
+    char *out = strndup(v, len);
+    free(ps);
+    return out;
+}
+
+/* Resolve a TZID string to a zone: this calendar's VTIMEZONEs first,
+ * then libical's builtins (by location name, then by tzid). */
+static icaltimezone *lookup_zone(ad_ical_t *ical, const char *tzid) {
+    for (size_t i = 0; i < ical->nzones; i++) {
+        const char *zt = icaltimezone_get_tzid(ical->zones[i]);
+        if (zt && strcmp(zt, tzid) == 0)
+            return ical->zones[i];
+    }
+    icaltimezone *z = icaltimezone_get_builtin_timezone(tzid);
+    if (z)
+        return z;
+    return icaltimezone_get_builtin_timezone_from_tzid(tzid);
+}
+
+/* Normalise TZID datetimes libical's parser left floating (see the
+ * conversion note in the body). */
+static void attach_zones(ad_ical_t *ical, icalcomponent *comp) {
+    for (icalproperty *prop = icalcomponent_get_first_property(comp, ICAL_ANY_PROPERTY); prop;
+         prop = icalcomponent_get_next_property(comp, ICAL_ANY_PROPERTY)) {
+        icalvalue *v = icalproperty_get_value(prop);
+        if (!v || icalvalue_isa(v) != ICAL_DATETIME_VALUE)
+            continue;
+        struct icaltimetype t = icalvalue_get_datetime(v);
+        if (icaltime_is_null_time(t) || t.zone)
+            continue;
+        char *tzid = tzid_param_value(prop);
+        if (!tzid)
+            continue;
+        icaltimezone *tz = lookup_zone(ical, tzid);
+        free(tzid);
+        if (tz) {
+            /* libical values do not retain a zone pointer, and its
+               parser only attaches zones found in its own (prefixed)
+               builtin tzid table, so normalise at parse time instead:
+               convert the value to UTC and drop the TZID parameter.
+               The stored bytes are untouched; only our parsed view
+               changes, and it keeps the same instant everywhere the
+               library re-emits it (expand, free-busy). */
+            t.zone = tz;
+            struct icaltimetype u = icaltime_convert_to_zone(t, icaltimezone_get_utc_timezone());
+            icalvalue *nv = icalvalue_new_datetime(u);
+            if (nv) {
+                icalproperty_set_value(prop, nv);
+                icalproperty_remove_parameter_by_kind(prop, ICAL_TZID_PARAMETER);
+            }
+        }
+    }
+    for (icalcomponent *sub = icalcomponent_get_first_component(comp, ICAL_ANY_COMPONENT); sub;
+         sub = icalcomponent_get_next_component(comp, ICAL_ANY_COMPONENT))
+        attach_zones(ical, sub);
+}
+
+/* Build owned zones from the calendar's VTIMEZONE components. */
+static void collect_vtimezone_zones(ad_ical_t *ical) {
+    size_t cap = 0;
+    for (icalcomponent *c = icalcomponent_get_first_component(ical->root, ICAL_VTIMEZONE_COMPONENT);
+         c; c = icalcomponent_get_next_component(ical->root, ICAL_VTIMEZONE_COMPONENT)) {
+        icalcomponent *clone = icalcomponent_new_clone(c);
+        if (!clone)
+            continue;
+        icaltimezone *z = icaltimezone_new();
+        /* libical's set_component returns 1 on success */
+        if (!z || icaltimezone_set_component(z, clone) != 1) {
+            if (z)
+                icaltimezone_free(z, 0);
+            icalcomponent_free(clone);
+            continue;
+        }
+        if (ical->nzones == cap) {
+            size_t nc = cap ? cap * 2 : 4;
+            icaltimezone **nv = realloc(ical->zones, nc * sizeof(*nv));
+            if (!nv) {
+                icaltimezone_free(z, 1);
+                continue;
+            }
+            ical->zones = nv;
+            cap = nc;
+        }
+        ical->zones[ical->nzones++] = z;
+    }
+}
+
 int ad_ical_parse(const char *data, size_t len, ad_ical_t **out) {
     if (!data || !out)
         return -1;
@@ -505,6 +614,8 @@ int ad_ical_parse(const char *data, size_t len, ad_ical_t **out) {
         return -1;
     }
     ical->root = root;
+    collect_vtimezone_zones(ical);
+    attach_zones(ical, root);
     size_t n = 0, cap = 0;
     for (icalcomponent *c = icalcomponent_get_first_component(root, ICAL_ANY_COMPONENT); c;
          c = icalcomponent_get_next_component(root, ICAL_ANY_COMPONENT)) {
@@ -534,6 +645,9 @@ void ad_ical_free(ad_ical_t *ical) {
         return;
     if (ical->root)
         icalcomponent_free(ical->root);
+    for (size_t i = 0; i < ical->nzones; i++)
+        icaltimezone_free(ical->zones[i], 1);
+    free(ical->zones);
     free(ical->views);
     free(ical);
 }
@@ -928,7 +1042,29 @@ int ad_ical_expand(const ad_ical_t *ical, time_t start, time_t end, size_t max_o
                 continue;
             if (pass == 1) {
                 /* orphan override (no master in resource): include if
-                   it overlaps the window */
+                   it overlaps the window.  An override whose master is
+                   in this resource was already emitted by pass 0 via
+                   RECURRENCE-ID substitution. */
+                bool has_master = false;
+                {
+                    const char *ouid = prop_text(comp->comp, ICAL_UID_PROPERTY);
+                    if (ouid) {
+                        for (size_t j = 0; j < ad_ical_ncomponents(ical); j++) {
+                            const ad_ical_comp_t *sib = ad_ical_component(ical, j);
+                            if (sib->comp == comp->comp)
+                                continue;
+                            if (find_prop(sib->comp, ICAL_RECURRENCEID_PROPERTY))
+                                continue;
+                            const char *suid = prop_text(sib->comp, ICAL_UID_PROPERTY);
+                            if (suid && strcmp(suid, ouid) == 0) {
+                                has_master = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (has_master)
+                    continue;
                 struct icaltimetype ds;
                 time_t dur = comp_duration(comp->comp, &ds);
                 if (icaltime_is_null_time(ds))
