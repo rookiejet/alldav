@@ -27,6 +27,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
+#include <netinet/tcp.h>
 #include <unistd.h>
 
 #define MAX_BODY (16u * 1024u * 1024u)
@@ -488,6 +489,13 @@ int main(int argc, char **argv) {
                 continue;
             perror("accept");
             break;
+        }
+        /* Small DAV responses interleave badly with Nagle + delayed
+           ACK (~40ms/stall per request on keep-alive connections);
+           lockbomb's 400k sequential ops made that fatal. */
+        {
+            int one = 1;
+            (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
         }
         /* Fork per connection: this is a single-threaded test adapter, but
            litmus holds its neon session open while also opening raw
