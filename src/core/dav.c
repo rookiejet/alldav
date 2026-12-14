@@ -539,6 +539,34 @@ static char *href_wrap(const char *href) {
     return b.data ? b.data : NULL;
 }
 
+/* Sum of file sizes under `path` (inclusive).  *budget is decremented
+ * per entry visited; *over set when it runs out. */
+static uint64_t subtree_bytes(dav_store_t *store, const char *path, size_t *budget, bool *over) {
+    uint64_t total = 0;
+    dav_meta_t *kids = NULL;
+    size_t nk = 0;
+    if (store->ops->list(store, path, &kids, &nk) != DAV_OK)
+        return 0;
+    for (size_t i = 0; i < nk; i++) {
+        if (*budget == 0) {
+            *over = true;
+            break;
+        }
+        (*budget)--;
+        if (kids[i].kind == DAV_RES_FILE) {
+            total += kids[i].size;
+        } else if (!*over) {
+            total += subtree_bytes(store, kids[i].path, budget, over);
+        }
+        if (*over)
+            break;
+    }
+    for (size_t i = 0; i < nk; i++)
+        dav_meta_free(&kids[i]);
+    free(kids);
+    return total;
+}
+
 static int collect_live_props(dav_store_t *store, const char *mount, const dav_meta_t *meta,
                               dav_prop_list_t *out) {
     const bool caldav = (store->caps & DAV_CAP_CALDAV) != 0;
@@ -659,6 +687,38 @@ static int collect_live_props(dav_store_t *store, const char *mount, const dav_m
         if (ld) {
             if (add_live_prop(out, "D:lockdiscovery", "lockdiscovery", ld) != 0) {
                 free(ld);
+                dav_collection_info_free(&info);
+                return -1;
+            }
+        }
+    }
+    /* RFC 4918 quota reporting (informational; enforcement arrives
+       with per-user quota configuration in a later phase).  Available
+       is -1 (no imposed quota).  Used bytes walk the subtree with a
+       hard entry cap; past the cap the property is omitted rather
+       than reporting a partial sum. */
+    {
+        uint64_t used = 0;
+        bool over = false;
+        if (meta->kind == DAV_RES_FILE) {
+            used = meta->size;
+        } else {
+            size_t budget = 100000;
+            used = subtree_bytes(store, meta->path, &budget, &over);
+        }
+        if (!over) {
+            char buf[32];
+            snprintf(buf, sizeof(buf), "%llu", (unsigned long long)used);
+            char *v = ad_xstrdup(buf);
+            if (!v || add_live_prop(out, "D:quota-used-bytes", "quota-used-bytes", v) != 0) {
+                free(v);
+                dav_collection_info_free(&info);
+                return -1;
+            }
+            v = ad_xstrdup("-1");
+            if (!v ||
+                add_live_prop(out, "D:quota-available-bytes", "quota-available-bytes", v) != 0) {
+                free(v);
                 dav_collection_info_free(&info);
                 return -1;
             }
