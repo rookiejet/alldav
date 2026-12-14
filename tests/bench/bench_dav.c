@@ -140,6 +140,13 @@ static void bench_get_small(void) {
     dav_response_free(&resp);
 }
 
+static void bench_propfind_d0(void) {
+    static const char *const h[] = {"Depth: 0"};
+    dav_response_t resp;
+    (void)do_req("PROPFIND", "/coll", NULL, h, 1, &resp);
+    dav_response_free(&resp);
+}
+
 static void bench_propfind_d1(void) {
     static const char *const h[] = {"Depth: 1"};
     dav_response_t resp;
@@ -244,6 +251,7 @@ int main(int argc, char **argv) {
     printf("alldav bench_dav: iters=%ld store=%s\n", g_iters, g_dir);
     bench_median_ms("put_small", bench_put_small, g_iters);
     bench_median_ms("get_small", bench_get_small, g_iters);
+    bench_median_ms("propfind_d0", bench_propfind_d0, g_iters);
     bench_median_ms("propfind_d1", bench_propfind_d1, g_iters);
     if (g_iters > 200)
         bench_median_ms("lock_churn", bench_lock_churn, g_iters / 4);

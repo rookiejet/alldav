@@ -340,7 +340,14 @@ static dav_err_t fs_list(dav_store_t *s, const char *path, dav_meta_t **out, siz
         close(dfd);
         return DAV_ERR_IO;
     }
-    /* collect names first (fill_meta does its own walks) */
+    /* Collect names first, then stat each entry relative to the
+     * still-open directory fd. The previous implementation called
+     * fill_meta() per child, which re-walked the path from the root
+     * fd for every entry (openat chain + split + strdup per child);
+     * on a 200-member Depth:1 PROPFIND that dominated the request
+     * cost. The meta built here must stay byte-identical to
+     * fill_meta(): same kind/size/mtime rules, same symlink skip,
+     * same vdir member content-hash etags. */
     char **names = NULL;
     size_t nn = 0, ncap = 0;
     struct dirent *de;
@@ -364,10 +371,15 @@ static dav_err_t fs_list(dav_store_t *s, const char *path, dav_meta_t **out, siz
         }
         names[nn++] = strdup(de->d_name);
     }
-    closedir(d);
+    int dir_fd = dirfd(d);
     dav_meta_t *arr = NULL;
     size_t cnt = 0, cap = 0;
     for (size_t i = 0; i < nn; i++) {
+        struct stat st;
+        if (dir_fd < 0 || fstatat(dir_fd, names[i], &st, AT_SYMLINK_NOFOLLOW) != 0)
+            continue;
+        if (S_ISLNK(st.st_mode))
+            continue; /* fill_meta reports DAV_ERR_FORBIDDEN; listing skips */
         size_t need = strlen(path) + 1 + strlen(names[i]) + 2;
         char *cpath = malloc(need);
         if (!cpath)
@@ -383,17 +395,62 @@ static dav_err_t fs_list(dav_store_t *s, const char *path, dav_meta_t **out, siz
         }
         dav_meta_t m;
         dav_meta_init(&m);
-        dav_err_t mr = fill_meta(im, cpath, &m);
-        free(cpath);
-        if (mr != DAV_OK) {
+        m.path = cpath;
+        m.kind = S_ISDIR(st.st_mode) ? DAV_RES_COLLECTION : DAV_RES_FILE;
+        m.size = (uint64_t)st.st_size;
+        m.mtime_ns = (int64_t)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
+        m.etag = NULL;
+        if (im->is_vdir && m.kind == DAV_RES_FILE && n == 1 && st.st_size <= 64 * 1024 * 1024) {
+            /* vdir member at child depth 2: content-hash etag, exactly
+             * as fill_meta computes it (openat relative to dir_fd) */
+            int mfd = openat(dir_fd, names[i], O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+            if (mfd >= 0) {
+                ad_sha256_ctx_t ctx;
+                ad_sha256_init(&ctx);
+                char buf[65536];
+                ssize_t rr;
+                bool bad = false;
+                while ((rr = read(mfd, buf, sizeof(buf))) > 0)
+                    ad_sha256_update(&ctx, (const unsigned char *)buf, (size_t)rr);
+                if (rr < 0)
+                    bad = true;
+                close(mfd);
+                if (!bad) {
+                    unsigned char digest[32];
+                    char hex[65];
+                    ad_sha256_final(&ctx, digest);
+                    for (int k = 0; k < 32; k++)
+                        snprintf(hex + k * 2, 3, "%02x", digest[k]);
+                    m.etag = malloc(67);
+                    if (m.etag) {
+                        m.etag[0] = '"';
+                        memcpy(m.etag + 1, hex, 64);
+                        m.etag[65] = '"';
+                        m.etag[66] = '\0';
+                    }
+                }
+            }
+        }
+        if (!m.etag)
+            m.etag = etag_for_stat(&st);
+        m.content_type = strdup(m.kind == DAV_RES_FILE ? content_type_for(cpath) : "");
+        if (!m.etag || !m.content_type) {
             dav_meta_free(&m);
-            continue;
+            closedir(d);
+            for (size_t k = 0; k < cnt; k++)
+                dav_meta_free(&arr[k]);
+            free(arr);
+            for (size_t k = 0; k < nn; k++)
+                free(names[k]);
+            free(names);
+            return DAV_ERR_NOMEM;
         }
         if (cnt == cap) {
             size_t nc = cap ? cap * 2 : 32;
             dav_meta_t *na = realloc(arr, nc * sizeof(*na));
             if (!na) {
                 dav_meta_free(&m);
+                closedir(d);
                 for (size_t k = 0; k < cnt; k++)
                     dav_meta_free(&arr[k]);
                 free(arr);
@@ -407,6 +464,7 @@ static dav_err_t fs_list(dav_store_t *s, const char *path, dav_meta_t **out, siz
         }
         arr[cnt++] = m;
     }
+    closedir(d);
     for (size_t i = 0; i < nn; i++)
         free(names[i]);
     free(names);

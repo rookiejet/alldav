@@ -34,15 +34,28 @@ fresh cmake configure with `-DALLDAV_BUILD_BENCH=ON`.
 |---|---|---|
 | put_small | 0.0291 ms | 34,382 ops/s |
 | get_small | 0.0074 ms | 134,517 ops/s |
+| propfind_d0 | 0.8503 ms | 1,176 ops/s |
 | propfind_d1 | 3.0023 ms | 333 ops/s |
 | lock_churn | 0.0160 ms | 62,696 ops/s |
 | xml_parse | 0.0005 ms | 1,919,370 ops/s |
 
+Update 2026-12-14 (fs_list single-walk optimisation): `fs_list` now
+stats each entry relative to the already-open directory fd instead
+of re-walking from the root per child via `fill_meta`. Medians on
+the same host: `propfind_d0` 0.85 -> 0.32 ms, `propfind_d1`
+3.00 -> 1.93 ms. Other cases unchanged within noise. Remaining
+Depth:1 costs, in expected order: per-child lock discovery
+(flock + stat pair), per-child dead-property sidecar open,
+per-entry etag SHA-256 (inherent), XML serialisation. Next targets
+if Depth:1 matters: batch lock discovery for listings, and a
+sizes-only listing for the quota subtree walk.
+
 ## Reading the numbers
 
 - `propfind_d1` dominates: Depth:1 property collection stats every
-  child and walks for quota. It is the first index/cache tuning
-  target for Phase 5.
+  child and walks for quota. It was the first index/cache tuning
+  target for Phase 5; the fs_list single-walk optimisation took it
+  from 3.00 ms to 1.93 ms median (see update above).
 - `put_small` is fsync-bound by design (durability over speed); do
   not compare it against servers that skip fsync without stating so.
 - `xml_parse` shows the parser is not the bottleneck for typical
