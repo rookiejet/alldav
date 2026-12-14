@@ -1,0 +1,1355 @@
+#define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE 1
+#include "alldav/dav.h"
+#include "alldav/vdir.h"
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+/*
+ * Filesystem store (libdavfs) + vdir-backed adapter.
+ *
+ * Security: every store path is walked component-by-component with
+ * openat(O_NOFOLLOW) relative to the store root fd. Symlinks named by a
+ * request can never escape. Managed dotfiles (leading '.') are rejected
+ * before touching the filesystem.
+ *
+ * Metadata note: fs-backed resources use a strong etag derived from
+ * identity fields (dev, ino, size, mtime); vdir members derive etags
+ * from content SHA-256 in libvdir (used by the Cal/Card REPORT engine).
+ * The fs adapter over the vdir tree uses the same identity etag, so
+ * PROPFIND/GET are consistent within this layer; REPORT will reconcile.
+ */
+
+typedef struct {
+    char *root; /* absolute, no trailing slash */
+    int root_fd;
+    bool is_vdir;
+    char *uid; /* vdir only */
+    ad_vdir_t *vdir;
+} fs_impl_t;
+
+static int mkdir_p_global(const char *path) {
+    char tmp[4096];
+    size_t len = strlen(path);
+    if (len >= sizeof(tmp))
+        return -1;
+    memcpy(tmp, path, len + 1);
+    for (size_t i = 1; i < len; i++) {
+        if (tmp[i] == '/') {
+            tmp[i] = '\0';
+            if (mkdir(tmp, 0755) != 0 && errno != EEXIST)
+                return -1;
+            tmp[i] = '/';
+        }
+    }
+    if (mkdir(tmp, 0755) != 0 && errno != EEXIST)
+        return -1;
+    return 0;
+}
+
+/* Split a normalised store path. On success segs_out/copy_out owned by
+ * caller (free_split). Returns segment count, -1 invalid, -2 nomem. */
+static int split_path(const char *path, char ***segs_out, char **copy_out) {
+    *segs_out = NULL;
+    *copy_out = NULL;
+    if (!path || path[0] != '/')
+        return -1;
+    if (strcmp(path, "/") == 0)
+        return 0;
+    char *copy = strdup(path);
+    if (!copy)
+        return -2;
+    size_t cap = 16, n = 0;
+    char **segs = malloc(cap * sizeof(char *));
+    if (!segs) {
+        free(copy);
+        return -2;
+    }
+    char *p = copy + 1;
+    while (*p) {
+        char *slash = strchr(p, '/');
+        if (slash)
+            *slash = '\0';
+        size_t len = strlen(p);
+        if (len == 0) {
+            /* trailing slash or duplicate slash: skip empty segment */
+            if (!slash)
+                break;
+            p = slash + 1;
+            continue;
+        }
+        if (!ad_segment_valid(p, len)) {
+            free(segs);
+            free(copy);
+            return -1;
+        }
+        if (n == cap) {
+            cap *= 2;
+            char **ns = realloc(segs, cap * sizeof(char *));
+            if (!ns) {
+                free(segs);
+                free(copy);
+                return -2;
+            }
+            segs = ns;
+        }
+        segs[n++] = p;
+        if (!slash)
+            break;
+        p = slash + 1;
+    }
+    *segs_out = segs;
+    *copy_out = copy;
+    return (int)n;
+}
+
+static void free_split(char **segs, char *copy) {
+    free(segs);
+    free(copy);
+}
+
+/* Parent dir fd for segs[0..n-1] via O_NOFOLLOW walk. n==0 -> dup(root).
+ * Caller closes. Returns -1 with *err set. */
+static int resolve_parent(fs_impl_t *im, char **segs, int n, dav_err_t *err) {
+    int fd = dup(im->root_fd);
+    if (fd < 0) {
+        *err = DAV_ERR_IO;
+        return -1;
+    }
+    for (int i = 0; i < n - 1; i++) {
+        int nfd = openat(fd, segs[i], O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (nfd < 0) {
+            int e = errno;
+            close(fd);
+            *err = (e == ENOENT || e == ENOTDIR) ? DAV_ERR_NOTFOUND : DAV_ERR_IO;
+            return -1;
+        }
+        close(fd);
+        fd = nfd;
+    }
+    return fd;
+}
+
+/* The target dir itself for reads/lists. Caller closes. */
+static int resolve_dir(fs_impl_t *im, char **segs, int n, dav_err_t *err) {
+    if (n == 0) {
+        int fd = dup(im->root_fd);
+        if (fd < 0)
+            *err = DAV_ERR_IO;
+        return fd;
+    }
+    int pfd = resolve_parent(im, segs, n, err);
+    if (pfd < 0)
+        return -1;
+    int fd = openat(pfd, segs[n - 1], O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    int e = errno;
+    close(pfd);
+    if (fd < 0) {
+        *err = (e == ENOENT || e == ENOTDIR) ? DAV_ERR_NOTFOUND : DAV_ERR_IO;
+        return -1;
+    }
+    return fd;
+}
+
+static const char *content_type_for(const char *path) {
+    const char *dot = strrchr(path, '.');
+    const char *slash = strrchr(path, '/');
+    if (!dot || (slash && dot < slash))
+        return "application/octet-stream";
+    const char *ext = dot + 1;
+    if (!strcasecmp(ext, "txt"))
+        return "text/plain";
+    if (!strcasecmp(ext, "html") || !strcasecmp(ext, "htm"))
+        return "text/html";
+    if (!strcasecmp(ext, "xml"))
+        return "application/xml";
+    if (!strcasecmp(ext, "json"))
+        return "application/json";
+    if (!strcasecmp(ext, "ics"))
+        return "text/calendar";
+    if (!strcasecmp(ext, "vcf"))
+        return "text/vcard";
+    if (!strcasecmp(ext, "png"))
+        return "image/png";
+    if (!strcasecmp(ext, "jpg") || !strcasecmp(ext, "jpeg"))
+        return "image/jpeg";
+    if (!strcasecmp(ext, "gif"))
+        return "image/gif";
+    if (!strcasecmp(ext, "pdf"))
+        return "application/pdf";
+    if (!strcasecmp(ext, "zip"))
+        return "application/zip";
+    if (!strcasecmp(ext, "md"))
+        return "text/markdown";
+    if (!strcasecmp(ext, "css"))
+        return "text/css";
+    if (!strcasecmp(ext, "js"))
+        return "application/javascript";
+    return "application/octet-stream";
+}
+
+static char *etag_for_stat(const struct stat *st) {
+    char hex[65];
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "%llu-%llu-%llu-%llu", (unsigned long long)st->st_dev,
+             (unsigned long long)st->st_ino, (unsigned long long)st->st_size,
+             (unsigned long long)st->st_mtim.tv_nsec ^
+                 ((unsigned long long)st->st_mtim.tv_sec << 20));
+    ad_sha256_hex(tmp, strlen(tmp), hex);
+    char *r = malloc(67);
+    if (!r)
+        return NULL;
+    r[0] = '"';
+    memcpy(r + 1, hex, 64);
+    r[65] = '"';
+    r[66] = '\0';
+    return r;
+}
+
+static dav_err_t fill_meta(fs_impl_t *im, const char *path, dav_meta_t *out) {
+    dav_meta_init(out);
+    char **segs = NULL;
+    char *copy = NULL;
+    int n = split_path(path, &segs, &copy);
+    if (n < 0) {
+        free_split(segs, copy);
+        return n == -2 ? DAV_ERR_NOMEM : DAV_ERR_INVALID;
+    }
+    out->path = strdup(path);
+    if (!out->path) {
+        free_split(segs, copy);
+        return DAV_ERR_NOMEM;
+    }
+    if (n == 0) {
+        struct stat st;
+        if (fstat(im->root_fd, &st) != 0) {
+            free_split(segs, copy);
+            return DAV_ERR_IO;
+        }
+        out->kind = DAV_RES_COLLECTION;
+        out->size = 0;
+        out->mtime_ns = (int64_t)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
+        out->etag = etag_for_stat(&st);
+        out->content_type = strdup("");
+        free_split(segs, copy);
+        return DAV_OK;
+    }
+    dav_err_t err = DAV_OK;
+    int pfd = resolve_parent(im, segs, n, &err);
+    if (pfd < 0) {
+        free_split(segs, copy);
+        return err;
+    }
+    struct stat st;
+    int rc = fstatat(pfd, segs[n - 1], &st, AT_SYMLINK_NOFOLLOW);
+    close(pfd);
+    if (rc != 0) {
+        int e = errno;
+        free_split(segs, copy);
+        return (e == ENOENT || e == ENOTDIR) ? DAV_ERR_NOTFOUND : DAV_ERR_IO;
+    }
+    if (S_ISLNK(st.st_mode)) {
+        free_split(segs, copy);
+        return DAV_ERR_FORBIDDEN;
+    }
+    out->kind = S_ISDIR(st.st_mode) ? DAV_RES_COLLECTION : DAV_RES_FILE;
+    out->size = (uint64_t)st.st_size;
+    out->mtime_ns = (int64_t)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
+    out->etag = etag_for_stat(&st);
+    out->content_type = strdup(out->kind == DAV_RES_FILE ? content_type_for(path) : "");
+    free_split(segs, copy);
+    if (!out->etag || !out->content_type)
+        return DAV_ERR_NOMEM;
+    return DAV_OK;
+}
+
+static dav_err_t fs_stat(dav_store_t *s, const char *path, dav_meta_t *out) {
+    return fill_meta((fs_impl_t *)s->impl, path, out);
+}
+
+static dav_err_t fs_list(dav_store_t *s, const char *path, dav_meta_t **out, size_t *nout) {
+    fs_impl_t *im = (fs_impl_t *)s->impl;
+    *out = NULL;
+    *nout = 0;
+    char **segs = NULL;
+    char *copy = NULL;
+    int n = split_path(path, &segs, &copy);
+    if (n < 0) {
+        free_split(segs, copy);
+        return n == -2 ? DAV_ERR_NOMEM : DAV_ERR_INVALID;
+    }
+    dav_err_t err = DAV_OK;
+    int dfd = resolve_dir(im, segs, n, &err);
+    free_split(segs, copy);
+    if (dfd < 0)
+        return err;
+    DIR *d = fdopendir(dfd);
+    if (!d) {
+        close(dfd);
+        return DAV_ERR_IO;
+    }
+    /* collect names first (fill_meta does its own walks) */
+    char **names = NULL;
+    size_t nn = 0, ncap = 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.')
+            continue;
+        if (!ad_segment_valid(de->d_name, strlen(de->d_name)))
+            continue;
+        if (nn == ncap) {
+            size_t nc = ncap ? ncap * 2 : 32;
+            char **na = realloc(names, nc * sizeof(char *));
+            if (!na) {
+                closedir(d);
+                for (size_t i = 0; i < nn; i++)
+                    free(names[i]);
+                free(names);
+                return DAV_ERR_NOMEM;
+            }
+            names = na;
+            ncap = nc;
+        }
+        names[nn++] = strdup(de->d_name);
+    }
+    closedir(d);
+    dav_meta_t *arr = NULL;
+    size_t cnt = 0, cap = 0;
+    for (size_t i = 0; i < nn; i++) {
+        size_t need = strlen(path) + 1 + strlen(names[i]) + 2;
+        char *cpath = malloc(need);
+        if (!cpath)
+            continue;
+        if (strcmp(path, "/") == 0)
+            snprintf(cpath, need, "/%s", names[i]);
+        else
+            snprintf(cpath, need, "%s/%s", path, names[i]);
+        dav_meta_t m;
+        dav_meta_init(&m);
+        dav_err_t mr = fill_meta(im, cpath, &m);
+        free(cpath);
+        if (mr != DAV_OK) {
+            dav_meta_free(&m);
+            continue;
+        }
+        if (cnt == cap) {
+            size_t nc = cap ? cap * 2 : 32;
+            dav_meta_t *na = realloc(arr, nc * sizeof(*na));
+            if (!na) {
+                dav_meta_free(&m);
+                for (size_t k = 0; k < cnt; k++)
+                    dav_meta_free(&arr[k]);
+                free(arr);
+                for (size_t k = 0; k < nn; k++)
+                    free(names[k]);
+                free(names);
+                return DAV_ERR_NOMEM;
+            }
+            arr = na;
+            cap = nc;
+        }
+        arr[cnt++] = m;
+    }
+    for (size_t i = 0; i < nn; i++)
+        free(names[i]);
+    free(names);
+    for (size_t i = 1; arr != NULL && i < cnt; i++) {
+        dav_meta_t tmp = arr[i];
+        size_t j = i;
+        while (j > 0 && strcmp(arr[j - 1].path, tmp.path) > 0) {
+            arr[j] = arr[j - 1];
+            j--;
+        }
+        arr[j] = tmp;
+    }
+    *out = arr;
+    *nout = cnt;
+    return DAV_OK;
+}
+
+static dav_err_t fs_read_all(dav_store_t *s, const char *path, ad_buf_t *out,
+                             dav_meta_t *meta_out) {
+    fs_impl_t *im = (fs_impl_t *)s->impl;
+    if (meta_out) {
+        dav_err_t r = fill_meta(im, path, meta_out);
+        if (r != DAV_OK)
+            return r;
+        if (meta_out->kind == DAV_RES_COLLECTION)
+            return DAV_ERR_INVALID;
+    }
+    char **segs = NULL;
+    char *copy = NULL;
+    int n = split_path(path, &segs, &copy);
+    if (n <= 0) {
+        free_split(segs, copy);
+        return DAV_ERR_INVALID;
+    }
+    dav_err_t err = DAV_OK;
+    int pfd = resolve_parent(im, segs, n, &err);
+    if (pfd < 0) {
+        free_split(segs, copy);
+        return err;
+    }
+    int fd = openat(pfd, segs[n - 1], O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    close(pfd);
+    free_split(segs, copy);
+    if (fd < 0)
+        return errno == ENOENT ? DAV_ERR_NOTFOUND : DAV_ERR_IO;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return DAV_ERR_INVALID;
+    }
+    if (st.st_size > (off_t)(64 * 1024 * 1024)) {
+        close(fd);
+        return DAV_ERR_TOO_LARGE;
+    }
+    char chunk[16384];
+    ssize_t r;
+    while ((r = read(fd, chunk, sizeof(chunk))) > 0) {
+        if (ad_buf_append(out, chunk, (size_t)r) != 0) {
+            close(fd);
+            return DAV_ERR_NOMEM;
+        }
+    }
+    close(fd);
+    return r < 0 ? DAV_ERR_IO : DAV_OK;
+}
+
+static int fs_open_read(dav_store_t *s, const char *path, int *fd_out, dav_meta_t *meta_out,
+                        dav_err_t *err_out) {
+    fs_impl_t *im = (fs_impl_t *)s->impl;
+    *fd_out = -1;
+    *err_out = DAV_OK;
+    if (meta_out) {
+        dav_err_t r = fill_meta(im, path, meta_out);
+        if (r != DAV_OK) {
+            *err_out = r;
+            return -1;
+        }
+        if (meta_out->kind == DAV_RES_COLLECTION) {
+            *err_out = DAV_ERR_INVALID;
+            return -1;
+        }
+    }
+    char **segs = NULL;
+    char *copy = NULL;
+    int n = split_path(path, &segs, &copy);
+    if (n <= 0) {
+        free_split(segs, copy);
+        *err_out = DAV_ERR_INVALID;
+        return -1;
+    }
+    dav_err_t err = DAV_OK;
+    int pfd = resolve_parent(im, segs, n, &err);
+    if (pfd < 0) {
+        free_split(segs, copy);
+        *err_out = err;
+        return -1;
+    }
+    int fd = openat(pfd, segs[n - 1], O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    close(pfd);
+    free_split(segs, copy);
+    if (fd < 0) {
+        *err_out = errno == ENOENT ? DAV_ERR_NOTFOUND : DAV_ERR_IO;
+        return -1;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        *err_out = DAV_ERR_INVALID;
+        return -1;
+    }
+    *fd_out = fd;
+    return 0;
+}
+
+static dav_err_t fs_write_new(dav_store_t *s, const char *path, const char *data, size_t len,
+                              dav_meta_t *meta_out) {
+    fs_impl_t *im = (fs_impl_t *)s->impl;
+    char **segs = NULL;
+    char *copy = NULL;
+    int n = split_path(path, &segs, &copy);
+    if (n <= 0) {
+        free_split(segs, copy);
+        return DAV_ERR_INVALID;
+    }
+    dav_err_t err = DAV_OK;
+    int pfd = resolve_parent(im, segs, n, &err);
+    if (pfd < 0) {
+        free_split(segs, copy);
+        return err;
+    }
+    char tmpname[256];
+    snprintf(tmpname, sizeof(tmpname), ".alldav.tmp-%ld", (long)getpid());
+    unlinkat(pfd, tmpname, 0);
+    int fd = openat(pfd, tmpname, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        close(pfd);
+        free_split(segs, copy);
+        return DAV_ERR_IO;
+    }
+    size_t off = 0;
+    int bad = 0;
+    while (off < len) {
+        ssize_t w = write(fd, data + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR)
+                continue;
+            bad = 1;
+            break;
+        }
+        off += (size_t)w;
+    }
+    if (fsync(fd) != 0) {
+        /* best effort */
+    }
+    if (close(fd) != 0)
+        bad = 1;
+    if (bad) {
+        unlinkat(pfd, tmpname, 0);
+        close(pfd);
+        free_split(segs, copy);
+        return DAV_ERR_IO;
+    }
+    if (renameat(pfd, tmpname, pfd, segs[n - 1]) != 0) {
+        unlinkat(pfd, tmpname, 0);
+        close(pfd);
+        free_split(segs, copy);
+        return DAV_ERR_IO;
+    }
+    (void)fsync(pfd);
+    close(pfd);
+    free_split(segs, copy);
+    (void)im;
+    if (meta_out)
+        return fill_meta(im, path, meta_out);
+    return DAV_OK;
+}
+
+static dav_err_t fs_mkcol(dav_store_t *s, const char *path) {
+    fs_impl_t *im = (fs_impl_t *)s->impl;
+    char **segs = NULL;
+    char *copy = NULL;
+    int n = split_path(path, &segs, &copy);
+    if (n <= 0) {
+        free_split(segs, copy);
+        return DAV_ERR_INVALID;
+    }
+    dav_err_t err = DAV_OK;
+    int pfd = resolve_parent(im, segs, n, &err);
+    if (pfd < 0) {
+        free_split(segs, copy);
+        return err;
+    }
+    int rc = mkdirat(pfd, segs[n - 1], 0755);
+    int e = errno;
+    close(pfd);
+    free_split(segs, copy);
+    if (rc != 0)
+        return e == EEXIST ? DAV_ERR_EXISTS : (e == ENOENT ? DAV_ERR_CONFLICT : DAV_ERR_IO);
+    return DAV_OK;
+}
+
+static dav_err_t fs_remove(dav_store_t *s, const char *path) {
+    fs_impl_t *im = (fs_impl_t *)s->impl;
+    char **segs = NULL;
+    char *copy = NULL;
+    int n = split_path(path, &segs, &copy);
+    if (n <= 0) {
+        free_split(segs, copy);
+        return DAV_ERR_INVALID;
+    }
+    dav_err_t err = DAV_OK;
+    int pfd = resolve_parent(im, segs, n, &err);
+    if (pfd < 0) {
+        free_split(segs, copy);
+        return err;
+    }
+    struct stat st;
+    int rc = fstatat(pfd, segs[n - 1], &st, AT_SYMLINK_NOFOLLOW);
+    if (rc != 0) {
+        int e = errno;
+        close(pfd);
+        free_split(segs, copy);
+        return e == ENOENT ? DAV_ERR_NOTFOUND : DAV_ERR_IO;
+    }
+    int urc;
+    if (S_ISDIR(st.st_mode))
+        urc = unlinkat(pfd, segs[n - 1], AT_REMOVEDIR);
+    else
+        urc = unlinkat(pfd, segs[n - 1], 0);
+    int e = errno;
+    close(pfd);
+    free_split(segs, copy);
+    if (urc != 0)
+        return e == ENOENT ? DAV_ERR_NOTFOUND : DAV_ERR_IO;
+    return DAV_OK;
+}
+
+/* ---- dead-prop sidecar lifecycle (move/copy/delete) ----
+ * Sidecars are plain paths under im->root (see props_path_for below);
+ * these helpers are declared here because copy/move/delete precede it. */
+static char *props_path_for(fs_impl_t *im, const char *path);
+
+static int copy_file_path(const char *spath, const char *dpath) {
+    int sfd = open(spath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (sfd < 0)
+        return -1;
+    int dfd = open(dpath, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (dfd < 0) {
+        close(sfd);
+        return -1;
+    }
+    char buf[65536];
+    ssize_t r;
+    int bad = 0;
+    while ((r = read(sfd, buf, sizeof(buf))) > 0) {
+        ssize_t off = 0;
+        while (off < r) {
+            ssize_t w = write(dfd, buf + off, (size_t)(r - off));
+            if (w < 0) {
+                if (errno == EINTR)
+                    continue;
+                bad = 1;
+                break;
+            }
+            off += w;
+        }
+        if (bad)
+            break;
+    }
+    if (r < 0)
+        bad = 1;
+    close(sfd);
+    if (close(dfd) != 0)
+        bad = 1;
+    return bad ? -1 : 0;
+}
+
+static void mkdir_parent_of(const char *path) {
+    char *slash = strrchr(path, '/');
+    if (!slash)
+        return;
+    char saved = *slash;
+    *slash = '\0';
+    mkdir_p_global(path);
+    *slash = saved;
+}
+
+/* Copy src's dead-prop sidecar (if any) to dst. 0 ok / no sidecar. */
+static int sidecar_copy(fs_impl_t *im, const char *src, const char *dst) {
+    char *sp = props_path_for(im, src);
+    char *dp = props_path_for(im, dst);
+    if (!sp || !dp) {
+        free(sp);
+        free(dp);
+        return -1;
+    }
+    if (access(sp, F_OK) != 0) {
+        free(sp);
+        free(dp);
+        return 0;
+    }
+    mkdir_parent_of(dp);
+    int rc = copy_file_path(sp, dp);
+    free(sp);
+    free(dp);
+    return rc;
+}
+
+/* Rename src's sidecar to dst's location (best effort). */
+static void sidecar_move(fs_impl_t *im, const char *src, const char *dst) {
+    char *sp = props_path_for(im, src);
+    char *dp = props_path_for(im, dst);
+    if (!sp || !dp) {
+        free(sp);
+        free(dp);
+        return;
+    }
+    if (access(sp, F_OK) == 0) {
+        mkdir_parent_of(dp);
+        (void)rename(sp, dp);
+    }
+    free(sp);
+    free(dp);
+}
+
+/* Unlink src's sidecar (best effort). */
+static void sidecar_remove(fs_impl_t *im, const char *path) {
+    char *sp = props_path_for(im, path);
+    if (sp) {
+        (void)unlink(sp);
+        free(sp);
+    }
+}
+
+static dav_err_t fs_delete_recursive(dav_store_t *s, const char *path) {
+    dav_meta_t meta;
+    dav_meta_init(&meta);
+    dav_err_t e = s->ops->stat(s, path, &meta);
+    if (e != DAV_OK) {
+        dav_meta_free(&meta);
+        return e;
+    }
+    bool is_coll = meta.kind == DAV_RES_COLLECTION;
+    dav_meta_free(&meta);
+    if (!is_coll) {
+        dav_err_t re = s->ops->remove(s, path);
+        if (re == DAV_OK)
+            sidecar_remove((fs_impl_t *)s->impl, path);
+        return re;
+    }
+    dav_meta_t *kids = NULL;
+    size_t nk = 0;
+    e = s->ops->list(s, path, &kids, &nk);
+    if (e != DAV_OK)
+        return e;
+    for (size_t i = 0; i < nk; i++) {
+        dav_err_t ce = fs_delete_recursive(s, kids[i].path);
+        dav_meta_free(&kids[i]);
+        if (ce != DAV_OK) {
+            for (size_t k = i + 1; k < nk; k++)
+                dav_meta_free(&kids[k]);
+            free(kids);
+            return ce;
+        }
+    }
+    free(kids);
+    {
+        dav_err_t re = s->ops->remove(s, path);
+        if (re == DAV_OK)
+            sidecar_remove((fs_impl_t *)s->impl, path);
+        return re;
+    }
+}
+
+static int copy_file_fd(int spfd, const char *sname, int dpfd, const char *dname) {
+    int sfd = openat(spfd, sname, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (sfd < 0)
+        return -1;
+    int dfd = openat(dpfd, dname, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (dfd < 0) {
+        close(sfd);
+        return -1;
+    }
+    char buf[65536];
+    ssize_t r;
+    int bad = 0;
+    while ((r = read(sfd, buf, sizeof(buf))) > 0) {
+        size_t off = 0;
+        while (off < (size_t)r) {
+            ssize_t w = write(dfd, buf + off, (size_t)r - off);
+            if (w < 0) {
+                if (errno == EINTR)
+                    continue;
+                bad = 1;
+                break;
+            }
+            off += (size_t)w;
+        }
+        if (bad)
+            break;
+    }
+    if (r < 0)
+        bad = 1;
+    close(sfd);
+    if (close(dfd) != 0)
+        bad = 1;
+    return bad ? -1 : 0;
+}
+
+static dav_err_t copy_tree(fs_impl_t *im, dav_store_t *store, const char *src, const char *dst,
+                           int depth) {
+    dav_meta_t sm;
+    dav_meta_init(&sm);
+    dav_err_t sr = fill_meta(im, src, &sm);
+    if (sr != DAV_OK) {
+        dav_meta_free(&sm);
+        return sr;
+    }
+    bool is_coll = sm.kind == DAV_RES_COLLECTION;
+    dav_meta_free(&sm);
+    if (!is_coll || depth == 0) {
+        char **dsegs = NULL, *dcopy = NULL;
+        int dn = split_path(dst, &dsegs, &dcopy);
+        if (dn <= 0) {
+            free_split(dsegs, dcopy);
+            return DAV_ERR_INVALID;
+        }
+        dav_err_t err = DAV_OK;
+        int dpfd = resolve_parent(im, dsegs, dn, &err);
+        if (dpfd < 0) {
+            free_split(dsegs, dcopy);
+            return err;
+        }
+        if (!is_coll) {
+            char **ssegs = NULL, *scopy = NULL;
+            int sn = split_path(src, &ssegs, &scopy);
+            if (sn <= 0) {
+                free_split(ssegs, scopy);
+                close(dpfd);
+                free_split(dsegs, dcopy);
+                return DAV_ERR_INVALID;
+            }
+            dav_err_t err2 = DAV_OK;
+            int spfd = resolve_parent(im, ssegs, sn, &err2);
+            if (spfd < 0) {
+                free_split(ssegs, scopy);
+                close(dpfd);
+                free_split(dsegs, dcopy);
+                return err2;
+            }
+            int rc = copy_file_fd(spfd, ssegs[sn - 1], dpfd, dsegs[dn - 1]);
+            close(spfd);
+            close(dpfd);
+            free_split(ssegs, scopy);
+            free_split(dsegs, dcopy);
+            if (rc != 0)
+                return DAV_ERR_IO;
+            /* dead props travel with the resource */
+            return sidecar_copy(im, src, dst) == 0 ? DAV_OK : DAV_ERR_IO;
+        }
+        int rc = mkdirat(dpfd, dsegs[dn - 1], 0755);
+        close(dpfd);
+        free_split(dsegs, dcopy);
+        if (rc != 0)
+            return DAV_ERR_IO;
+        return sidecar_copy(im, src, dst) == 0 ? DAV_OK : DAV_ERR_IO;
+    }
+    /* collection: create dst dir, copy children */
+    {
+        char **dsegs = NULL, *dcopy = NULL;
+        int dn = split_path(dst, &dsegs, &dcopy);
+        if (dn <= 0) {
+            free_split(dsegs, dcopy);
+            return DAV_ERR_INVALID;
+        }
+        dav_err_t err = DAV_OK;
+        int dpfd = resolve_parent(im, dsegs, dn, &err);
+        if (dpfd < 0) {
+            free_split(dsegs, dcopy);
+            return err;
+        }
+        int rc = mkdirat(dpfd, dsegs[dn - 1], 0755);
+        close(dpfd);
+        free_split(dsegs, dcopy);
+        if (rc != 0)
+            return DAV_ERR_IO;
+        if (sidecar_copy(im, src, dst) != 0)
+            return DAV_ERR_IO;
+    }
+    dav_meta_t *kids = NULL;
+    size_t nk = 0;
+    dav_err_t e = store->ops->list(store, src, &kids, &nk);
+    if (e != DAV_OK)
+        return e;
+    for (size_t i = 0; i < nk; i++) {
+        size_t need = strlen(dst) + 1 + strlen(kids[i].path) + 300;
+        char *cdst = malloc(need);
+        if (!cdst) {
+            for (size_t k = i; k < nk; k++)
+                dav_meta_free(&kids[k]);
+            free(kids);
+            return DAV_ERR_NOMEM;
+        }
+        /* kids[i].path is full src-prefixed path; dst child = dst + suffix */
+        const char *suffix = kids[i].path + strlen(src);
+        while (*suffix == '/')
+            suffix++;
+        snprintf(cdst, need, "%s/%s", dst, suffix);
+        dav_err_t cr = copy_tree(im, store, kids[i].path, cdst, depth);
+        free(cdst);
+        dav_meta_free(&kids[i]);
+        if (cr != DAV_OK) {
+            for (size_t k = i + 1; k < nk; k++)
+                dav_meta_free(&kids[k]);
+            free(kids);
+            return cr;
+        }
+    }
+    free(kids);
+    return DAV_OK;
+}
+
+static dav_err_t fs_move(dav_store_t *s, const char *src, const char *dst, bool overwrite) {
+    (void)overwrite; /* core already deleted dst when overwriting */
+    fs_impl_t *im = (fs_impl_t *)s->impl;
+    char **ssegs = NULL, *scopy = NULL;
+    int sn = split_path(src, &ssegs, &scopy);
+    char **dsegs = NULL, *dcopy = NULL;
+    int dn = split_path(dst, &dsegs, &dcopy);
+    if (sn <= 0 || dn <= 0) {
+        free_split(ssegs, scopy);
+        free_split(dsegs, dcopy);
+        return DAV_ERR_INVALID;
+    }
+    dav_err_t err = DAV_OK;
+    int spfd = resolve_parent(im, ssegs, sn, &err);
+    if (spfd < 0) {
+        free_split(ssegs, scopy);
+        free_split(dsegs, dcopy);
+        return err;
+    }
+    int dpfd = resolve_parent(im, dsegs, dn, &err);
+    if (dpfd < 0) {
+        close(spfd);
+        free_split(ssegs, scopy);
+        free_split(dsegs, dcopy);
+        return err;
+    }
+    int rc = renameat(spfd, ssegs[sn - 1], dpfd, dsegs[dn - 1]);
+    int e = errno;
+    close(spfd);
+    close(dpfd);
+    free_split(ssegs, scopy);
+    free_split(dsegs, dcopy);
+    if (rc == 0) {
+        /* children carry their own sidecars inside the moved tree; only
+           this resource's sidecar (in the parent's .alldav.d) moves too */
+        sidecar_move(im, src, dst);
+        return DAV_OK;
+    }
+    if (e == EXDEV) {
+        dav_err_t cr = copy_tree(im, s, src, dst, -1);
+        if (cr != DAV_OK)
+            return cr;
+        return fs_delete_recursive(s, src);
+    }
+    return e == ENOENT ? DAV_ERR_NOTFOUND : DAV_ERR_IO;
+}
+
+static dav_err_t fs_copy(dav_store_t *s, const char *src, const char *dst, bool overwrite,
+                         int depth) {
+    (void)overwrite;
+    fs_impl_t *im = (fs_impl_t *)s->impl;
+    dav_meta_t dm;
+    dav_meta_init(&dm);
+    if (fill_meta(im, dst, &dm) == DAV_OK) {
+        dav_meta_free(&dm);
+        return DAV_ERR_EXISTS;
+    }
+    dav_meta_free(&dm);
+    return copy_tree(im, s, src, dst, depth);
+}
+
+/* ---- dead properties: per-resource sidecar files ----
+ * <parent>/.alldav.d/<base>.props, lines "ns-uri<TAB>qname<TAB>escaped-value"
+ * (legacy two-field "qname<TAB>escaped-value" lines read back with empty ns).
+ * The .alldav.d directory is managed (dot-prefixed) so DAV never lists it. */
+
+static char *props_path_for(fs_impl_t *im, const char *path) {
+    char **segs = NULL;
+    char *copy = NULL;
+    int n = split_path(path, &segs, &copy);
+    if (n < 0) {
+        free_split(segs, copy);
+        return NULL;
+    }
+    ad_buf_t b;
+    ad_buf_init(&b);
+    ad_buf_append_str(&b, im->root);
+    if (n == 0) {
+        ad_buf_append_str(&b, "/.alldav.d/.root.props");
+        free_split(segs, copy);
+        return b.data;
+    }
+    for (int i = 0; i < n - 1; i++) {
+        ad_buf_append_char(&b, '/');
+        ad_buf_append_str(&b, segs[i]);
+    }
+    ad_buf_append_str(&b, "/.alldav.d/");
+    ad_buf_append_str(&b, segs[n - 1]);
+    ad_buf_append_str(&b, ".props");
+    free_split(segs, copy);
+    return b.data;
+}
+
+static int read_lines(const char *path, char ***lines_out, size_t *n_out) {
+    *lines_out = NULL;
+    *n_out = 0;
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return errno == ENOENT ? 1 : -1;
+    char **arr = NULL;
+    size_t n = 0, cap = 0;
+    char *line = NULL;
+    size_t lcap = 0;
+    ssize_t r;
+    while ((r = getline(&line, &lcap, f)) > 0) {
+        while (r > 0 && (line[r - 1] == '\n' || line[r - 1] == '\r'))
+            line[--r] = '\0';
+        if (n == cap) {
+            size_t nc = cap ? cap * 2 : 16;
+            char **na = realloc(arr, nc * sizeof(char *));
+            if (!na) {
+                free(line);
+                fclose(f);
+                return -1;
+            }
+            arr = na;
+            cap = nc;
+        }
+        arr[n++] = strdup(line);
+    }
+    free(line);
+    fclose(f);
+    *lines_out = arr;
+    *n_out = n;
+    return 0;
+}
+
+static void free_lines(char **arr, size_t n) {
+    if (!arr)
+        return;
+    for (size_t i = 0; i < n; i++)
+        free(arr[i]);
+    free(arr);
+}
+
+static char *unescape_prop_value(const char *v) {
+    char *r = strdup(v);
+    if (!r)
+        return NULL;
+    char *w = r;
+    for (char *p = r; *p; p++) {
+        if (*p == '\\' && p[1]) {
+            p++;
+            if (*p == 'n')
+                *w++ = '\n';
+            else if (*p == 't')
+                *w++ = '\t';
+            else
+                *w++ = *p;
+        } else {
+            *w++ = *p;
+        }
+    }
+    *w = '\0';
+    return r;
+}
+
+static char *escape_prop_value(const char *v) {
+    ad_buf_t b;
+    ad_buf_init(&b);
+    for (const char *p = v; *p; p++) {
+        if (*p == '\\')
+            ad_buf_append_str(&b, "\\\\");
+        else if (*p == '\n')
+            ad_buf_append_str(&b, "\\n");
+        else if (*p == '\t')
+            ad_buf_append_str(&b, "\\t");
+        else
+            ad_buf_append_char(&b, *p);
+    }
+    return b.data ? b.data : strdup("");
+}
+
+static dav_err_t fs_props_get_all(dav_store_t *s, const char *path, dav_prop_list_t *out) {
+    fs_impl_t *im = (fs_impl_t *)s->impl;
+    char *pp = props_path_for(im, path);
+    if (!pp)
+        return DAV_ERR_NOMEM;
+    char **lines = NULL;
+    size_t n = 0;
+    int r = read_lines(pp, &lines, &n);
+    free(pp);
+    if (r == 1)
+        return DAV_OK;
+    if (r != 0)
+        return DAV_ERR_IO;
+    for (size_t i = 0; i < n; i++) {
+        char *tab = strchr(lines[i], '\t');
+        if (!tab)
+            continue;
+        *tab = '\0';
+        const char *ns_uri = "";
+        const char *rest = tab + 1;
+        char *tab2 = strchr(rest, '\t');
+        const char *qname;
+        const char *val;
+        if (tab2) {
+            *tab2 = '\0';
+            ns_uri = lines[i];
+            qname = rest;
+            val = tab2 + 1;
+        } else {
+            qname = lines[i];
+            val = rest;
+        }
+        const char *colon = strrchr(qname, ':');
+        const char *local = colon ? colon + 1 : qname;
+        char *v = unescape_prop_value(val);
+        if (!v || dav_props_add(out, qname, ns_uri, local, v) != 0) {
+            free(v);
+            free_lines(lines, n);
+            return DAV_ERR_NOMEM;
+        }
+    }
+    free_lines(lines, n);
+    return DAV_OK;
+}
+
+static dav_err_t fs_props_set(dav_store_t *s, const char *path, const char *qname,
+                              const char *ns_uri, const char *local, const char *value) {
+    (void)local;
+    fs_impl_t *im = (fs_impl_t *)s->impl;
+    char *pp = props_path_for(im, path);
+    if (!pp)
+        return DAV_ERR_NOMEM;
+    char **lines = NULL;
+    size_t n = 0;
+    int r = read_lines(pp, &lines, &n);
+    if (r < 0) {
+        free(pp);
+        return DAV_ERR_IO;
+    }
+    bool found = false;
+    for (size_t i = 0; i < n; i++) {
+        char *tab = strchr(lines[i], '\t');
+        /* key is the last field before the value: legacy "qname<TAB>val",
+           current "ns<TAB>qname<TAB>val" */
+        const char *key_of = lines[i];
+        size_t klen = 0;
+        if (tab) {
+            char *tab2 = strchr(tab + 1, '\t');
+            if (tab2) {
+                key_of = tab + 1;
+                klen = (size_t)(tab2 - key_of);
+            } else {
+                klen = (size_t)(tab - lines[i]);
+            }
+        }
+        /* match on (ns,qname): a legacy line has no ns field (matches only
+           an empty-ns set); a current line must match both fields */
+        bool key_match = false;
+        if (tab) {
+            char *tab2b = strchr(tab + 1, '\t');
+            if (tab2b) {
+                size_t nlen = (size_t)(tab - lines[i]);
+                const char *lns = ns_uri ? ns_uri : "";
+                key_match = strlen(lns) == nlen && memcmp(lines[i], lns, nlen) == 0 &&
+                            strlen(qname) == klen && memcmp(key_of, qname, klen) == 0;
+            } else {
+                key_match = (!ns_uri || !ns_uri[0]) && strlen(qname) == klen &&
+                            memcmp(key_of, qname, klen) == 0;
+            }
+        }
+        if (key_match) {
+            found = true;
+            if (!value) {
+                free(lines[i]);
+                memmove(&lines[i], &lines[i + 1], (n - i - 1) * sizeof(char *));
+                n--;
+                i--;
+            } else {
+                char *esc = escape_prop_value(value);
+                if (!esc) {
+                    free_lines(lines, n);
+                    free(pp);
+                    return DAV_ERR_NOMEM;
+                }
+                ad_buf_t b;
+                ad_buf_init(&b);
+                ad_buf_append_str(&b, ns_uri ? ns_uri : "");
+                ad_buf_append_char(&b, '\t');
+                ad_buf_append_str(&b, qname);
+                ad_buf_append_char(&b, '\t');
+                ad_buf_append_str(&b, esc);
+                free(esc);
+                free(lines[i]);
+                lines[i] = b.data ? b.data : strdup("");
+            }
+            break;
+        }
+    }
+    if (!found && value) {
+        char *esc = escape_prop_value(value);
+        if (!esc) {
+            free_lines(lines, n);
+            free(pp);
+            return DAV_ERR_NOMEM;
+        }
+        ad_buf_t b;
+        ad_buf_init(&b);
+        ad_buf_append_str(&b, ns_uri ? ns_uri : "");
+        ad_buf_append_char(&b, '\t');
+        ad_buf_append_str(&b, qname);
+        ad_buf_append_char(&b, '\t');
+        ad_buf_append_str(&b, esc);
+        free(esc);
+        char **nl = realloc(lines, (n + 1) * sizeof(char *));
+        if (!nl) {
+            free(b.data);
+            free_lines(lines, n);
+            free(pp);
+            return DAV_ERR_NOMEM;
+        }
+        lines = nl;
+        lines[n++] = b.data ? b.data : strdup("");
+    }
+    {
+        char *slash = strrchr(pp, '/');
+        if (slash) {
+            char saved = *slash;
+            *slash = '\0';
+            mkdir_p_global(pp);
+            *slash = saved;
+        }
+    }
+    FILE *f = fopen(pp, "w");
+    if (!f) {
+        free_lines(lines, n);
+        free(pp);
+        return DAV_ERR_IO;
+    }
+    for (size_t i = 0; i < n; i++)
+        fprintf(f, "%s\n", lines[i]);
+    fclose(f);
+    free_lines(lines, n);
+    free(pp);
+    return DAV_OK;
+}
+
+static void fs_close(dav_store_t *s) {
+    fs_impl_t *im = (fs_impl_t *)s->impl;
+    if (!im)
+        return;
+    close(im->root_fd);
+    free(im->root);
+    free(im->uid);
+    if (im->vdir) {
+        ad_vdir_close(im->vdir);
+        free(im->vdir);
+    }
+    free(im);
+    free(s);
+}
+
+static const dav_store_ops_t fs_ops = {
+    .stat = fs_stat,
+    .list = fs_list,
+    .read_all = fs_read_all,
+    .open_read = fs_open_read,
+    .write_new = fs_write_new,
+    .mkcol = fs_mkcol,
+    .remove = fs_remove,
+    .move = fs_move,
+    .copy = fs_copy,
+    .props_get_all = fs_props_get_all,
+    .props_set = fs_props_set,
+    .close = fs_close,
+};
+
+dav_store_t *dav_store_open_fs(const char *root, dav_err_t *err_out) {
+    if (err_out)
+        *err_out = DAV_OK;
+    if (!root || !root[0]) {
+        if (err_out)
+            *err_out = DAV_ERR_INVALID;
+        return NULL;
+    }
+    if (mkdir_p_global(root) != 0) {
+        if (err_out)
+            *err_out = DAV_ERR_IO;
+        return NULL;
+    }
+    int fd = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) {
+        if (err_out)
+            *err_out = DAV_ERR_IO;
+        return NULL;
+    }
+    fs_impl_t *im = calloc(1, sizeof(*im));
+    dav_store_t *s = calloc(1, sizeof(*s));
+    if (!im || !s) {
+        free(im);
+        free(s);
+        close(fd);
+        if (err_out)
+            *err_out = DAV_ERR_NOMEM;
+        return NULL;
+    }
+    size_t rl = strlen(root);
+    while (rl > 1 && root[rl - 1] == '/')
+        rl--;
+    im->root = strndup(root, rl);
+    im->root_fd = fd;
+    if (!im->root) {
+        free(im);
+        free(s);
+        close(fd);
+        if (err_out)
+            *err_out = DAV_ERR_NOMEM;
+        return NULL;
+    }
+    s->ops = &fs_ops;
+    s->impl = im;
+    s->caps = DAV_CAP_RANGES | DAV_CAP_DEAD_PROPS;
+    return s;
+}
+
+dav_store_t *dav_store_open_vdir(const char *root, const char *uid, dav_err_t *err_out) {
+    if (err_out)
+        *err_out = DAV_OK;
+    if (!root || !uid || !ad_segment_valid(uid, strlen(uid))) {
+        if (err_out)
+            *err_out = DAV_ERR_INVALID;
+        return NULL;
+    }
+    ad_vdir_t *v = calloc(1, sizeof(*v));
+    if (!v) {
+        if (err_out)
+            *err_out = DAV_ERR_NOMEM;
+        return NULL;
+    }
+    if (ad_vdir_open(root, v) != AD_VDIR_OK) {
+        free(v);
+        if (err_out)
+            *err_out = DAV_ERR_IO;
+        return NULL;
+    }
+    /* DAV root = collection-root/{uid}; members are plain files there,
+       collections are subdirectories. The Cal/Card REPORT engine (phase 2)
+       uses libvdir directly for sync/history semantics. */
+    char uroot[4096];
+    int wn = snprintf(uroot, sizeof(uroot), "%s/collection-root/%s", root, uid);
+    if (wn < 0 || (size_t)wn >= sizeof(uroot)) {
+        ad_vdir_close(v);
+        free(v);
+        if (err_out)
+            *err_out = DAV_ERR_INVALID;
+        return NULL;
+    }
+    if (mkdir_p_global(uroot) != 0) {
+        ad_vdir_close(v);
+        free(v);
+        if (err_out)
+            *err_out = DAV_ERR_IO;
+        return NULL;
+    }
+    dav_store_t *s = dav_store_open_fs(uroot, err_out);
+    if (!s) {
+        ad_vdir_close(v);
+        free(v);
+        return NULL;
+    }
+    fs_impl_t *im = (fs_impl_t *)s->impl;
+    im->is_vdir = true;
+    im->uid = strdup(uid);
+    im->vdir = v;
+    return s;
+}
+
+void dav_store_close(dav_store_t *s) {
+    if (s && s->ops && s->ops->close)
+        s->ops->close(s);
+}

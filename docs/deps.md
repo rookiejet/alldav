@@ -1,0 +1,52 @@
+# Dependencies
+
+## Vendored (deps/, git-ignored — fetch manually, network sandbox has none)
+
+| Dep | Source | Pin | Notes |
+|---|---|---|---|
+| h2o | `deps/h2o` (full clone incl. picotls/quicly in-tree) | `52a347613224200d184b8272815bc5fa8cdd5878` (2.3.0-DEV, lib 0.16.0) | Built via `add_subdirectory(deps/h2o)` with `-DALLDAV_USE_H2O=ON`; evloop flavour (`H2O_USE_LIBUV=0`), mruby/brotli/zstd off. |
+| litmus | `deps/litmus` (+ `neon/` submodule) | `58c1c68e8419aebe477fd8a156ff2b6703295133` (0.18) | Configured `--with-neon=/usr` against system neon; suites `basic/http/copymove/props/locks/lockbomb/largefile/protected` built. Run from a network-capable shell (agent sandbox blocks socket()). |
+
+Fetch (from a normal shell):
+```
+git clone --recurse-submodules https://github.com/h2o/h2o deps/h2o
+git clone --recurse-submodules https://github.com/notroj/litmus deps/litmus
+```
+
+## Host packages (Void x86_64, verified present)
+
+gcc 14.2.1, clang 23.1.4, cmake 4.5.1, pkg-config 0.29.2, autoconf/aclocal 1.16.5,
+OpenSSL 3.5.10, zlib 1.4 (pkg-config), libuv 1.52.1 (present; evloop chosen instead),
+libical 3.0.20 (+ headers), expat 2.11.0 (present; own strict XML parser used, see DESIGN s13),
+OpenLDAP headers + libldap.so.2 + ldapsearch (no slapd server package — fixture TBD),
+neon 0.37.1 (system package, `/usr/bin/neon-config`).
+
+## litmus runbook
+
+Run from a network-capable shell (the agent WSL runner works: sockets OK,
+raw sockets unavailable — no suite needs them):
+
+```
+cmake -S . -B build -DCMAKE_C_COMPILER=gcc -DALLDAV_USE_H2O=ON && cmake --build build -j4
+export no_proxy=127.0.0.1,localhost; unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
+TESTROOT=$PWD/deps/litmus ./build/litmus_run.sh ./build/alldavd-h2o 18766 h2o basic http copymove props
+TESTROOT=$PWD/deps/litmus ./build/litmus_run.sh ./build/alldavd-standalone 18765 standalone basic http copymove props
+```
+
+Notes:
+
+- The `litmus` driver is a shell wrapper: suite names come from `$TESTS`
+  (space-separated), and suite binaries are found under `$TESTROOT`
+  (default `/usr/local/libexec/litmus`, which we do not install into).
+- `build/litmus_run.sh` wipes the server root before **every** suite:
+  suites leave `/litmus` behind, and a second suite against the same root
+  fails MKCOL with 405.
+- Servers must be started and killed inside a single shell invocation in
+  sandboxed runners; the standalone adapter forks per connection and
+  exits on SIGTERM (poll-driven accept loop).
+
+Verified baseline (2026-12-14, both adapters identical): `basic` 16/16,
+`http` 4/4, `copymove` 13/13, `props` 33/33 — 100%, zero warnings.
+`locks` is 7 passed / 5 failed / 28 skipped, all fails being `501` on LOCK
+(phase 3 work). PROPFIND Depth:infinity refusal is intentional (403,
+documented in DESIGN s6).

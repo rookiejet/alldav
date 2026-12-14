@@ -1,0 +1,458 @@
+#define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE 1
+/*
+ * alldavd-standalone — minimal HTTP/1.1 adapter over libdavcore.
+ *
+ * Test/development server: single-threaded, HTTP/1.1 only, no TLS, no
+ * auth. Exists so litmus/curl can exercise the DAV engine before the
+ * libh2o adapter lands. Production serving must use the h2o adapter
+ * (TLS, HTTP/2, worker pools); see DESIGN section 4.
+ *
+ * Usage: alldavd-standalone <root-dir> <port> [mount-prefix]
+ *
+ * Connection handling: persistent connections (HTTP/1.1 default),
+ * pipelining-safe (leftover bytes are kept for the next request),
+ * Expect: 100-continue answered before the body is read.
+ */
+#include "alldav/dav.h"
+#include <errno.h>
+#include <netinet/in.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+#define MAX_BODY (16u * 1024u * 1024u)
+#define CONN_BUF_MAX (64u * 1024u)
+
+static dav_store_t *g_store;
+static const char *g_mount = "";
+static volatile sig_atomic_t g_stop;
+
+static void on_sig(int sig) {
+    (void)sig;
+    g_stop = 1;
+}
+
+static ssize_t send_all(int fd, const char *data, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = send(fd, data + off, len - off, MSG_NOSIGNAL);
+        if (w < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        if (w == 0)
+            return -1;
+        off += (size_t)w;
+    }
+    return 0;
+}
+
+/* Refill buf[*have..cap) once; returns byte count (>0), 0 on EOF, -1 error. */
+static ssize_t conn_fill(int fd, char *buf, size_t cap, size_t *have) {
+    if (*have >= cap)
+        return -2;
+    ssize_t r;
+    do {
+        r = recv(fd, buf + *have, cap - *have, 0);
+    } while (r < 0 && errno == EINTR);
+    if (r > 0)
+        *have += (size_t)r;
+    return r;
+}
+
+static int send_status_line(int fd, int status, const char *reason) {
+    char line[256];
+    int n = snprintf(line, sizeof(line), "HTTP/1.1 %d %s\r\n", status, reason);
+    if (n <= 0)
+        return -1;
+    return (int)send_all(fd, line, (size_t)n);
+}
+
+/* Simple terminal response used for adapter-level errors (400/413): fixed
+ * Content-Length: 0, connection closes afterwards. */
+static void send_error_close(int fd, int status) {
+    static const char tail[] = "Content-Length: 0\r\nConnection: close\r\n\r\n";
+    (void)send_status_line(fd, status, dav_reason_for_status(status));
+    (void)send_all(fd, tail, sizeof(tail) - 1);
+}
+
+/* Serve one connection. Returns 0 normally, -1 if the caller must close the
+ * fd immediately (peer gone / write failure). Borrows no caller state. */
+static int handle_conn(int fd) {
+    char *buf = malloc(CONN_BUF_MAX);
+    if (!buf)
+        return -1;
+    size_t buffered = 0; /* bytes held in buf, not yet consumed */
+    int ret = -1;
+
+    while (!g_stop) {
+        /* --- headers: reuse leftovers from a previous pipelined send --- */
+        ssize_t hlen = -1;
+        size_t have = buffered;
+        for (;;) {
+            if (have >= 4) {
+                for (size_t i = 0; i + 3 < have; i++) {
+                    if (buf[i] == '\r' && buf[i + 1] == '\n' && buf[i + 2] == '\r' &&
+                        buf[i + 3] == '\n') {
+                        hlen = (ssize_t)(i + 4);
+                        break;
+                    }
+                }
+                if (hlen < 0) {
+                    for (size_t i = 0; i + 2 < have; i++) {
+                        if (buf[i] == '\n' && buf[i + 1] == '\n') {
+                            hlen = (ssize_t)(i + 2);
+                            break;
+                        }
+                    }
+                }
+            }
+            if (hlen >= 0)
+                break;
+            if (conn_fill(fd, buf, CONN_BUF_MAX, &have) <= 0)
+                goto done; /* EOF/error before a full header block */
+        }
+        buffered = have;
+
+        char method[32] = {0};
+        char rawpath[DAV_MAX_PATH] = {0};
+        char version[32] = {0};
+        {
+            /* request line: copy without touching the buffer so the
+             * leftover bookkeeping below stays exact */
+            char linebuf[DAV_MAX_PATH + 64];
+            size_t ll = 0;
+            while ((size_t)hlen > ll && buf[ll] != '\n')
+                ll++;
+            if (ll >= sizeof(linebuf))
+                ll = sizeof(linebuf) - 1;
+            memcpy(linebuf, buf, ll);
+            linebuf[ll] = '\0';
+            if (sscanf(linebuf, "%31s %4095s %31s", method, rawpath, version) != 3) {
+                send_error_close(fd, 400);
+                ret = 0;
+                goto done;
+            }
+        }
+
+        /* A raw '#' in the request-target is a fragment delimiter: real
+           clients never send one, and treating it as path data would let
+           "DELETE /coll/#x" delete the collection itself. Percent-encoded
+           %23 in names is unaffected (decoded later). */
+        if (strchr(rawpath, '#') != NULL) {
+            send_error_close(fd, 400);
+            ret = 0;
+            goto done;
+        }
+        dav_request_t req;
+        dav_request_init(&req);
+        req.method = strdup(method);
+        char norm[DAV_MAX_PATH];
+        if (!req.method || dav_normalize_path(rawpath, norm, sizeof(norm)) != 0) {
+            send_error_close(fd, 400);
+            free((void *)req.method);
+            dav_request_free(&req);
+            ret = 0;
+            goto done;
+        }
+        const char *store_path = norm;
+        size_t ml = strlen(g_mount);
+        if (ml > 0 && strncmp(norm, g_mount, ml) == 0 && (norm[ml] == '/' || norm[ml] == '\0'))
+            store_path = norm[ml] ? norm + ml : "/";
+        req.path = strdup(store_path);
+
+        long content_length = -1;
+        bool conn_close = strcmp(version, "HTTP/1.0") == 0;
+        bool expect_continue = false;
+        {
+            /* walk header lines in place copies: header block is small */
+            char *save = NULL;
+            char *hcopy = malloc((size_t)hlen + 1);
+            if (!hcopy) {
+                free((void *)req.method);
+                dav_request_free(&req);
+                goto done;
+            }
+            memcpy(hcopy, buf, (size_t)hlen);
+            hcopy[hlen] = '\0';
+            char *line = strtok_r(hcopy, "\r\n", &save);
+            (void)line; /* request line */
+            while ((line = strtok_r(NULL, "\r\n", &save)) != NULL) {
+                char *colon = strchr(line, ':');
+                if (!colon)
+                    continue;
+                *colon = '\0';
+                char *val = colon + 1;
+                while (*val == ' ' || *val == '\t')
+                    val++;
+                char *end = val + strlen(val);
+                while (end > val && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r'))
+                    *--end = '\0';
+                if (strcasecmp(line, "Content-Length") == 0) {
+                    char *eptr = NULL;
+                    long v = strtol(val, &eptr, 10);
+                    content_length = (eptr && *eptr == '\0' && v >= 0) ? v : -2;
+                } else if (strcasecmp(line, "Connection") == 0) {
+                    if (strcasecmp(val, "close") == 0)
+                        conn_close = true;
+                    else if (strcasestr(val, "keep-alive") != NULL)
+                        conn_close = false;
+                } else if (strcasecmp(line, "Expect") == 0 &&
+                           strcasecmp(val, "100-continue") == 0) {
+                    expect_continue = true;
+                }
+                dav_request_set_header(&req, line, val);
+            }
+            free(hcopy);
+        }
+        if (content_length == -2) {
+            send_error_close(fd, 400);
+            free((void *)req.method);
+            dav_request_free(&req);
+            ret = 0;
+            goto done;
+        }
+        if (content_length > 0 && (size_t)content_length > MAX_BODY) {
+            send_error_close(fd, 413);
+            free((void *)req.method);
+            dav_request_free(&req);
+            ret = 0;
+            goto done;
+        }
+
+        /* --- body: answer Expect before waiting for it --- */
+        if (expect_continue && content_length > 0) {
+            static const char cont[] = "HTTP/1.1 100 Continue\r\n\r\n";
+            if (send_all(fd, cont, sizeof(cont) - 1) != 0) {
+                free((void *)req.method);
+                dav_request_free(&req);
+                goto done;
+            }
+        }
+        ad_buf_t body;
+        ad_buf_init(&body);
+        size_t want = content_length > 0 ? (size_t)content_length : 0;
+        /* bytes already buffered past the headers */
+        size_t avail = buffered - (size_t)hlen;
+        if (want > 0 && avail > 0) {
+            size_t take = avail < want ? avail : want;
+            (void)ad_buf_append(&body, buf + hlen, take);
+        }
+        while (body.len < want) {
+            char chunk[16384];
+            size_t w = want - body.len;
+            if (w > sizeof(chunk))
+                w = sizeof(chunk);
+            ssize_t r;
+            do {
+                r = recv(fd, chunk, w, 0);
+            } while (r < 0 && errno == EINTR);
+            if (r <= 0)
+                break;
+            (void)ad_buf_append(&body, chunk, (size_t)r);
+        }
+        if (body.len < want) { /* peer vanished mid-body */
+            ad_buf_free(&body);
+            free((void *)req.method);
+            dav_request_free(&req);
+            goto done;
+        }
+        /* Leftover pipelined bytes: only what arrived inside buf beyond
+           this request's headers+body. Body bytes read straight from the
+           socket were never in buf, so they must not enter the arithmetic
+           (that underflow corrupted the heap under neon's send pattern). */
+        {
+            size_t from_buf = avail < want ? avail : want;
+            size_t leftover = avail - from_buf;
+            buffered = leftover;
+            if (leftover > 0)
+                memmove(buf, buf + (size_t)hlen + from_buf, leftover);
+        }
+
+        req.body = body.data;
+        req.body_len = body.len;
+        req.has_body = content_length > 0;
+        dav_response_t resp;
+        dav_response_init(&resp);
+        (void)dav_dispatch(g_store, &req, "", &resp);
+        int status = resp.status ? resp.status : 500;
+        bool head_only = strcmp(method, "HEAD") == 0;
+        /* 1xx/204/304 must not carry a body (and no Content-Length>0) */
+        bool no_body_status = (status >= 100 && status < 200) || status == 204 || status == 304;
+        int wfail = 0;
+        if (send_status_line(fd, status,
+                             resp.reason ? resp.reason : dav_reason_for_status(status)) != 0)
+            wfail = 1;
+        bool has_clen = false;
+        for (size_t i = 0; i < resp.nheaders && !wfail; i++) {
+            const char *name = resp.headers[i].name;
+            const char *value = resp.headers[i].value;
+            /* framing headers are owned by this adapter */
+            if (strcasecmp(name, "Connection") == 0)
+                continue;
+            if (strcasecmp(name, "Content-Length") == 0)
+                has_clen = true;
+            char line[8192];
+            int n = snprintf(line, sizeof(line), "%s: %s\r\n", name, value);
+            if (n > 0) {
+                size_t sendn = (size_t)n < sizeof(line) ? (size_t)n : sizeof(line) - 1;
+                if (send_all(fd, line, sendn) != 0)
+                    wfail = 1;
+            }
+        }
+        if (!has_clen && !wfail) {
+            char line[128];
+            uint64_t clen = 0;
+            if (!no_body_status) {
+                if (resp.file_fd >= 0 && !head_only)
+                    clen = resp.file_len;
+                else if (resp.file_fd >= 0)
+                    clen = resp.file_len; /* HEAD advertises the GET length */
+                else
+                    clen = (uint64_t)resp.body.len;
+            }
+            int n =
+                snprintf(line, sizeof(line), "Content-Length: %llu\r\n", (unsigned long long)clen);
+            if (n > 0 && send_all(fd, line, (size_t)n) != 0)
+                wfail = 1;
+        }
+        if (!wfail) {
+            const char *tail =
+                conn_close ? "Connection: close\r\n\r\n" : "Connection: keep-alive\r\n\r\n";
+            if (send_all(fd, tail, strlen(tail)) != 0)
+                wfail = 1;
+        }
+        if (!wfail && !head_only && !no_body_status) {
+            if (resp.file_fd >= 0) {
+                if (lseek(resp.file_fd, (off_t)resp.file_off, SEEK_SET) >= 0) {
+                    uint64_t left = resp.file_len;
+                    char chunk[65536];
+                    while (left > 0) {
+                        size_t wchunk = left < sizeof(chunk) ? (size_t)left : sizeof(chunk);
+                        ssize_t r = read(resp.file_fd, chunk, wchunk);
+                        if (r <= 0)
+                            break;
+                        if (send_all(fd, chunk, (size_t)r) != 0) {
+                            wfail = 1;
+                            break;
+                        }
+                        left -= (uint64_t)r;
+                    }
+                }
+            } else if (resp.body.len > 0) {
+                if (send_all(fd, resp.body.data, resp.body.len) != 0)
+                    wfail = 1;
+            }
+        }
+        dav_response_free(&resp);
+        ad_buf_free(&body);
+        free((void *)req.method);
+        dav_request_free(&req);
+        if (wfail || conn_close) {
+            ret = 0;
+            goto done;
+        }
+        ret = 0; /* loop for the next request on this connection */
+    }
+
+done:
+    free(buf);
+    return ret;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 3) {
+        fprintf(stderr, "usage: %s <root-dir> <port> [mount-prefix]\n", argv[0]);
+        return 2;
+    }
+    const char *root = argv[1];
+    long port = strtol(argv[2], NULL, 10);
+    if (port <= 0 || port > 65535) {
+        fprintf(stderr, "bad port\n");
+        return 2;
+    }
+    if (argc >= 4)
+        g_mount = argv[3];
+    dav_err_t err = DAV_OK;
+    g_store = dav_store_open_fs(root, &err);
+    if (!g_store) {
+        fprintf(stderr, "cannot open store %s (err %d)\n", root, (int)err);
+        return 1;
+    }
+    signal(SIGINT, on_sig);
+    signal(SIGTERM, on_sig);
+    signal(SIGCHLD, SIG_IGN); /* auto-reap forked connection handlers */
+    signal(SIGPIPE, SIG_IGN);
+    int ls = socket(AF_INET, SOCK_STREAM, 0);
+    if (ls < 0) {
+        perror("socket");
+        return 1;
+    }
+    int one = 1;
+    (void)setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = htons((uint16_t)port);
+    if (bind(ls, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        perror("bind");
+        return 1;
+    }
+    if (listen(ls, 64) != 0) {
+        perror("listen");
+        return 1;
+    }
+    fprintf(stderr, "alldavd-standalone root=%s port=%ld mount=%s\n", root, port,
+            g_mount[0] ? g_mount : "/");
+    fflush(stderr);
+    while (!g_stop) {
+        /* poll with a timeout so SIGTERM (handler sets g_stop) is noticed:
+           accept() alone would be restarted by the signal. */
+        struct pollfd pfd;
+        pfd.fd = ls;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int pr;
+        do {
+            pr = poll(&pfd, 1, 250);
+        } while (pr < 0 && errno == EINTR && !g_stop);
+        if (pr <= 0)
+            continue;
+        int fd = accept(ls, NULL, NULL);
+        if (fd < 0) {
+            if (errno == EINTR)
+                continue;
+            perror("accept");
+            break;
+        }
+        /* Fork per connection: this is a single-threaded test adapter, but
+           litmus holds its neon session open while also opening raw
+           sockets (http expect100); serving strictly sequentially would
+           starve the second connection. The child owns the connection;
+           the parent reaps via SIGCHLD/SIG_IGN set below. */
+        pid_t pid = fork();
+        if (pid == 0) {
+            close(ls);
+            (void)handle_conn(fd);
+            close(fd);
+            _exit(0);
+        }
+        close(fd);
+        if (pid < 0) {
+            /* fork failed: serve inline rather than drop the client */
+            (void)handle_conn(fd);
+            close(fd);
+        }
+    }
+    close(ls);
+    dav_store_close(g_store);
+    return 0;
+}

@@ -1,0 +1,11 @@
+build*/
+*.o
+*.a
+*.so
+/core
+/tmp/
+.DS_Store
+
+# vendored deps (submodules/tarballs; not tracked)
+deps/
+!deps/.gitkeep

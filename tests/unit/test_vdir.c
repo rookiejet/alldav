@@ -1,0 +1,160 @@
+#define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE 1
+#include "alldav/vdir.h"
+#include <assert.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+/* Always-on check: assert() vanishes under NDEBUG (RelWithDebInfo), and
+   these tests call the API inside the predicate, so CHECK must evaluate. */
+#define CHECK(x)                                                                                   \
+    do {                                                                                           \
+        if (!(x)) {                                                                                \
+            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #x);                           \
+            abort();                                                                               \
+        }                                                                                          \
+    } while (0)
+
+static void rm_rf(const char *path) {
+    char cmd[1024];
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", path);
+    int rc = system(cmd);
+    (void)rc;
+}
+
+int main(void) {
+    char tmpl[] = "/tmp/alldav-test-XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    CHECK(dir != NULL);
+    printf("vdir test dir: %s\n", dir);
+
+    ad_vdir_t v;
+    CHECK(ad_vdir_open(dir, &v) == AD_VDIR_OK);
+
+    /* create principal + calendar collection (Radicale shape) */
+    CHECK(ad_vdir_create_collection(&v, "alice", "", "", NULL) == AD_VDIR_OK);
+    CHECK(ad_vdir_create_collection(&v, "alice", "personal", "VCALENDAR",
+                                    "\"displayname\":\"Personal\"") == AD_VDIR_OK);
+    char *tag = NULL;
+    CHECK(ad_vdir_collection_tag(&v, "alice", "personal", &tag) == AD_VDIR_OK);
+    CHECK(tag && strcmp(tag, "VCALENDAR") == 0);
+    free(tag);
+
+    /* invalid names */
+    CHECK(ad_vdir_create_collection(&v, "..", "x", "VCALENDAR", NULL) == AD_VDIR_ERR_INVALID);
+    CHECK(ad_vdir_create_collection(&v, "alice", ".hidden", "VCALENDAR", NULL) ==
+          AD_VDIR_ERR_INVALID);
+    CHECK(ad_vdir_create_collection(&v, "alice", "badtag", "NOPE", NULL) == AD_VDIR_ERR_INVALID);
+
+    /* verify on-disk layout */
+    char pbuf[1024];
+    snprintf(pbuf, sizeof(pbuf), "%s/collection-root/alice/personal/.Radicale.props", dir);
+    struct stat st;
+    CHECK(stat(pbuf, &st) == 0);
+    snprintf(pbuf, sizeof(pbuf), "%s/.Radicale.lock", dir);
+    CHECK(stat(pbuf, &st) == 0);
+
+    /* write two members */
+    const char *ics1 = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:e1@x\r\n"
+                       "DTSTART:20260101T100000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    const char *ics2 = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:e2@x\r\n"
+                       "DTSTART:20260102T100000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    char *etag1 = NULL, *etag2 = NULL;
+    CHECK(ad_vdir_write(&v, "alice", "personal", "e1.ics", ics1, strlen(ics1), &etag1) ==
+          AD_VDIR_OK);
+    CHECK(etag1 && etag1[0] == '"');
+    CHECK(ad_vdir_write(&v, "alice", "personal", "e2.ics", ics2, strlen(ics2), &etag2) ==
+          AD_VDIR_OK);
+    CHECK(strcmp(etag1, etag2) != 0);
+    free(etag1);
+    free(etag2);
+
+    /* list: managed files hidden */
+    ad_vdir_listing_t lst;
+    CHECK(ad_vdir_list(&v, "alice", "personal", &lst) == AD_VDIR_OK);
+    CHECK(lst.count == 2);
+    CHECK(strcmp(lst.items[0].href, "e1.ics") == 0);
+    CHECK(strcmp(lst.items[1].href, "e2.ics") == 0);
+    ad_vdir_listing_free(&lst);
+
+    /* read back */
+    ad_buf_t b;
+    ad_buf_init(&b);
+    char *ret = NULL;
+    uint64_t sz = 0;
+    CHECK(ad_vdir_read(&v, "alice", "personal", "e1.ics", &b, &ret, &sz) == AD_VDIR_OK);
+    CHECK(sz == strlen(ics1) && memcmp(b.data, ics1, sz) == 0);
+    free(ret);
+    ad_buf_free(&b);
+    CHECK(ad_vdir_read(&v, "alice", "personal", "nope.ics", &b, NULL, NULL) ==
+          AD_VDIR_ERR_NOTFOUND);
+    ad_buf_free(&b);
+
+    /* full sync */
+    ad_vdir_changes_t ch;
+    CHECK(ad_vdir_sync_since(&v, "alice", "personal", NULL, 0, &ch) == AD_VDIR_OK);
+    CHECK(ch.count == 2 && ch.seq == 2 && ch.token != NULL);
+    char *tok0 = strdup(ch.token);
+    ad_vdir_changes_free(&ch);
+
+    /* increment: no changes */
+    CHECK(ad_vdir_sync_since(&v, "alice", "personal", tok0, 0, &ch) == AD_VDIR_OK);
+    CHECK(ch.count == 0 && ch.seq == 2 && ch.token != NULL);
+    char *tok1 = strdup(ch.token);
+    ad_vdir_changes_free(&ch);
+
+    /* overwrite e1, delete e2 */
+    CHECK(ad_vdir_write(&v, "alice", "personal", "e1.ics", ics2, strlen(ics2), NULL) == AD_VDIR_OK);
+    CHECK(ad_vdir_delete(&v, "alice", "personal", "e2.ics") == AD_VDIR_OK);
+
+    CHECK(ad_vdir_sync_since(&v, "alice", "personal", tok1, 0, &ch) == AD_VDIR_OK);
+    CHECK(ch.count == 2 && ch.seq == 4);
+    bool saw_e1 = false, saw_e2del = false;
+    for (size_t i = 0; i < ch.count; i++) {
+        if (strcmp(ch.items[i].href, "e1.ics") == 0 && !ch.items[i].deleted)
+            saw_e1 = true;
+        if (strcmp(ch.items[i].href, "e2.ics") == 0 && ch.items[i].deleted)
+            saw_e2del = true;
+    }
+    CHECK(saw_e1 && saw_e2del);
+    char *tok2 = strdup(ch.token);
+    ad_vdir_changes_free(&ch);
+
+    /* limit paging */
+    CHECK(ad_vdir_sync_since(&v, "alice", "personal", tok1, 1, &ch) == AD_VDIR_OK);
+    CHECK(ch.count == 1 && ch.seq == 3);
+    ad_vdir_changes_free(&ch);
+
+    /* bad tokens */
+    CHECK(ad_vdir_sync_since(&v, "alice", "personal", "garbage", 0, &ch) == AD_VDIR_ERR_BAD_TOKEN);
+    CHECK(ad_vdir_sync_since(&v, "alice", "personal", "urn:alldav:sync:other-incarnation:1", 0,
+                             &ch) == AD_VDIR_ERR_BAD_TOKEN);
+    CHECK(ad_vdir_sync_since(&v, "alice", "personal", "urn:alldav:sync:x:9999", 0, &ch) ==
+          AD_VDIR_ERR_BAD_TOKEN);
+
+    /* current token round-trips */
+    char *cur = NULL;
+    CHECK(ad_vdir_current_token(&v, "alice", "personal", &cur) == AD_VDIR_OK);
+    CHECK(ad_vdir_sync_since(&v, "alice", "personal", cur, 0, &ch) == AD_VDIR_OK);
+    CHECK(ch.count == 0);
+    ad_vdir_changes_free(&ch);
+    free(cur);
+
+    /* cross-user isolation smoke */
+    CHECK(ad_vdir_create_collection(&v, "bob", "work", "VADDRESSBOOK", NULL) == AD_VDIR_OK);
+    ad_vdir_listing_t bl;
+    CHECK(ad_vdir_list(&v, "bob", "work", &bl) == AD_VDIR_OK);
+    CHECK(bl.count == 0);
+    ad_vdir_listing_free(&bl);
+
+    free(tok0);
+    free(tok1);
+    free(tok2);
+    ad_vdir_close(&v);
+    rm_rf(dir);
+    printf("test_vdir: all ok\n");
+    return 0;
+}

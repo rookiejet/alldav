@@ -1,0 +1,143 @@
+cmake_minimum_required(VERSION 3.20)
+project(alldav C)
+
+set(CMAKE_C_STANDARD 17)
+set(CMAKE_C_STANDARD_REQUIRED ON)
+set(CMAKE_C_EXTENSIONS OFF)
+
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE RelWithDebInfo)
+endif()
+
+option(ALLDAV_BUILD_TESTS "Build unit tests" ON)
+option(ALLDAV_BUILD_FUZZ "Build fuzz harnesses (requires Clang libFuzzer)" OFF)
+option(ALLDAV_WERROR "Treat warnings as errors" OFF)
+option(ALLDAV_SANITIZE "Enable ASan+UBSan" OFF)
+option(ALLDAV_USE_H2O "Build with vendored h2o (deps/h2o)" OFF)
+
+# Strict warnings and sanitizers apply to OUR targets only (per-target
+# below): vendored deps/h2o keeps its own flag set, so -Werror never
+# breaks the build on upstream conversion warnings.
+set(ALLDAV_STRICT_FLAGS -Wall -Wextra -Wpedantic -Wshadow -Wconversion)
+if(ALLDAV_WERROR)
+  list(APPEND ALLDAV_STRICT_FLAGS -Werror)
+endif()
+if(ALLDAV_SANITIZE)
+  set(ALLDAV_SAN_FLAGS -fsanitize=address,undefined -fno-omit-frame-pointer)
+  set(ALLDAV_SAN_LINK -fsanitize=address,undefined)
+endif()
+function(alldav_harden target)
+  target_compile_options(${target} PRIVATE ${ALLDAV_STRICT_FLAGS})
+  if(ALLDAV_SANITIZE)
+    target_compile_options(${target} PRIVATE ${ALLDAV_SAN_FLAGS})
+    target_link_options(${target} PRIVATE ${ALLDAV_SAN_LINK})
+  endif()
+endfunction()
+
+# Dependencies are probed, not required, at this stage: the daemon parts
+# (h2o, ldap, ical) land in later phases. Only what exists is built.
+find_package(Threads REQUIRED)
+
+include(GNUInstallDirs)
+include(CTest)
+
+add_library(alldav-util STATIC
+  src/util/buf.c
+  src/util/sha256.c
+  src/util/uri.c
+)
+target_include_directories(alldav-util PUBLIC include)
+target_link_libraries(alldav-util PUBLIC Threads::Threads)
+alldav_harden(alldav-util)
+
+add_library(davxml STATIC
+  src/xml/xml.c
+  src/xml/xmlw.c
+)
+target_include_directories(davxml PUBLIC include)
+target_link_libraries(davxml PUBLIC alldav-util)
+alldav_harden(davxml)
+
+add_library(vdir STATIC
+  src/store/vdir.c
+)
+target_include_directories(vdir PUBLIC include)
+target_link_libraries(vdir PUBLIC alldav-util davxml)
+alldav_harden(vdir)
+
+if(ALLDAV_BUILD_TESTS)
+  enable_testing()
+  add_executable(test-util tests/unit/test_util.c)
+  target_link_libraries(test-util PRIVATE alldav-util)
+alldav_harden(test-util)
+  add_test(NAME util COMMAND test-util)
+
+  add_executable(test-xml tests/unit/test_xml.c)
+  target_link_libraries(test-xml PRIVATE davxml)
+alldav_harden(test-xml)
+  add_test(NAME xml COMMAND test-xml)
+
+  add_executable(test-vdir tests/unit/test_vdir.c)
+  target_link_libraries(test-vdir PRIVATE vdir)
+alldav_harden(test-vdir)
+  add_test(NAME vdir COMMAND test-vdir
+           WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+endif()
+
+if(ALLDAV_BUILD_FUZZ)
+  add_executable(fuzz-xml tests/fuzz/fuzz_xml.c)
+  target_link_libraries(fuzz-xml PRIVATE davxml)
+alldav_harden(fuzz-xml)
+  target_compile_options(fuzz-xml PRIVATE -fsanitize=fuzzer,address)
+  target_link_options(fuzz-xml PRIVATE -fsanitize=fuzzer,address)
+
+  add_executable(fuzz-uri tests/fuzz/fuzz_uri.c)
+  target_link_libraries(fuzz-uri PRIVATE alldav-util)
+alldav_harden(fuzz-uri)
+  target_compile_options(fuzz-uri PRIVATE -fsanitize=fuzzer,address)
+  target_link_options(fuzz-uri PRIVATE -fsanitize=fuzzer,address)
+endif()
+
+# ---- libdavcore (transport-independent DAV engine + stores) ----
+add_library(davcore STATIC
+  src/core/dav.c
+  src/store/fs.c
+)
+target_include_directories(davcore PUBLIC include)
+target_link_libraries(davcore PUBLIC alldav-util davxml vdir)
+alldav_harden(davcore)
+
+add_executable(alldavd-standalone src/server/standalone.c)
+target_link_libraries(alldavd-standalone PRIVATE davcore)
+alldav_harden(alldavd-standalone)
+
+if(ALLDAV_BUILD_TESTS)
+  add_executable(test-dav tests/unit/test_dav.c)
+  target_link_libraries(test-dav PRIVATE davcore)
+alldav_harden(test-dav)
+  add_test(NAME dav COMMAND test-dav WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+endif()
+
+# ---- vendored h2o (libh2o-evloop) ----
+# deps/h2o is a full h2o checkout (submodules initialised by the operator).
+# We build only the library targets; the standalone h2o binary, mruby and
+# optional features stay off. The evloop flavour avoids a libuv dependency
+# and matches the standalone server's runtime.
+if(ALLDAV_USE_H2O)
+  if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/deps/h2o/CMakeLists.txt")
+    message(FATAL_ERROR "ALLDAV_USE_H2O=ON but deps/h2o not found; clone --recurse-submodules https://github.com/h2o/h2o deps/h2o")
+  endif()
+  set(WITH_MRUBY OFF CACHE BOOL "" FORCE)
+  set(WITH_CCACHE OFF CACHE BOOL "" FORCE)
+  set(WITH_BROTLI OFF CACHE BOOL "" FORCE)
+  set(WITH_ZSTD OFF CACHE BOOL "" FORCE)
+  set(WITHOUT_LIBS OFF CACHE BOOL "" FORCE)
+  set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
+  add_subdirectory(deps/h2o EXCLUDE_FROM_ALL)
+  # h2o's CMake creates targets h2o, libh2o, libh2o-evloop; link the evloop one.
+  add_executable(alldavd-h2o src/server/h2o_adapter.c)
+  target_link_libraries(alldavd-h2o PRIVATE davcore libh2o-evloop)
+  target_compile_definitions(alldavd-h2o PRIVATE H2O_USE_LIBUV=0)
+  target_include_directories(alldavd-h2o SYSTEM PRIVATE deps/h2o/include deps/h2o/deps/picotls/include deps/h2o/deps/quicly/include)
+alldav_harden(alldavd-h2o)
+endif()

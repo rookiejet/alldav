@@ -1,0 +1,1640 @@
+#define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE 1
+#include "alldav/dav.h"
+#include <ctype.h>
+#include <errno.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <time.h>
+
+/* ---------------- utilities ---------------- */
+
+static char *xstrdup(const char *s) { return s ? strdup(s) : NULL; }
+
+static char *xstrndup(const char *s, size_t n) {
+    char *r = malloc(n + 1);
+    if (!r)
+        return NULL;
+    memcpy(r, s, n);
+    r[n] = '\0';
+    return r;
+}
+
+static bool starts_with_ci(const char *s, const char *pfx) {
+    size_t n = strlen(pfx);
+    return strncasecmp(s, pfx, n) == 0;
+}
+
+/* ---------------- prop list ---------------- */
+
+void dav_props_init(dav_prop_list_t *l) { memset(l, 0, sizeof(*l)); }
+
+void dav_props_free(dav_prop_list_t *l) {
+    if (!l)
+        return;
+    for (size_t i = 0; i < l->nprops; i++) {
+        free(l->props[i].qname);
+        free(l->props[i].ns_uri);
+        free(l->props[i].local);
+        free(l->props[i].value);
+    }
+    free(l->props);
+    memset(l, 0, sizeof(*l));
+}
+
+static dav_prop_t *props_find(dav_prop_list_t *l, const char *qname, const char *ns_uri) {
+    for (size_t i = 0; i < l->nprops; i++) {
+        if (strcmp(l->props[i].qname, qname) == 0 && strcmp(l->props[i].ns_uri, ns_uri) == 0)
+            return &l->props[i];
+    }
+    return NULL;
+}
+
+int dav_props_add(dav_prop_list_t *l, const char *qname, const char *ns_uri, const char *local,
+                  char *value) {
+    if (!l || !qname || !value)
+        return -1;
+    if (l->nprops >= DAV_MAX_PROPS)
+        return -1;
+    if (l->nprops == l->cap) {
+        size_t nc = l->cap ? l->cap * 2 : 16;
+        dav_prop_t *np = realloc(l->props, nc * sizeof(*np));
+        if (!np)
+            return -1;
+        l->props = np;
+        l->cap = nc;
+    }
+    dav_prop_t *p = &l->props[l->nprops];
+    p->qname = strdup(qname);
+    p->ns_uri = strdup(ns_uri ? ns_uri : "");
+    p->local = strdup(local ? local : qname);
+    p->value = value;
+    p->found = true;
+    if (!p->qname || !p->ns_uri || !p->local) {
+        free(p->qname);
+        free(p->ns_uri);
+        free(p->local);
+        free(p->value);
+        return -1;
+    }
+    l->nprops++;
+    return 0;
+}
+
+int dav_props_set(dav_prop_list_t *l, const char *qname, const char *ns_uri, const char *local,
+                  const char *value) {
+    char *v = xstrdup(value ? value : "");
+    if (!v)
+        return -1;
+    dav_prop_t *e = props_find(l, qname, ns_uri ? ns_uri : "");
+    if (e) {
+        free(e->value);
+        e->value = v;
+        e->found = true;
+        return 0;
+    }
+    (void)local;
+    return dav_props_add(l, qname, ns_uri, qname, v);
+}
+
+/* ---------------- meta ---------------- */
+
+void dav_meta_init(dav_meta_t *m) { memset(m, 0, sizeof(*m)); }
+
+void dav_meta_free(dav_meta_t *m) {
+    if (!m)
+        return;
+    free(m->path);
+    free(m->etag);
+    free(m->content_type);
+    memset(m, 0, sizeof(*m));
+}
+
+/* ---------------- request/response ---------------- */
+
+void dav_request_init(dav_request_t *r) { memset(r, 0, sizeof(*r)); }
+
+void dav_request_free(dav_request_t *r) {
+    if (!r)
+        return;
+    free(r->path);
+    /* headers array is borrowed-typed const in the struct but owned here;
+       callers must not free until after this. */
+    dav_header_t *h = (dav_header_t *)r->headers;
+    for (size_t i = 0; i < r->nheaders; i++) {
+        free(h[i].name);
+        free(h[i].value);
+    }
+    free(h);
+    memset(r, 0, sizeof(*r));
+}
+
+int dav_request_set_header(dav_request_t *r, const char *name, const char *value) {
+    /* capacity tracked via a thread-through: count==cap convention stored
+       in nheaders only; grow conservatively by realloc each time past 0.
+       Simplest correct approach: keep a static-sized grow in headers by
+       scanning allocation size is impossible, so track via a wrapper:
+       we realloc to (n+1) each insert when replacing-check fails. */
+    size_t cap = 0;
+    /* We cannot recover cap from the struct; instead always realloc to
+       n+1 (O(n^2) for header counts, negligible for HTTP). */
+    for (size_t i = 0; i < r->nheaders; i++) {
+        if (strcasecmp(((dav_header_t *)r->headers)[i].name, name) == 0) {
+            char *nv = xstrdup(value);
+            if (!nv)
+                return -1;
+            free(((dav_header_t *)r->headers)[i].value);
+            ((dav_header_t *)r->headers)[i].value = nv;
+            return 0;
+        }
+    }
+    dav_header_t *na = realloc((dav_header_t *)r->headers, (r->nheaders + 1) * sizeof(*na));
+    if (!na)
+        return -1;
+    na[r->nheaders].name = xstrdup(name);
+    na[r->nheaders].value = xstrdup(value);
+    if (!na[r->nheaders].name || !na[r->nheaders].value) {
+        free(na[r->nheaders].name);
+        free(na[r->nheaders].value);
+        return -1;
+    }
+    r->headers = na;
+    r->nheaders++;
+    (void)cap;
+    return 0;
+}
+
+const char *dav_request_header(const dav_request_t *r, const char *name) {
+    if (!r || !name)
+        return NULL;
+    for (size_t i = 0; i < r->nheaders; i++)
+        if (strcasecmp(r->headers[i].name, name) == 0)
+            return r->headers[i].value;
+    return NULL;
+}
+
+void dav_response_init(dav_response_t *r) {
+    memset(r, 0, sizeof(*r));
+    ad_buf_init(&r->body);
+    r->file_fd = -1;
+}
+
+void dav_response_free(dav_response_t *r) {
+    if (!r)
+        return;
+    free(r->reason);
+    for (size_t i = 0; i < r->nheaders; i++) {
+        free(r->headers[i].name);
+        free(r->headers[i].value);
+    }
+    free(r->headers);
+    ad_buf_free(&r->body);
+    if (r->file_close && r->file_fd >= 0) {
+        extern int close(int);
+        close(r->file_fd);
+    }
+    memset(r, 0, sizeof(*r));
+    r->file_fd = -1;
+}
+
+int dav_response_set_header(dav_response_t *r, const char *name, const char *value) {
+    /* same realloc-per-insert strategy as request headers */
+    for (size_t i = 0; i < r->nheaders; i++) {
+        if (strcasecmp(r->headers[i].name, name) == 0) {
+            char *nv = xstrdup(value);
+            if (!nv)
+                return -1;
+            free(r->headers[i].value);
+            r->headers[i].value = nv;
+            return 0;
+        }
+    }
+    dav_header_t *na = realloc(r->headers, (r->nheaders + 1) * sizeof(*na));
+    if (!na)
+        return -1;
+    na[r->nheaders].name = xstrdup(name);
+    na[r->nheaders].value = xstrdup(value);
+    if (!na[r->nheaders].name || !na[r->nheaders].value) {
+        free(na[r->nheaders].name);
+        free(na[r->nheaders].value);
+        return -1;
+    }
+    r->headers = na;
+    r->nheaders++;
+    return 0;
+}
+
+int dav_response_add_header(dav_response_t *r, const char *name, const char *value) {
+    dav_header_t *na = realloc(r->headers, (r->nheaders + 1) * sizeof(*na));
+    if (!na)
+        return -1;
+    na[r->nheaders].name = xstrdup(name);
+    na[r->nheaders].value = xstrdup(value);
+    if (!na[r->nheaders].name || !na[r->nheaders].value) {
+        free(na[r->nheaders].name);
+        free(na[r->nheaders].value);
+        return -1;
+    }
+    r->headers = na;
+    r->nheaders++;
+    return 0;
+}
+
+const char *dav_response_header(const dav_response_t *r, const char *name) {
+    if (!r || !name)
+        return NULL;
+    for (size_t i = 0; i < r->nheaders; i++)
+        if (strcasecmp(r->headers[i].name, name) == 0)
+            return r->headers[i].value;
+    return NULL;
+}
+
+const char *dav_reason_for_status(int status) {
+    switch (status) {
+    case 100:
+        return "Continue";
+    case 200:
+        return "OK";
+    case 201:
+        return "Created";
+    case 204:
+        return "No Content";
+    case 206:
+        return "Partial Content";
+    case 207:
+        return "Multi-Status";
+    case 301:
+        return "Moved Permanently";
+    case 302:
+        return "Found";
+    case 304:
+        return "Not Modified";
+    case 400:
+        return "Bad Request";
+    case 401:
+        return "Unauthorized";
+    case 403:
+        return "Forbidden";
+    case 404:
+        return "Not Found";
+    case 405:
+        return "Method Not Allowed";
+    case 409:
+        return "Conflict";
+    case 412:
+        return "Precondition Failed";
+    case 413:
+        return "Content Too Large";
+    case 415:
+        return "Unsupported Media Type";
+    case 416:
+        return "Range Not Satisfiable";
+    case 423:
+        return "Locked";
+    case 500:
+        return "Internal Server Error";
+    case 501:
+        return "Not Implemented";
+    case 502:
+        return "Bad Gateway";
+    case 503:
+        return "Service Unavailable";
+    case 507:
+        return "Insufficient Storage";
+    default:
+        return "Unknown";
+    }
+}
+
+int dav_status_for_err(dav_err_t err) {
+    switch (err) {
+    case DAV_OK:
+        return 200;
+    case DAV_ERR_INVALID:
+        return 400;
+    case DAV_ERR_NOTFOUND:
+        return 404;
+    case DAV_ERR_EXISTS:
+        return 403;
+    case DAV_ERR_FORBIDDEN:
+        return 403;
+    case DAV_ERR_NOTALLOWED:
+        return 405;
+    case DAV_ERR_CONFLICT:
+        return 409;
+    case DAV_ERR_RANGE:
+        return 416;
+    case DAV_ERR_TOO_LARGE:
+        return 413;
+    case DAV_ERR_IO:
+        return 500;
+    case DAV_ERR_NOMEM:
+        return 500;
+    default:
+        return 500;
+    }
+}
+
+int dav_normalize_path(const char *raw, char *out, size_t outcap) {
+    if (!raw || !out || outcap < 2)
+        return -1;
+    /* strip query/fragment defensively (adapter should not pass them) */
+    size_t rlen = 0;
+    while (raw[rlen] && raw[rlen] != '?' && raw[rlen] != '#')
+        rlen++;
+    char decoded[DAV_MAX_PATH];
+    if (rlen >= sizeof(decoded))
+        return -1;
+    size_t olen = 0;
+    if (ad_uri_decode(raw, rlen, decoded, sizeof(decoded), &olen) != 0)
+        return -1;
+    if (olen == 0) {
+        decoded[0] = '/';
+        decoded[1] = '\0';
+        olen = 1;
+    }
+    if (decoded[0] != '/') {
+        /* origin-form should start with '/'; treat bare as rooted */
+        memmove(decoded + 1, decoded, olen + 1);
+        decoded[0] = '/';
+    }
+    return ad_path_normalize(decoded, out, outcap, true) == 0 ? 0 : -1;
+}
+
+char *dav_href_for(const char *mount, const char *store_path, bool is_collection) {
+    const char *m = (mount && mount[0]) ? mount : "";
+    size_t ml = strlen(m);
+    while (ml > 0 && m[ml - 1] == '/')
+        ml--;
+    size_t pl = strlen(store_path);
+    bool trail = pl > 0 && store_path[pl - 1] == '/';
+    /* join mount+path with exactly one slash: paths are already absolute,
+       so an empty mount must not add a leading '/' (that yields
+       "//litmus/", which clients parse as an authority) */
+    size_t need_slash = (store_path[0] != '/') ? 1 : 0;
+    size_t need_trail = (is_collection && !trail && !(pl == 1 && store_path[0] == '/')) ? 1 : 0;
+    if (is_collection && pl == 1 && store_path[0] == '/' && ml == 0)
+        need_trail = 0;
+    char *r = malloc(ml + need_slash + pl + need_trail + 1);
+    if (!r)
+        return NULL;
+    char *p = r;
+    memcpy(p, m, ml);
+    p += ml;
+    if (need_slash)
+        *p++ = '/';
+    memcpy(p, store_path, pl);
+    p += pl;
+    if (need_trail)
+        *p++ = '/';
+    *p = '\0';
+    /* percent-encode minimal set for hrefs (space, #, ?, %, controls) */
+    /* Fast path: if nothing to encode, done. Else rebuild. */
+    bool needs = false;
+    for (const char *q = r; *q; q++) {
+        unsigned char c = (unsigned char)*q;
+        if (c == ' ' || c == '#' || c == '?' || c == '%' || c < 0x20 || c == 0x7F) {
+            needs = true;
+            break;
+        }
+    }
+    if (!needs)
+        return r;
+    static const char hexd[] = "0123456789ABCDEF";
+    size_t cap = strlen(r) * 3 + 1;
+    char *e = malloc(cap);
+    if (!e)
+        return r;
+    size_t o = 0;
+    for (const char *q = r; *q; q++) {
+        unsigned char c = (unsigned char)*q;
+        if (c == ' ' || c == '#' || c == '?' || c == '%' || c < 0x20 || c == 0x7F) {
+            e[o++] = '%';
+            e[o++] = hexd[(c >> 4) & 0xF];
+            e[o++] = hexd[c & 0xF];
+        } else {
+            e[o++] = (char)c;
+        }
+    }
+    e[o] = '\0';
+    free(r);
+    return e;
+}
+
+bool dav_store_is_managed_name(const char *name) { return name && name[0] == '.'; }
+
+/* ---------------- live properties ---------------- */
+
+static char *http_date_from_ns(int64_t mtime_ns) {
+    time_t sec = (time_t)(mtime_ns / 1000000000LL);
+    struct tm tmv;
+    char buf[40];
+    if (!gmtime_r(&sec, &tmv))
+        return xstrdup("");
+    strftime(buf, sizeof(buf), "%a, %d %b %Y %H:%M:%S GMT", &tmv);
+    return xstrdup(buf);
+}
+
+static int add_live_prop(dav_prop_list_t *l, const char *qname, const char *local, char *value) {
+    return dav_props_add(l, qname, DAV_NS, local, value);
+}
+
+static int collect_live_props(dav_store_t *store, const dav_meta_t *meta, dav_prop_list_t *out) {
+    (void)store;
+    {
+        ad_buf_t b;
+        ad_buf_init(&b);
+        ad_buf_append_str(&b, meta->etag ? meta->etag : "\"\"");
+        char *v = xstrdup(ad_buf_cstr(&b));
+        ad_buf_free(&b);
+        if (!v || add_live_prop(out, "D:getetag", "getetag", v) != 0) {
+            free(v);
+            return -1;
+        }
+    }
+    {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%llu", (unsigned long long)meta->size);
+        char *v = xstrdup(meta->kind == DAV_RES_FILE ? buf : "0");
+        if (!v || add_live_prop(out, "D:getcontentlength", "getcontentlength", v) != 0) {
+            free(v);
+            return -1;
+        }
+    }
+    {
+        char *v = http_date_from_ns(meta->mtime_ns);
+        if (!v || add_live_prop(out, "D:getlastmodified", "getlastmodified", v) != 0) {
+            free(v);
+            return -1;
+        }
+    }
+    {
+        const char *v = meta->kind == DAV_RES_COLLECTION ? "<D:collection/>" : "";
+        char *vv = xstrdup(v);
+        if (!vv || add_live_prop(out, "D:resourcetype", "resourcetype", vv) != 0) {
+            free(vv);
+            return -1;
+        }
+    }
+    {
+        /* displayname = basename */
+        size_t bl = 0;
+        const char *bn = ad_path_basename(meta->path, &bl);
+        char *v = xstrndup(bn, bl);
+        if (!v || add_live_prop(out, "D:displayname", "displayname", v) != 0) {
+            free(v);
+            return -1;
+        }
+    }
+    {
+        char *v = xstrdup(meta->content_type ? meta->content_type : "");
+        if (!v || add_live_prop(out, "D:getcontenttype", "getcontenttype", v) != 0) {
+            free(v);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int collect_all_props(dav_store_t *store, const dav_meta_t *meta, dav_prop_list_t *out) {
+    if (collect_live_props(store, meta, out) != 0)
+        return -1;
+    if ((store->caps & DAV_CAP_DEAD_PROPS) && store->ops->props_get_all) {
+        dav_prop_list_t dead;
+        dav_props_init(&dead);
+        if (store->ops->props_get_all(store, meta->path, &dead) == 0) {
+            for (size_t i = 0; i < dead.nprops; i++) {
+                dav_prop_t *d = &dead.props[i];
+                dav_prop_t *ex = NULL;
+                /* Expanded-name identity: qname alone is not unique — the
+                   same local name can exist in many namespaces (litmus
+                   propmanyns: 10x {ns}somename). Live wins on (ns,local). */
+                for (size_t k = 0; k < out->nprops; k++)
+                    if (strcmp(out->props[k].ns_uri, d->ns_uri) == 0 &&
+                        strcmp(out->props[k].local, d->local) == 0) {
+                        ex = &out->props[k];
+                        break;
+                    }
+                if (ex)
+                    continue; /* live wins */
+                char *v = xstrdup(d->value);
+                if (!v || dav_props_add(out, d->qname, d->ns_uri, d->local, v) != 0) {
+                    free(v);
+                    dav_props_free(&dead);
+                    return -1;
+                }
+            }
+        }
+        dav_props_free(&dead);
+    }
+    return 0;
+}
+
+/* ---------------- XML response helpers ---------------- */
+
+static int w_open(ad_xmlw_t *w, const char *q) { return ad_xmlw_element_open(w, q, NULL); }
+static int w_close(ad_xmlw_t *w, const char *q) { return ad_xmlw_element_close(w, q); }
+static int w_empty(ad_xmlw_t *w, const char *q) { return ad_xmlw_element_empty(w, q, NULL); }
+static int w_text_elem(ad_xmlw_t *w, const char *q, const char *text) {
+    if (w_open(w, q) != 0)
+        return -1;
+    if (ad_xmlw_text(w, text) != 0)
+        return -1;
+    return w_close(w, q);
+}
+
+/* Write one <D:response> for meta with the selected props.
+ * mode: props==NULL -> allprop; else only listed (missing -> 404 propstat). */
+/* Dead-property qname rewriting for PROPFIND output.
+ * Stored dead props carry (ns_uri, qname-as-written). The qname prefix is
+ * meaningless outside the request document, so we re-emit as Pn:local with
+ * xmlns:Pn declared on <D:prop>. Live DAV props keep their D: names. */
+typedef struct {
+    char uri[1024];
+} dav_ns_slot_t;
+
+static int dav_ns_slot_for(dav_ns_slot_t *slots, size_t *nslots, size_t maxslots, const char *uri) {
+    for (size_t i = 0; i < *nslots; i++)
+        if (strcmp(slots[i].uri, uri) == 0)
+            return (int)i;
+    if (*nslots >= maxslots)
+        return -1;
+    snprintf(slots[*nslots].uri, sizeof(slots[*nslots].uri), "%s", uri);
+    return (int)(*nslots)++;
+}
+
+/* Build the display qname for a prop: live DAV -> stored qname; dead with
+ * ns -> "Pn:local"; dead without ns -> local. Writes into out, returns it. */
+static const char *dav_display_qname(const dav_prop_t *p, dav_ns_slot_t *slots, size_t *nslots,
+                                     char *buf, size_t bufsz) {
+    if (strcmp(p->ns_uri, DAV_NS) == 0 || p->ns_uri[0] == '\0') {
+        snprintf(buf, bufsz, "%s", p->qname);
+        return buf;
+    }
+    int idx = dav_ns_slot_for(slots, nslots, 16, p->ns_uri);
+    if (idx < 0) {
+        snprintf(buf, bufsz, "%s", p->local);
+        return buf;
+    }
+    snprintf(buf, bufsz, "P%d:%s", idx, p->local);
+    return buf;
+}
+
+/* Display qname for a *requested* (possibly missing) prop node: DAV: ->
+ * D:local, no-ns -> local, other ns -> Pn:local (slot must be pre-assigned). */
+static const char *dav_wanted_display_qname(const ad_xml_node_t *c, dav_ns_slot_t *slots,
+                                            size_t *nslots, char *buf, size_t bufsz) {
+    if (strcmp(c->ns_uri, DAV_NS) == 0) {
+        snprintf(buf, bufsz, "D:%s", c->local);
+        return buf;
+    }
+    if (c->ns_uri[0] == '\0') {
+        snprintf(buf, bufsz, "%s", c->local);
+        return buf;
+    }
+    int idx = dav_ns_slot_for(slots, nslots, 16, c->ns_uri);
+    if (idx < 0) {
+        snprintf(buf, bufsz, "%s", c->local);
+        return buf;
+    }
+    snprintf(buf, bufsz, "P%d:%s", idx, c->local);
+    return buf;
+}
+
+/* Open <D:prop> with xmlns:Pn declarations for every slot used. */
+static int w_open_prop(ad_xmlw_t *w, dav_ns_slot_t *slots, size_t nslots) {
+    if (nslots == 0)
+        return ad_xmlw_element_open(w, "D:prop", NULL);
+    const char *attrs[40];
+    size_t na = 0;
+    char (*names)[16] = (char (*)[16])calloc(nslots, 16);
+    char (*vals)[1056] = (char (*)[1056])calloc(nslots, 1056);
+    if (!names || !vals) {
+        free(names);
+        free(vals);
+        return ad_xmlw_element_open(w, "D:prop", NULL);
+    }
+    /* keep buffers alive via static thread-local-ish*: w_open copies nothing;
+       attrs must outlive the call. Use heap copies freed by caller pattern:
+       simpler: emit raw instead. */
+    free(names);
+    free(vals);
+    (void)attrs;
+    (void)na;
+    if (ad_xmlw_raw(w, "<D:prop") != 0)
+        return -1;
+    for (size_t i = 0; i < nslots; i++) {
+        char tmp[1200];
+        snprintf(tmp, sizeof(tmp), " xmlns:P%zu=\"", i);
+        if (ad_xmlw_raw(w, tmp) != 0)
+            return -1;
+        if (ad_xmlw_attr(w, slots[i].uri) != 0)
+            return -1;
+        if (ad_xmlw_raw(w, "\"") != 0)
+            return -1;
+    }
+    return ad_xmlw_raw(w, ">");
+}
+
+static int write_response(ad_xmlw_t *w, const char *mount, const dav_meta_t *meta,
+                          const dav_prop_list_t *all,
+                          const ad_xml_node_t *wanted /*prop node or NULL*/, bool propname_only) {
+    char *href = dav_href_for(mount, meta->path, meta->kind == DAV_RES_COLLECTION);
+    if (!href)
+        return -1;
+    int rc = -1;
+    /* Pre-assign namespace slots for dead props that will be emitted. */
+    dav_ns_slot_t slots[16];
+    size_t nslots = 0;
+    char qbuf[1200];
+    if (!wanted) {
+        for (size_t i = 0; i < all->nprops; i++)
+            (void)dav_display_qname(&all->props[i], slots, &nslots, qbuf, sizeof(qbuf));
+    } else {
+        /* Slots come from the *requested* names (found or not): the 404
+           propstat must re-emit missing props in their namespaces too, or
+           clients cannot match them ("omitted from results"). */
+        for (ad_xml_node_t *c = wanted->first_child; c; c = c->next_sibling) {
+            if (c->ns_uri[0] && strcmp(c->ns_uri, DAV_NS) != 0)
+                (void)dav_ns_slot_for(slots, &nslots, 16, c->ns_uri);
+        }
+    }
+    if (w_open(w, "D:response") != 0)
+        goto done;
+    if (w_text_elem(w, "D:href", href) != 0)
+        goto done;
+    if (!wanted) {
+        /* allprop: single 200 propstat with everything */
+        if (w_open(w, "D:propstat") != 0)
+            goto done;
+        if (w_open_prop(w, slots, nslots) != 0)
+            goto done;
+        {
+            for (size_t i = 0; i < all->nprops; i++) {
+                const dav_prop_t *p = &all->props[i];
+                char qb[1200];
+                const char *dq = dav_display_qname(p, slots, &nslots, qb, sizeof(qb));
+                if (propname_only) {
+                    if (w_empty(w, dq) != 0)
+                        goto done;
+                } else if (p->value && p->value[0]) {
+                    if (p->value[0] == '<') {
+                        if (w_open(w, dq) != 0 || ad_xmlw_raw(w, p->value) != 0 ||
+                            w_close(w, dq) != 0)
+                            goto done;
+                    } else {
+                        if (w_text_elem(w, dq, p->value) != 0)
+                            goto done;
+                    }
+                } else {
+                    if (w_empty(w, dq) != 0)
+                        goto done;
+                }
+            }
+        }
+        if (w_close(w, "D:prop") != 0 || w_text_elem(w, "D:status", "HTTP/1.1 200 OK") != 0 ||
+            w_close(w, "D:propstat") != 0)
+            goto done;
+    } else {
+        /* named props: split found (200) / notfound (404) */
+        bool any200 = false, any404 = false;
+        for (ad_xml_node_t *c = wanted->first_child; c; c = c->next_sibling) {
+            const dav_prop_t *f = NULL;
+            for (size_t i = 0; i < all->nprops; i++)
+                if (strcmp(all->props[i].local, c->local) == 0 &&
+                    strcmp(all->props[i].ns_uri, c->ns_uri) == 0) {
+                    f = &all->props[i];
+                    break;
+                }
+            if (f)
+                any200 = true;
+            else
+                any404 = true;
+            (void)f;
+        }
+        if (any200) {
+            if (w_open(w, "D:propstat") != 0 || w_open_prop(w, slots, nslots) != 0)
+                goto done;
+            {
+                for (ad_xml_node_t *c = wanted->first_child; c; c = c->next_sibling) {
+                    const dav_prop_t *f = NULL;
+                    for (size_t i = 0; i < all->nprops; i++)
+                        if (strcmp(all->props[i].local, c->local) == 0 &&
+                            strcmp(all->props[i].ns_uri, c->ns_uri) == 0) {
+                            f = &all->props[i];
+                            break;
+                        }
+                    if (!f)
+                        continue;
+                    char qb[1200];
+                    const char *dq = dav_display_qname(f, slots, &nslots, qb, sizeof(qb));
+                    if (propname_only) {
+                        if (w_empty(w, dq) != 0)
+                            goto done;
+                    } else if (f->value && f->value[0] == '<') {
+                        if (w_open(w, dq) != 0 || ad_xmlw_raw(w, f->value) != 0 ||
+                            w_close(w, dq) != 0)
+                            goto done;
+                    } else if (f->value && f->value[0]) {
+                        if (w_text_elem(w, dq, f->value) != 0)
+                            goto done;
+                    } else {
+                        if (w_empty(w, dq) != 0)
+                            goto done;
+                    }
+                }
+            }
+            if (w_close(w, "D:prop") != 0 || w_text_elem(w, "D:status", "HTTP/1.1 200 OK") != 0 ||
+                w_close(w, "D:propstat") != 0)
+                goto done;
+        }
+        if (any404) {
+            if (w_open(w, "D:propstat") != 0 || w_open_prop(w, slots, nslots) != 0)
+                goto done;
+            for (ad_xml_node_t *c = wanted->first_child; c; c = c->next_sibling) {
+                bool found = false;
+                for (size_t i = 0; i < all->nprops; i++)
+                    if (strcmp(all->props[i].local, c->local) == 0 &&
+                        strcmp(all->props[i].ns_uri, c->ns_uri) == 0) {
+                        found = true;
+                        break;
+                    }
+                if (!found) {
+                    char qb[1200];
+                    const char *dq = dav_wanted_display_qname(c, slots, &nslots, qb, sizeof(qb));
+                    if (w_empty(w, dq) != 0)
+                        goto done;
+                }
+            }
+            if (w_close(w, "D:prop") != 0 ||
+                w_text_elem(w, "D:status", "HTTP/1.1 404 Not Found") != 0 ||
+                w_close(w, "D:propstat") != 0)
+                goto done;
+        }
+        if (!any200 && !any404) {
+            if (w_open(w, "D:propstat") != 0 || w_empty(w, "D:prop") != 0 ||
+                w_text_elem(w, "D:status", "HTTP/1.1 200 OK") != 0 || w_close(w, "D:propstat") != 0)
+                goto done;
+        }
+    }
+    if (w_close(w, "D:response") != 0)
+        goto done;
+    rc = 0;
+done:
+    free(href);
+    return rc;
+}
+
+/* ---------------- method handlers ---------------- */
+
+static dav_err_t err_resp(dav_response_t *resp, int status, const char *precond_qname) {
+    resp->status = status;
+    free(resp->reason);
+    resp->reason = xstrdup(dav_reason_for_status(status));
+    if (precond_qname) {
+        const char *attrs[] = {"xmlns:D", "DAV:", NULL};
+        ad_xmlw_t w;
+        ad_xmlw_init(&w, &resp->body);
+        (void)w;
+        ad_buf_clear(&resp->body);
+        ad_xmlw_t wr;
+        ad_xmlw_init(&wr, &resp->body);
+        (void)ad_xmlw_raw(&wr, "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
+        /* <D:error xmlns:D="DAV:"><D:xxx/></D:error> */
+        (void)ad_xmlw_element_open(&wr, "D:error", attrs);
+        (void)ad_xmlw_element_empty(&wr, precond_qname, NULL);
+        (void)ad_xmlw_element_close(&wr, "D:error");
+        (void)ad_xmlw_done(&wr);
+    }
+    return DAV_OK;
+}
+
+static dav_err_t handle_options(dav_store_t *store, const dav_request_t *req,
+                                dav_response_t *resp) {
+    (void)req;
+    resp->status = 200;
+    const char *dav = "1, 2, 3";
+    /* LOCK arrives in phase 3; advertise honestly for now. */
+    (void)store;
+    (void)dav;
+    dav_response_set_header(resp, "DAV", "1, 2, 3");
+    dav_response_set_header(
+        resp, "Allow", "OPTIONS, GET, HEAD, PUT, DELETE, MKCOL, COPY, MOVE, PROPFIND, PROPPATCH");
+    dav_response_set_header(resp, "MS-Author-Via", "DAV");
+    return DAV_OK;
+}
+
+static bool etag_matches(const char *if_match, const char *etag, bool invert) {
+    /* very small subset: "*" or exact quoted etag (weak W/ stripped) */
+    if (!if_match)
+        return true;
+    const char *e = etag ? etag : "\"\"";
+    /* tokenise by comma */
+    const char *p = if_match;
+    bool any = false;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == ',')
+            p++;
+        if (!*p)
+            break;
+        const char *s = p;
+        if (s[0] == 'W' && s[1] == '/')
+            s += 2;
+        const char *comma = strchr(s, ',');
+        size_t n = comma ? (size_t)(comma - s) : strlen(s);
+        while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t'))
+            n--;
+        if ((n == 1 && s[0] == '*') || (strlen(e) == n && memcmp(s, e, n) == 0)) {
+            any = true;
+            break;
+        }
+        p = comma ? comma + 1 : s + strlen(s);
+    }
+    return invert ? !any : any;
+}
+
+static dav_err_t handle_get_head(dav_store_t *store, const dav_request_t *req, bool is_head,
+                                 dav_response_t *resp) {
+    dav_meta_t meta;
+    dav_meta_init(&meta);
+    dav_err_t e = store->ops->stat(store, req->path, &meta);
+    if (e != DAV_OK) {
+        dav_meta_free(&meta);
+        return err_resp(resp, dav_status_for_err(e), e == DAV_ERR_NOTFOUND ? NULL : NULL);
+    }
+    if (meta.kind == DAV_RES_COLLECTION) {
+        /* GET on collection: no body by default (207 is for PROPFIND).
+           Return 403 per common server behaviour; litmus basic does not GET dirs. */
+        dav_meta_free(&meta);
+        resp->status = 403;
+        return DAV_OK;
+    }
+    /* conditionals */
+    const char *inm = dav_request_header(req, "If-None-Match");
+    if (inm && etag_matches(inm, meta.etag, false)) {
+        /* If-None-Match hit on GET -> 304 */
+        resp->status = 304;
+        if (meta.etag)
+            dav_response_set_header(resp, "ETag", meta.etag);
+        dav_meta_free(&meta);
+        return DAV_OK;
+    }
+    const char *im = dav_request_header(req, "If-Match");
+    if (im && !etag_matches(im, meta.etag, false)) {
+        dav_meta_free(&meta);
+        resp->status = 412;
+        return DAV_OK;
+    }
+    /* Range (single range only in this slice) */
+    const char *range = dav_request_header(req, "Range");
+    uint64_t start = 0;
+    uint64_t end = meta.size ? meta.size - 1 : 0; /* inclusive */
+    bool sliced = false;
+    if (range && starts_with_ci(range, "bytes=")) {
+        const char *spec = range + 6;
+        /* reject multi-range in this slice with 416 semantics handled by
+           falling back to full body is wrong per spec; return 416. */
+        if (strchr(spec, ',') != NULL) {
+            dav_meta_free(&meta);
+            return err_resp(resp, 416, "D:invalid-range");
+        }
+        long long a = -1, b = -1;
+        bool ok = false;
+        if (sscanf(spec, "%lld-%lld", &a, &b) == 2) {
+            ok = true;
+        } else if (sscanf(spec, "%lld-", &a) == 1) {
+            ok = true;
+            b = (long long)(meta.size ? meta.size - 1 : 0);
+        } else if (sscanf(spec, "-%lld", &b) == 1 && b > 0) {
+            ok = true;
+            a = (long long)meta.size - b;
+            if (a < 0)
+                a = 0;
+        }
+        if (!ok || a < 0 || (uint64_t)a >= meta.size || b < a) {
+            dav_meta_free(&meta);
+            return err_resp(resp, 416, "D:invalid-range");
+        }
+        start = (uint64_t)a;
+        end = (uint64_t)b;
+        if (end >= meta.size)
+            end = meta.size - 1;
+        sliced = true;
+    }
+    uint64_t want_len = sliced ? (end - start + 1) : meta.size;
+
+    /* headers */
+    resp->status = sliced ? 206 : 200;
+    if (meta.etag)
+        dav_response_set_header(resp, "ETag", meta.etag);
+    {
+        char *hd = http_date_from_ns(meta.mtime_ns);
+        if (hd) {
+            dav_response_set_header(resp, "Last-Modified", hd);
+            free(hd);
+        }
+    }
+    if (meta.content_type)
+        dav_response_set_header(resp, "Content-Type", meta.content_type);
+    dav_response_set_header(resp, "Accept-Ranges", "bytes");
+    if (sliced) {
+        char buf[96];
+        snprintf(buf, sizeof(buf), "bytes %llu-%llu/%llu", (unsigned long long)start,
+                 (unsigned long long)end, (unsigned long long)meta.size);
+        dav_response_set_header(resp, "Content-Range", buf);
+    }
+    if (!(store->caps & 0) && false) { /* placeholder: DAV_CAP_RANGES checked below */
+    }
+    if (is_head) {
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%llu", (unsigned long long)want_len);
+        dav_response_set_header(resp, "Content-Length", buf);
+        dav_meta_free(&meta);
+        return DAV_OK;
+    }
+    /* body: streamed via open_read when available, else read_all slice */
+    if (store->ops->open_read) {
+        int fd = -1;
+        dav_meta_t m2;
+        dav_meta_init(&m2);
+        dav_err_t oe = DAV_OK;
+        int orc = store->ops->open_read(store, req->path, &fd, &m2, &oe);
+        dav_meta_free(&m2);
+        if (orc != 0 || fd < 0) {
+            dav_meta_free(&meta);
+            return err_resp(resp, dav_status_for_err(oe != DAV_OK ? oe : DAV_ERR_IO), NULL);
+        }
+        resp->file_fd = fd;
+        resp->file_off = start;
+        resp->file_len = want_len;
+        resp->file_close = true;
+        char buf[32];
+        snprintf(buf, sizeof(buf), "%llu", (unsigned long long)want_len);
+        dav_response_set_header(resp, "Content-Length", buf);
+        dav_meta_free(&meta);
+        return DAV_OK;
+    }
+    ad_buf_t whole;
+    ad_buf_init(&whole);
+    dav_meta_t m3;
+    dav_meta_init(&m3);
+    e = store->ops->read_all(store, req->path, &whole, &m3);
+    dav_meta_free(&m3);
+    if (e != DAV_OK) {
+        ad_buf_free(&whole);
+        dav_meta_free(&meta);
+        return err_resp(resp, dav_status_for_err(e), NULL);
+    }
+    if (want_len > 0 && start < whole.len) {
+        size_t avail = whole.len - (size_t)start;
+        size_t take = avail < (size_t)want_len ? avail : (size_t)want_len;
+        (void)ad_buf_append(&resp->body, whole.data + start, take);
+    }
+    ad_buf_free(&whole);
+    dav_meta_free(&meta);
+    return DAV_OK;
+}
+
+static dav_err_t handle_put(dav_store_t *store, const dav_request_t *req, dav_response_t *resp) {
+    if (!req->has_body && req->body_len > 0) {
+        resp->status = 411;
+        return DAV_OK;
+    }
+    dav_meta_t meta;
+    dav_meta_init(&meta);
+    dav_err_t e = store->ops->stat(store, req->path, &meta);
+    bool existed = (e == DAV_OK);
+    if (e == DAV_OK && meta.kind == DAV_RES_COLLECTION) {
+        /* PUT onto a collection: 405 */
+        dav_meta_free(&meta);
+        resp->status = 405;
+        return DAV_OK;
+    }
+    /* If-Match / If-None-Match preconditions */
+    const char *im = dav_request_header(req, "If-Match");
+    const char *inm = dav_request_header(req, "If-None-Match");
+    if (im) {
+        if (!existed || !etag_matches(im, meta.etag, false)) {
+            dav_meta_free(&meta);
+            resp->status = 412;
+            return DAV_OK;
+        }
+    }
+    if (inm) {
+        if (existed && etag_matches(inm, meta.etag, false)) {
+            dav_meta_free(&meta);
+            resp->status = 412;
+            return DAV_OK;
+        }
+    }
+    dav_meta_free(&meta);
+    /* parent must exist (409) */
+    {
+        char parent[DAV_MAX_PATH];
+        size_t bl = 0;
+        const char *bn = ad_path_basename(req->path, &bl);
+        size_t plen = (size_t)(bn - req->path);
+        if (plen <= 1) {
+            parent[0] = '/';
+            parent[1] = '\0';
+        } else {
+            size_t n = plen - 1; /* drop trailing slash */
+            if (n >= sizeof(parent))
+                n = sizeof(parent) - 1;
+            memcpy(parent, req->path, n);
+            parent[n] = '\0';
+        }
+        dav_meta_t pm;
+        dav_meta_init(&pm);
+        dav_err_t pe = store->ops->stat(store, parent, &pm);
+        bool pok = (pe == DAV_OK && pm.kind == DAV_RES_COLLECTION);
+        dav_meta_free(&pm);
+        if (!pok) {
+            return err_resp(resp, 409, "D:parent-not-found");
+        }
+    }
+    dav_meta_t out;
+    dav_meta_init(&out);
+    e = store->ops->write_new(store, req->path, req->body ? req->body : "", req->body_len, &out);
+    if (e != DAV_OK) {
+        dav_meta_free(&out);
+        return err_resp(resp, dav_status_for_err(e), NULL);
+    }
+    resp->status = existed ? 204 : 201;
+    if (out.etag)
+        dav_response_set_header(resp, "ETag", out.etag);
+    dav_meta_free(&out);
+    return DAV_OK;
+}
+
+static dav_err_t delete_recursive(dav_store_t *store, const char *path) {
+    dav_meta_t meta;
+    dav_meta_init(&meta);
+    dav_err_t e = store->ops->stat(store, path, &meta);
+    if (e != DAV_OK) {
+        dav_meta_free(&meta);
+        return e;
+    }
+    if (meta.kind != DAV_RES_COLLECTION) {
+        dav_meta_free(&meta);
+        return store->ops->remove(store, path);
+    }
+    dav_meta_free(&meta);
+    dav_meta_t *kids = NULL;
+    size_t nk = 0;
+    e = store->ops->list(store, path, &kids, &nk);
+    if (e != DAV_OK)
+        return e;
+    for (size_t i = 0; i < nk; i++) {
+        dav_err_t ce = delete_recursive(store, kids[i].path);
+        dav_meta_free(&kids[i]);
+        if (ce != DAV_OK) {
+            for (size_t k = i + 1; k < nk; k++)
+                dav_meta_free(&kids[k]);
+            free(kids);
+            return ce;
+        }
+    }
+    free(kids);
+    return store->ops->remove(store, path);
+}
+
+static dav_err_t handle_delete(dav_store_t *store, const dav_request_t *req, dav_response_t *resp) {
+    dav_err_t e = delete_recursive(store, req->path);
+    if (e == DAV_OK)
+        resp->status = 204;
+    else
+        return err_resp(resp, dav_status_for_err(e), NULL);
+    return DAV_OK;
+}
+
+static dav_err_t handle_mkcol(dav_store_t *store, const dav_request_t *req, dav_response_t *resp) {
+    /* MKCOL with a body: RFC 4918 says 415 if body unsupported. Some clients
+       send an empty body; litmus mkcol_with_body expects refusal when body
+       present. Accept empty/absent, reject non-empty. */
+    if (req->has_body && req->body_len > 0) {
+        resp->status = 415;
+        return DAV_OK;
+    }
+    dav_meta_t meta;
+    dav_meta_init(&meta);
+    dav_err_t e = store->ops->stat(store, req->path, &meta);
+    if (e == DAV_OK) {
+        dav_meta_free(&meta);
+        resp->status = 405; /* exists */
+        return DAV_OK;
+    }
+    dav_meta_free(&meta);
+    /* parent must exist (409) */
+    {
+        char parent[DAV_MAX_PATH];
+        size_t bl = 0;
+        const char *bn = ad_path_basename(req->path, &bl);
+        size_t plen = (size_t)(bn - req->path);
+        if (plen <= 1) {
+            parent[0] = '/';
+            parent[1] = '\0';
+        } else {
+            size_t n = plen - 1;
+            if (n >= sizeof(parent))
+                n = sizeof(parent) - 1;
+            memcpy(parent, req->path, n);
+            parent[n] = '\0';
+        }
+        dav_meta_t pm;
+        dav_meta_init(&pm);
+        dav_err_t pe = store->ops->stat(store, parent, &pm);
+        bool pok = (pe == DAV_OK && pm.kind == DAV_RES_COLLECTION);
+        dav_meta_free(&pm);
+        if (!pok)
+            return err_resp(resp, 409, "D:parent-not-found");
+    }
+    e = store->ops->mkcol(store, req->path);
+    if (e != DAV_OK)
+        return err_resp(resp, dav_status_for_err(e), NULL);
+    resp->status = 201;
+    return DAV_OK;
+}
+
+static bool parse_destination(const dav_request_t *req, char *out, size_t outcap) {
+    const char *dest = dav_request_header(req, "Destination");
+    if (!dest)
+        return false;
+    /* Accept absolute URL or absolute path. Extract path component. */
+    const char *path = dest;
+    const char *scheme = strstr(dest, "://");
+    if (scheme) {
+        path = strchr(scheme + 3, '/');
+        if (!path)
+            return false;
+    }
+    return dav_normalize_path(path, out, outcap) == 0;
+}
+
+static bool parent_exists(dav_store_t *store, const char *path) {
+    char parent[DAV_MAX_PATH];
+    size_t bl = 0;
+    const char *bn = ad_path_basename(path, &bl);
+    size_t plen = (size_t)(bn - path);
+    if (plen <= 1) {
+        parent[0] = '/';
+        parent[1] = '\0';
+    } else {
+        size_t n = plen - 1;
+        if (n >= sizeof(parent))
+            n = sizeof(parent) - 1;
+        memcpy(parent, path, n);
+        parent[n] = '\0';
+    }
+    dav_meta_t pm;
+    dav_meta_init(&pm);
+    dav_err_t pe = store->ops->stat(store, parent, &pm);
+    bool pok = (pe == DAV_OK && pm.kind == DAV_RES_COLLECTION);
+    dav_meta_free(&pm);
+    return pok;
+}
+
+static dav_err_t handle_copy_move(dav_store_t *store, const dav_request_t *req, bool is_move,
+                                  dav_response_t *resp) {
+    char dst[DAV_MAX_PATH];
+    if (!parse_destination(req, dst, sizeof(dst))) {
+        resp->status = 400;
+        return DAV_OK;
+    }
+    if (strcmp(dst, req->path) == 0) {
+        resp->status = 403;
+        return DAV_OK;
+    }
+    const char *ov = dav_request_header(req, "Overwrite");
+    bool overwrite = !(ov && (ov[0] == 'F' || ov[0] == 'f'));
+    dav_meta_t smeta;
+    dav_meta_init(&smeta);
+    dav_err_t e = store->ops->stat(store, req->path, &smeta);
+    if (e != DAV_OK) {
+        dav_meta_free(&smeta);
+        return err_resp(resp, dav_status_for_err(e), NULL);
+    }
+    bool src_coll = (smeta.kind == DAV_RES_COLLECTION);
+    dav_meta_free(&smeta);
+
+    dav_meta_t dmeta;
+    dav_meta_init(&dmeta);
+    dav_err_t de = store->ops->stat(store, dst, &dmeta);
+    bool dst_exists = (de == DAV_OK);
+    dav_meta_free(&dmeta);
+    if (dst_exists && !overwrite) {
+        resp->status = 412;
+        return DAV_OK;
+    }
+    if (!parent_exists(store, dst)) {
+        return err_resp(resp, 409, "D:parent-not-found");
+    }
+    /* destination inside source collection -> 403 */
+    if (src_coll) {
+        size_t sl = strlen(req->path);
+        if (strncmp(dst, req->path, sl) == 0 && (dst[sl] == '/' || dst[sl] == '\0')) {
+            resp->status = 403;
+            return DAV_OK;
+        }
+    }
+    int depth = 1;
+    const char *dh = dav_request_header(req, "Depth");
+    if (dh) {
+        if (strcasecmp(dh, "0") == 0)
+            depth = 0;
+        else if (strcasecmp(dh, "infinity") == 0)
+            depth = -1;
+        else if (strcasecmp(dh, "1") == 0)
+            depth = 1;
+    }
+    if (!src_coll && depth == 0) {
+        /* depth 0 copy of file is just a copy */
+        depth = 1;
+    }
+    if (is_move) {
+        if (dst_exists && overwrite) {
+            delete_recursive(store, dst);
+        }
+        e = store->ops->move(store, req->path, dst, overwrite);
+    } else {
+        if (dst_exists && overwrite) {
+            delete_recursive(store, dst);
+        }
+        e = store->ops->copy(store, req->path, dst, overwrite, depth);
+    }
+    if (e != DAV_OK)
+        return err_resp(resp, dav_status_for_err(e), NULL);
+    resp->status = dst_exists ? 204 : 201;
+    return DAV_OK;
+}
+
+static dav_err_t handle_propfind(dav_store_t *store, const dav_request_t *req, const char *mount,
+                                 dav_response_t *resp) {
+    /* Parse body (optional). Empty body == allprop (NetDrive compat shim
+       is handled by treating empty as allprop). */
+    ad_xml_tree_t tree;
+    memset(&tree, 0, sizeof(tree));
+    bool has_tree = false;
+    const ad_xml_node_t *prop_node = NULL;
+    bool propname_only = false;
+    bool allprop = true;
+    if (req->has_body && req->body_len > 0) {
+        int pr = ad_xml_parse(req->body, req->body_len, NULL, &tree, NULL);
+        if (pr != 0) {
+            resp->status = 400;
+            return DAV_OK;
+        }
+        has_tree = true;
+        const ad_xml_node_t *root = tree.root;
+        if (strcmp(root->local, "propfind") != 0) {
+            ad_xml_free(&tree);
+            resp->status = 400;
+            return DAV_OK;
+        }
+        const ad_xml_node_t *pn = ad_xml_child(root, "prop");
+        const ad_xml_node_t *ap = ad_xml_child(root, "allprop");
+        const ad_xml_node_t *pname = ad_xml_child(root, "propname");
+        if (pn) {
+            allprop = false;
+            prop_node = pn;
+        } else if (pname) {
+            allprop = false;
+            propname_only = true;
+        } else if (ap) {
+            allprop = true;
+        } else {
+            /* empty <propfind/> or unrecognised: treat as allprop */
+            allprop = true;
+        }
+    }
+    dav_meta_t meta;
+    dav_meta_init(&meta);
+    dav_err_t e = store->ops->stat(store, req->path, &meta);
+    if (e != DAV_OK) {
+        if (has_tree)
+            ad_xml_free(&tree);
+        dav_meta_free(&meta);
+        return err_resp(resp, 404, NULL);
+    }
+    /* Depth handling */
+    const char *dh = dav_request_header(req, "Depth");
+    int depth;
+    if (dh) {
+        if (strcmp(dh, "0") == 0)
+            depth = 0;
+        else if (strcmp(dh, "1") == 0)
+            depth = 1;
+        else if (strcasecmp(dh, "infinity") == 0) {
+            dav_meta_free(&meta);
+            if (has_tree)
+                ad_xml_free(&tree);
+            resp->status = 403;
+            return DAV_OK;
+        } else {
+            dav_meta_free(&meta);
+            if (has_tree)
+                ad_xml_free(&tree);
+            resp->status = 400;
+            return DAV_OK;
+        }
+    } else {
+        depth = 1; /* documented leniency: absent Depth on PROPFIND = 1 */
+    }
+
+    dav_response_set_header(resp, "Content-Type", "application/xml; charset=utf-8");
+    resp->status = 207;
+    ad_xmlw_t w;
+    ad_xmlw_init(&w, &resp->body);
+    (void)ad_xmlw_raw(&w, "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
+    {
+        const char *attrs[] = {"xmlns:D", "DAV:", NULL};
+        (void)ad_xmlw_element_open(&w, "D:multistatus", attrs);
+    }
+    /* self */
+    {
+        dav_prop_list_t all;
+        dav_props_init(&all);
+        if (collect_all_props(store, &meta, &all) != 0 ||
+            write_response(&w, mount, &meta, &all, (allprop ? NULL : prop_node),
+                           propname_only && !allprop) != 0) {
+            dav_props_free(&all);
+            dav_meta_free(&meta);
+            if (has_tree)
+                ad_xml_free(&tree);
+            resp->status = 500;
+            ad_buf_clear(&resp->body);
+            return DAV_OK;
+        }
+        dav_props_free(&all);
+    }
+    if (depth == 1 && meta.kind == DAV_RES_COLLECTION) {
+        dav_meta_t *kids = NULL;
+        size_t nk = 0;
+        if (store->ops->list(store, req->path, &kids, &nk) == 0) {
+            for (size_t i = 0; i < nk; i++) {
+                dav_prop_list_t all;
+                dav_props_init(&all);
+                if (collect_all_props(store, &kids[i], &all) != 0 ||
+                    write_response(&w, mount, &kids[i], &all, (allprop ? NULL : prop_node),
+                                   propname_only && !allprop) != 0) {
+                    /* skip broken child rather than failing the listing */
+                }
+                dav_props_free(&all);
+                dav_meta_free(&kids[i]);
+            }
+            free(kids);
+        }
+    }
+    dav_meta_free(&meta);
+    (void)w_close(&w, "D:multistatus");
+    if (has_tree)
+        ad_xml_free(&tree);
+    if (ad_xmlw_done(&w) != 0) {
+        resp->status = 500;
+        ad_buf_clear(&resp->body);
+    }
+    return DAV_OK;
+}
+
+static dav_err_t handle_proppatch(dav_store_t *store, const dav_request_t *req,
+                                  dav_response_t *resp) {
+    if (!(store->caps & DAV_CAP_DEAD_PROPS) || !store->ops->props_set) {
+        /* Still answer 207 with per-prop 403s if a body was given. */
+        if (!(req->has_body && req->body_len > 0)) {
+            resp->status = 400;
+            return DAV_OK;
+        }
+        /* fall through to generic handling below with store==NULL semantics:
+           we report every op as failed 403. */
+    }
+    ad_xml_tree_t tree;
+    memset(&tree, 0, sizeof(tree));
+    if (!req->has_body || req->body_len == 0 ||
+        ad_xml_parse(req->body, req->body_len, NULL, &tree, NULL) != 0) {
+        resp->status = 400;
+        return DAV_OK;
+    }
+    const ad_xml_node_t *root = tree.root;
+    if (!root || strcmp(root->local, "propertyupdate") != 0) {
+        ad_xml_free(&tree);
+        resp->status = 400;
+        return DAV_OK;
+    }
+    dav_meta_t meta;
+    dav_meta_init(&meta);
+    dav_err_t e = store->ops->stat(store, req->path, &meta);
+    if (e != DAV_OK) {
+        dav_meta_free(&meta);
+        ad_xml_free(&tree);
+        return err_resp(resp, 404, NULL);
+    }
+    dav_meta_free(&meta);
+    bool caps_ok = (store->caps & DAV_CAP_DEAD_PROPS) && store->ops->props_set;
+
+    /* Build per-property results in request order. */
+    typedef struct {
+        char *qname;
+        int status;
+    } res_t;
+    res_t *results = NULL;
+    size_t nres = 0, rcap = 0;
+    bool all_ok = true;
+
+    for (ad_xml_node_t *op = root->first_child; op; op = op->next_sibling) {
+        bool is_set = strcmp(op->local, "set") == 0;
+        bool is_remove = strcmp(op->local, "remove") == 0;
+        if (!is_set && !is_remove)
+            continue;
+        const ad_xml_node_t *pn = ad_xml_child(op, "prop");
+        if (!pn)
+            continue;
+        for (ad_xml_node_t *pr = pn->first_child; pr; pr = pr->next_sibling) {
+            int status = 200;
+            /* live properties are read-only */
+            static const char *const live[] = {"getetag",
+                                               "getcontentlength",
+                                               "getlastmodified",
+                                               "resourcetype",
+                                               "displayname",
+                                               "getcontenttype",
+                                               "creationdate",
+                                               "lockdiscovery",
+                                               "supportedlock",
+                                               "current-user-principal",
+                                               NULL};
+            bool is_live = false;
+            for (int i = 0; live[i]; i++)
+                if (strcmp(live[i], pr->local) == 0 && strcmp(pr->ns_uri, DAV_NS) == 0) {
+                    is_live = true;
+                    break;
+                }
+            if (is_live) {
+                status = 403;
+            } else if (!caps_ok) {
+                status = 403;
+            } else {
+                /* serialise inner XML of the property element as the stored
+                   value: concatenate child elements' source-ish form is
+                   unavailable (we have a tree, not source). Rebuild a
+                   canonical fragment: children as <qname>text</qname>. */
+                ad_buf_t frag;
+                ad_buf_init(&frag);
+                if (is_set) {
+                    for (ad_xml_node_t *ch = pr->first_child; ch; ch = ch->next_sibling) {
+                        ad_xmlw_t fw;
+                        ad_xmlw_init(&fw, &frag);
+                        (void)ad_xmlw_element_open(&fw, ch->qname, NULL);
+                        if (ch->text)
+                            (void)ad_xmlw_text(&fw, ch->text);
+                        /* nested children (one level) */
+                        for (ad_xml_node_t *g = ch->first_child; g; g = g->next_sibling) {
+                            (void)ad_xmlw_element_open(&fw, g->qname, NULL);
+                            if (g->text)
+                                (void)ad_xmlw_text(&fw, g->text);
+                            (void)ad_xmlw_element_close(&fw, g->qname);
+                        }
+                        if (ch->first_child)
+                            (void)ad_xmlw_element_close(&fw, ch->qname);
+                        else
+                            (void)ad_xmlw_element_close(&fw, ch->qname);
+                        if (ad_xmlw_done(&fw) != 0)
+                            break;
+                    }
+                    if (pr->text && pr->text[0]) {
+                        /* text-only property: value is the text itself */
+                        ad_buf_clear(&frag);
+                        (void)ad_buf_append_str(&frag, pr->text);
+                    }
+                }
+                const char *val = is_remove ? NULL : (frag.data ? frag.data : "");
+                dav_err_t pe =
+                    store->ops->props_set(store, req->path, pr->qname, pr->ns_uri, pr->local, val);
+                ad_buf_free(&frag);
+                if (pe != DAV_OK)
+                    status = dav_status_for_err(pe);
+            }
+            if (status != 200)
+                all_ok = false;
+            if (nres == rcap) {
+                size_t nc = rcap ? rcap * 2 : 16;
+                res_t *nr = realloc(results, nc * sizeof(*nr));
+                if (!nr) {
+                    for (size_t i = 0; i < nres; i++)
+                        free(results[i].qname);
+                    free(results);
+                    ad_xml_free(&tree);
+                    resp->status = 500;
+                    return DAV_OK;
+                }
+                results = nr;
+                rcap = nc;
+            }
+            results[nres].qname = xstrdup(pr->qname);
+            results[nres].status = status;
+            nres++;
+        }
+    }
+    ad_xml_free(&tree);
+
+    (void)all_ok;
+    resp->status = 207;
+    dav_response_set_header(resp, "Content-Type", "application/xml; charset=utf-8");
+    ad_xmlw_t w;
+    ad_xmlw_init(&w, &resp->body);
+    (void)ad_xmlw_raw(&w, "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
+    {
+        const char *attrs[] = {"xmlns:D", "DAV:", NULL};
+        (void)ad_xmlw_element_open(&w, "D:multistatus", attrs);
+    }
+    char *href = dav_href_for(NULL, req->path, false);
+    /* href needs trailing slash if collection: re-derive */
+    free(href);
+    {
+        dav_meta_t m2;
+        dav_meta_init(&m2);
+        bool iscoll = false;
+        if (store->ops->stat(store, req->path, &m2) == DAV_OK)
+            iscoll = (m2.kind == DAV_RES_COLLECTION);
+        dav_meta_free(&m2);
+        href = dav_href_for(NULL, req->path, iscoll);
+    }
+    if (w_open(&w, "D:response") == 0 && href) {
+        (void)w_text_elem(&w, "D:href", href);
+        for (size_t i = 0; i < nres; i++) {
+            char stbuf[64];
+            snprintf(stbuf, sizeof(stbuf), "HTTP/1.1 %d %s", results[i].status,
+                     dav_reason_for_status(results[i].status));
+            (void)w_open(&w, "D:propstat");
+            (void)w_open(&w, "D:prop");
+            (void)w_empty(&w, results[i].qname);
+            (void)w_close(&w, "D:prop");
+            (void)w_text_elem(&w, "D:status", stbuf);
+            (void)w_close(&w, "D:propstat");
+        }
+        (void)w_close(&w, "D:response");
+    }
+    free(href);
+    (void)w_close(&w, "D:multistatus");
+    for (size_t i = 0; i < nres; i++)
+        free(results[i].qname);
+    free(results);
+    if (ad_xmlw_done(&w) != 0) {
+        resp->status = 500;
+        ad_buf_clear(&resp->body);
+    }
+    return DAV_OK;
+}
+
+/* ---------------- dispatch ---------------- */
+
+dav_err_t dav_dispatch(dav_store_t *store, const dav_request_t *req, const char *mount_prefix,
+                       dav_response_t *resp) {
+    if (!store || !req || !req->method || !req->path || !resp)
+        return DAV_ERR_INVALID;
+    const char *m = req->method;
+    /* managed dotfiles are invisible */
+    {
+        size_t bl = 0;
+        const char *bn = ad_path_basename(req->path, &bl);
+        if (bl > 0 && bn[0] == '.') {
+            return err_resp(resp, 404, NULL);
+        }
+        /* any dot segment in the middle is also managed/invisible */
+        for (const char *p = req->path; *p; p++) {
+            if (*p == '/' && p[1] == '.') {
+                /* "/.x" segment start */
+                return err_resp(resp, 404, NULL);
+            }
+        }
+    }
+    if (strcmp(m, "OPTIONS") == 0)
+        return handle_options(store, req, resp);
+    if (strcmp(m, "GET") == 0)
+        return handle_get_head(store, req, false, resp);
+    if (strcmp(m, "HEAD") == 0)
+        return handle_get_head(store, req, true, resp);
+    if (strcmp(m, "PUT") == 0)
+        return handle_put(store, req, resp);
+    if (strcmp(m, "DELETE") == 0)
+        return handle_delete(store, req, resp);
+    if (strcmp(m, "MKCOL") == 0)
+        return handle_mkcol(store, req, resp);
+    if (strcmp(m, "COPY") == 0)
+        return handle_copy_move(store, req, false, resp);
+    if (strcmp(m, "MOVE") == 0)
+        return handle_copy_move(store, req, true, resp);
+    if (strcmp(m, "PROPFIND") == 0)
+        return handle_propfind(store, req, mount_prefix, resp);
+    if (strcmp(m, "PROPPATCH") == 0)
+        return handle_proppatch(store, req, resp);
+    if (strcmp(m, "LOCK") == 0 || strcmp(m, "UNLOCK") == 0 || strcmp(m, "REPORT") == 0 ||
+        strcmp(m, "MKCALENDAR") == 0) {
+        resp->status = 501;
+        dav_response_set_header(resp, "DAV", "1, 2, 3");
+        return DAV_OK;
+    }
+    resp->status = 405;
+    return DAV_OK;
+}

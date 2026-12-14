@@ -1,0 +1,179 @@
+#ifndef ALLDAV_DAV_H
+#define ALLDAV_DAV_H
+
+#include "alldav/util.h"
+#include "alldav/xml.h"
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+/*
+ * Transport-independent DAV engine (DESIGN §6).
+ *
+ * dav_dispatch() takes a parsed request and produces a response plan in
+ * memory. The HTTP adapter (h2o, or the standalone test server) owns
+ * sockets; this layer owns protocol semantics. Everything here is
+ * single-threaded per request; the server serialises requests to one
+ * store with a mutex (pools arrive with the h2o adapter).
+ */
+
+#define DAV_NS "DAV:"
+#define DAV_MAX_PROPS 512
+#define DAV_MAX_PROP_VALUE (64 * 1024)
+#define DAV_MAX_PATH 4096
+
+typedef enum {
+    DAV_OK = 0,
+    DAV_ERR_INVALID,    /* bad path/name/header value -> 400 */
+    DAV_ERR_NOTFOUND,   /* -> 404 */
+    DAV_ERR_EXISTS,     /* -> 403 (MKCOL/PUT semantics per method) */
+    DAV_ERR_FORBIDDEN,  /* -> 403 */
+    DAV_ERR_NOTALLOWED, /* -> 405 */
+    DAV_ERR_CONFLICT,   /* missing parent -> 409 */
+    DAV_ERR_RANGE,      /* -> 416 */
+    DAV_ERR_TOO_LARGE,  /* -> 413 */
+    DAV_ERR_IO,         /* -> 500 */
+    DAV_ERR_NOMEM       /* -> 500 */
+} dav_err_t;
+
+typedef enum { DAV_RES_FILE = 0, DAV_RES_COLLECTION = 1 } dav_res_kind_t;
+
+/* One property observation. Values are canonical XML fragments for
+ * live properties (e.g. "<D:resourcetype><D:collection/></D:resourcetype>")
+ * or plain dead-property XML text for stored props (see davfs). */
+typedef struct {
+    char *qname;  /* e.g. "D:getetag" or "x:author" */
+    char *ns_uri; /* resolved namespace URI, "" if none */
+    char *local;  /* local name */
+    char *value;  /* inner XML/text, owned */
+    bool found;   /* false -> reported 404 in propstat */
+} dav_prop_t;
+
+typedef struct {
+    dav_prop_t *props;
+    size_t nprops, cap;
+} dav_prop_list_t;
+
+void dav_props_init(dav_prop_list_t *l);
+void dav_props_free(dav_prop_list_t *l);
+/* Takes ownership of value (must be malloc'd). qname/ns/local are copied.
+ * Returns 0 ok, -1 OOM/limit. */
+int dav_props_add(dav_prop_list_t *l, const char *qname, const char *ns_uri, const char *local,
+                  char *value);
+int dav_props_set(dav_prop_list_t *l, const char *qname, const char *ns_uri, const char *local,
+                  const char *value);
+
+typedef struct dav_store dav_store_t;
+
+typedef struct {
+    char *path; /* normalised absolute path, e.g. "/a/b.txt" */
+    dav_res_kind_t kind;
+    uint64_t size;
+    int64_t mtime_ns;
+    char *etag;         /* quoted strong etag */
+    char *content_type; /* may be NULL */
+} dav_meta_t;
+
+void dav_meta_init(dav_meta_t *m);
+void dav_meta_free(dav_meta_t *m);
+
+/* Store operations. Paths are normalised absolute DAV paths rooted at the
+ * mount ("/" is the store root collection). Implementations must reject
+ * managed dotfiles and parent escapes (core already normalises/clamps). */
+typedef struct {
+    /* stat: 0 ok (*out filled), DAV_ERR_NOTFOUND, DAV_ERR_IO */
+    dav_err_t (*stat)(dav_store_t *s, const char *path, dav_meta_t *out);
+    /* list dir: 0 ok, fills metas (each dav_meta_t owned by caller) */
+    dav_err_t (*list)(dav_store_t *s, const char *path, dav_meta_t **out, size_t *nout);
+    /* read whole file (small-file path; large GETs stream in the adapter
+     * via open_read). 0 ok. */
+    dav_err_t (*read_all)(dav_store_t *s, const char *path, ad_buf_t *out, dav_meta_t *meta_out);
+    /* open for ranged/streamed reads: returns fd >= 0 or -1 (err set).
+     * Caller closes. meta_out filled like stat. */
+    int (*open_read)(dav_store_t *s, const char *path, int *fd_out, dav_meta_t *meta_out,
+                     dav_err_t *err_out);
+    /* write whole file atomically (temp+rename). Parent must exist. */
+    dav_err_t (*write_new)(dav_store_t *s, const char *path, const char *data, size_t len,
+                           dav_meta_t *meta_out);
+    dav_err_t (*mkcol)(dav_store_t *s, const char *path);
+    dav_err_t (*remove)(dav_store_t *s, const char *path); /* file or empty dir; core recurses */
+    dav_err_t (*move)(dav_store_t *s, const char *src, const char *dst, bool overwrite);
+    dav_err_t (*copy)(dav_store_t *s, const char *src, const char *dst, bool overwrite, int depth);
+    /* Dead properties: get all, set one (value NULL = delete). */
+    dav_err_t (*props_get_all)(dav_store_t *s, const char *path, dav_prop_list_t *out);
+    dav_err_t (*props_set)(dav_store_t *s, const char *path, const char *qname, const char *ns_uri,
+                           const char *local, const char *value /* NULL deletes */);
+    void (*close)(dav_store_t *s);
+} dav_store_ops_t;
+
+struct dav_store {
+    const dav_store_ops_t *ops;
+    void *impl;
+    uint32_t caps;
+};
+
+#define DAV_CAP_RANGES 0x01u
+#define DAV_CAP_DEAD_PROPS 0x02u
+#define DAV_CAP_LOCKS 0x04u
+
+typedef struct {
+    char *name;  /* header name (original case) */
+    char *value; /* trimmed value */
+} dav_header_t;
+
+typedef struct {
+    const char *method; /* borrowed */
+    char *path;         /* normalised absolute path (owned by request) */
+    const dav_header_t *headers;
+    size_t nheaders;
+    const char *body; /* may be NULL when body_len==0 */
+    size_t body_len;
+    bool has_body;
+} dav_request_t;
+
+typedef struct {
+    int status;
+    char *reason; /* owned, may be NULL -> default for status */
+    dav_header_t *headers;
+    size_t nheaders;
+    ad_buf_t body;
+    /* streamed file response (set instead of body) */
+    int file_fd; /* owned by plan; -1 none */
+    uint64_t file_off;
+    uint64_t file_len;
+    bool file_close; /* plan frees fd */
+} dav_response_t;
+
+void dav_request_init(dav_request_t *r);
+void dav_request_free(dav_request_t *r);
+int dav_request_set_header(dav_request_t *r, const char *name, const char *value);
+const char *dav_request_header(const dav_request_t *r, const char *name);
+void dav_response_init(dav_response_t *r);
+void dav_response_free(dav_response_t *r);
+int dav_response_set_header(dav_response_t *r, const char *name, const char *value);
+int dav_response_add_header(dav_response_t *r, const char *name, const char *value);
+const char *dav_response_header(const dav_response_t *r, const char *name);
+
+dav_store_t *dav_store_open_fs(const char *root, dav_err_t *err_out);
+dav_store_t *dav_store_open_vdir(const char *root, const char *uid, dav_err_t *err_out);
+void dav_store_close(dav_store_t *s);
+bool dav_store_is_managed_name(const char *name);
+
+/* Normalise a raw request-target path (percent-encoded, still encoded)
+ * into an absolute store path. Returns 0 ok, -1 invalid (-> 400). */
+int dav_normalize_path(const char *raw, char *out, size_t outcap);
+
+/* href for a store path under a mount prefix (e.g. mount="/dav"). */
+char *dav_href_for(const char *mount, const char *store_path, bool is_collection);
+
+/* Run one request. Returns DAV_OK and fills *resp (init first), or a
+ * dav_err_t with *resp still filled with the corresponding error response
+ * when possible. Never returns without a status set. */
+dav_err_t dav_dispatch(dav_store_t *store, const dav_request_t *req, const char *mount_prefix,
+                       dav_response_t *resp);
+
+/* Status -> default reason phrase (owned static string). */
+const char *dav_reason_for_status(int status);
+int dav_status_for_err(dav_err_t err);
+
+#endif /* ALLDAV_DAV_H */
