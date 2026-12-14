@@ -86,3 +86,43 @@ claimed by these numbers.
   returns). Tracked as baseline noise; new files must not add
   findings outside these classes.
 
+## HTTP baselines (2026-12-14)
+
+Harness: `tests/bench/bench_http.py` (Python stdlib only, one
+keep-alive connection per worker). Cases mirror the dispatch
+micro-benchmarks: `get_small`, `propfind_d1`, and `churn`
+(PUT+DELETE pair counted as one operation). Sequential runs used
+300 iterations; concurrent runs used 8 workers x 300 iterations.
+
+| Adapter | Workers | get_small median | propfind_d1 median | churn median |
+|---|---|---|---|---|
+| standalone | 1 | 0.319 ms | 2.400 ms | 0.675 ms |
+| standalone | 8 | 1.418 ms | 35.703 ms | 3.569 ms |
+| h2o | 1 | 0.337 ms | 2.436 ms | 0.592 ms |
+| h2o | 8 | 1.348 ms | 15.510 ms | 3.419 ms |
+
+Throughput at 8 workers: standalone get 4,798 req/s, propfind
+224 req/s, churn 2,108 pairs/s; h2o get 4,824 req/s, propfind
+514 req/s, churn 2,188 pairs/s. Zero errors in all runs.
+
+Reading:
+
+- Sequentially, HTTP tracks dispatch closely: propfind_d1 costs
+  2.4 ms over HTTP vs 1.93 ms in-process; the gap is socket and
+  parsing overhead. Small-GET latency over HTTP (0.32 ms) is
+  dominated by loopback round-trip and the Python client, not the
+  engine (0.007 ms in-process).
+- Under 8 workers the adapters diverge on propfind (h2o 2.3x the
+  standalone throughput) while GET and churn match. Both test
+  adapters dispatch synchronously, so this is connection handling,
+  not engine parallelism: the standalone forks per connection
+  behind a serial accept loop. The production daemon needs the
+  worker pool from DESIGN Sec. 4 before concurrent numbers mean
+  more than this.
+
+Radicale comparison: not run. Radicale is not installed on this
+host and the sandbox has no network access to fetch it. The same
+harness can drive a Radicale instance by pointing it at its port
+once one is available; until then, no Radicale or Nextcloud
+comparison is claimed anywhere in these docs.
+
