@@ -94,3 +94,39 @@ exists for the user — environmental, not a defect.
 Probes kept under `build/`: `caldav_probe.py`, `report_probe.py`,
 `putval_probe.py`, `freebusy_probe.py`, `displayname_probe.py`,
 `recur_probe.py`, `list_probe.py`, `debug_probe.py`, `parse_probe.py`.
+
+## Nextcloud Tier 1 (phase 4)
+
+`libnextcloud` (src/nextcloud/nextcloud.c) is enabled in both test
+adapters with `ALLDAV_NEXTCLOUD=1` (optional `ALLDAV_NC_USER=<uid>`
+restricts the files/{user} and uploads/{user} segments). It is a
+mount-scoped wrapper: requests under `/remote.php/dav/` are translated
+to the configured store; everything else falls through to ordinary DAV
+dispatch unchanged.
+
+- `files/{user}/...` -> store root; `uploads/{user}/{id}/...` -> a
+  dedicated store rooted at `<root>/.alldav.d/uploads`, so chunk
+  sessions never appear in file listings.
+- `oc:` live properties on PROPFIND (Depth 0/1, named-prop selection):
+  `oc:id` (persisted per node as a dead property — MOVE carries it,
+  COPY regenerates it), `oc:size`, `oc:etag`, `oc:permissions`,
+  `oc:checksums`, `oc:quota` (unlimited: free/total `-3`) on the user
+  root.
+- Headers: `X-OC-MTime`/`X-OC-CTime` accepted on PUT and on the
+  chunking MOVE (`accepted` echo), `OC-Checksum` verified and stored
+  (MD5/SHA1/SHA256/SHA3-256/Adler32 via OpenSSL libcrypto; mismatch
+  -> 400 and the file is removed), `X-Hash: all|md5|sha1|sha256`
+  answered with `X-Hash-*`, `X-NC-WebDAV-AutoMkcol: 1` parent
+  creation, `OC-Total-Length` parsed (507 only with a configured
+  quota; none is configured yet).
+- Chunking v2: `MKCOL uploads/{user}/{id}` (Destination required),
+  numeric chunk PUTs 1-10000, assembly by ordered, contiguity-checked
+  concatenation on `MOVE .../.file` to a files Destination; the
+  session is removed after a successful assembly.
+
+App-password storage (Argon2id) is deliberately not in this slice: no
+Argon2/libsodium is available on the host, and a weaker substitute
+would contradict DESIGN s10/s11. It lands with the auth library.
+
+Unit coverage: `tests/unit/test_nextcloud.c` (ctest `nextcloud`).
+
