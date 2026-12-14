@@ -1,4 +1,4 @@
-# alldav — design
+# alldav - design
 
 A CalDAV / CardDAV / WebDAV server in C, built on `libh2o` (picotls or another
 h2o-supported TLS backend), with a Radicale-compatible file ("vdir") backend for
@@ -27,7 +27,7 @@ client wins and the deviation is documented in `docs/protocol-matrix.md`.
 | Licence (proposed) | MIT for first-party code (matches h2o, maximises library reuse). libical (LGPL/MPL) dynamically linked. Confirm before public headers freeze. |
 
 Non-goals for v1: DeltaV versioning (RFC 3253), full ACL (RFC 3744) grant
-management, CalDAV scheduling/inbox delivery (RFC 6638 — hooks designed,
+management, CalDAV scheduling/inbox delivery (RFC 6638 - hooks designed,
 phase 2), shares/comments/thumbnails/WOPI, multi-process sharing of one
 storage tree.
 
@@ -95,8 +95,8 @@ reusable and unit/fuzz-testable without a network.
 | `libnextcloud` | `oc:`/`nc:` property set, chunking v2, `X-OC-MTime`, `OC-Checksum`, quota prop | optional mount-time feature module |
 | `libdavauth` | `ad_authn_ops_t` vtable, Basic handling, rate limiting, app passwords | `ad_authn_ldap_*` etc. |
 | `libdavh2o` | h2o handler, request streaming, generator plumbing | `davh2o_register(hostconf, cfg)` |
-| `alldavd` | daemon: config, listeners, TLS, pools, signals, metrics | — |
-| `alldav-admin` | CLI: app passwords, quota, cache reindex/history prune, config test (`-t`) | — |
+| `alldavd` | daemon: config, listeners, TLS, pools, signals, metrics | - |
+| `alldav-admin` | CLI: app passwords, quota, cache reindex/history prune, config test (`-t`) | - |
 
 Shared libraries with symbol-version scripts; `BUILD_SHARED_LIBS` respected
 so embedders can static-link.
@@ -167,7 +167,7 @@ current-user-principal` → principal `PROPFIND calendar-home-set` /
 - **Response streaming.** Generators (`proceed`/`stop`, `h2o_start_response`
   + `h2o_send`) give natural backpressure over HTTP/2 flow control. Large
   GETs use `h2o_file_send()` (sendfile) after authz/path checks inside the
-  handler — never the stock file handler, which would bypass auth.
+  handler - never the stock file handler, which would bypass auth.
   Multistatus/REPORT responses are produced by workers into a bounded chunk
   queue drained by the generator.
 - **Async everywhere it matters.** LDAP (blocking `libldap` with timeouts)
@@ -185,7 +185,7 @@ current-user-principal` → principal `PROPFIND calendar-home-set` /
 
 ### 5.1 vdir backend (`libvdir`, CalDAV/CardDAV)
 
-Radicale `multifilesystem`-compatible layout — directories and files created
+Radicale `multifilesystem`-compatible layout - directories and files created
 by either implementation are readable by the other:
 
 ```
@@ -215,7 +215,7 @@ by either implementation are readable by the other:
   `{seq, href, etag, deleted}`; `sync-collection REPORT` diffs journal vs
   token. `CS:getctag` ≡ `D:sync-token`. Unknown/expired token → `403` with
   `DAV:valid-sync-token` (client must full-resync). Deleting the cache/
-  journal mints a new incarnation, invalidating old tokens — the same
+  journal mints a new incarnation, invalidating old tokens - the same
   contract Radicale documents. Pruning is age/size-based via `alldav-admin`
   with a minimum retention far beyond any sane client offline window.
 - **Index/cache.** In-memory per-collection index (href, etag, size, mtime,
@@ -230,7 +230,7 @@ by either implementation are readable by the other:
   tools. One `alldavd` process owning a tree is the supported deployment.
 - **Dotfiles.** Any name the store manages (`.Radicale.*`, `.alldav.*`,
   `.Radicale.tmp-*`, chunk dirs) returns 404 via DAV and never appears in
-  listings — the same rule Radicale applies to dotfiles generally. This also
+  listings - the same rule Radicale applies to dotfiles generally. This also
   feeds litmus `protected`.
 
 ### 5.2 Filesystem backend (`libdavfs`, WebDAV files)
@@ -240,13 +240,13 @@ sidecar JSON per directory. Range GET/PUT via conditional headers,
 `If-Match`/`If-None-Match`/`If`, recursive COPY/MOVE with
 `Overwrite`/`Depth` semantics, same-filesystem `rename()` fast path and
 copy+delete fallback across mounts. Quota enforced by byte counting during
-streaming writes (temp spool), `507` on excess — never by trusting
+streaming writes (temp spool), `507` on excess - never by trusting
 `Content-Length` alone.
 
 Path safety (both backends): percent-decode once, reject NUL/control/overlong
 UTF-8, resolve `.`/`..` *after* decoding, then walk with `openat()` +
 `O_NOFOLLOW` per component (`openat2(RESOLVE_BENEATH)` opportunistically,
-`openat` walk as the portable path — required for FreeBSD). Symlinks cannot
+`openat` walk as the portable path - required for FreeBSD). Symlinks cannot
 escape the store root.
 
 ## 6. DAV core semantics
@@ -263,7 +263,7 @@ features actually pass their gates.
   live properties read-only (`403`); property values capped by the XML
   parser limits.
 - **Conditional requests:** full `If` header grammar (lock tokens + etags,
-  `Not`, tagged lists) shared by PUT/MOVE/LOCK paths — the litmus `locks`
+  `Not`, tagged lists) shared by PUT/MOVE/LOCK paths - the litmus `locks`
   suite's `cond_put*` cases live here.
 - **Locks (RFC 4918):** exclusive/shared, `Depth: 0|infinity` on
   collections, lock-null resources, refresh, owner/timeout parsing
@@ -278,7 +278,7 @@ features actually pass their gates.
 
 ## 7. CalDAV (RFC 4791, 5397, 6578, 6764)
 
-- **Discovery/props:** §3 flow; principal props `calendar-home-set`,
+- **Discovery/props:** Sec. 3 flow; principal props `calendar-home-set`,
   `calendar-user-address-set`, `supported-calendar-component-set`,
   `supported-calendar-data`, `displayname`; collection props `getctag`,
   `supported-report-set` (sync-collection, calendar-query,
@@ -291,7 +291,7 @@ features actually pass their gates.
   CALDAV:unique-scheduling-object-resource`). Filename ≠ UID.ics is *not*
   required (compat decision, verified against caldav-server-tester's
   duplicate-UID probes).
-- **calendar-query REPORT:** full comp-filter tree — `time-range` with true
+- **calendar-query REPORT:** full comp-filter tree - `time-range` with true
   overlap semantics (incl. recurring instances and VTODO-without-DTSTART
   handling), `prop-filter`/`param-filter`/`text-match` (collations:
   `i;ascii-caseless` guaranteed; unicode caseless best-effort), `is-defined`,
@@ -312,17 +312,17 @@ features actually pass their gates.
   (`application/vcard` 3.0 + 4.0), `max-resource-size`, `max-query-text-match`.
 - **addressbook-query:** prop-filter (N, FN, EMAIL, TEL, …) with `text-match`
   (contains/equals/starts-with/ends-with, caseless), param filters,
-  test-type any/all. **addressbook-multiget** and **sync-collection** as in §7.
+  test-type any/all. **addressbook-multiget** and **sync-collection** as in Sec. 7.
 - PUT validation via the own vCard parser: single card per resource,
   folding/charset handled, UID required.
 
-## 9. WebDAV files — feature scope (KaraDAV-derived checklist)
+## 9. WebDAV files - feature scope (KaraDAV-derived checklist)
 
-Class 1 + 2 + 3 behaviour: all methods in §6, strong ETags, byte ranges,
+Class 1 + 2 + 3 behaviour: all methods in Sec. 6, strong ETags, byte ranges,
 `Content-MD5` verification on PUT (RFC 3230 `Digest` on HEAD/GET),
 `Win32LastModifiedTime`/`D:lastmodified` PROPPATCH (Explorer/rclone interop),
 per-user quota, hidden managed dotfiles. Explicitly *not* ported from
-KaraDAV: its web UI/file manager, WOPI, thumbnails, Notes API, trashbin UI —
+KaraDAV: its web UI/file manager, WOPI, thumbnails, Notes API, trashbin UI -
 the daemon is protocol-only; a `.trash` convention can be layered later
 without core changes.
 
@@ -332,11 +332,11 @@ Tiered, because "compatible with Nextcloud clients" must be falsifiable.
 Client sources to pin and re-test per release: `nextcloud/desktop`,
 `nextcloud/android`, `nextcloud/ios`; server behaviour from `apps/dav`
 (SabreDAV plugin set: Sync, ACL, CalDAV, CardDAV, ChunkingV2, Lock,
-Comments, Sharing — mapped below).
+Comments, Sharing - mapped below).
 
-**Tier 1 — file sync clients work (the promise):**
+**Tier 1 - file sync clients work (the promise):**
 
-- Mounts in §3; login = Basic over TLS (LDAP password directly, or app
+- Mounts in Sec. 3; login = Basic over TLS (LDAP password directly, or app
   password). `PROPFIND files/{user}` Depth 0 returns `oc:quota`,
   `oc:permissions` (`SRMGDNVWCK` letters computed from rights), `oc:id`
   (stable fileid, persisted per node, new id on COPY), `oc:size`, `oc:etag`,
@@ -346,14 +346,14 @@ Comments, Sharing — mapped below).
   Adler32) and verified when required, `X-Hash-*` response hashing on
   request, `OC-Total-Length` quota precheck → `507`,
   `X-NC-WebDAV-AutoMkcol: 1` parent auto-creation.
-- **Chunking v2:** `MKCOL uploads/{user}/{id}` + chunk PUTs (names 1–10000,
-  5 MB–5 GB except last, `Destination:` required on MKCOL/PUT/MOVE,
+- **Chunking v2:** `MKCOL uploads/{user}/{id}` + chunk PUTs (names 1-10000,
+  5 MB-5 GB except last, `Destination:` required on MKCOL/PUT/MOVE,
   `OC-Total-Length`), assembly by `MOVE …/.file`; 24 h inactivity expiry
   swept by the daemon. Chunking v1 (`OC-Chunked`) not offered; documented.
 - Desktop/Android discovery touchpoints and equivalents covered by recorded
-  contract tests (§14).
+  contract tests (Sec. 14).
 
-**Tier 2 — later, individually gated:** bulk upload (`POST
+**Tier 2 - later, individually gated:** bulk upload (`POST
 /remote.php/dav/bulk`), `REPORT` search/favorites (`oc:favorite`,
 filter-files), comments endpoints, public-link mount
 (`/public.php/dav/files/{token}`), fake-locker emulation for the Microsoft
@@ -382,11 +382,11 @@ request Basic creds
   referrals off unless configured. A plaintext listener/auth combination is
   refused at startup.
 - Connection pool per worker thread, reconnect with backoff; short positive
-  cache (≤60 s, keyed by HMAC with a server secret — passwords never stored)
+  cache (≤60 s, keyed by HMAC with a server secret - passwords never stored)
   to absorb DAV client reconnect storms.
 - `WWW-Authenticate: Basic realm="alldav", charset="UTF-8"`. Digest auth
   only for htpasswd/app-password backends (server-verifiable secrets); LDAP
-  simple-bind is Basic-over-TLS only — stated plainly in docs.
+  simple-bind is Basic-over-TLS only - stated plainly in docs.
 - **App passwords:** separate store under the state dir (Argon2id), per-device
   revoke via `alldav-admin`; the Nextcloud-client credential path when
   present, never a password bypass.
@@ -402,14 +402,14 @@ request Basic creds
 Radicale-compatible semantics, default `owner_only` (`/{uid}/…` writable only
 by owner; root/principal readable), plus `owner_write`, `authenticated`, and
 a rights-file backend (`user:collection:permissions` lines) that LDAP groups
-can feed. Anonymous is denied unless a backend explicitly grants read — and
+can feed. Anonymous is denied unless a backend explicitly grants read - and
 well-known/principal discovery still requires auth (RFC 6764 permits
 post-auth redirect).
 
 ## 12. Configuration, deployment, observability
 
 INI config (Radicale-style sections), validated strictly (unknown key =
-fatal — typos must not silently weaken security), secrets via `*_file` (0600)
+fatal - typos must not silently weaken security), secrets via `*_file` (0600)
 or environment, never logged. Sections: `[server] [tls] [auth_ldap]
 [auth_app_password] [rights] [storage] [dav] [nextcloud] [limits] [log]`.
 `SIGHUP` reloads limits/rights/cache flush; listeners/TLS need restart (or
@@ -419,7 +419,7 @@ Daemon drops privileges after bind; ships a hardened systemd unit
 (`NoNewPrivileges`, `ProtectSystem=strict`, `PrivateTmp`, restricted
 `SystemCallFilter`, `StateDirectory`) and a FreeBSD rc.d example. Structured
 access log (method, principal, path, status, bytes, auth result, LDAP result
-code — no passwords, no bodies) + optional loopback Prometheus `/metrics`.
+code - no passwords, no bodies) + optional loopback Prometheus `/metrics`.
 
 ## 13. Security design
 
@@ -428,23 +428,23 @@ Threats: unauthenticated internet attacker; authenticated malicious user
 password.
 
 - **TLS only**, modern profiles via h2o/picotls; no plaintext fallback.
-- **XML:** no DTD, no external entities, no parameter entities — by
+- **XML:** no DTD, no external entities, no parameter entities - by
   construction in the first backend (DOCTYPE is a parse error), and by
   configuration (`XML_PARSE_NONET`, never `NOENT`/`DTDLOAD`, null entity
   loader) if an expat/libxml2 backend is ever substituted. Hard caps:
-  depth ≤ 32, nodes ≤ 10 000, text ≤ 1 MiB per value, body ≤ 1–4 MiB by
+  depth ≤ 32, nodes ≤ 10 000, text ≤ 1 MiB per value, body ≤ 1-4 MiB by
   method. Serialisation is own-code escaping.
 - **iCal/vCard:** size caps (default 1 MiB member), component/property count
   caps, line-folding limits; libical inputs fuzzed at our boundary.
 - **DoS caps everywhere:** PROPFIND depth, REPORT result/occurrence limits,
-  sync `DAV:limit` paging, expand cap (§7), per-method body and spool caps,
+  sync `DAV:limit` paging, expand cap (Sec. 7), per-method body and spool caps,
   worker queue caps, slow-client timeouts.
 - **Writes:** temp-file + rename, quota counted during streaming, `O_NOFOLLOW`
-  path walk (§5.2), managed dotfiles unreachable via DAV.
+  path walk (Sec. 5.2), managed dotfiles unreachable via DAV.
 - **Secrets:** hashed app passwords, HMAC-keyed auth cache, config-file
   permissions checked at startup, audit logging.
 - **Supply chain:** pinned h2o/picotls (system `libh2o` preferred, vendored
-  submodule fallback), libical, OpenLDAP — versions recorded, SBOM emitted,
+  submodule fallback), libical, OpenLDAP - versions recorded, SBOM emitted,
   dependency updates are deliberate commits gated by litmus +
   caldav-tester.
 
@@ -457,9 +457,9 @@ cache is disabled.
 
 | Suite | Covers | Gate |
 |---|---|---|
-| **litmus** (`notroj/litmus`, on neon) — `basic`, `copymove`, `props`, `locks`, `http` + optional `largefile`, `lockbomb`, `protected` | RFC 4918 WebDAV only — *not* Cal/CardDAV | basic/copymove/props/http 100%; locks 100% target (shared/depth-infinity cases first) |
+| **litmus** (`notroj/litmus`, on neon) - `basic`, `copymove`, `props`, `locks`, `http` + optional `largefile`, `lockbomb`, `protected` | RFC 4918 WebDAV only - *not* Cal/CardDAV | basic/copymove/props/http 100%; locks 100% target (shared/depth-infinity cases first) |
 | **python `caldav-server-tester`** (with `python-caldav` compatibility profiles) | CalDAV: MKCALENDAR, time-range/text/alarm/recurrence search, sync paging, free-busy, principal discovery, duplicate UID, Olson TZIDs | Full support on all checks it runs; publish its profile JSON per release |
-| Apple `ccs-caldavtester` (archived; CalConnect fork) | Scripted Cal/Card scenarios | Cherry-picked scenario corpus only — archived upstream, not a runtime dependency |
+| Apple `ccs-caldavtester` (archived; CalConnect fork) | Scripted Cal/Card scenarios | Cherry-picked scenario corpus only - archived upstream, not a runtime dependency |
 | Radicale interop fixtures | vdir layout: create with Radicale → read/write with alldav and vice versa; `vdirsyncer` round-trip | Byte-format fixtures in CI |
 | Nextcloud contract tests | Recorded desktop/Android flows: discovery, Tier-1 props/headers, chunking-v2 sequence, checksum/mtime | Pinned client versions; rerun on client bumps |
 | Real-client matrix (manual + scripted) | DAVx5, Apple Calendar/Contacts (well-known), Thunderbird, GNOME, macOS Finder, Windows Explorer/miniredir, Evolution, `curl`, rclone | Release checklist |
@@ -473,7 +473,7 @@ merge.
 
 **Static/dynamic analysis gates:** `clang-format` check; warnings
 `-Wall -Wextra -Wconversion -Wshadow -Werror`; `clang-tidy`
-(bugprone/security/cert reading level), `cppcheck`, `gcc -fanalyzer` — all
+(bugprone/security/cert reading level), `cppcheck`, `gcc -fanalyzer` - all
 blocking. ASan+UBSan builds run the whole compliance suite; TSan build runs
 concurrent-client tests (worker-pool races, libical thread-safety); nightly
 long fuzz + `lockbomb` + `largefile`. Coverage targets (≥90% lines) on
@@ -506,23 +506,23 @@ cmake/ deps/ (pinned h2o only if vendoring)
 | **2. Cal/Card MVP** | vdir backend, discovery, MKCALENDAR/MKCOL, validated PUT, calendar-query/time-range, multiget, sync-collection+CTag, addressbook-query | caldav-server-tester full; Radicale interop fixtures green |
 | **3. WebDAV complete** | COPY/MOVE, PROPPATCH dead props, LOCK/UNLOCK+If, quota | litmus 100% incl. `locks`; `lockbomb` clean |
 | **4. Nextcloud Tier 1** | files mount + `oc:` props, mtime/checksum headers, chunking v2, app passwords, AutoMkcol | desktop+Android contract tests green on pinned clients |
-| **5. Hardening/perf** | Index/cache tuning, benchmark baselines vs Radicale/Nextcloud (published methodology), TSan/ASan gates, packaging (systemd/FreeBSD), man pages | §14 pipeline fully blocking; perf targets set from measured baselines |
+| **5. Hardening/perf** | Index/cache tuning, benchmark baselines vs Radicale/Nextcloud (published methodology), TSan/ASan gates, packaging (systemd/FreeBSD), man pages | Sec. 14 pipeline fully blocking; perf targets set from measured baselines |
 | **6. Optional** | RFC 6638 scheduling, subscriptions/webcal, Tier-2 Nextcloud items, HTTP/3 evaluation | separate RFC/design per item |
 
 ## 17. Risks and open decisions
 
-- **h2o/picotls API churn** and the OpenSSL-always nuance (§0) — mitigated by
+- **h2o/picotls API churn** and the OpenSSL-always nuance (Sec. 0) - mitigated by
   pinning + build matrix; revisit pin quarterly.
 - **libical** is the largest dependency (LGPL/MPL, dynamic link; per-job
   objects for thread safety; RSS/TZ handling to validate in spike). Fallback
-  would be a minimal own recurrence engine — explicitly rejected unless
+  would be a minimal own recurrence engine - explicitly rejected unless
   libical proves unusable, given expand correctness risk.
 - **LOCK semantics** (shared, Depth-infinity, lock-null) are the classic
-  litmus failure point — scheduled early (phase 3 gate) with `lockbomb`.
-- **Nextcloud protocol drift** — contract tests pinned to client versions;
+  litmus failure point - scheduled early (phase 3 gate) with `lockbomb`.
+- **Nextcloud protocol drift** - contract tests pinned to client versions;
   Tier 1 re-verified on each client release; nothing beyond Tier 1 promised.
-- **Sync-history retention** vs disk growth — journal pruning policy +
-  incarnation invalidation (§5.1) needs operational defaults from phase-2
+- **Sync-history retention** vs disk growth - journal pruning policy +
+  incarnation invalidation (Sec. 5.1) needs operational defaults from phase-2
   soak data.
 - **Licence choice** (proposed MIT) and **name/namespace** (`alldav`/`ad_`)
   to confirm before public headers freeze (ABI v1).

@@ -409,7 +409,7 @@ static uint64_t nc_subtree_bytes(dav_store_t *store, const char *path) {
  * Inject Nextcloud live properties for one resource into `all`,
  * skipping any property already collected (live core props and dead
  * props win; oc: ids stored as dead props are still honoured because
- * dav_collect_props() already merged them — if an oc:id dead prop is
+ * dav_collect_props() already merged them - if an oc:id dead prop is
  * present we reuse it instead of minting).
  */
 static int nc_inject_props(dav_store_t *store, dav_store_t *upload_store, const dav_meta_t *meta,
@@ -427,7 +427,7 @@ static int nc_inject_props(dav_store_t *store, dav_store_t *upload_store, const 
 
     char numbuf[64];
 
-    /* oc:id — persisted per node; mint on first sight. */
+    /* oc:id - persisted per node; mint on first sight. */
     {
         dav_prop_t *existing = nc_find_prop(all, DAV_NS_OWNCLOUD, "id");
         if (!existing && store_path) {
@@ -438,7 +438,7 @@ static int nc_inject_props(dav_store_t *store, dav_store_t *upload_store, const 
             }
         }
     }
-    /* oc:size — files: own size; collections: subtree total. */
+    /* oc:size - files: own size; collections: subtree total. */
     {
         uint64_t sz =
             meta->kind == DAV_RES_FILE
@@ -447,7 +447,7 @@ static int nc_inject_props(dav_store_t *store, dav_store_t *upload_store, const 
         snprintf(numbuf, sizeof(numbuf), "%llu", (unsigned long long)sz);
         NC_ADD("oc:size", DAV_NS_OWNCLOUD, "size", numbuf);
     }
-    /* oc:etag — unquoted form of D:getetag (clients compare strings). */
+    /* oc:etag - unquoted form of D:getetag (clients compare strings). */
     {
         const char *e = meta->etag ? meta->etag : "";
         size_t el = strlen(e);
@@ -461,14 +461,14 @@ static int nc_inject_props(dav_store_t *store, dav_store_t *upload_store, const 
             NC_ADD("oc:etag", DAV_NS_OWNCLOUD, "etag", e);
         }
     }
-    /* oc:permissions — owner with full rights over own tree. */
+    /* oc:permissions - owner with full rights over own tree. */
     {
         if (meta->kind == DAV_RES_COLLECTION)
             NC_ADD("oc:permissions", DAV_NS_OWNCLOUD, "permissions", "RGDNVWCK");
         else
             NC_ADD("oc:permissions", DAV_NS_OWNCLOUD, "permissions", "RGDNVW");
     }
-    /* oc:checksums — stored client checksum, " ALGO:hex " mould:
+    /* oc:checksums - stored client checksum, " ALGO:hex " mould:
      * space-prefixed, space-suffixed, algorithm upper-cased. */
     {
         char *cs = store_path ? nc_get_checksum(store, store_path) : NULL;
@@ -1080,7 +1080,7 @@ static nc_route_t nc_route(const dav_nextcloud_options_t *opt, const char *path,
 
 /* Open (once per dispatch; cheap) the upload store for this file
  * store. The root is <file-root>/.alldav.d/uploads. Returns NULL when
- * the file store root is unknown (non-fs store) — chunking then
+ * the file store root is unknown (non-fs store) - chunking then
  * answers 501. */
 static dav_store_t *nc_open_upload_store(dav_store_t *file_store) {
     const char *root = nc_store_root(file_store);

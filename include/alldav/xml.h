@@ -9,7 +9,7 @@
 /*
  * Capped XML request parser + escaping writer.
  *
- * Security posture (DESIGN §13): the accepted grammar is a strict subset —
+ * Security posture (DESIGN Sec. 13): the accepted grammar is a strict subset -
  * elements, attributes, text, predefined entities (&amp; &lt; &gt; &quot;
  * &apos;) and numeric character references. DOCTYPE, processing
  * instructions (except the XML declaration), CDATA, comments, and any

@@ -583,7 +583,7 @@ static int collection_dir(ad_vdir_t *v, const char *uid, const char *col, char *
     char *u = path_join3(v->croot, uid, col ? col : "");
     if (!u)
         return AD_VDIR_ERR_NOMEM;
-    /* path_join3 with empty col leaves trailing '/' — harmless for fs ops */
+    /* path_join3 with empty col leaves trailing '/' - harmless for fs ops */
     *out = u;
     return AD_VDIR_OK;
 }
@@ -1355,7 +1355,7 @@ int ad_vdir_sync_since(ad_vdir_t *v, const char *uid, const char *collection, co
             free(cdir);
             return AD_VDIR_ERR_NOMEM;
         }
-        /* fname offset paging for RFC 6578 §3.6/3.7: a checkpoint token
+        /* fname offset paging for RFC 6578 Sec. 3.6/3.7: a checkpoint token
            ({head}~{offset}) resumes the listing dump; the final page
            hands out the plain journal token at head. */
         size_t begin = paged ? (size_t)list_off : 0;

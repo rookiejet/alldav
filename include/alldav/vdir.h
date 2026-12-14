@@ -9,7 +9,7 @@
 /*
  * Radicale-compatible vdir store for CalDAV/CardDAV collections.
  *
- * On-disk layout (DESIGN §5.1):
+ * On-disk layout (DESIGN Sec. 5.1):
  *   {root}/collection-root/{uid}/.Radicale.props
  *   {root}/collection-root/{uid}/{collection}/.Radicale.props
  *   {root}/collection-root/{uid}/{collection}/{member}

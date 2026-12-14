@@ -1,7 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #define _DEFAULT_SOURCE 1
 /*
- * libadical — iCalendar semantics over libical (DESIGN §7).
+ * libadical - iCalendar semantics over libical (DESIGN Sec. 7).
  * See include/alldav/ical.h for the contract. Recurrence enumeration is
  * bounded by the query window; overrides (RECURRENCE-ID components in
  * the same resource) substitute their occurrence.
@@ -833,7 +833,7 @@ bool ad_ical_comp_alarm_overlaps(const ad_ical_comp_t *comp, time_t start, time_
     }
     /* recurring: per-occurrence anchors (bound: occurrences starting
        before end+36h slack, since triggers are normally <= hours out,
-       or beyond cap — a pragmatic windowed enumeration) */
+       or beyond cap - a pragmatic windowed enumeration) */
     if (!comp->ical)
         return false;
     time_t bound = end != 0 ? end + 36 * 3600 : 0;

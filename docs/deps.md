@@ -1,6 +1,6 @@
 # Dependencies
 
-## Vendored (deps/, git-ignored — fetch manually, network sandbox has none)
+## Vendored (deps/, git-ignored - fetch manually, network sandbox has none)
 
 | Dep | Source | Pin | Notes |
 |---|---|---|---|
@@ -18,13 +18,13 @@ git clone --recurse-submodules https://github.com/notroj/litmus deps/litmus
 gcc 14.2.1, clang 23.1.4, cmake 4.5.1, pkg-config 0.29.2, autoconf/aclocal 1.16.5,
 OpenSSL 3.5.10, zlib 1.4 (pkg-config), libuv 1.52.1 (present; evloop chosen instead),
 libical 3.0.20 (+ headers), expat 2.11.0 (present; own strict XML parser used, see DESIGN s13),
-OpenLDAP headers + libldap.so.2 + ldapsearch (no slapd server package — fixture TBD),
+OpenLDAP headers + libldap.so.2 + ldapsearch (no slapd server package - fixture TBD),
 neon 0.37.1 (system package, `/usr/bin/neon-config`).
 
 ## litmus runbook
 
 Run from a network-capable shell (the agent WSL runner works: sockets OK,
-raw sockets unavailable — no suite needs them):
+raw sockets unavailable - no suite needs them):
 
 ```
 cmake -S . -B build -DCMAKE_C_COMPILER=gcc -DALLDAV_USE_H2O=ON && cmake --build build -j4
@@ -46,7 +46,7 @@ Notes:
   exits on SIGTERM (poll-driven accept loop).
 
 Verified baseline (2026-12-14, both adapters identical): `basic` 16/16,
-`http` 4/4, `copymove` 13/13, `props` 33/33, `locks` 40/40 — 100%, zero
+`http` 4/4, `copymove` 13/13, `props` 33/33, `locks` 40/40 - 100%, zero
 warnings.  `lockbomb` passes on both adapters but is slow (~270-295s for
 800k lock/unlock ops; the journal flock serialises cross-process ops).
 PROPFIND Depth:infinity refusal is intentional (403, documented in
@@ -76,20 +76,20 @@ Run 4 result (2026-12-14): only 5 profile deviations, of which 3 are
 and `save-load.icalendar.olson-tzid` at `full` where the default
 profile expects less).  The remaining two are understood:
 
-- `scheduling`: unsupported — RFC 6638 scheduling (calendar-auto-schedule,
+- `scheduling`: unsupported - RFC 6638 scheduling (calendar-auto-schedule,
   schedule-outbox POSTs) is deferred by design (see DESIGN doc); the
   RFC 4791 free-busy-query REPORT **is** implemented and verified.
 - `freebusy-query`: graded `broken` by a python-caldav 3.7.0 client bug:
   `Calendar.freebusy_request` feeds the raw multistatus XML to its
   iCalendar parser instead of extracting `<C:calendar-data>`
   (`collection.py` `FreeBusy(self, response.raw)`), so any conformant
-  RFC 4791 §7.10 response fails its parse.  Verified correct on the
+  RFC 4791 Sec. 7.10 response fails its parse.  Verified correct on the
   wire with a hand-built probe.
 
 `url.encode-at.literal.principal` grades `unknown` (our principal URL
 contains no '@'; nothing to probe).  `get-current-user-principal.has-calendar`
 grades `?`/False when the make/delete check runs before any calendar
-exists for the user — environmental, not a defect.
+exists for the user - environmental, not a defect.
 
 Probes kept under `build/`: `caldav_probe.py`, `report_probe.py`,
 `putval_probe.py`, `freebusy_probe.py`, `displayname_probe.py`,
@@ -108,7 +108,7 @@ dispatch unchanged.
   dedicated store rooted at `<root>/.alldav.d/uploads`, so chunk
   sessions never appear in file listings.
 - `oc:` live properties on PROPFIND (Depth 0/1, named-prop selection):
-  `oc:id` (persisted per node as a dead property — MOVE carries it,
+  `oc:id` (persisted per node as a dead property - MOVE carries it,
   COPY regenerates it), `oc:size`, `oc:etag`, `oc:permissions`,
   `oc:checksums`, `oc:quota` (unlimited: free/total `-3`) on the user
   root.

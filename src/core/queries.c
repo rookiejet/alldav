@@ -2,7 +2,7 @@
 #define _DEFAULT_SOURCE 1
 /*
  * calendar-query / addressbook-query / free-busy-query REPORTs
- * (RFC 4791 §9, RFC 6352 §7) over libadical evaluation.
+ * (RFC 4791 Sec. 9, RFC 6352 Sec. 7) over libadical evaluation.
  */
 #include "alldav/dav.h"
 #include "alldav/ical.h"
@@ -109,7 +109,7 @@ static int match_type_of(const ad_xml_node_t *tm) {
 }
 
 static bool collation_caseless(const char *coll) {
-    /* absent collation defaults to i;ascii-caseless (RFC 4791 §9.2).
+    /* absent collation defaults to i;ascii-caseless (RFC 4791 Sec. 9.2).
        i;octet / i;ascii-case-sensitive are exact. */
     if (!coll)
         return true;
@@ -131,7 +131,7 @@ static bool test_type_any(const ad_xml_node_t *n) {
 /* Evaluate one <text-match> against a predicate callback result is
  * overkill; we evaluate inline per backend below via function pointers
  * encoded as a small vtable-less approach: two evaluators (ical/vcard)
- * share the shape through macros is messy in C — instead each backend
+ * share the shape through macros is messy in C - instead each backend
  * implements its own eval_prop_filter with shared text-match parsing. */
 typedef struct {
     const char *needle;

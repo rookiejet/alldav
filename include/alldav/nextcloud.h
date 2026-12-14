@@ -2,7 +2,7 @@
 #define ALLDAV_NEXTCLOUD_H
 
 /*
- * Nextcloud Tier-1 file-sync compatibility (DESIGN §10).
+ * Nextcloud Tier-1 file-sync compatibility (DESIGN Sec. 10).
  *
  * This is an optional mount-time feature module. Requests below
  * /remote.php/dav/ are translated to the configured store and treated

@@ -213,7 +213,7 @@ static const char *resolve_ns(ad_xml_tree_t *t, ad_xml_node_t *node, const char 
 }
 
 /* litmus propfind_invalid2: an empty prefixed namespace declaration
- * (xmlns:bar="") is invalid — a prefix cannot be undeclared. The caller
+ * (xmlns:bar="") is invalid - a prefix cannot be undeclared. The caller
  * (any element open) rejects the whole document with a parse error.
  * Default-namespace undeclaration (xmlns="") stays legal. */
 static int ns_decl_invalid(const ad_xml_node_t *node) {

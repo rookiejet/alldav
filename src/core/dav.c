@@ -889,7 +889,7 @@ int dav_collect_props(dav_store_t *store, const char *mount, const dav_meta_t *m
             for (size_t i = 0; i < dead.nprops; i++) {
                 dav_prop_t *d = &dead.props[i];
                 dav_prop_t *ex = NULL;
-                /* Expanded-name identity: qname alone is not unique — the
+                /* Expanded-name identity: qname alone is not unique - the
                    same local name can exist in many namespaces (litmus
                    propmanyns: 10x {ns}somename). Live wins on (ns,local). */
                 for (size_t k = 0; k < out->nprops; k++)
@@ -1185,7 +1185,7 @@ static dav_err_t handle_options(dav_store_t *store, const dav_request_t *req,
                                 dav_response_t *resp) {
     (void)req;
     resp->status = 200;
-    /* Advertise what this store actually supports (DESIGN §6). LOCK
+    /* Advertise what this store actually supports (DESIGN Sec. 6). LOCK
        (class 2/3) arrives in phase 3; the base tokens stay for litmus
        continuity, feature tokens are capability-gated. */
     ad_buf_t dav;
@@ -1383,8 +1383,8 @@ static dav_err_t handle_get_head(dav_store_t *store, const dav_request_t *req, b
 }
 
 #ifdef ALLDAV_HAVE_ICAL
-/* PUT validation for CalDAV/CardDAV members (RFC 4791 §4.3, RFC 6352
- * §5.2). Runs only on capable stores; parent must be a collection at
+/* PUT validation for CalDAV/CardDAV members (RFC 4791 Sec. 4.3, RFC 6352
+ * Sec. 5.2). Runs only on capable stores; parent must be a collection at
  * depth 1 (principal files are not calendar objects). Returns true
  * when the write may proceed; on false *resp is filled. */
 static bool split_commas(const char *list, char ***out, size_t *nout) {
@@ -1557,7 +1557,7 @@ static bool validate_caldav_put(dav_store_t *store, const dav_request_t *req, da
     free(uid_copy);
     dav_collection_info_free(&info);
     if (dup) {
-        /* Name the resource holding the UID (RFC 4791 §5.2.3 clients
+        /* Name the resource holding the UID (RFC 4791 Sec. 5.2.3 clients
            read the href out of the precondition). */
         resp->status = 403;
         free(resp->reason);
@@ -2083,7 +2083,7 @@ static bool parent_exists(dav_store_t *store, const char *path) {
     return pok;
 }
 
-/* If-Match / If-None-Match against a known etag (RFC 9110 §13).
+/* If-Match / If-None-Match against a known etag (RFC 9110 Sec. 13).
  * When etag is NULL the resource does not exist: conditions are not
  * evaluated against a missing resource (the method's own 404 applies). */
 static bool precondition_failed(const dav_request_t *req, dav_meta_t *meta) {

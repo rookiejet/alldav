@@ -1,7 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #define _DEFAULT_SOURCE 1
 /*
- * alldavd-standalone — minimal HTTP/1.1 adapter over libdavcore.
+ * alldavd-standalone - minimal HTTP/1.1 adapter over libdavcore.
  *
  * Test/development server: single-threaded, HTTP/1.1 only, no TLS, no
  * auth. Exists so litmus/curl can exercise the DAV engine before the

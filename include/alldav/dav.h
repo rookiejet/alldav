@@ -8,7 +8,7 @@
 #include <stdint.h>
 
 /*
- * Transport-independent DAV engine (DESIGN §6).
+ * Transport-independent DAV engine (DESIGN Sec. 6).
  *
  * dav_dispatch() takes a parsed request and produces a response plan in
  * memory. The HTTP adapter (h2o, or the standalone test server) owns

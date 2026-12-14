@@ -12,7 +12,7 @@ testing plan (litmus, caldav-server-tester, fuzzing, static analysis).
 Status: design + phase 0/1 scaffold. `liballdav-util`, `libdavxml` and
 `libvdir` are implemented with unit tests and fuzz harnesses. The h2o adapter,
 LDAP backend, CalDAV/CardDAV/report engines and the daemon are in later
-phases of the roadmap in DESIGN.md §16.
+phases of the roadmap in DESIGN.md Sec. 16.
 
 ## Build
 

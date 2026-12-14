@@ -8,8 +8,8 @@
 #include <time.h>
 
 /*
- * libadical — iCalendar (iCal) and vCard access behind a small internal
- * interface (DESIGN §0/§2): libical does the parsing/recurrence work,
+ * libadical - iCalendar (iCal) and vCard access behind a small internal
+ * interface (DESIGN Sec. 0/Sec. 2): libical does the parsing/recurrence work,
  * this layer adds the exact semantics CalDAV/CardDAV REPORT needs
  * (overlap incl. recurrence sets with EXDATE/EXRULE/RECURRENCE-ID
  * exceptions, expand, text-match, free-busy extraction) and a minimal
@@ -23,7 +23,7 @@
 typedef struct ad_ical ad_ical_t;
 typedef struct ad_ical_comp ad_ical_comp_t;
 
-/* Text-match kinds (RFC 4791 §9.2 / RFC 6352 §7.7.1). */
+/* Text-match kinds (RFC 4791 Sec. 9.2 / RFC 6352 Sec. 7.7.1). */
 #define AD_TEXT_CONTAINS 0
 #define AD_TEXT_EQUALS 1
 #define AD_TEXT_STARTSWITH 2

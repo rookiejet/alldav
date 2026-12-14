@@ -1,11 +1,11 @@
 #define _POSIX_C_SOURCE 200809L
 #define _DEFAULT_SOURCE 1
 /*
- * alldavd-h2o — libh2o adapter over libdavcore (phase 1).
+ * alldavd-h2o - libh2o adapter over libdavcore (phase 1).
  *
  * Event-loop thread owns all h2o types. on_req copies method/path/headers
  * into owned dav_request_t, runs dav_dispatch synchronously (phase 1;
- * worker pools arrive with the production adapter — see DESIGN s4 for
+ * worker pools arrive with the production adapter - see DESIGN s4 for
  * the ownership rules the pool introduces), then streams the plan back:
  * in-memory bodies via a generator, file bodies via pread on the plan fd.
  *

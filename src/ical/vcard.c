@@ -4,7 +4,7 @@
  * Minimal vCard parser (RFC 6350/2426 subset) for CardDAV validation
  * and addressbook-query text matching. Line unfolding + property/group/
  * parameter splitting only; values stay in wire form (escapes kept), so
- * text-match operates on the raw unfolded text — sufficient for the
+ * text-match operates on the raw unfolded text - sufficient for the
  * ASCII-dominated filters clients send, and documented as such.
  */
 #include "alldav/ical.h"
@@ -60,7 +60,7 @@ int ad_vcard_parse(const char *data, size_t len, ad_vcard_t *out) {
         ad_buf_free(&flat);
         return -1;
     }
-    /* second pass: unfold — a CRLF immediately followed by SP/HTAB is
+    /* second pass: unfold - a CRLF immediately followed by SP/HTAB is
        removed together with that single whitespace character */
     ad_buf_t joined;
     ad_buf_init(&joined);
