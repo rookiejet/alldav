@@ -30,6 +30,19 @@ import time
 import urllib.parse
 
 PAYLOAD = b"x" * 1024
+
+# Radicale mode: members must be valid iCalendar objects (Radicale
+# validates by collection type), so seeds/churn use minimal VEVENTs.
+ICAL_TEMPLATE = (
+    b"BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//alldav-bench//EN\r\n"
+    b"BEGIN:VEVENT\r\nUID:%s\r\nDTSTAMP:20261214T000000Z\r\n"
+    b"DTSTART:20261214T010000Z\r\nDTEND:20261214T020000Z\r\n"
+    b"SUMMARY:bench\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+)
+
+
+def ical_payload(uid):
+    return ICAL_TEMPLATE % uid.encode()
 PROPFIND_BODY = (
     b'<?xml version="1.0" encoding="utf-8"?>'
     b'<D:propfind xmlns:D="DAV:"><D:prop><D:getetag/>'
@@ -132,6 +145,11 @@ def main():
     ap.add_argument("--workers", type=int, default=1)
     ap.add_argument("--iters", type=int, default=500)
     ap.add_argument("--label", default="")
+    ap.add_argument(
+        "--radicale",
+        action="store_true",
+        help="Radicale mode: seed under /bench with valid VEVENT bodies",
+    )
     args = ap.parse_args()
 
     u = urllib.parse.urlparse(args.base_url)
@@ -144,14 +162,35 @@ def main():
         return root + p
 
     # --- seed (single connection, checked) ---
+    rad = args.radicale
+    if rad:
+        # Radicale collections are depth-1: /bench itself holds the
+        # 200 members (nested MKCOL under it is refused).
+        coll = "/bench"
+        seed_name = "/bench/seed.ics"
+
+        def seed_body(i):
+            return ical_payload(f"bench-seed-{i}@example.com")
+
+        seed_file_body = ical_payload("bench-seed-main@example.com")
+    else:
+        coll = "/coll"
+        seed_name = "/seed.txt"
+
+        def seed_body(i):
+            return PAYLOAD
+
+        seed_file_body = PAYLOAD
     cli = Client(u.hostname, u.port)
-    st, _, _ = cli.request("PUT", P("/seed.txt"), PAYLOAD)
-    print(f"seed PUT /seed.txt -> {st}")
-    st, _, _ = cli.request("MKCOL", P("/coll"))
-    print(f"seed MKCOL /coll -> {st} (405 = already exists, fine)")
+    st, _, _ = cli.request("MKCOL", P("/bench" if rad else "/coll"))
+    print(f"seed MKCOL parent -> {st} (405 = already exists, fine)")
+    st, _, _ = cli.request("PUT", P(seed_name), seed_file_body)
+    print(f"seed PUT {seed_name} -> {st}")
+    if rad:
+        pass  # coll == /bench, already created above
     bad = 0
     for i in range(200):
-        st, _, _ = cli.request("PUT", P(f"/coll/m{i:03d}.txt"), PAYLOAD)
+        st, _, _ = cli.request("PUT", P(f"{coll}/m{i:03d}.ics" if rad else f"{coll}/m{i:03d}.txt"), seed_body(i))
         if st not in (201, 204):
             bad += 1
     print(f"seed 200 members, failures={bad}")
@@ -164,18 +203,23 @@ def main():
     print(f"== bench_http label={label} workers={args.workers} iters={args.iters} ==")
 
     def case_get(c, wid, i):
-        st, data, ms = c.request("GET", P("/seed.txt"))
-        return (st == 200 and len(data) == 1024), ms
+        st, data, ms = c.request("GET", P(seed_name))
+        return (st == 200 and len(data) > 0), ms
 
     def case_propfind(c, wid, i):
         st, data, ms = c.request(
-            "PROPFIND", P("/coll"), PROPFIND_BODY, {"Depth": "1", "Content-Type": "application/xml"}
+            "PROPFIND", P(coll), PROPFIND_BODY, {"Depth": "1", "Content-Type": "application/xml"}
         )
         return st == 207, ms
 
     def case_churn(c, wid, i):
-        path = P(f"/churn-{wid}-{i % 50}.txt")
-        st, _, ms1 = c.request("PUT", path, PAYLOAD)
+        if rad:
+            path = P(f"/bench/churn-{wid}-{i % 50}.ics")
+            body = ical_payload(f"bench-churn-{wid}-{i}@example.com")
+        else:
+            path = P(f"/churn-{wid}-{i % 50}.txt")
+            body = PAYLOAD
+        st, _, ms1 = c.request("PUT", path, body)
         if st not in (201, 204):
             return False, ms1
         st, _, ms2 = c.request("DELETE", path)

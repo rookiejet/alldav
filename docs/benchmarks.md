@@ -120,9 +120,29 @@ Reading:
   worker pool from DESIGN Sec. 4 before concurrent numbers mean
   more than this.
 
-Radicale comparison: not run. Radicale is not installed on this
-host and the sandbox has no network access to fetch it. The same
-harness can drive a Radicale instance by pointing it at its port
-once one is available; until then, no Radicale or Nextcloud
-comparison is claimed anywhere in these docs.
+Radicale comparison (2026-12-14, corrected): Radicale 3.9.3 was
+installed into a scratch venv and driven with the same harness
+(`--radicale` mode: members under `/bench` as valid VEVENTs, since
+Radicale validates member content by collection type). Two
+methodology caveats apply. First, Radicale's own launcher cannot
+start in this sandbox (it creates a `socketpair()` at startup,
+which is blocked here), so it ran embedded under threaded
+`wsgiref` instead of its production gunicorn stack. Second, member
+bodies differ (valid iCalendar vs opaque bytes) because Radicale
+rejects the latter; content validation is part of what is being
+compared.
+
+| Server | Workers | get_small median | propfind_d1 median | churn median |
+|---|---|---|---|---|
+| Radicale 3.9.3 (wsgiref) | 1 | 1.298 ms | 39.615 ms | 3.021 ms |
+| Radicale 3.9.3 (wsgiref) | 8 | 32.563 ms | 3495.823 ms | 26.282 ms |
+
+Sequentially, alldav's propfind_d1 (2.4 ms) is roughly 16x faster
+than Radicale's (39.6 ms) on the same 200-member listing; GET and
+churn gaps are 4x and 4.5x. The 8-worker Radicale propfind figure
+(3.5 s median, 2 req/s) is dominated by serialisation inside
+Radicale under threaded wsgiref and should not be read as a
+production-Radicale verdict; the sequential row is the cleaner
+comparison. No Nextcloud comparison has been measured (no
+Nextcloud server is available here).
 

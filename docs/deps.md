@@ -1,11 +1,11 @@
 # Dependencies
 
-## Vendored (deps/, git-ignored - fetch manually, network sandbox has none)
+## Vendored (deps/, git-ignored - fetch manually when updating pins)
 
 | Dep | Source | Pin | Notes |
 |---|---|---|---|
 | h2o | `deps/h2o` (full clone incl. picotls/quicly in-tree) | `52a347613224200d184b8272815bc5fa8cdd5878` (2.3.0-DEV, lib 0.16.0) | Built via `add_subdirectory(deps/h2o)` with `-DALLDAV_USE_H2O=ON`; evloop flavour (`H2O_USE_LIBUV=0`), mruby/brotli/zstd off. |
-| litmus | `deps/litmus` (+ `neon/` submodule) | `58c1c68e8419aebe477fd8a156ff2b6703295133` (0.18) | Configured `--with-neon=/usr` against system neon; suites `basic/http/copymove/props/locks/lockbomb/largefile/protected` built. Run from a network-capable shell (agent sandbox blocks socket()). |
+| litmus | `deps/litmus` (+ `neon/` submodule) | `58c1c68e8419aebe477fd8a156ff2b6703295133` (0.18) | Configured `--with-neon=/usr` against system neon; suites `basic/http/copymove/props/locks/lockbomb/largefile/protected` built. Runs over loopback TCP; note the sandbox blocks `socketpair()`, which matters for tools that need it (see benchmarks.md Radicale note). |
 
 Fetch (from a normal shell):
 ```
@@ -23,7 +23,7 @@ neon 0.37.1 (system package, `/usr/bin/neon-config`).
 
 ## litmus runbook
 
-Run from a network-capable shell (the agent WSL runner works: sockets OK,
+Run from the agent WSL shell (loopback sockets OK; outbound HTTPS works once a CA bundle is provided - this distro ships no /etc/ssl/certs/ca-certificates.crt, so set SSL_CERT_FILE to a downloaded bundle for pip/curl).
 raw sockets unavailable - no suite needs them):
 
 ```
