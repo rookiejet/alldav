@@ -20,8 +20,27 @@ int davw_text_elem(ad_xmlw_t *w, const char *q, const char *text);
 int dav_report_begin(dav_response_t *resp);
 int dav_report_end(dav_response_t *resp);
 
-/* Serialise one member resource (calendar-data / addressbook-data)
- * into the current <D:response> prop element per the request's prop
- * selection. Implemented in report.c; declared here for dav.c reuse. */
+/* Prop collection + response serialisation (dav.c), reused by the
+ * REPORT engine so REPORT prop selection matches PROPFIND exactly. */
+int dav_collect_props(dav_store_t *store, const char *mount, const dav_meta_t *meta,
+                      dav_prop_list_t *out);
+int dav_write_prop_response(ad_xmlw_t *w, const char *mount, const dav_meta_t *meta,
+                            const dav_prop_list_t *all, const ad_xml_node_t *wanted,
+                            bool propname_only);
+
+/* Inject a synthetic live prop (calendar-data etc.) into a collected
+ * prop list (report.c). */
+int dav_inject_data_prop(dav_prop_list_t *all, const char *qname, const char *ns, const char *local,
+                         char *value);
+
+/* Query/free-busy REPORTs (queries.c). */
+dav_err_t dav_report_queries(dav_store_t *store, const dav_request_t *req, dav_response_t *resp,
+                             const char *mount, const ad_xml_node_t *root, ad_xml_tree_t *tree);
+
+/* REPORT entry point (report.c). Returns DAV_OK when handled (resp
+ * filled, possibly with an error status); DAV_ERR_NOSUPP when the
+ * report type is not implemented (caller answers 501). */
+dav_err_t dav_report_handle(dav_store_t *store, const dav_request_t *req, dav_response_t *resp,
+                            const char *mount);
 
 #endif

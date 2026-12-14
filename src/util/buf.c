@@ -5,6 +5,19 @@
 #include <stdlib.h>
 #include <string.h>
 
+char *ad_xstrdup(const char *s) { return s ? strdup(s) : NULL; }
+
+char *ad_xstrndup(const char *s, size_t n) {
+    if (!s)
+        return NULL;
+    char *r = malloc(n + 1);
+    if (!r)
+        return NULL;
+    memcpy(r, s, n);
+    r[n] = '\0';
+    return r;
+}
+
 void ad_buf_init(ad_buf_t *b) {
     b->data = NULL;
     b->len = 0;

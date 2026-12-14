@@ -141,8 +141,14 @@ endif()
 # ---- libdavcore (transport-independent DAV engine + stores) ----
 add_library(davcore STATIC
   src/core/dav.c
+  src/core/report.c
+  src/core/queries.c
   src/store/fs.c
 )
+if(ALLDAV_HAVE_ICAL)
+  target_link_libraries(davcore PUBLIC adical)
+  target_compile_definitions(davcore PRIVATE ALLDAV_HAVE_ICAL=1)
+endif()
 target_include_directories(davcore PUBLIC include)
 target_link_libraries(davcore PUBLIC alldav-util davxml vdir)
 alldav_harden(davcore)

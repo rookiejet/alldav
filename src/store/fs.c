@@ -368,10 +368,15 @@ static dav_err_t fs_list(dav_store_t *s, const char *path, dav_meta_t **out, siz
         char *cpath = malloc(need);
         if (!cpath)
             continue;
-        if (strcmp(path, "/") == 0)
-            snprintf(cpath, need, "/%s", names[i]);
-        else
-            snprintf(cpath, need, "%s/%s", path, names[i]);
+        {
+            size_t pl = strlen(path);
+            while (pl > 1 && path[pl - 1] == '/')
+                pl--;
+            if (pl == 1)
+                snprintf(cpath, need, "/%s", names[i]);
+            else
+                snprintf(cpath, need, "%.*s/%s", (int)pl, path, names[i]);
+        }
         dav_meta_t m;
         dav_meta_init(&m);
         dav_err_t mr = fill_meta(im, cpath, &m);

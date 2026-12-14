@@ -12,6 +12,10 @@ typedef struct {
     size_t cap;
 } ad_buf_t;
 
+/* NULL-safe strdup/strndup (dav.c historically kept local copies). */
+char *ad_xstrdup(const char *s);
+char *ad_xstrndup(const char *s, size_t n);
+
 void ad_buf_init(ad_buf_t *b);
 void ad_buf_free(ad_buf_t *b);
 int ad_buf_reserve(ad_buf_t *b, size_t extra);
