@@ -50,3 +50,46 @@ Verified baseline (2026-12-14, both adapters identical): `basic` 16/16,
 `locks` is 7 passed / 5 failed / 28 skipped, all fails being `501` on LOCK
 (phase 3 work). PROPFIND Depth:infinity refusal is intentional (403,
 documented in DESIGN s6).
+
+## caldav-server-tester runbook (phase 2)
+
+Vendored/venv tooling under `build/` (git-ignored):
+`build/tester-venv` holds python-caldav 3.7.0 + icalendar/vobject and a
+`caldav-server-tester` install from `deps/caldav-server-tester`.  Run
+against the standalone adapter in vdir mode with the env Basic stub:
+
+```
+rm -rf build/vdir-tester && mkdir -p build/vdir-tester
+ALLDAV_UID=alice ALLDAV_BASIC_USER=alice ALLDAV_BASIC_PASS=secret \
+  setsid ./build/alldavd-standalone build/vdir-tester 18765 /dav >build/vdir-tester-server.log 2>&1 &
+sleep 0.8
+CALDAV_SERVER_TESTER_LIMIT_OBJECTS=8 \
+  build/tester-venv/bin/caldav-server-tester \
+  --caldav-url http://127.0.0.1:18765/dav \
+  --caldav-username alice --caldav-password secret >build/tester-run.log 2>&1
+kill %1 2>/dev/null; sleep 0.4; kill -9 %1 2>/dev/null
+```
+
+Run 4 result (2026-12-14): only 5 profile deviations, of which 3 are
+"better than profile" (server supports `search.*.comp-type-optional`
+and `save-load.icalendar.olson-tzid` at `full` where the default
+profile expects less).  The remaining two are understood:
+
+- `scheduling`: unsupported — RFC 6638 scheduling (calendar-auto-schedule,
+  schedule-outbox POSTs) is deferred by design (see DESIGN doc); the
+  RFC 4791 free-busy-query REPORT **is** implemented and verified.
+- `freebusy-query`: graded `broken` by a python-caldav 3.7.0 client bug:
+  `Calendar.freebusy_request` feeds the raw multistatus XML to its
+  iCalendar parser instead of extracting `<C:calendar-data>`
+  (`collection.py` `FreeBusy(self, response.raw)`), so any conformant
+  RFC 4791 §7.10 response fails its parse.  Verified correct on the
+  wire with a hand-built probe.
+
+`url.encode-at.literal.principal` grades `unknown` (our principal URL
+contains no '@'; nothing to probe).  `get-current-user-principal.has-calendar`
+grades `?`/False when the make/delete check runs before any calendar
+exists for the user — environmental, not a defect.
+
+Probes kept under `build/`: `caldav_probe.py`, `report_probe.py`,
+`putval_probe.py`, `freebusy_probe.py`, `displayname_probe.py`,
+`recur_probe.py`, `list_probe.py`, `debug_probe.py`, `parse_probe.py`.
