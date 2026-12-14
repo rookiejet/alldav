@@ -156,6 +156,7 @@ add_library(davcore STATIC
   src/core/dav.c
   src/core/report.c
   src/core/queries.c
+  src/core/locking.c
   src/store/fs.c
 )
 if(ALLDAV_HAVE_ICAL)

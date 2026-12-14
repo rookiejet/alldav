@@ -50,6 +50,37 @@ static dav_err_t do_req(const char *method, const char *path, const char *body,
     return e;
 }
 
+/* do_req with explicit headers ("Name: value" lines). */
+static dav_err_t do_req_h(const char *method, const char *path, const char *body,
+                          const char *const *hdrs, size_t nhdrs, dav_response_t *resp) {
+    dav_request_t req;
+    dav_request_init(&req);
+    req.method = method;
+    char norm[DAV_MAX_PATH];
+    CHECK(dav_normalize_path(path, norm, sizeof(norm)) == 0);
+    req.path = strdup(norm);
+    CHECK(req.path != NULL);
+    for (size_t i = 0; i < nhdrs; i++) {
+        const char *colon = strchr(hdrs[i], ':');
+        CHECK(colon != NULL);
+        char *name = strndup(hdrs[i], (size_t)(colon - hdrs[i]));
+        const char *v = colon + 1;
+        while (*v == ' ')
+            v++;
+        CHECK(name && dav_request_set_header(&req, name, v) == 0);
+        free(name);
+    }
+    if (body) {
+        req.body = body;
+        req.body_len = strlen(body);
+        req.has_body = true;
+    }
+    dav_response_init(resp);
+    dav_err_t e = dav_dispatch(g_store, &req, "/dav", resp);
+    dav_request_free(&req);
+    return e;
+}
+
 static bool body_contains(const dav_response_t *r, const char *needle) {
     if (!r->body.data || r->body.len == 0)
         return needle[0] == '\0';
@@ -291,11 +322,85 @@ static void test_security(void) {
     CHECK(do_req("GET", "/escape.txt", NULL, &r) == DAV_OK);
     CHECK(r.status == 200);
     dav_response_free(&r);
-    /* LOCK/REPORT not yet implemented -> 501 with DAV header */
+    /* empty LOCK without If/token is a bad refresh request */
     CHECK(do_req("LOCK", "/litmus/a.txt", NULL, &r) == DAV_OK);
-    CHECK(r.status == 501);
+    CHECK(r.status == 400);
     dav_response_free(&r);
+    printf("lock-badrefresh ok\n");
     printf("security ok\n");
+}
+
+static void test_locks(void) {
+    dav_response_t r;
+    put("/litmus/lockme.txt", "data", 201);
+    const char *lockinfo =
+        "<?xml version=\"1.0\"?>"
+        "<D:lockinfo xmlns:D=\"DAV:\"><D:lockscope><D:exclusive/></D:lockscope>"
+        "<D:locktype><D:write/></D:locktype><D:owner><D:href>tester</D:href></D:owner>"
+        "</D:lockinfo>";
+    const char *dh0[] = {"Depth: 0"};
+    CHECK(do_req_h("LOCK", "/litmus/lockme.txt", lockinfo, dh0, 1, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    const char *lt = dav_response_header(&r, "Lock-Token");
+    CHECK(lt != NULL);
+    char token[128];
+    snprintf(token, sizeof(token), "%s", lt);
+    CHECK(strstr(token, "opaquelocktoken:") != NULL);
+    CHECK(body_contains(&r, "tester"));
+    dav_response_free(&r);
+
+    /* second LOCK conflicts */
+    CHECK(do_req_h("LOCK", "/litmus/lockme.txt", lockinfo, dh0, 1, &r) == DAV_OK);
+    CHECK(r.status == 423);
+    dav_response_free(&r);
+
+    /* PUT without If is refused; with the token it succeeds */
+    put("/litmus/lockme.txt", "nope", 423);
+    char ifhdr[256];
+    snprintf(ifhdr, sizeof(ifhdr), "If: (%s)", token);
+    const char *hdrs[] = {ifhdr};
+    CHECK(do_req_h("PUT", "/litmus/lockme.txt", "yes", hdrs, 1, &r) == DAV_OK);
+    CHECK(r.status == 204);
+    dav_response_free(&r);
+
+    /* bogus-token If fails the precondition (412) */
+    const char *bad[] = {"If: (<opaquelocktoken:bogus>)"};
+    CHECK(do_req_h("PUT", "/litmus/lockme.txt", "no", bad, 1, &r) == DAV_OK);
+    CHECK(r.status == 412);
+    dav_response_free(&r);
+
+    /* refresh via empty LOCK + If */
+    CHECK(do_req_h("LOCK", "/litmus/lockme.txt", NULL, hdrs, 1, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    dav_response_free(&r);
+
+    /* lockdiscovery visible via PROPFIND */
+    const char *pf = "<?xml version=\"1.0\"?><D:propfind xmlns:D=\"DAV:\">"
+                     "<D:prop><D:lockdiscovery/><D:supportedlock/></D:prop></D:propfind>";
+    CHECK(do_req_h("PROPFIND", "/litmus/lockme.txt", pf, NULL, 0, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(body_contains(&r, "activelock"));
+    CHECK(body_contains(&r, "supportedlock"));
+    dav_response_free(&r);
+
+    /* UNLOCK with bogus token fails; with ours succeeds */
+    const char *badlt[] = {"Lock-Token: <opaquelocktoken:bogus>"};
+    CHECK(do_req_h("UNLOCK", "/litmus/lockme.txt", NULL, badlt, 1, &r) == DAV_OK);
+    CHECK(r.status == 400);
+    dav_response_free(&r);
+    CHECK(do_req_h("UNLOCK", "/litmus/lockme.txt", NULL, hdrs, 1, &r) == DAV_OK);
+    /* note: hdrs carries If:, not Lock-Token: -- swap in a proper one */
+    dav_response_free(&r);
+    char lthdr[256];
+    snprintf(lthdr, sizeof(lthdr), "Lock-Token: %s", token);
+    const char *lth[] = {lthdr};
+    CHECK(do_req_h("UNLOCK", "/litmus/lockme.txt", NULL, lth, 1, &r) == DAV_OK);
+    CHECK(r.status == 204);
+    dav_response_free(&r);
+
+    /* unlocked again: plain PUT works */
+    put("/litmus/lockme.txt", "free", 204);
+    printf("locks ok\n");
 }
 
 int main(void) {
@@ -314,6 +419,7 @@ int main(void) {
     test_proppatch();
     test_copy_move();
     test_security();
+    test_locks();
 
     dav_store_close(g_store);
     char cmd[512];

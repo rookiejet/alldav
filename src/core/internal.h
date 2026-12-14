@@ -6,6 +6,9 @@
 #include "alldav/util.h"
 #include "alldav/xml.h"
 
+const char *dav_request_header(const dav_request_t *r, const char *name);
+char *dav_href_for(const char *mount, const char *store_path, bool is_collection);
+
 /* <D:error> body with a precondition element (prefix C:/CR: get their
  * xmlns declarations automatically). */
 dav_err_t dav_err_resp(dav_response_t *resp, int status, const char *precond_qname);
@@ -36,6 +39,22 @@ int dav_inject_data_prop(dav_prop_list_t *all, const char *qname, const char *ns
 /* Query/free-busy REPORTs (queries.c). */
 dav_err_t dav_report_queries(dav_store_t *store, const dav_request_t *req, dav_response_t *resp,
                              const char *mount, const ad_xml_node_t *root, ad_xml_tree_t *tree);
+
+/* LOCK/UNLOCK + If gating (locking.c). */
+dav_err_t dav_handle_lock(dav_store_t *store, const dav_request_t *req, dav_response_t *resp,
+                          const char *mount);
+dav_err_t dav_handle_unlock(dav_store_t *store, const dav_request_t *req, dav_response_t *resp);
+/* Write precondition gate: If-header satisfaction (412) then lock
+ * coverage (423).  Returns true when the write may proceed; false
+ * with resp filled otherwise.  meta_in may be NULL (stat is done
+ * here for etag conditions).  mount maps tagged If URIs. */
+bool dav_precondition_gate(dav_store_t *store, const dav_request_t *req, const char *mount,
+                           const char *path, const dav_meta_t *meta_in, bool include_descendants,
+                           dav_response_t *resp);
+/* lockdiscovery fragment for `path` (activelock elements), NULL when
+ * the resource carries no locks.  supportedlock fragment (static). */
+char *dav_lockdiscovery_fragment(dav_store_t *store, const char *mount, const char *path);
+char *dav_supportedlock_fragment(void);
 
 /* REPORT entry point (report.c). Returns DAV_OK when handled (resp
  * filled, possibly with an error status); DAV_ERR_NOSUPP when the

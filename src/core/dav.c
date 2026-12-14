@@ -647,6 +647,23 @@ static int collect_live_props(dav_store_t *store, const char *mount, const dav_m
             return -1;
         }
     }
+    /* RFC 4918 locking live properties */
+    if (store->locks && (store->caps & DAV_CAP_LOCKS)) {
+        char *v = dav_supportedlock_fragment();
+        if (!v || add_live_prop(out, "D:supportedlock", "supportedlock", v) != 0) {
+            free(v);
+            dav_collection_info_free(&info);
+            return -1;
+        }
+        char *ld = dav_lockdiscovery_fragment(store, mount, meta->path);
+        if (ld) {
+            if (add_live_prop(out, "D:lockdiscovery", "lockdiscovery", ld) != 0) {
+                free(ld);
+                dav_collection_info_free(&info);
+                return -1;
+            }
+        }
+    }
     /* remaining backend collection props (calendar-timezone etc.),
        skipping the displayname handled above */
     if (have_info) {
@@ -1543,6 +1560,10 @@ static dav_err_t handle_put(dav_store_t *store, const dav_request_t *req, dav_re
             return DAV_OK;
         }
     }
+    if (!dav_precondition_gate(store, req, mount, req->path, existed ? &meta : NULL, false, resp)) {
+        dav_meta_free(&meta);
+        return DAV_OK;
+    }
     dav_meta_free(&meta);
     /* parent must exist (409) */
     {
@@ -1638,7 +1659,8 @@ static dav_err_t delete_recursive(dav_store_t *store, const char *path) {
 
 static bool precondition_failed(const dav_request_t *req, dav_meta_t *meta);
 
-static dav_err_t handle_delete(dav_store_t *store, const dav_request_t *req, dav_response_t *resp) {
+static dav_err_t handle_delete(dav_store_t *store, const dav_request_t *req, dav_response_t *resp,
+                               const char *mount) {
     /* If-Match/If-None-Match on the target (evaluated only when it
        exists; a missing target keeps its plain 404). */
     {
@@ -1655,6 +1677,8 @@ static dav_err_t handle_delete(dav_store_t *store, const dav_request_t *req, dav
             dav_meta_free(&meta);
         }
     }
+    if (!dav_precondition_gate(store, req, mount, req->path, NULL, true, resp))
+        return DAV_OK;
     dav_err_t e = delete_recursive(store, req->path);
     if (e == DAV_OK)
         resp->status = 204;
@@ -1845,7 +1869,7 @@ static char *mkcol_extra_json(const mkcol_body_t *b) {
 /* Shared MKCOL/MKCALENDAR tail: existence + parent checks, then the
  * backend mkcol_ex (or plain mkcol). */
 static dav_err_t mkcol_finish(dav_store_t *store, const dav_request_t *req, dav_response_t *resp,
-                              const char *tag, const char *extra_json) {
+                              const char *tag, const char *extra_json, const char *mount) {
     dav_meta_t meta;
     dav_meta_init(&meta);
     dav_err_t e = store->ops->stat(store, req->path, &meta);
@@ -1855,6 +1879,8 @@ static dav_err_t mkcol_finish(dav_store_t *store, const dav_request_t *req, dav_
         return DAV_OK;
     }
     dav_meta_free(&meta);
+    if (!dav_precondition_gate(store, req, mount, req->path, NULL, false, resp))
+        return DAV_OK;
     {
         char parent[DAV_MAX_PATH];
         size_t bl = 0;
@@ -1890,7 +1916,8 @@ static dav_err_t mkcol_finish(dav_store_t *store, const dav_request_t *req, dav_
     return DAV_OK;
 }
 
-static dav_err_t handle_mkcol(dav_store_t *store, const dav_request_t *req, dav_response_t *resp) {
+static dav_err_t handle_mkcol(dav_store_t *store, const dav_request_t *req, dav_response_t *resp,
+                              const char *mount) {
     if (req->has_body && req->body_len > 0) {
         /* Extended MKCOL (typed collections) only on capable stores;
            otherwise RFC 4918 refusal as before (litmus mkcol_with_body). */
@@ -1912,11 +1939,11 @@ static dav_err_t handle_mkcol(dav_store_t *store, const dav_request_t *req, dav_
                 return dav_err_resp(resp, 403, "C:valid-calendar-object-resource");
             }
             char *extra = mkcol_extra_json(&b);
-            rc = mkcol_finish(store, req, resp, "VCALENDAR", extra);
+            rc = mkcol_finish(store, req, resp, "VCALENDAR", extra, mount);
             free(extra);
         } else if (b.want_addressbook && (store->caps & DAV_CAP_CARDDAV)) {
             char *extra = mkcol_extra_json(&b);
-            rc = mkcol_finish(store, req, resp, "VADDRESSBOOK", extra);
+            rc = mkcol_finish(store, req, resp, "VADDRESSBOOK", extra, mount);
             free(extra);
         } else if (b.has_body && (b.displayname || b.want_calendar || b.want_addressbook)) {
             /* a recognisable property body aimed at a feature this
@@ -1932,11 +1959,11 @@ static dav_err_t handle_mkcol(dav_store_t *store, const dav_request_t *req, dav_
         mkcol_body_free(&b);
         return rc;
     }
-    return mkcol_finish(store, req, resp, NULL, NULL);
+    return mkcol_finish(store, req, resp, NULL, NULL, mount);
 }
 
 static dav_err_t handle_mkcalendar(dav_store_t *store, const dav_request_t *req,
-                                   dav_response_t *resp) {
+                                   dav_response_t *resp, const char *mount) {
     if (!(store->caps & DAV_CAP_CALDAV)) {
         resp->status = 501;
         dav_response_set_header(resp, "DAV", "1, 2, 3");
@@ -1953,7 +1980,7 @@ static dav_err_t handle_mkcalendar(dav_store_t *store, const dav_request_t *req,
         return dav_err_resp(resp, 403, "C:valid-calendar-object-resource");
     }
     char *extra = mkcol_extra_json(&b);
-    dav_err_t rc = mkcol_finish(store, req, resp, "VCALENDAR", extra);
+    dav_err_t rc = mkcol_finish(store, req, resp, "VCALENDAR", extra, mount);
     free(extra);
     mkcol_body_free(&b);
     return rc;
@@ -2048,12 +2075,20 @@ static dav_err_t handle_copy_move(dav_store_t *store, const dav_request_t *req, 
         resp->status = 412;
         return DAV_OK;
     }
+    if (is_move && !dav_precondition_gate(store, req, mount, req->path, &smeta, true, resp)) {
+        dav_meta_free(&smeta);
+        return DAV_OK;
+    }
     dav_meta_free(&smeta);
 
     dav_meta_t dmeta;
     dav_meta_init(&dmeta);
     dav_err_t de = store->ops->stat(store, dst, &dmeta);
     bool dst_exists = (de == DAV_OK);
+    if (!dav_precondition_gate(store, req, mount, dst, dst_exists ? &dmeta : NULL, false, resp)) {
+        dav_meta_free(&dmeta);
+        return DAV_OK;
+    }
     dav_meta_free(&dmeta);
     if (dst_exists && !overwrite) {
         resp->status = 412;
@@ -2260,6 +2295,11 @@ static dav_err_t handle_proppatch(dav_store_t *store, const dav_request_t *req,
         dav_meta_free(&meta);
         ad_xml_free(&tree);
         return dav_err_resp(resp, 404, NULL);
+    }
+    if (!dav_precondition_gate(store, req, mount, req->path, &meta, false, resp)) {
+        dav_meta_free(&meta);
+        ad_xml_free(&tree);
+        return DAV_OK;
     }
     dav_meta_free(&meta);
     bool caps_ok = (store->caps & DAV_CAP_DEAD_PROPS) && store->ops->props_set;
@@ -2487,9 +2527,9 @@ dav_err_t dav_dispatch(dav_store_t *store, const dav_request_t *req, const char 
     if (strcmp(m, "PUT") == 0)
         return handle_put(store, req, resp, mount_prefix);
     if (strcmp(m, "DELETE") == 0)
-        return handle_delete(store, req, resp);
+        return handle_delete(store, req, resp, mount_prefix);
     if (strcmp(m, "MKCOL") == 0)
-        return handle_mkcol(store, req, resp);
+        return handle_mkcol(store, req, resp, mount_prefix);
     if (strcmp(m, "COPY") == 0)
         return handle_copy_move(store, req, false, resp, mount_prefix);
     if (strcmp(m, "MOVE") == 0)
@@ -2499,7 +2539,7 @@ dav_err_t dav_dispatch(dav_store_t *store, const dav_request_t *req, const char 
     if (strcmp(m, "PROPPATCH") == 0)
         return handle_proppatch(store, req, resp, mount_prefix);
     if (strcmp(m, "MKCALENDAR") == 0)
-        return handle_mkcalendar(store, req, resp);
+        return handle_mkcalendar(store, req, resp, mount_prefix);
     if (strcmp(m, "REPORT") == 0) {
         dav_err_t re = dav_report_handle(store, req, resp, mount_prefix);
         if (re == DAV_ERR_NOSUPP) {
@@ -2509,11 +2549,10 @@ dav_err_t dav_dispatch(dav_store_t *store, const dav_request_t *req, const char 
         }
         return re;
     }
-    if (strcmp(m, "LOCK") == 0 || strcmp(m, "UNLOCK") == 0) {
-        resp->status = 501;
-        dav_response_set_header(resp, "DAV", "1, 2, 3");
-        return DAV_OK;
-    }
+    if (strcmp(m, "LOCK") == 0)
+        return dav_handle_lock(store, req, resp, mount_prefix);
+    if (strcmp(m, "UNLOCK") == 0)
+        return dav_handle_unlock(store, req, resp);
     resp->status = 405;
     return DAV_OK;
 }
