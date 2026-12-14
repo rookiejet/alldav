@@ -20,6 +20,7 @@
 #include "alldav/dav.h"
 #include <errno.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
@@ -27,7 +28,6 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
-#include <netinet/tcp.h>
 #include <unistd.h>
 
 #define MAX_BODY (16u * 1024u * 1024u)
@@ -494,8 +494,8 @@ int main(int argc, char **argv) {
            ACK (~40ms/stall per request on keep-alive connections);
            lockbomb's 400k sequential ops made that fatal. */
         {
-            int one = 1;
-            (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+            int nd = 1;
+            (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &nd, sizeof(nd));
         }
         /* Fork per connection: this is a single-threaded test adapter, but
            litmus holds its neon session open while also opening raw
