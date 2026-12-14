@@ -167,9 +167,40 @@ target_include_directories(davcore PUBLIC include)
 target_link_libraries(davcore PUBLIC alldav-util davxml vdir lockdav)
 alldav_harden(davcore)
 
+# ---- libnextcloud (Nextcloud Tier-1 file sync, DESIGN s10) ----
+# Optional mount-scoped wrapper library. Built and linked into the test
+# adapters so ALLDAV_NEXTCLOUD=1 can enable /remote.php/dav file sync in
+# front of whichever store (fs or vdir) the adapter opened.
+find_package(OpenSSL QUIET)
+option(ALLDAV_USE_NEXTCLOUD "Build libnextcloud (needs OpenSSL libcrypto)" ON)
+if(ALLDAV_USE_NEXTCLOUD AND OpenSSL_FOUND)
+  set(ALLDAV_HAVE_NEXTCLOUD ON CACHE BOOL "" FORCE)
+  add_library(nextcloud STATIC
+    src/nextcloud/nextcloud.c
+  )
+  target_include_directories(nextcloud PUBLIC include)
+  target_link_libraries(nextcloud PUBLIC davcore OpenSSL::Crypto)
+  target_compile_definitions(nextcloud PRIVATE ALLDAV_HAVE_LIBCRYPTO=1)
+  alldav_harden(nextcloud)
+else()
+  set(ALLDAV_HAVE_NEXTCLOUD OFF CACHE BOOL "" FORCE)
+  message(STATUS "libcrypto not found or ALLDAV_USE_NEXTCLOUD=OFF: libnextcloud disabled")
+endif()
+
 add_executable(alldavd-standalone src/server/standalone.c)
 target_link_libraries(alldavd-standalone PRIVATE davcore)
+if(ALLDAV_HAVE_NEXTCLOUD)
+  target_link_libraries(alldavd-standalone PRIVATE nextcloud)
+  target_compile_definitions(alldavd-standalone PRIVATE ALLDAV_HAVE_LIBCRYPTO=1)
+endif()
 alldav_harden(alldavd-standalone)
+
+if(ALLDAV_BUILD_TESTS AND ALLDAV_HAVE_NEXTCLOUD)
+  add_executable(test-nextcloud tests/unit/test_nextcloud.c)
+  target_link_libraries(test-nextcloud PRIVATE nextcloud)
+alldav_harden(test-nextcloud)
+  add_test(NAME nextcloud COMMAND test-nextcloud WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
+endif()
 
 if(ALLDAV_BUILD_TESTS)
   add_executable(test-dav tests/unit/test_dav.c)
@@ -197,6 +228,10 @@ if(ALLDAV_USE_H2O)
   # h2o's CMake creates targets h2o, libh2o, libh2o-evloop; link the evloop one.
   add_executable(alldavd-h2o src/server/h2o_adapter.c)
   target_link_libraries(alldavd-h2o PRIVATE davcore libh2o-evloop)
+  if(ALLDAV_HAVE_NEXTCLOUD)
+    target_link_libraries(alldavd-h2o PRIVATE nextcloud)
+    target_compile_definitions(alldavd-h2o PRIVATE ALLDAV_HAVE_LIBCRYPTO=1)
+  endif()
   target_compile_definitions(alldavd-h2o PRIVATE H2O_USE_LIBUV=0)
   target_include_directories(alldavd-h2o SYSTEM PRIVATE deps/h2o/include deps/h2o/deps/picotls/include deps/h2o/deps/quicly/include)
 alldav_harden(alldavd-h2o)
