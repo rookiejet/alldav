@@ -65,6 +65,7 @@ int main(void) {
     CHECK(dav_lock_acquire(t, "/coll", false, false, NULL, 600, false, &b) == DAV_OK);
     CHECK(!dav_lock_token_covers(t, "/coll/member", b.token));
     CHECK(dav_lock_unlock(t, b.token, NULL) == DAV_OK);
+    dav_lock_info_clear(&b);
     CHECK(dav_lock_acquire(t, "/coll", false, true, NULL, 600, false, &b) == DAV_OK);
     CHECK(dav_lock_token_covers(t, "/coll/member", b.token));
     CHECK(dav_lock_token_covers(t, "/coll/deep/member", b.token));
@@ -72,6 +73,9 @@ int main(void) {
     CHECK(dav_lock_write_blocked(t, "/coll/member", NULL, 0, false));
 
     /* descendant lock blocks new infinity lock on ancestor */
+    /* a's /f.txt info is dead weight now (drain uses discovery);
+       clear before reuse so its strings don't leak */
+    dav_lock_info_clear(&a);
     CHECK(dav_lock_acquire(t, "/coll2/inner", false, false, NULL, 600, true, &a) == DAV_OK);
     CHECK(a.lock_null);
     dav_lock_info_t c;
