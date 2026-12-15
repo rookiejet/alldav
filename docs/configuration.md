@@ -49,11 +49,35 @@ at startup unless TLS is enabled or `proxy_protocol` is on -
 expose the daemon over TLS, or bind loopback behind a
 terminating proxy.
 
-## SIGHUP, logging, metrics
+## Logging, metrics, SIGHUP
 
-Planned per DESIGN Sec. 12 (SIGHUP reloads limits/rights;
-structured access log; loopback `/metrics`) but not in slice 1.
-`[log] level`/`file` are parsed and currently unused.
+One structured access-log line per request:
+
+    2026-12-14T20:30:00Z peer=127.0.0.1 method=GET path=/note.txt status=200 bytes=5 auth=ok principal=alice
+
+Fields: timestamp (UTC), effective peer (the PROXY-supplied
+source address when `proxy_protocol` is on, else the TCP peer),
+method, path, status, response bytes (Content-Length basis),
+auth outcome (`ok`/`fail`/`none`), and principal - the
+authenticated username, present only on success. Passwords,
+bodies, and failed-auth usernames are never logged; values are
+sanitised so a crafted path or username cannot forge lines.
+`[log] level` gates the access log (`info`/`debug` emit it,
+`warn`/`error` suppress it); `[log] file` sinks it to a file
+instead of stderr (append; an unwritable path refuses startup).
+
+`[log] metrics = yes` enables `GET /metrics` (Prometheus text:
+requests by status class, response bytes, auth outcomes,
+uptime). It is served only when the effective peer is loopback;
+anyone else gets the normal dispatch result - with PROXY
+protocol, a remote client address correctly fails the gate.
+
+SIGHUP reloads the `[log]` settings live (level, file, metrics
+toggle) on the serving thread; a config that fails validation
+or a log file that will not open keeps the running settings.
+Limits and rights join the reload set when their consumers land
+(they are parsed and reported by `-t` today but not yet applied
+in the serve path).
 
 ## App passwords
 
