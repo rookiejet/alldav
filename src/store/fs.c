@@ -6,6 +6,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -595,9 +596,15 @@ static dav_err_t fs_write_new(dav_store_t *s, const char *path, const char *data
         free_split(segs, copy);
         return err;
     }
+    /* Unique per operation: pid alone collides between concurrent
+     * worker threads (and writers in other processes sharing the
+     * store) - the O_EXCL create below then fails intermittently
+     * and the unlink-at-start could remove a sibling's temp file.
+     * A process-wide atomic counter makes the name unique. */
+    static _Atomic uint64_t tmp_counter;
     char tmpname[256];
-    snprintf(tmpname, sizeof(tmpname), ".alldav.tmp-%ld", (long)getpid());
-    unlinkat(pfd, tmpname, 0);
+    snprintf(tmpname, sizeof(tmpname), ".alldav.tmp-%ld-%llu", (long)getpid(),
+             (unsigned long long)atomic_fetch_add_explicit(&tmp_counter, 1, memory_order_relaxed));
     int fd = openat(pfd, tmpname, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
     if (fd < 0) {
         close(pfd);
