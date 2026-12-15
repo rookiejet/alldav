@@ -47,13 +47,20 @@ visible in gate output, never silent):
   this suite. The h2o test adapter takes its body cap from
   `ALLDAV_MAX_BODY` (default 16 MiB); the gate sets it to
   4294967296, above the suite total.
-- **caldav-server-tester `save-load.event.timezone`** currently
-  grades `broken` (event saved with a timezone is not loadable
-  back). The gate prints the count; it fails only if the tester
-  finds fewer than 10 probed features or exits nonzero. The
+- **caldav-server-tester deviations from the profile:** the
+  gate fails only if the tester finds fewer than 10 probed
+  features or exits nonzero; individual grades are printed in
+  the log. Current known deviations: `scheduling` probes
+  `unsupported` (RFC 6638 v1 shipped without
+  `calendar-auto-schedule`); `freebusy-query`
+  (`freebusy-query.floating`) probes `unsupported` because
+  all-day and floating events are placed in UTC in free/busy
+  computation rather than local time. `save-load.event.timezone`
+  and the parent `freebusy-query` feature both probe `full`
+  (the latter since the Sec. 7.10 marshalling fix returned the
+  VFREEBUSY object directly instead of a multistatus). The
   tester profile otherwise matches the runbook baselines in
-  `docs/deps.md` (including `scheduling` now probing `unsupported`
-  - RFC 6638 v1 shipped without `calendar-auto-schedule`).
+  `docs/deps.md`.
 - **coverage** is informational only; DESIGN Sec. 14 targets
   (>=90% lines on parsers/path/auth/sync) are aspirational and do
   not fail the gate.

@@ -279,9 +279,9 @@ stage_tester() {
     kill "$srv" 2>/dev/null; sleep 1; kill -9 "$srv" 2>/dev/null; wait "$srv" 2>/dev/null
     [ $rc -eq 0 ] || return 1
     n=$(grep -c "Feature support level found:" "$WORK/logs/tester.log" || true)
-    ev=$(grep -A1 "^## save-load.event.timezone" "$WORK/logs/tester.log" \
+    fb=$(grep -A1 "^## freebusy-query$" "$WORK/logs/tester.log" \
          | grep "Feature support level" | grep -c "broken" || true)
-    echo "tester: $n features probed; save-load.event.timezone broken=$ev (known, see docs/gates.md)"
+    echo "tester: $n features probed; freebusy-query broken=$fb (see docs/gates.md)"
     [ "$n" -ge 10 ]
 }
 
