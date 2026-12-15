@@ -17,6 +17,7 @@
 #include <argon2.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -32,7 +33,7 @@
  * via argon2's own hashing of a constant (the verify cost matches
  * a real entry because parameters are identical). */
 static char g_dummy_hash[ENC_LEN];
-static bool g_dummy_ready;
+static pthread_once_t g_dummy_once = PTHREAD_ONCE_INIT;
 
 #define T_COST 3
 #define M_COST_KIB (64 * 1024)
@@ -448,15 +449,17 @@ ad_auth_err_t ad_apppw_list(const char *store_dir, const char *user, ad_apppw_en
     return AD_AUTH_OK;
 }
 
-static void ensure_dummy(void) {
-    if (g_dummy_ready)
-        return;
+static void init_dummy(void) {
     unsigned char salt[SALT_LEN];
     rand_bytes(salt, sizeof(salt));
-    if (argon2id_hash_encoded(T_COST, M_COST_KIB, PARALLELISM, "alldav-dummy-credential", 23, salt,
-                              SALT_LEN, TAG_LEN, g_dummy_hash, sizeof(g_dummy_hash)) == ARGON2_OK)
-        g_dummy_ready = true;
+    (void)argon2id_hash_encoded(T_COST, M_COST_KIB, PARALLELISM, "alldav-dummy-credential", 23,
+                                salt, SALT_LEN, TAG_LEN, g_dummy_hash, sizeof(g_dummy_hash));
     explicit_bzero(salt, sizeof(salt));
+}
+
+static void ensure_dummy(void) {
+    /* Thread-safe lazy init: worker threads verify concurrently. */
+    (void)pthread_once(&g_dummy_once, init_dummy);
 }
 
 ad_auth_err_t ad_apppw_verify_user(const char *store_dir, const char *user, const char *password) {
@@ -471,8 +474,7 @@ ad_auth_err_t ad_apppw_verify_user(const char *store_dir, const char *user, cons
     if (lr != 0) {
         /* absent or unreadable store: still pay one KDF */
         ensure_dummy();
-        if (g_dummy_ready)
-            (void)ad_app_password_verify(g_dummy_hash, password);
+        (void)ad_app_password_verify(g_dummy_hash, password);
         free(path);
         return lr == 1 ? AD_AUTH_ERR_NOTFOUND : AD_AUTH_ERR_IO;
     }
@@ -489,8 +491,7 @@ ad_auth_err_t ad_apppw_verify_user(const char *store_dir, const char *user, cons
             result = AD_AUTH_ERR_IO;
     } else if (n == 0) {
         ensure_dummy();
-        if (g_dummy_ready)
-            (void)ad_app_password_verify(g_dummy_hash, password);
+        (void)ad_app_password_verify(g_dummy_hash, password);
     }
     entries_free(arr, n);
     free(path);
