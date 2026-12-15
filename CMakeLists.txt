@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(alldav C)
+project(alldav VERSION 0.1.0 LANGUAGES C)
 
 set(CMAKE_C_STANDARD 17)
 set(CMAKE_C_STANDARD_REQUIRED ON)
@@ -46,7 +46,7 @@ add_library(alldav-util STATIC
   src/util/sha256.c
   src/util/uri.c
 )
-target_include_directories(alldav-util PUBLIC include)
+target_include_directories(alldav-util PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
 target_link_libraries(alldav-util PUBLIC Threads::Threads)
 alldav_harden(alldav-util)
 
@@ -54,14 +54,14 @@ add_library(davxml STATIC
   src/xml/xml.c
   src/xml/xmlw.c
 )
-target_include_directories(davxml PUBLIC include)
+target_include_directories(davxml PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
 target_link_libraries(davxml PUBLIC alldav-util)
 alldav_harden(davxml)
 
 add_library(vdir STATIC
   src/store/vdir.c
 )
-target_include_directories(vdir PUBLIC include)
+target_include_directories(vdir PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
 target_link_libraries(vdir PUBLIC alldav-util davxml)
 alldav_harden(vdir)
 
@@ -69,7 +69,7 @@ alldav_harden(vdir)
 add_library(lockdav STATIC
   src/lock/lock.c
 )
-target_include_directories(lockdav PUBLIC include)
+target_include_directories(lockdav PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
 target_link_libraries(lockdav PUBLIC alldav-util)
 alldav_harden(lockdav)
 
@@ -98,7 +98,7 @@ if(ALLDAV_USE_ICAL)
       src/ical/ical.c
       src/ical/vcard.c
     )
-    target_include_directories(adical PUBLIC include ${LIBICAL_INCLUDE_DIRS} /usr/include/libical)
+    target_include_directories(adical PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include> ${LIBICAL_INCLUDE_DIRS} /usr/include/libical)
     target_link_libraries(adical PUBLIC alldav-util ${LIBICAL_LIBRARIES})
     alldav_harden(adical)
   else()
@@ -163,7 +163,7 @@ if(ALLDAV_HAVE_ICAL)
   target_link_libraries(davcore PUBLIC adical)
   target_compile_definitions(davcore PRIVATE ALLDAV_HAVE_ICAL=1)
 endif()
-target_include_directories(davcore PUBLIC include)
+target_include_directories(davcore PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
 target_link_libraries(davcore PUBLIC alldav-util davxml vdir lockdav)
 alldav_harden(davcore)
 
@@ -224,7 +224,7 @@ if(ALLDAV_HAVE_ARGON2 OR ALLDAV_HAVE_LDAP)
     list(APPEND DAVAPPAUTH_SOURCES src/auth/ldap.c)
   endif()
   add_library(davappauth STATIC ${DAVAPPAUTH_SOURCES})
-  target_include_directories(davappauth PUBLIC include)
+  target_include_directories(davappauth PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
   find_package(Threads QUIET)
   target_link_libraries(davappauth PUBLIC alldav-util)
   if(Threads_FOUND)
@@ -252,7 +252,7 @@ if(ALLDAV_USE_NEXTCLOUD AND OpenSSL_FOUND)
   add_library(nextcloud STATIC
     src/nextcloud/nextcloud.c
   )
-  target_include_directories(nextcloud PUBLIC include)
+  target_include_directories(nextcloud PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
   target_link_libraries(nextcloud PUBLIC davcore OpenSSL::Crypto)
   target_compile_definitions(nextcloud PRIVATE ALLDAV_HAVE_LIBCRYPTO=1)
   alldav_harden(nextcloud)
@@ -265,7 +265,7 @@ endif()
 add_library(davconfig STATIC
   src/config/config.c
 )
-target_include_directories(davconfig PUBLIC include)
+target_include_directories(davconfig PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
 target_link_libraries(davconfig PUBLIC alldav-util)
 alldav_harden(davconfig)
 
@@ -334,7 +334,7 @@ if(ALLDAV_USE_H2O)
   add_library(davh2o STATIC
     src/server/davh2o.c
   )
-  target_include_directories(davh2o PUBLIC include)
+  target_include_directories(davh2o PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
   find_package(Threads QUIET)
   target_link_libraries(davh2o PUBLIC davcore libh2o-evloop OpenSSL::SSL OpenSSL::Crypto)
   if(Threads_FOUND)
@@ -436,4 +436,75 @@ if(ALLDAV_HAVE_ARGON2)
   add_executable(alldav-admin tools/alldav-admin.c)
   target_link_libraries(alldav-admin PRIVATE davappauth)
   alldav_harden(alldav-admin)
+endif()
+
+# ---- install: libraries, headers, daemon, package config ----
+# The eight first-party libraries are static archives; VERSION on
+# them is recorded in the package config (and names the .pc-style
+# exports for future shared builds). Install is opt-in per target
+# so partial builds (e.g. the standalone test adapter) still work.
+option(ALLDAV_INSTALL "Install libraries, headers and daemon" ON)
+if(ALLDAV_INSTALL)
+  include(GNUInstallDirs)
+  include(CMakePackageConfigHelpers)
+  set(ALLDAV_INSTALL_TARGETS
+      alldav-util davxml vdir lockdav davconfig)
+  if(TARGET adical)
+    list(APPEND ALLDAV_INSTALL_TARGETS adical)
+  endif()
+  if(TARGET davcore)
+    list(APPEND ALLDAV_INSTALL_TARGETS davcore)
+  endif()
+  if(TARGET davappauth)
+    list(APPEND ALLDAV_INSTALL_TARGETS davappauth)
+  endif()
+  if(TARGET nextcloud)
+    list(APPEND ALLDAV_INSTALL_TARGETS nextcloud)
+  endif()
+  # davh2o is deliberately not exported: it PUBLIC-links the
+  # vendored libh2o-evloop target, which cannot join this export
+  # set. Downstream consumers link the daemon binaries instead;
+  # revisit if a shared-library build ever vendors h2o properly.
+  foreach(_t IN LISTS ALLDAV_INSTALL_TARGETS)
+    set_target_properties(${_t} PROPERTIES VERSION ${PROJECT_VERSION}
+                                           SOVERSION ${PROJECT_VERSION_MAJOR})
+  endforeach()
+  install(TARGETS ${ALLDAV_INSTALL_TARGETS}
+          EXPORT alldav-targets
+          ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+          LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+          RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+          INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+  install(DIRECTORY include/alldav
+          DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+          FILES_MATCHING PATTERN "*.h")
+  if(TARGET alldavd)
+    install(TARGETS alldavd RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+  endif()
+  if(TARGET alldavd-h2o)
+    install(TARGETS alldavd-h2o RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+  endif()
+  if(TARGET alldavd-standalone)
+    install(TARGETS alldavd-standalone RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+  endif()
+  if(TARGET alldav-admin)
+    install(TARGETS alldav-admin RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+  endif()
+  install(FILES LICENSE README.md
+          DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/alldav)
+  install(EXPORT alldav-targets
+          FILE alldav-targets.cmake
+          NAMESPACE alldav::
+          DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/alldav)
+  configure_package_config_file(
+      ${CMAKE_CURRENT_SOURCE_DIR}/cmake/alldav-config.cmake.in
+      ${CMAKE_CURRENT_BINARY_DIR}/alldav-config.cmake
+      INSTALL_DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/alldav)
+  write_basic_package_version_file(
+      ${CMAKE_CURRENT_BINARY_DIR}/alldav-config-version.cmake
+      VERSION ${PROJECT_VERSION}
+      COMPATIBILITY SameMajorVersion)
+  install(FILES ${CMAKE_CURRENT_BINARY_DIR}/alldav-config.cmake
+                ${CMAKE_CURRENT_BINARY_DIR}/alldav-config-version.cmake
+          DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/alldav)
 endif()

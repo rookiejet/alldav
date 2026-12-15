@@ -1,0 +1,18 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+
+# Transitive system dependencies of the exported targets. find_dependency
+# is a no-op when the package was built without them; the exported
+# targets only reference them when the corresponding feature was on.
+find_dependency(Threads)
+
+include("${CMAKE_CURRENT_LIST_DIR}/alldav-targets.cmake")
+
+# Convenience aggregate: the transport-independent DAV engine.
+if(NOT TARGET alldav::davcore)
+  # davcore was not built in this configuration; alldav::davxml and
+  # friends above are still usable on their own.
+endif()
+
+set(alldav_FOUND TRUE)
