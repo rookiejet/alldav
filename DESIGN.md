@@ -5,9 +5,10 @@ h2o-supported TLS backend), with a Radicale-compatible file ("vdir") backend for
 calendars and address books, LDAP authentication, and a modular library layout
 so the (*dav) feature implementations can be reused without the daemon.
 
-Status: design + phase 0/1 scaffold. The normative references are the RFCs
-listed at the end; where they conflict with a real client's behaviour, the
-client wins and the deviation is documented in `docs/protocol-matrix.md`.
+Status: Phases 0-5 implemented (see Sec. 16); Phase 6 (optional) partly
+shipped - see `TODO.md` for what remains. The normative references are the
+RFCs listed at the end; where they conflict with a real client's behaviour,
+the client wins and the deviation is documented in `docs/gates.md`.
 
 ## 0. Decisions
 

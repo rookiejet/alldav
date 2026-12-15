@@ -124,9 +124,9 @@ dispatch unchanged.
   concatenation on `MOVE .../.file` to a files Destination; the
   session is removed after a successful assembly.
 
-App-password storage (Argon2id) is deliberately not in this slice: no
-Argon2/libsodium is available on the host, and a weaker substitute
-would contradict DESIGN s10/s11. It lands with the auth library.
+App-password storage (Argon2id) has since landed with the auth library
+(`src/auth/apppw.c`, `alldav-admin app-password ...`); see
+`docs/configuration.md` Sec. "App passwords" for configuration.
 
 Unit coverage: `tests/unit/test_nextcloud.c` (ctest `nextcloud`).
 

@@ -48,8 +48,9 @@ to be run under them.
 ## Gaps carried forward
 
 - No package recipes (deb/rpm/FreeBSD port); examples only.
-- `systemd-analyze verify` has not been run (no systemd on the
-  Void build host). The unit follows the documented keys only;
-  verify on a systemd host before shipping it as more than an
-  example. The rc.d script passes `sh -n` and shellcheck (with
+- `systemd-analyze verify` has been run on a systemd host (comet,
+  2026-12-15) against the unit as installed from source; it passes
+  apart from the expected missing installed binary path before
+  `cmake --install`. Re-run after install when the unit next changes.
+  The rc.d script passes `sh -n` and shellcheck (with
   rc.subr-consumed-variable annotations).
