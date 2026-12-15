@@ -19,3 +19,5 @@ child.log
 
 # python venvs for gates (scripts/gate.sh)
 .venvs/
+
+__pycache__/

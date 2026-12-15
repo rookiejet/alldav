@@ -283,6 +283,181 @@ int main(void) {
         dav_response_free(&resp);
     }
 
+    /* --- contract extensions (item 165): PROPFIND Depth-1 oc:size
+       on collections, named-prop selection, oc:etag parity, DELETE
+       clears oc:id, SHA1/SHA3/Adler32 checksums, X-OC-CTime,
+       X-NC-Permissions header --- */
+    {
+        const char *h[] = {"Depth: 1"};
+        CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/", NULL, h, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 207);
+        /* collections report subtree size (oc:size) */
+        CHECK(contains(&resp, ":size>"));
+        /* children present with oc:id */
+        CHECK(contains(&resp, "big.bin"));
+        dav_response_free(&resp);
+    }
+    {
+        /* named-prop PROPFIND asking only for oc:size still works */
+        const char *body = "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+                           "<D:propfind xmlns:D=\"DAV:\" xmlns:oc=\"http://owncloud.org/ns\">"
+                           "<D:prop><oc:size/><oc:id/></D:prop></D:propfind>";
+        const char *h[] = {"Depth: 0", "Content-Type: application/xml"};
+        CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/big.bin", body, h, 2, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 207);
+        CHECK(contains(&resp, ":size>10<"));
+        dav_response_free(&resp);
+        /* oc:etag parity with D:getetag */
+        CHECK(nc_req("GET", "/remote.php/dav/files/alice/big.bin", NULL, NULL, 0, &resp) == DAV_OK);
+        CHECK(resp.status == 200);
+        char etagbuf[256];
+        const char *etag = hdr(&resp, "ETag");
+        CHECK(etag != NULL);
+        snprintf(etagbuf, sizeof(etagbuf), "%s", etag);
+        dav_response_free(&resp);
+        const char *h0[] = {"Depth: 0"};
+        CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/big.bin", NULL, h0, 1, &resp) ==
+              DAV_OK);
+        char ocetag[256] = {0};
+        CHECK(extract(&resp, "P0:etag", ocetag, sizeof(ocetag)) ||
+              extract(&resp, "P1:etag", ocetag, sizeof(ocetag)) ||
+              extract(&resp, "P2:etag", ocetag, sizeof(ocetag)) ||
+              extract(&resp, "oc:etag", ocetag, sizeof(ocetag)));
+        /* oc:etag is etag minus surrounding quotes (or equal) */
+        CHECK(strcmp(ocetag, etagbuf) == 0 || (ocetag[0] && strstr(etagbuf, ocetag) != NULL));
+        dav_response_free(&resp);
+    }
+    {
+        /* SHA1 checksum round-trip (sha1("hello")) */
+        const char *h[] = {"OC-Checksum: sha1:aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d"};
+        CHECK(nc_req("PUT", "/remote.php/dav/files/alice/sha1.txt", "hello", h, 1, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 201);
+        CHECK(hdr(&resp, "X-NC-Permissions") != NULL);
+        dav_response_free(&resp);
+        const char *h0[] = {"Depth: 0"};
+        CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/sha1.txt", NULL, h0, 1, &resp) ==
+              DAV_OK);
+        CHECK(contains(&resp, "SHA1:aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d"));
+        dav_response_free(&resp);
+        /* SHA3-256 mismatch fails 400 and removes the file */
+        const char *hb[] = {
+            "OC-Checksum: "
+            "sha3-256:0000000000000000000000000000000000000000000000000000000000000000"};
+        CHECK(nc_req("PUT", "/remote.php/dav/files/alice/sha3bad.txt", "hello", hb, 1, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 400);
+        dav_response_free(&resp);
+        CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/sha3bad.txt", NULL, h0, 1, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 404);
+        dav_response_free(&resp);
+        /* Adler32 of "hello" is 0x062c0215 */
+        const char *ha[] = {"OC-Checksum: adler32:062c0215"};
+        CHECK(nc_req("PUT", "/remote.php/dav/files/alice/adler.txt", "hello", ha, 1, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 201);
+        dav_response_free(&resp);
+    }
+    {
+        /* X-OC-CTime accepted; bad X-OC-MTime ignored silently */
+        const char *h[] = {"X-OC-CTime: 1700000001", "X-OC-MTime: notanumber"};
+        CHECK(nc_req("PUT", "/remote.php/dav/files/alice/ctime.txt", "x", h, 2, &resp) == DAV_OK);
+        CHECK(resp.status == 201);
+        CHECK(hdr(&resp, "X-OC-CTime") && strcmp(hdr(&resp, "X-OC-CTime"), "accepted") == 0);
+        CHECK(hdr(&resp, "X-OC-MTime") == NULL);
+        dav_response_free(&resp);
+    }
+    {
+        /* DELETE clears the node; re-PUT mints a fresh oc:id */
+        const char *h0[] = {"Depth: 0"};
+        char before[128] = {0};
+        CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/adler.txt", NULL, h0, 1, &resp) ==
+              DAV_OK);
+        CHECK(extract(&resp, "P0:id", before, sizeof(before)) ||
+              extract(&resp, "P1:id", before, sizeof(before)) ||
+              extract(&resp, "P2:id", before, sizeof(before)) ||
+              extract(&resp, "oc:id", before, sizeof(before)));
+        CHECK(before[0] != '\0');
+        dav_response_free(&resp);
+        CHECK(nc_req("DELETE", "/remote.php/dav/files/alice/adler.txt", NULL, NULL, 0, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 204 || resp.status == 200);
+        dav_response_free(&resp);
+        const char *ha[] = {"OC-Checksum: adler32:062c0215"};
+        CHECK(nc_req("PUT", "/remote.php/dav/files/alice/adler.txt", "hello", ha, 1, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 201);
+        const char *fid = hdr(&resp, "OC-FileId");
+        CHECK(fid && strcmp(fid, before) != 0);
+        dav_response_free(&resp);
+    }
+
+    /* --- chunking v2 negative paths --- */
+    {
+        /* MKCOL session without Destination -> 400 */
+        CHECK(nc_req("MKCOL", "/remote.php/dav/uploads/alice/777", NULL, NULL, 0, &resp) == DAV_OK);
+        CHECK(resp.status == 400);
+        dav_response_free(&resp);
+        /* chunk PUT to nonexistent session -> 409 */
+        CHECK(nc_req("PUT", "/remote.php/dav/uploads/alice/nope/1", "x", NULL, 0, &resp) == DAV_OK);
+        CHECK(resp.status == 409);
+        dav_response_free(&resp);
+        /* gap in chunk numbering -> assembly 409, session kept */
+        const char *hm[] = {"Destination: http://example.com/remote.php/dav/files/alice/gap.bin"};
+        CHECK(nc_req("MKCOL", "/remote.php/dav/uploads/alice/888", NULL, hm, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 201);
+        dav_response_free(&resp);
+        CHECK(nc_req("PUT", "/remote.php/dav/uploads/alice/888/1", "a", NULL, 0, &resp) == DAV_OK);
+        CHECK(resp.status == 201);
+        dav_response_free(&resp);
+        CHECK(nc_req("PUT", "/remote.php/dav/uploads/alice/888/3", "c", NULL, 0, &resp) == DAV_OK);
+        CHECK(resp.status == 201);
+        dav_response_free(&resp);
+        const char *hmb[] = {"Destination: http://example.com/remote.php/dav/files/alice/gap.bin"};
+        CHECK(nc_req("MOVE", "/remote.php/dav/uploads/alice/888/.file", NULL, hmb, 1, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 409);
+        dav_response_free(&resp);
+        const char *h0[] = {"Depth: 0"};
+        CHECK(nc_req("PROPFIND", "/remote.php/dav/uploads/alice/888", NULL, h0, 1, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 207); /* session kept for retry */
+        dav_response_free(&resp);
+        /* non-numeric chunk name -> 400 */
+        CHECK(nc_req("PUT", "/remote.php/dav/uploads/alice/888/notnum", "x", NULL, 0, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 400);
+        dav_response_free(&resp);
+        /* fill the gap, assemble ok, session dropped */
+        CHECK(nc_req("PUT", "/remote.php/dav/uploads/alice/888/2", "b", NULL, 0, &resp) == DAV_OK);
+        CHECK(resp.status == 201);
+        dav_response_free(&resp);
+        CHECK(nc_req("MOVE", "/remote.php/dav/uploads/alice/888/.file", NULL, hmb, 1, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 201 || resp.status == 204);
+        dav_response_free(&resp);
+        CHECK(nc_req("GET", "/remote.php/dav/files/alice/gap.bin", NULL, NULL, 0, &resp) == DAV_OK);
+        CHECK(resp.status == 200 && resp.body.len == 3 && memcmp(resp.body.data, "abc", 3) == 0);
+        dav_response_free(&resp);
+    }
+
+    /* --- OC-Total-Length quota precheck (507) --- */
+    {
+        dav_store_set_quota(g_store, 128);
+        const char *h[] = {"OC-Total-Length: 1000000"};
+        CHECK(nc_req("PUT", "/remote.php/dav/files/alice/huge.txt", "x", h, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 507);
+        dav_response_free(&resp);
+        /* user-root oc:quota now reports real numbers, not -3 */
+        const char *h0[] = {"Depth: 0"};
+        CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/", NULL, h0, 1, &resp) == DAV_OK);
+        CHECK(contains(&resp, "<total>128</total>"));
+        dav_response_free(&resp);
+        dav_store_set_quota(g_store, 0);
+    }
+
     dav_store_close(g_store);
     fprintf(stderr, "test_nextcloud: ok\n");
     return 0;

@@ -15,6 +15,7 @@
 #   litmus        basic/http/copymove/props/locks on both adapters
 #   tester        caldav-server-tester (profile in docs/gates.md)
 #   interop       Radicale vdir round-trip
+#   nc-matrix     Nextcloud Tier-1 client contract over HTTP (both adapters)
 #   fuzz-seed     replay the seed corpus on every harness
 #   fuzz-short    60s fuzz per harness (7 harnesses, about 7 min)
 #   coverage      gcov report, informational only (never fails)
@@ -283,6 +284,10 @@ stage_interop() {
     python3 tests/interop/radicale_roundtrip.py
 }
 
+stage_nc_matrix() {
+    python3 tests/interop/nextcloud_matrix.py
+}
+
 setup_fuzz_build() {
     [ -x build-fuzz/fuzz-xml ] && return 0
     configure fuzz build-fuzz && build build-fuzz
@@ -342,6 +347,7 @@ run_stage tsan        stage_tsan
 run_stage litmus      stage_litmus
 run_stage tester      stage_tester
 run_stage interop     stage_interop
+run_stage nc-matrix   stage_nc_matrix
 run_stage fuzz-seed   stage_fuzz_seed
 run_stage fuzz-short  stage_fuzz_short
 run_stage coverage    stage_coverage

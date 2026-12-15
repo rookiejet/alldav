@@ -1359,6 +1359,19 @@ dav_err_t dav_nextcloud_dispatch(dav_store_t *store, const dav_request_t *req,
                                     ad_buf_free(&whole);
                                 }
                                 resp->status = existed ? 204 : 201;
+                                {
+                                    char *id = nc_ensure_id(store, dri.store_path);
+                                    if (id) {
+                                        dav_response_set_header(resp, "OC-FileId", id);
+                                        free(id);
+                                    }
+                                    dav_meta_t m;
+                                    dav_meta_init(&m);
+                                    if (store->ops->stat(store, dri.store_path, &m) == DAV_OK &&
+                                        m.etag)
+                                        dav_response_set_header(resp, "OC-Etag", m.etag);
+                                    dav_meta_free(&m);
+                                }
                                 /* drop the whole session */
                                 (void)nc_remove_tree(up, session);
                             }

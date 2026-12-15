@@ -6,9 +6,14 @@ tier. Stages: clang-format check, cppcheck, clang-tidy, gcc and
 clang `-Werror` builds, ctest, ASan/UBSan ctest (leak detection),
 TSan ctest (suppressions in `tests/tsan-suppressions.txt`), litmus
 (`basic http copymove props locks`) on both adapters, the CalDAV
-server tester, the Radicale interop round-trip, fuzz seed-corpus
-replay, a 60 s fuzz burst per harness, and an informational gcov
-report.
+server tester, the Radicale interop round-trip, the Nextcloud
+Tier-1 client-contract matrix over HTTP on both adapters
+(`tests/interop/nextcloud_matrix.py`: oc: props/headers, checksums,
+chunking v2, MOVE/COPY oc:id semantics), fuzz seed-corpus replay,
+a 60 s fuzz burst per harness, and an informational gcov report.
+The unit-level Nextcloud contract (`test-nextcloud` in ctest) pins
+the same surface plus negative paths (chunk gaps, quota 507,
+checksum algorithms) without servers.
 
 ```
 scripts/gate.sh                      # full gate, about 12 min here
