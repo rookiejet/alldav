@@ -27,11 +27,14 @@ file and print a summary without serving.
 Listeners support plain HTTP, TLS via `[tls]` (TLS 1.2+,
 HTTP/1.1), and PROXY protocol v1/v2 via `[server]
 proxy_protocol`. A plaintext bind to a non-loopback host is
-refused unless TLS or PROXY protocol is enabled. SIGHUP
-reloads the `[log]` settings (level, file, `/metrics` toggle)
-live; an invalid reloaded config is refused and the running
-settings stay. Worker pools, privilege drop after bind, and
-LDAP authentication are later phases (DESIGN Sec. 11-12).
+refused unless TLS or PROXY protocol is enabled. `[server]
+user`/`group` drop privileges after bind (any failure refuses
+startup). SIGHUP reloads the `[log]` settings (level, file,
+`/metrics` toggle) and `[limits] max_body_bytes` live; an
+invalid reloaded config is refused and the running settings
+stay. Worker pools and LDAP authentication are later phases
+(DESIGN Sec. 11-12). Request bodies over `[limits]
+max_body_bytes` are rejected with 413 before dispatch.
 
 The structured access log (see `[log]` in **CONFIGURATION**)
 emits one line per request: timestamp, effective peer (the

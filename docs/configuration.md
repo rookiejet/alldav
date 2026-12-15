@@ -72,12 +72,39 @@ uptime). It is served only when the effective peer is loopback;
 anyone else gets the normal dispatch result - with PROXY
 protocol, a remote client address correctly fails the gate.
 
-SIGHUP reloads the `[log]` settings live (level, file, metrics
-toggle) on the serving thread; a config that fails validation
-or a log file that will not open keeps the running settings.
-Limits and rights join the reload set when their consumers land
-(they are parsed and reported by `-t` today but not yet applied
-in the serve path).
+SIGHUP reloads the `[log]` settings (level, file, metrics
+toggle) and `[limits] max_body_bytes` live on the serving
+thread; a config that fails validation or a log file that will
+not open keeps the running settings. `[rights] type` joins the
+reload set when its consumer lands (it is parsed and reported
+by `-t` today but not yet applied in the serve path).
+
+## Request body limit
+
+`[limits] max_body_bytes` (default 16 MiB) caps request bodies:
+anything larger is rejected with 413 before dispatch, and the
+attempt is access-logged and counted like any other request.
+The cap is enforced in the adapter after h2o's protocol-layer
+entity limit (set one byte higher so oversize attempts reach
+the handler and get logged; memory stays bounded by cap+1).
+CalDAV member resources keep their own tighter core cap
+(10 MiB). The cap also bounds chunked uploads.
+
+## Privilege drop
+
+`[server] user` / `[server] group` drop privileges after bind,
+TLS load, and log open (DESIGN Sec. 12): supplementary groups
+and gid first (`initgroups` for named users), uid last, with the
+resulting ids verified. Any failure - unknown user/group,
+refused setuid/setgid - refuses startup rather than serving
+with the wrong privileges. Values may be names or numeric ids
+(numeric suits containers without a passwd database; the
+supplementary-group expansion is skipped when no passwd entry
+exists). With neither key set the daemon keeps the invoking
+user's privileges, which is also how the shipped systemd unit
+relies on its sandbox instead. Note the drop also governs
+SIGHUP reloads: the config and any new log file must be
+accessible to the dropped-to user.
 
 ## App passwords
 
