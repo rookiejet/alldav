@@ -317,19 +317,25 @@ features actually pass their gates.
 - **calendar-multiget:** href list; missing hrefs reported per-response.
 - **free-busy REPORT:** VFREEBUSY generation over a time range from indexed
   DTSTART/DTEND/DURATION.
-- **Scheduling (RFC 6638, v1 shipped):** each principal lazily gets
+- **Scheduling (RFC 6638, local owner):** each principal lazily gets
   `/inbox` + `/outbox` collections (resourcetype markers
   `schedule-inbox`/`schedule-outbox`), discovered via
   `schedule-inbox-URL`/`schedule-outbox-URL`/`free-busy-set` and
   `calendar-user-type=INDIVIDUAL`; the local address is
   `mailto:{owner}@localhost`. POST to the outbox processes iTIP:
-  REQUEST/CANCEL objects naming the owner as attendee and REPLY
-  objects naming the owner as organizer are filed into `/inbox`
-  (`sched-{UID}.ics`), with per-recipient `SCHEDULE-STATUS`
-  (`2.0` local, `5.3` remote - no outbound transport in v1), and
-  REQUEST echoes the object in the response body. REPLY partstat
-  merging into the organizer's calendar copy and implicit
-  scheduling on PUT are follow-ups, kept out of the trusted path.
+  VFREEBUSY busy-time requests (Sec. 5 `schedule-response`), and
+  REQUEST/CANCEL/REPLY for the local user (Sec. 4 automatic
+  processing into the owner's calendars, REPLY PARTSTAT/SCHEDULE-STATUS
+  merging without moving the schedule-tag). `schedule-tag` is
+  persisted as a protected CalDAV dead property and carried on
+  GET/PUT/COPY/MOVE with `If-Schedule-Tag-Match` preconditions
+  (Sec. 3.2.10); `schedule-calendar-transp` is stored per calendar
+  and respected by both free-busy paths (Sec. 9.1); implicit local
+  scheduling stamps `SCHEDULE-STATUS` on PUT and removes the local
+  counterpart on DELETE (Sec. 3.2.1/3.2.2, local arms only).
+  `calendar-auto-schedule` is advertised. Cross-user delivery is
+  not implemented (single-principal stores; remote recipients get
+  `5.3`/`3.7`), and the inbox/outbox path is vdir-only.
 
 ## 8. CardDAV (RFC 6352, vCard RFC 6350/2426)
 

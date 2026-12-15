@@ -58,11 +58,15 @@ visible in gate output, never silent):
   regression - a feature degrading to `unsupported`, or a fix
   that should shrink the list - fails loudly. `?` grades are
   environmental (probe ordering) and are reported but not pinned.
-  Current pinned deviations: `scheduling` (unsupported; RFC 6638
-  v1 shipped without `calendar-auto-schedule`, see `TODO.md`),
-  `create-calendar.auto` and `url.encode-at.identity`
-  (unsupported, deliberate leniency), and the three `unknown`
-  features the profile cannot probe in this deployment. `freebusy-query.floating` now probes `full`:
+  Current pinned deviations: `create-calendar.auto` and
+  `url.encode-at.identity` (unsupported, deliberate leniency), and
+  the `unknown` features the single-user profile cannot probe in
+  this deployment (the four `scheduling.*` cross-user probes, plus
+  `url.encode-at.literal.principal` and `well-known`). RFC 6638
+  scheduling now grades `full` (`scheduling`, `scheduling.schedule-tag`,
+  `freebusy-query.schedule-calendar-transp`); the cross-user
+  sub-features stay `unknown` because this deployment has one
+  principal, so there is no second user to probe with. `freebusy-query.floating` now probes `full`:
   floating times and DATE values are placed in the collection
   `calendar-timezone` (RFC 4791 Sec. 7.3) in free/busy and
   time-range evaluation. `save-load.event.timezone` and the

@@ -292,11 +292,13 @@ stage_tester() {
         | paste - - | sed 's/^## //; s/\tFeature support level found: / /' \
         | awk '$2 != "full" && $2 != "?" {print $2, $1}' | sort > "$WORK/logs/tester-deviations.txt"
     cat > "$WORK/logs/tester-deviation-allowlist.txt" <<'ALLOW'
-unknown freebusy-query.schedule-calendar-transp
+unknown scheduling.auto-schedule
+unknown scheduling.freebusy-query
+unknown scheduling.mailbox.inbox-delivery
+unknown scheduling.schedule-tag.stable-partstat
 unknown url.encode-at.literal.principal
 unknown well-known
 unsupported create-calendar.auto
-unsupported scheduling
 unsupported url.encode-at.identity
 ALLOW
     if ! cmp -s "$WORK/logs/tester-deviations.txt" "$WORK/logs/tester-deviation-allowlist.txt"; then

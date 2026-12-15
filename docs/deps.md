@@ -76,9 +76,13 @@ Run 4 result (2026-12-14): only 5 profile deviations, of which 3 are
 and `save-load.icalendar.olson-tzid` at `full` where the default
 profile expects less).  The remaining two are understood:
 
-- `scheduling`: unsupported - RFC 6638 scheduling (calendar-auto-schedule,
-  schedule-outbox POSTs) is deferred by design (see DESIGN doc); the
-  RFC 4791 free-busy-query REPORT **is** implemented and verified.
+- `scheduling`: `full` - RFC 6638 local scheduling is implemented
+  (inbox/outbox, Sec. 5 VFREEBUSY, Sec. 4 inbox processing, schedule-tag,
+  `schedule-calendar-transp`, implicit local PUT/DELETE) and the store
+  advertises `calendar-auto-schedule`. The cross-user sub-features
+  (`scheduling.auto-schedule`, `scheduling.freebusy-query`,
+  `scheduling.mailbox.inbox-delivery`, `scheduling.schedule-tag.stable-partstat`)
+  grade `unknown` in this single-principal profile.
 - `freebusy-query`: graded `broken` by a python-caldav 3.7.0 client bug:
   `Calendar.freebusy_request` feeds the raw multistatus XML to its
   iCalendar parser instead of extracting `<C:calendar-data>`
