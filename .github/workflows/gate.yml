@@ -30,7 +30,7 @@ jobs:
           sudo apt-get update || true
           sudo apt-get install -y \
             gcc clang cmake pkg-config \
-            libical-dev libldap2-dev libssl-dev zlib1g-dev \
+            libical-dev libldap2-dev libssl-dev zlib1g-dev libargon2-dev \
             libneon27-dev \
             clang-format cppcheck clang-tidy \
             python3 python3-venv
