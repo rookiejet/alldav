@@ -292,7 +292,7 @@ if(ALLDAV_USE_H2O)
     src/server/davh2o.c
   )
   target_include_directories(davh2o PUBLIC include)
-  target_link_libraries(davh2o PUBLIC davcore libh2o-evloop)
+  target_link_libraries(davh2o PUBLIC davcore libh2o-evloop OpenSSL::SSL OpenSSL::Crypto)
   if(ALLDAV_HAVE_ARGON2)
     target_link_libraries(davh2o PUBLIC davappauth)
     target_compile_definitions(davh2o PRIVATE ALLDAV_HAVE_ARGON2=1)

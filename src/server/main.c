@@ -7,11 +7,11 @@
  *   alldavd -t <config.ini>        validate config and exit
  *
  * The config is strict INI (libdavconfig): unknown keys are fatal.
- * TLS listeners, worker pools, privilege drop, and LDAP auth are
- * later daemon phases; this slice refuses [tls] enabled = yes rather
- * than silently serving plaintext, and serves through libdavh2o.
- * SIGHUP reload, socket activation, and structured logging follow
- * in later slices.
+ * Listeners support plain HTTP, TLS (OpenSSL via h2o), and PROXY
+ * protocol v1/v2. A non-loopback plaintext bind is refused: expose
+ * the daemon only over TLS (or behind a TLS-terminating proxy that
+ * speaks PROXY). Worker pools, privilege drop, and LDAP auth are
+ * later daemon phases; SIGHUP reload and structured logging follow.
  */
 #include "alldav/config.h"
 #include "alldav/dav.h"
@@ -62,25 +62,27 @@ int main(int argc, char **argv) {
     ad_config_view_t v;
     ad_config_view(cfg, &v);
 
-    if (v.tls_enabled) {
-        fprintf(stderr, "alldavd: [tls] enabled = yes is not supported yet (TLS listeners\n"
-                        "are a later daemon phase); refusing to serve plaintext.\n");
-        ad_config_free(cfg);
-        return 1;
-    }
-    if (strcmp(v.host, "127.0.0.1") != 0 && strcmp(v.host, "::1") != 0 &&
-        strcmp(v.host, "localhost") != 0) {
+    bool is_loopback = strcmp(v.host, "127.0.0.1") == 0 || strcmp(v.host, "::1") == 0 ||
+                       strcmp(v.host, "localhost") == 0;
+    if (!v.tls_enabled && !is_loopback && !v.proxy_protocol) {
         fprintf(stderr,
-                "alldavd: [server] host '%s' refused in this phase: only loopback\n"
-                "binds are supported until TLS listeners land.\n",
+                "alldavd: plaintext bind to non-loopback host '%s' refused.\n"
+                "Enable [tls], bind loopback behind a TLS proxy, or set\n"
+                "[server] proxy_protocol = yes behind a PROXY-speaking terminator.\n",
                 v.host);
         ad_config_free(cfg);
         return 1;
     }
+    if (v.tls_enabled && test_only) {
+        /* -t reports facts; serve mode loads the cert/key via davh2o. */
+    }
 
     if (test_only) {
         printf("config ok: %s\n", cfgpath);
-        printf("  server:  host=%s port=%ld\n", v.host, v.port);
+        printf("  server:  host=%s port=%ld proxy_protocol=%s\n", v.host, v.port,
+               v.proxy_protocol ? "yes" : "no");
+        printf("  tls:     enabled=%s cert=%s\n", v.tls_enabled ? "yes" : "no",
+               v.tls_cert ? v.tls_cert : "(none)");
         printf("  storage: root=%s uid=%s\n", v.storage_root,
                v.storage_uid ? v.storage_uid : "(fs)");
         printf("  rights:  type=%s\n", v.rights_type);
@@ -105,8 +107,14 @@ int main(int argc, char **argv) {
     memset(&opts, 0, sizeof(opts));
     opts.store = store;
     opts.root_label = v.storage_root;
+    opts.host = v.host;
     opts.port = v.port;
     opts.mount = v.dav_mount;
+    opts.proxy_protocol = v.proxy_protocol;
+    if (v.tls_enabled) {
+        opts.tls_cert_file = v.tls_cert;
+        opts.tls_key_file = v.tls_key;
+    }
 #ifdef ALLDAV_HAVE_LIBCRYPTO
     opts.nextcloud_enabled = v.nextcloud_enabled;
     opts.nc_options.mount = "/remote.php/dav";
@@ -137,14 +145,14 @@ int main(int argc, char **argv) {
     opts.basic_user = getenv("ALLDAV_BASIC_USER");
     opts.basic_pass = getenv("ALLDAV_BASIC_PASS");
 
-    fprintf(stderr, "alldavd serving config=%s host=%s port=%ld (plain HTTP, loopback)\n", cfgpath,
-            v.host, v.port);
+    fprintf(stderr, "alldavd serving config=%s host=%s port=%ld%s%s\n", cfgpath, v.host, v.port,
+            v.tls_enabled ? " (TLS)" : " (plain HTTP)", v.proxy_protocol ? " [PROXY]" : "");
     int rc = davh2o_serve(&opts);
+    if (rc != 0)
+        fprintf(stderr, "alldavd: failed to listen on %s:%ld\n", v.host, v.port);
     dav_store_close(store);
     ad_config_free(cfg);
-    if (rc != 0) {
-        fprintf(stderr, "alldavd: failed to listen on %s:%ld\n", v.host, v.port);
+    if (rc != 0)
         return 1;
-    }
     return 0;
 }

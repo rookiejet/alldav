@@ -23,7 +23,10 @@
 #include "h2o/socket/evloop.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <netdb.h>
 #include <netinet/in.h>
+#include <openssl/err.h>
+#include <openssl/ssl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,6 +42,12 @@ typedef struct {
     char *basic_user; /* copied; NULL/empty = stub disabled */
     char *basic_pass;
     char *apppw_store_dir; /* copied; NULL = app passwords off */
+    char *host;            /* copied bind host */
+    char *tls_cert_file;   /* copied; both NULL = plain HTTP */
+    char *tls_key_file;
+    bool proxy_protocol;
+    long port;
+    SSL_CTX *ssl_ctx;
     h2o_globalconf_t config;
     h2o_context_t ctx;
     h2o_accept_ctx_t accept;
@@ -314,29 +323,234 @@ static int dav_on_req(h2o_handler_t *self, h2o_req_t *req) {
     return 0;
 }
 
-/* listener (evloop flavour, after upstream simple.c) */
+/* ---------------- listener: plain / TLS / PROXY ----------------
+ * Plain and TLS listeners follow upstream simple.c: an SSL_CTX in
+ * accept_ctx makes h2o_accept run the handshake. When PROXY
+ * protocol is enabled, accepted sockets first pass through a small
+ * state machine that consumes a v1 (text) or v2 (binary) header
+ * from sock->input before h2o_accept sees the connection. The
+ * parsed source address is remembered per-socket in sock->data
+ * only until handoff (later phases use it for auth logging and
+ * rate limiting); connections without a valid header are closed. */
+
+typedef struct {
+    unsigned char src[16]; /* network-order source address */
+    int family;            /* AF_INET / AF_INET6 / AF_UNSPEC */
+    size_t header_len;     /* bytes consumed (0 = not yet parsed) */
+} proxy_state_t;
+
+static const unsigned char PROXY_V2_SIG[12] = {'\r', '\n', '\r', '\n', '\0', '\r',
+                                               '\n', 'Q',  'U',  'I',  'T',  '\n'};
+
+static void proxy_close_and_free(h2o_socket_t *sock) {
+    proxy_state_t *st = (proxy_state_t *)sock->data;
+    sock->data = NULL;
+    h2o_socket_read_stop(sock);
+    h2o_socket_close(sock);
+    free(st);
+}
+
+/* Try to parse a complete PROXY header from buf[0..len).
+ * Returns header length > 0 on success, 0 = need more bytes,
+ * -1 = invalid (close). Fills st (family/src) on success. */
+static int proxy_try_parse(const unsigned char *buf, size_t len, proxy_state_t *st) {
+    /* v2 needs at least the 12-byte signature + 4-byte fixed header */
+    if (len >= 12 && memcmp(buf, PROXY_V2_SIG, 12) == 0) {
+        if (len < 16)
+            return 0;
+        unsigned ver_cmd = buf[12];
+        if ((ver_cmd & 0xF0) != 0x20)
+            return -1;
+        unsigned fam_proto = buf[13];
+        unsigned fam = fam_proto & 0xF0;
+        unsigned alen = ((unsigned)buf[14] << 8) | buf[15];
+        if ((ver_cmd & 0x0F) == 0x00) { /* LOCAL: ignore address, accept */
+            if (len < 16 + alen)
+                return 0;
+            st->family = AF_UNSPEC;
+            st->header_len = 16 + alen;
+            return (int)st->header_len;
+        }
+        if ((ver_cmd & 0x0F) != 0x01)
+            return -1;
+        size_t need = 16 + alen;
+        if (fam == 0x10) { /* INET */
+            if (alen < 12)
+                return -1;
+            if (len < need)
+                return 0;
+            memcpy(st->src, buf + 16, 4);
+            st->family = AF_INET;
+        } else if (fam == 0x20) { /* INET6 */
+            if (alen < 36)
+                return -1;
+            if (len < need)
+                return 0;
+            memcpy(st->src, buf + 16, 16);
+            st->family = AF_INET6;
+        } else if (fam == 0x00) { /* UNSPEC */
+            if (len < need)
+                return 0;
+            st->family = AF_UNSPEC;
+        } else {
+            return -1;
+        }
+        st->header_len = need;
+        return (int)need;
+    }
+    /* v1 text form: "PROXY <proto> <src> <dst> <sport> <dport>\r\n" */
+    if (len >= 5 && memcmp(buf, "PROXY", 5) == 0) {
+        const unsigned char *crlf = memchr(buf, '\n', len);
+        if (!crlf)
+            return len > 107 ? -1 : 0;
+        size_t hlen = (size_t)(crlf - buf) + 1;
+        if (hlen > 107)
+            return -1;
+        char tmp[128];
+        memcpy(tmp, buf, hlen);
+        tmp[hlen] = '\0';
+        char proto[16], src[64], dst[64];
+        int sport = 0, dport = 0;
+        if (sscanf(tmp, "PROXY %15s %63s %63s %d %d", proto, src, dst, &sport, &dport) < 3)
+            return -1;
+        if (strcmp(proto, "UNKNOWN") == 0) {
+            st->family = AF_UNSPEC;
+        } else if (strcmp(proto, "TCP4") == 0) {
+            struct in_addr a4;
+            if (inet_pton(AF_INET, src, &a4) != 1)
+                return -1;
+            memcpy(st->src, &a4, 4);
+            st->family = AF_INET;
+        } else if (strcmp(proto, "TCP6") == 0) {
+            struct in6_addr a6;
+            if (inet_pton(AF_INET6, src, &a6) != 1)
+                return -1;
+            memcpy(st->src, &a6, 16);
+            st->family = AF_INET6;
+        } else {
+            return -1;
+        }
+        st->header_len = hlen;
+        return (int)hlen;
+    }
+    /* Neither signature: once we have 12 bytes we can decide; a short
+     * prefix of either signature still needs more data. */
+    if (len < 12) {
+        static const char v1pfx[] = "PROXY";
+        size_t k = 0;
+        while (k < len && k < 5 && buf[k] == (unsigned char)v1pfx[k])
+            k++;
+        if (k == len)
+            return 0; /* possible v1 prefix */
+        if (len >= 5 && memcmp(buf, PROXY_V2_SIG, len) == 0)
+            return 0; /* possible v2 prefix */
+    }
+    return -1;
+}
+
+static void on_proxy_read(h2o_socket_t *sock, const char *err) {
+    if (err != NULL || !sock->input) {
+        proxy_close_and_free(sock);
+        return;
+    }
+    proxy_state_t *st = (proxy_state_t *)sock->data;
+    if (!st) {
+        h2o_socket_close(sock);
+        return;
+    }
+    const unsigned char *buf = (const unsigned char *)sock->input->bytes;
+    size_t len = sock->input->size;
+    if (len > 4096) {
+        proxy_close_and_free(sock);
+        return;
+    }
+    int r = proxy_try_parse(buf, len, st);
+    if (r > 0) {
+        h2o_buffer_consume(&sock->input, (size_t)r);
+        sock->data = NULL;
+        h2o_socket_read_stop(sock);
+        free(st);
+        h2o_accept(&g_h2o->accept, sock);
+    } else if (r < 0) {
+        proxy_close_and_free(sock);
+    }
+    /* r == 0: need more bytes; evloop keeps calling us. */
+}
+
 static void on_accept(h2o_socket_t *listener, const char *err) {
     h2o_socket_t *sock;
     if (err != NULL)
         return;
     if ((sock = h2o_evloop_socket_accept(listener)) == NULL)
         return;
+    if (g_h2o->proxy_protocol) {
+        proxy_state_t *st = calloc(1, sizeof(*st));
+        if (!st) {
+            h2o_socket_close(sock);
+            return;
+        }
+        sock->data = st;
+        h2o_socket_read_start(sock, on_proxy_read);
+        return;
+    }
     h2o_accept(&g_h2o->accept, sock);
 }
 
-static int create_listener(int port) {
-    struct sockaddr_in addr;
-    int fd, reuseaddr_flag = 1;
-    h2o_socket_t *sock;
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = htons((uint16_t)port);
-    if ((fd = socket(AF_INET, SOCK_STREAM, 0)) == -1 ||
-        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuseaddr_flag, sizeof(reuseaddr_flag)) != 0 ||
-        bind(fd, (struct sockaddr *)&addr, sizeof(addr)) != 0 || listen(fd, SOMAXCONN) != 0) {
+static int setup_ssl_ctx(const char *cert_file, const char *key_file) {
+    SSL_CTX *ssl_ctx = SSL_CTX_new(TLS_server_method());
+    if (!ssl_ctx)
+        return -1;
+    SSL_CTX_set_options(ssl_ctx, SSL_OP_NO_SSLv2 | SSL_OP_NO_SSLv3 | SSL_OP_NO_TLSv1 |
+                                     SSL_OP_NO_TLSv1_1 | SSL_OP_SINGLE_DH_USE |
+                                     SSL_OP_SINGLE_ECDH_USE | SSL_OP_CIPHER_SERVER_PREFERENCE);
+    if (SSL_CTX_use_certificate_chain_file(ssl_ctx, cert_file) != 1 ||
+        SSL_CTX_use_PrivateKey_file(ssl_ctx, key_file, SSL_FILETYPE_PEM) != 1 ||
+        SSL_CTX_check_private_key(ssl_ctx) != 1) {
+        fprintf(stderr, "davh2o: cannot load TLS cert/key from %s / %s\n", cert_file, key_file);
+        ERR_print_errors_fp(stderr);
+        SSL_CTX_free(ssl_ctx);
         return -1;
     }
+    /* HTTP/1.1 only in this slice: registering h2 ALPN would make
+     * h2o drive HTTP/2 streams through a handler written for the
+     * HTTP/1.1 request shape. HTTP/2 support is a later phase. */
+    static const h2o_iovec_t http1_alpn[] = {{(char *)"http/1.1", 8}, {NULL, 0}};
+    h2o_ssl_register_alpn_protocols(ssl_ctx, http1_alpn);
+    g_h2o->ssl_ctx = ssl_ctx;
+    g_h2o->accept.ssl_ctx = ssl_ctx;
+    return 0;
+}
+
+static int create_listener(void) {
+    int fd, reuseaddr_flag = 1, v6only = 1;
+    h2o_socket_t *sock;
+    char portbuf[16];
+    snprintf(portbuf, sizeof(portbuf), "%ld", g_h2o->port);
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_flags = AI_PASSIVE;
+    struct addrinfo *res = NULL;
+    if (getaddrinfo(g_h2o->host, portbuf, &hints, &res) != 0 || !res) {
+        fprintf(stderr, "davh2o: cannot resolve bind host '%s'\n", g_h2o->host);
+        return -1;
+    }
+    fd = socket(res->ai_family, SOCK_STREAM, 0);
+    if (fd < 0) {
+        freeaddrinfo(res);
+        return -1;
+    }
+    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuseaddr_flag, sizeof(reuseaddr_flag));
+    if (res->ai_family == AF_INET6)
+        (void)setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
+    if (bind(fd, res->ai_addr, res->ai_addrlen) != 0 || listen(fd, SOMAXCONN) != 0) {
+        fprintf(stderr, "davh2o: bind/listen failed: %s\n", strerror(errno));
+        close(fd);
+        freeaddrinfo(res);
+        return -1;
+    }
+    freeaddrinfo(res);
     sock = h2o_evloop_socket_create(g_h2o->ctx.loop, fd, H2O_SOCKET_FLAG_DONT_READ);
     h2o_socket_read_start(sock, on_accept);
     return 0;
@@ -356,6 +570,21 @@ int davh2o_serve(const davh2o_options_t *options) {
     ctx.basic_user = options->basic_user ? strdup(options->basic_user) : NULL;
     ctx.basic_pass = options->basic_pass ? strdup(options->basic_pass) : NULL;
     ctx.apppw_store_dir = options->apppw_store_dir ? strdup(options->apppw_store_dir) : NULL;
+    ctx.host = options->host ? strdup(options->host) : strdup("127.0.0.1");
+    ctx.tls_cert_file = options->tls_cert_file ? strdup(options->tls_cert_file) : NULL;
+    ctx.tls_key_file = options->tls_key_file ? strdup(options->tls_key_file) : NULL;
+    ctx.port = options->port;
+    ctx.proxy_protocol = options->proxy_protocol;
+    if ((ctx.tls_cert_file == NULL) != (ctx.tls_key_file == NULL)) {
+        fprintf(stderr, "davh2o: TLS needs both cert and key files\n");
+        free(ctx.basic_user);
+        free(ctx.basic_pass);
+        free(ctx.apppw_store_dir);
+        free(ctx.host);
+        free(ctx.tls_cert_file);
+        free(ctx.tls_key_file);
+        return -1;
+    }
     g_h2o = &ctx;
 
     signal(SIGPIPE, SIG_IGN);
@@ -368,17 +597,34 @@ int davh2o_serve(const davh2o_options_t *options) {
     h2o_context_init(&ctx.ctx, h2o_evloop_create(), &ctx.config);
     ctx.accept.ctx = &ctx.ctx;
     ctx.accept.hosts = ctx.config.hosts;
-    int rc = create_listener((int)options->port);
+    if (ctx.tls_cert_file && ctx.tls_key_file &&
+        setup_ssl_ctx(ctx.tls_cert_file, ctx.tls_key_file) != 0) {
+        g_h2o = NULL;
+        free(ctx.basic_user);
+        free(ctx.basic_pass);
+        free(ctx.apppw_store_dir);
+        free(ctx.host);
+        free(ctx.tls_cert_file);
+        free(ctx.tls_key_file);
+        return -1;
+    }
+    int rc = create_listener();
     if (rc != 0) {
         g_h2o = NULL;
         free(ctx.basic_user);
         free(ctx.basic_pass);
         free(ctx.apppw_store_dir);
+        free(ctx.host);
+        free(ctx.tls_cert_file);
+        free(ctx.tls_key_file);
+        if (ctx.ssl_ctx)
+            SSL_CTX_free(ctx.ssl_ctx);
         return -1;
     }
-    fprintf(stderr, "davh2o root=%s port=%ld mount=%s\n",
-            options->root_label ? options->root_label : "?", options->port,
-            ctx.mount[0] ? ctx.mount : "/");
+    fprintf(stderr, "davh2o root=%s %s:%ld mount=%s%s%s\n",
+            options->root_label ? options->root_label : "?", ctx.host, options->port,
+            ctx.mount[0] ? ctx.mount : "/", ctx.ssl_ctx ? " tls" : "",
+            ctx.proxy_protocol ? " proxy" : "");
     fflush(stderr);
     while (h2o_evloop_run(ctx.ctx.loop, INT32_MAX) == 0)
         ;
@@ -386,5 +632,10 @@ int davh2o_serve(const davh2o_options_t *options) {
     free(ctx.basic_user);
     free(ctx.basic_pass);
     free(ctx.apppw_store_dir);
+    free(ctx.host);
+    free(ctx.tls_cert_file);
+    free(ctx.tls_key_file);
+    if (ctx.ssl_ctx)
+        SSL_CTX_free(ctx.ssl_ctx);
     return 0;
 }
