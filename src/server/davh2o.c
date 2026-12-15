@@ -42,6 +42,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -78,6 +79,12 @@ typedef struct {
      * inline on the loop thread instead. */
     h2o_multithread_receiver_t receiver;
     bool queue_failed;
+    /* shutdown plumbing (loop-thread owned) */
+    h2o_socket_t *lsock; /* listener socket (stopped on SIGTERM) */
+    h2o_socket_t *tsock; /* SIGTERM pipe socket */
+    h2o_timer_t drain_timer;
+    bool drain_armed;
+    time_t drain_deadline;
 } davh2o_worker_t;
 
 /* One unit of handed-off work. Owned by the job worker that
@@ -221,6 +228,13 @@ typedef struct {
     void *sighup_ud;
     int hup_rfd;
     int hup_wfd;
+    /* graceful shutdown (SIGTERM/SIGINT): term pipe byte read by
+     * every loop thread; shutdown flag + deadline in seconds from
+     * serve start (0 = no deadline). */
+    int term_rfd;
+    int term_wfd;
+    _Atomic bool shutting_down;
+    long shutdown_timeout; /* drain budget once SIGTERM lands; <=0 = 10s */
     time_t started_at;
     _Atomic uint64_t n_req, n_2xx, n_3xx, n_4xx, n_5xx, n_other, n_bytes;
     _Atomic uint64_t n_auth_ok, n_auth_fail, n_auth_none, n_rate_limited;
@@ -1769,13 +1783,24 @@ static int bind_listener_fd(void) {
     return fd;
 }
 
-/* ---------- SIGHUP self-pipe (reload on the evloop thread) ---------- */
+/* ---------- signal self-pipes (SIGHUP reload, SIGTERM drain) ---------- */
 
 static volatile sig_atomic_t g_hup_wfd = -1;
+static volatile sig_atomic_t g_term_wfd = -1;
 
 static void sighup_handler(int sig) {
     (void)sig;
     int fd = (int)g_hup_wfd;
+    if (fd >= 0) {
+        char b = 1;
+        ssize_t r = write(fd, &b, 1); /* async-signal-safe */
+        (void)r;
+    }
+}
+
+static void sigterm_handler(int sig) {
+    (void)sig;
+    int fd = (int)g_term_wfd;
     if (fd >= 0) {
         char b = 1;
         ssize_t r = write(fd, &b, 1); /* async-signal-safe */
@@ -1789,6 +1814,32 @@ static void on_hup_read(h2o_socket_t *sock, const char *err) {
     h2o_buffer_consume(&sock->input, sock->input->size);
     if (g_h2o && g_h2o->on_sighup)
         g_h2o->on_sighup(g_h2o->sighup_ud);
+}
+
+/* systemd readiness notification (optional): datagram to
+ * $NOTIFY_SOCKET when set by the service manager. Best effort -
+ * a missing/unreachable socket is silently ignored so the
+ * daemon also runs fine standalone. */
+static void sd_notify_best_effort(const char *state) {
+    const char *path = getenv("NOTIFY_SOCKET");
+    if (!path || !path[0])
+        return;
+    int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return;
+    struct sockaddr_un addr;
+    memset(&addr, 0, sizeof(addr));
+    addr.sun_family = AF_UNIX;
+    if (path[0] == '@') {
+        /* abstract namespace: '@' becomes a leading NUL */
+        addr.sun_path[0] = '\0';
+        snprintf(addr.sun_path + 1, sizeof(addr.sun_path) - 1, "%s", path + 1);
+    } else {
+        snprintf(addr.sun_path, sizeof(addr.sun_path), "%s", path);
+    }
+    ssize_t r = sendto(fd, state, strlen(state), 0, (struct sockaddr *)&addr, sizeof(addr));
+    (void)r;
+    close(fd);
 }
 
 /* Open the log sink for ctx. NULL path = stderr. On failure returns
@@ -1990,6 +2041,39 @@ static int drop_privileges(davh2o_ctx_t *ctx) {
 /* One loop thread: own evloop + h2o context + listener socket.
  * Thread 0 additionally owns the SIGHUP pipe socket so the reload
  * callback runs exactly once. */
+/* Per-loop shutdown state, kept with the worker so the term
+ * callback and the drain timer can stop accepting and exit. */
+static void on_term_read(h2o_socket_t *sock, const char *err) {
+    davh2o_worker_t *w = (davh2o_worker_t *)sock->data;
+    if (err != NULL || !w || !g_h2o)
+        return;
+    if (sock->input)
+        h2o_buffer_consume(&sock->input, sock->input->size);
+    bool first = !atomic_exchange_explicit(&g_h2o->shutting_down, true, memory_order_acq_rel);
+    if (first)
+        sd_notify_best_effort("STOPPING=1");
+    /* Stop accepting new connections; in-flight requests keep
+     * their connections (h2o finishes them, keep-alive disabled
+     * by request_shutdown). Arm the drain deadline; worker_main
+     * exits the loop when it fires (or immediately when idle -
+     * epoll returns with no work and the flag is set). */
+    if (w->lsock)
+        h2o_socket_read_stop(w->lsock);
+    h2o_context_request_shutdown(&w->ctx);
+    long budget = g_h2o->shutdown_timeout > 0 ? g_h2o->shutdown_timeout : 10;
+    w->drain_deadline = time(NULL) + budget;
+    w->drain_armed = true;
+    h2o_timer_link(w->loop, (uint64_t)budget * 1000, &w->drain_timer);
+}
+
+static void on_drain_timeout(h2o_timer_t *timer) {
+    /* Deadline reached: worker_main's run loop is bounded by
+     * drain_deadline and exits on the next iteration; this
+     * timer exists so epoll_wait does not sleep past it. The
+     * timer firing is noticed on the loop thread itself. */
+    (void)timer;
+}
+
 static void *worker_main(void *arg) {
     davh2o_worker_t *w = (davh2o_worker_t *)arg;
     tls_worker = w;
@@ -2022,7 +2106,17 @@ static void *worker_main(void *arg) {
     h2o_socket_t *lsock =
         h2o_evloop_socket_create(w->loop, w->listen_fd, H2O_SOCKET_FLAG_DONT_READ);
     lsock->data = w;
+    w->lsock = lsock;
+    w->drain_timer.cb = on_drain_timeout;
     h2o_socket_read_start(lsock, on_accept);
+    /* Every loop thread reads the shared SIGTERM pipe byte so
+     * shutdown begins on all loops promptly (the byte is
+     * consumed by whoever wakes first; the flag is atomic). */
+    if (g_h2o->term_rfd >= 0) {
+        w->tsock = h2o_evloop_socket_create(w->loop, g_h2o->term_rfd, 0);
+        w->tsock->data = w;
+        h2o_socket_read_start(w->tsock, on_term_read);
+    }
     if (w == &g_h2o->workers[0] && g_h2o->hup_rfd >= 0) {
         /* No DONT_READ flag (that is for listener sockets whose
          * accept callback does its own reads): the evloop must
@@ -2034,14 +2128,43 @@ static void *worker_main(void *arg) {
     /* h2o_evloop_run returns -1 when epoll_wait is interrupted
      * (EINTR, e.g. by SIGHUP): that is not a fatal error - the
      * self-pipe byte is already queued and the next iteration
-     * delivers it. Any other -1 ends this worker. */
+     * delivers it. Any other -1 ends this worker. During
+     * shutdown the loop exits once the drain deadline passes;
+     * an idle loop exits as soon as the flag is set (nothing
+     * left to finish). Timers keep epoll_wait bounded. */
     for (;;) {
         errno = 0;
-        if (h2o_evloop_run(w->loop, INT32_MAX) == 0)
+        int32_t wait_ms = INT32_MAX;
+        if (w->drain_armed) {
+            long remain = (long)(w->drain_deadline - time(NULL));
+            if (remain <= 0)
+                break;
+            wait_ms = (int32_t)(remain > 1000 ? 1000 : remain * 1000);
+        }
+        int rc = h2o_evloop_run(w->loop, wait_ms);
+        if (rc == 0) {
+            if (w->drain_armed && time(NULL) >= w->drain_deadline)
+                break;
             continue;
-        if (errno == EINTR)
+        }
+        if (errno == EINTR) {
+            if (w->drain_armed && time(NULL) >= w->drain_deadline)
+                break;
             continue;
+        }
         break;
+    }
+    if (w->drain_armed)
+        h2o_timer_unlink(&w->drain_timer);
+    if (w->lsock) {
+        h2o_socket_read_stop(w->lsock);
+        h2o_socket_close(w->lsock);
+        w->lsock = NULL;
+    }
+    if (w->tsock) {
+        h2o_socket_read_stop(w->tsock);
+        h2o_socket_close(w->tsock);
+        w->tsock = NULL;
     }
 #ifdef ALLDAV_HAVE_LDAP
     if (w->ldap) {
@@ -2081,6 +2204,10 @@ int davh2o_serve(const davh2o_options_t *options) {
                                                       : DAVH2O_DEFAULT_BODY,
                           memory_order_relaxed);
     ctx.nworkers = options->workers > 0 ? options->workers : 1;
+    ctx.shutdown_timeout = options->shutdown_timeout;
+    ctx.term_rfd = -1;
+    ctx.term_wfd = -1;
+    atomic_store_explicit(&ctx.shutting_down, false, memory_order_relaxed);
     /* Handoff pool sizing: job_workers 0 = same as loop workers,
      * -1 (or any negative) = disabled (inline execution),
      * positive = that many job workers. Queue capacity bounds
@@ -2346,6 +2473,24 @@ int davh2o_serve(const davh2o_options_t *options) {
             SSL_CTX_free(ctx.ssl_ctx);
         return -1;
     }
+    /* SIGTERM/SIGINT self-pipe: handlers only write a byte; every
+     * loop thread reads it and drains (see on_term_read). Always
+     * installed - the test adapter benefits too. */
+    {
+        int fds[2];
+        if (pipe(fds) == 0) {
+            ctx.term_rfd = fds[0];
+            ctx.term_wfd = fds[1];
+            g_term_wfd = fds[1];
+            struct sigaction sa;
+            memset(&sa, 0, sizeof(sa));
+            sa.sa_handler = sigterm_handler;
+            sigemptyset(&sa.sa_mask);
+            sa.sa_flags = SA_RESTART;
+            sigaction(SIGTERM, &sa, NULL);
+            sigaction(SIGINT, &sa, NULL);
+        }
+    }
     /* SIGHUP self-pipe: the signal handler only writes a byte; the
      * reload callback runs on the evloop thread. */
     if (ctx.on_sighup) {
@@ -2438,6 +2583,10 @@ int davh2o_serve(const davh2o_options_t *options) {
         pthread_mutex_destroy(&ctx.rights_mu);
         return -1;
     }
+    /* All loops spawned and accepting: tell the service manager
+     * (Type=notify units wait for this). No-op without
+     * $NOTIFY_SOCKET. */
+    sd_notify_best_effort("READY=1");
     for (int i = 0; i < spawned; i++)
         pthread_join(ctx.workers[i].tid, NULL);
     /* Loops are down: no new jobs can arrive. Drain the queue
@@ -2456,7 +2605,14 @@ int davh2o_serve(const davh2o_options_t *options) {
             close(ctx.workers[i].listen_fd);
     g_h2o = NULL;
     g_hup_wfd = -1;
+    g_term_wfd = -1;
     signal(SIGHUP, SIG_DFL);
+    signal(SIGTERM, SIG_DFL);
+    signal(SIGINT, SIG_DFL);
+    if (ctx.term_rfd >= 0)
+        close(ctx.term_rfd);
+    if (ctx.term_wfd >= 0)
+        close(ctx.term_wfd);
     if (ctx.hup_rfd >= 0)
         close(ctx.hup_rfd);
     if (ctx.hup_wfd >= 0)

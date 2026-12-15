@@ -78,6 +78,10 @@ typedef struct {
     long job_queue_capacity;            /* bounded handoff queue (queued+executing);
                                            <=0 = 256. Overflow gets an immediate
                                            503 + Retry-After */
+    long shutdown_timeout;              /* graceful-shutdown drain budget in seconds
+                                           after SIGTERM/SIGINT; <=0 = 10. serve()
+                                           returns once loops drain or the budget
+                                           expires, whichever comes first */
     /* SIGHUP reload hook: invoked on the evloop thread when SIGHUP
      * arrives. NULL = default disposition (terminate). */
     void (*on_sighup)(void *ud);
