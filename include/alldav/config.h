@@ -59,6 +59,7 @@ typedef struct {
     const char *storage_root; /* [storage] root (required) */
     const char *storage_uid;  /* [storage] uid (vdir mode; may be NULL) */
     const char *rights_type;  /* [rights] type, default "owner_only" */
+    const char *rights_file;  /* [rights] file (type=file); may be NULL */
     bool nextcloud_enabled;   /* [nextcloud] enabled */
     const char *nextcloud_user;
     const char *dav_mount; /* [dav] mount, default "" */

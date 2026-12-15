@@ -207,6 +207,7 @@ void ad_config_view(const ad_config_t *cfg, ad_config_view_t *view) {
     view->storage_root = ad_config_get(cfg, S_STORAGE, "root");
     view->storage_uid = ad_config_get(cfg, S_STORAGE, "uid");
     view->rights_type = ad_config_get(cfg, S_RIGHTS, "type");
+    view->rights_file = ad_config_get(cfg, S_RIGHTS, "file");
     view->nextcloud_enabled = ad_config_get_bool(cfg, S_NEXTCLOUD, "enabled", false);
     view->nextcloud_user = ad_config_get(cfg, S_NEXTCLOUD, "user");
     view->dav_mount = ad_config_get(cfg, S_DAV, "mount");
@@ -524,6 +525,11 @@ ad_cfg_err_t ad_config_load(const char *path, ad_config_t **out, char *errbuf, s
         if (!(strcmp(rights, "owner_only") == 0 || strcmp(rights, "owner_write") == 0 ||
               strcmp(rights, "authenticated") == 0 || strcmp(rights, "file") == 0)) {
             set_err(errbuf, errbufsz, path, 0, "[rights] type '%s' is not recognised", rights);
+            ad_config_free(cfg);
+            return AD_CFG_ERR_VALUE;
+        }
+        if (strcmp(rights, "file") == 0 && (!v.rights_file || !v.rights_file[0])) {
+            set_err(errbuf, errbufsz, path, 0, "[rights] type = file requires a file key");
             ad_config_free(cfg);
             return AD_CFG_ERR_VALUE;
         }

@@ -199,6 +199,29 @@ int main(void) {
         cfg = NULL;
     }
 
+    /* --- rights: type=file requires file; view carries both --- */
+    CHECK(try_load("rights-nofile.ini",
+                   "[storage]\n"
+                   "root = /x\n"
+                   "[rights]\n"
+                   "type = file\n",
+                   &cfg) == AD_CFG_ERR_VALUE);
+    {
+        ad_config_view_t lv;
+        CHECK(try_load("rights-file.ini",
+                       "[storage]\n"
+                       "root = /x\n"
+                       "[rights]\n"
+                       "type = file\n"
+                       "file = /etc/alldav/rights\n",
+                       &cfg) == AD_CFG_OK);
+        ad_config_view(cfg, &lv);
+        CHECK(lv.rights_type && strcmp(lv.rights_type, "file") == 0);
+        CHECK(lv.rights_file && strcmp(lv.rights_file, "/etc/alldav/rights") == 0);
+        ad_config_free(cfg);
+        cfg = NULL;
+    }
+
     /* --- secret file: good (0600), loose mode refused, missing refused --- */
     {
         char secret[512];
