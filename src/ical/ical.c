@@ -48,8 +48,20 @@ static bool is_scheduling_kind(const char *kind) {
     return kind_in(kind, kinds);
 }
 
-/* Normalise an icaltimetype to time_t (UTC). Floating times are treated
- * as wall-clock UTC; DATE values as midnight UTC. */
+/* Default zone for floating times and DATE values in the current
+ * report evaluation: the collection's calendar-timezone when the
+ * caller supplied one (RFC 4791 Sec. 7.3: floating times and dates
+ * are interpreted in the calendar timezone), else UTC. Set per
+ * report by ad_ical_set_default_zone(); read by tt_to_time(). One
+ * report is evaluated by one thread at a time in both adapters
+ * today (libical parsing is serialised for the same reason), so no
+ * locking; revisit when evaluation is parallelised. */
+static _Thread_local icaltimezone *g_default_zone;
+
+/* Normalise an icaltimetype to time_t (UTC). Times with an explicit
+ * zone convert from it. Floating times and DATE values take the
+ * default zone above (UTC when none is set); DATE values are
+ * midnight in that zone. */
 static time_t tt_to_time(struct icaltimetype t) {
     if (icaltime_is_null_time(t))
         return 0;
@@ -59,14 +71,30 @@ static time_t tt_to_time(struct icaltimetype t) {
     }
     {
         struct icaltimetype u = t;
-        u.zone = icaltimezone_get_utc_timezone();
+        u.zone = g_default_zone ? g_default_zone : icaltimezone_get_utc_timezone();
         if (u.is_date) {
+            /* A DATE is midnight in the default zone. Widen to a
+               datetime first: icaltime_convert_to_zone() ignores the
+               zone offset for date values and would pin midnight to
+               UTC regardless of the default zone. */
+            u.is_date = 0;
             u.hour = 0;
             u.minute = 0;
             u.second = 0;
         }
+        u = icaltime_convert_to_zone(u, icaltimezone_get_utc_timezone());
         return icaltime_as_timet(u);
     }
+}
+
+void ad_ical_set_default_zone(const char *tzid) {
+    g_default_zone = NULL;
+    if (!tzid || !tzid[0])
+        return;
+    icaltimezone *z = icaltimezone_get_builtin_timezone(tzid);
+    if (!z)
+        z = icaltimezone_get_builtin_timezone_from_tzid(tzid);
+    g_default_zone = z; /* NULL (unknown zone) leaves the UTC fallback */
 }
 
 static icalproperty *find_prop(icalcomponent *comp, icalproperty_kind kind) {

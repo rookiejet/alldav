@@ -271,7 +271,7 @@ stage_tester() {
         > "$WORK/logs/tester-server.log" 2>&1 &
     srv=$!
     sleep 1
-    CALDAV_SERVER_TESTER_LIMIT_OBJECTS=8 timeout 600 "$tester" \
+    CALDAV_SERVER_TESTER_LIMIT_OBJECTS=8 timeout 600 "$tester" --verbose \
         --caldav-url http://127.0.0.1:18765/dav \
         --caldav-username alice --caldav-password secret \
         > "$WORK/logs/tester.log" 2>&1
@@ -279,10 +279,10 @@ stage_tester() {
     kill "$srv" 2>/dev/null; sleep 1; kill -9 "$srv" 2>/dev/null; wait "$srv" 2>/dev/null
     [ $rc -eq 0 ] || return 1
     n=$(grep -c "Feature support level found:" "$WORK/logs/tester.log" || true)
-    fb=$(grep -A1 "^## freebusy-query$" "$WORK/logs/tester.log" \
-         | grep "Feature support level" | grep -c "broken" || true)
-    echo "tester: $n features probed; freebusy-query broken=$fb (see docs/gates.md)"
-    [ "$n" -ge 10 ]
+    fb=$(grep -A1 "^## freebusy-query.floating$" "$WORK/logs/tester.log" \
+         | grep "Feature support level" | grep -c "full" || true)
+    echo "tester: $n features probed; freebusy-query.floating full=$fb (see docs/gates.md)"
+    [ "$n" -ge 100 ] && [ "$fb" = "1" ]
 }
 
 stage_interop() {

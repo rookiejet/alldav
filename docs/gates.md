@@ -48,19 +48,20 @@ visible in gate output, never silent):
   `ALLDAV_MAX_BODY` (default 16 MiB); the gate sets it to
   4294967296, above the suite total.
 - **caldav-server-tester deviations from the profile:** the
-  gate fails only if the tester finds fewer than 10 probed
-  features or exits nonzero; individual grades are printed in
-  the log. Current known deviations: `scheduling` probes
-  `unsupported` (RFC 6638 v1 shipped without
-  `calendar-auto-schedule`); `freebusy-query`
-  (`freebusy-query.floating`) probes `unsupported` because
-  all-day and floating events are placed in UTC in free/busy
-  computation rather than local time. `save-load.event.timezone`
-  and the parent `freebusy-query` feature both probe `full`
-  (the latter since the Sec. 7.10 marshalling fix returned the
-  VFREEBUSY object directly instead of a multistatus). The
-  tester profile otherwise matches the runbook baselines in
-  `docs/deps.md`.
+  gate runs the tester `--verbose` (without it only deviation
+  features print, which silently skips grading for most checks)
+  and fails if fewer than 100 features are probed, if the tester
+  exits nonzero, or if `freebusy-query.floating` is not `full`.
+  Current known deviation: `scheduling` probes `unsupported`
+  (RFC 6638 v1 shipped without `calendar-auto-schedule`; see
+  `TODO.md`). `freebusy-query.floating` now probes `full`:
+  floating times and DATE values are placed in the collection
+  `calendar-timezone` (RFC 4791 Sec. 7.3) in free/busy and
+  time-range evaluation. `save-load.event.timezone` and the
+  parent `freebusy-query` feature also probe `full` (the latter
+  since the Sec. 7.10 marshalling fix returned the VFREEBUSY
+  object directly instead of a multistatus). The tester profile
+  otherwise matches the runbook baselines in `docs/deps.md`.
 - **coverage** is informational only; DESIGN Sec. 14 targets
   (>=90% lines on parsers/path/auth/sync) are aspirational and do
   not fail the gate.

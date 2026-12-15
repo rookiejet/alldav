@@ -156,6 +156,54 @@ int main(void) {
 
     ad_ical_free(ical);
 
+    /* floating / DATE placement under a collection default zone
+       (RFC 4791 Sec. 7.3): Pacific/Marquesas is UTC-09:30, so a
+       floating 20:00 reads as 05:30Z next day and an all-day
+       Jan 20 as 09:30Z Jan 20 to 09:30Z Jan 21. */
+    {
+        const char *fz = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
+                         "BEGIN:VEVENT\r\nUID:float-1@test\r\nDTSTAMP:20260101T000000Z\r\n"
+                         "DTSTART:20260120T200000\r\nDTEND:20260120T210000\r\nSUMMARY:f\r\n"
+                         "END:VEVENT\r\n"
+                         "BEGIN:VEVENT\r\nUID:allday-1@test\r\nDTSTAMP:20260101T000000Z\r\n"
+                         "DTSTART;VALUE=DATE:20260120\r\nDTEND;VALUE=DATE:20260121\r\nSUMMARY:a\r\n"
+                         "END:VEVENT\r\nEND:VCALENDAR\r\n";
+        ad_ical_t *fzical = NULL;
+        CHECK(ad_ical_parse(fz, strlen(fz), &fzical) == 0);
+        if (fzical) {
+            const ad_ical_comp_t *fev = ad_ical_component(fzical, 0);
+            const ad_ical_comp_t *aev = ad_ical_component(fzical, 1);
+            /* no default zone: floating/DATE read as UTC (legacy) */
+            ad_buf_t zfb;
+            ad_buf_init(&zfb);
+            CHECK(ad_ical_comp_freebusy(fev, T("20260101T000000Z"), T("20260201T000000Z"), &zfb) ==
+                  0);
+            CHECK(zfb.data && strstr(zfb.data, "20260120T200000Z/20260120T210000Z") != NULL);
+            ad_buf_free(&zfb);
+            /* collection zone set: placed at +09:30, and selected
+               for the half-hour window there (full placement) */
+            ad_ical_set_default_zone("Pacific/Marquesas");
+            ad_buf_init(&zfb);
+            CHECK(ad_ical_comp_freebusy(fev, T("20260101T000000Z"), T("20260201T000000Z"), &zfb) ==
+                  0);
+            CHECK(zfb.data && strstr(zfb.data, "20260121T053000Z/20260121T063000Z") != NULL);
+            CHECK(ad_ical_comp_overlaps(fev, T("20260121T053000Z"), T("20260121T060000Z")));
+            CHECK(!ad_ical_comp_overlaps(fev, T("20260120T200000Z"), T("20260120T210000Z")));
+            ad_buf_free(&zfb);
+            ad_buf_init(&zfb);
+            CHECK(ad_ical_comp_freebusy(aev, T("20260101T000000Z"), T("20260201T000000Z"), &zfb) ==
+                  0);
+            CHECK(zfb.data && strstr(zfb.data, "20260120T093000Z/20260121T093000Z") != NULL);
+            CHECK(ad_ical_comp_overlaps(aev, T("20260120T093000Z"), T("20260120T100000Z")));
+            ad_buf_free(&zfb);
+            /* unknown zone and NULL both restore the UTC default */
+            ad_ical_set_default_zone("No/SuchZone");
+            CHECK(ad_ical_comp_overlaps(fev, T("20260120T200000Z"), T("20260120T210000Z")));
+            ad_ical_set_default_zone(NULL);
+            ad_ical_free(fzical);
+        }
+    }
+
     /* invalid inputs */
     ad_ical_t *bad = NULL;
     CHECK(ad_ical_parse("not icalendar", 13, &bad) == -1 && bad == NULL);

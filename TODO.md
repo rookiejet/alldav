@@ -7,16 +7,12 @@ list (gate exclusions included, since they are also targets).
 
 ## Protocol deviations (caldav-server-tester)
 
-- **`freebusy-query.floating`: place floating and all-day events in
-  the collection `calendar-timezone`.** Root cause: `tt_to_time()` in
-  `src/ical/ical.c` reads floating times and DATE values as UTC, and
-  `report_freebusy()` in `src/core/queries.c` never reads the
-  collection timezone (available via `collection_info` props). The
-  tester sets Pacific/Marquesas (-0930); it grades `full` only when
-  busy time is both placed in that zone and selected for ranges
-  overlapping it there, `quirk` when placed correctly but selected
-  in UTC. Same `tt_to_time()` feeds time-range search, so a central
-  fix changes calendar-query too - check that against a tester run.
+- ~~**`freebusy-query.floating`**~~ **done 2026-12-15**: floating
+  times and DATE values are placed in the collection
+  `calendar-timezone` via `ad_ical_set_default_zone()`; DATE values
+  are widened to midnight datetimes before conversion because
+  libical ignores the zone offset for date values. Tester grades
+  `full` (152 features probed under `--verbose`).
 - **`scheduling`: complete RFC 6638 before advertising it.** v1 ships
   discovery (inbox/outbox, `calendar-user-address-set`, `free-busy-set`)
   and outbox POST delivery into the inbox, but not the rest of Sec. 2

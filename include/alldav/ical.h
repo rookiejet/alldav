@@ -88,6 +88,13 @@ bool ad_ical_comp_param_matches(const ad_ical_comp_t *comp, const char *pname, c
 int ad_ical_expand(const ad_ical_t *ical, time_t start, time_t end, size_t max_occurrences,
                    char **out_ical);
 
+/* Set the zone floating times and DATE values are read in for
+ * subsequent evaluations on this thread (typically the queried
+ * collection's calendar-timezone, RFC 4791 Sec. 7.3). NULL or an
+ * unknown zone id restores the UTC default. Does not affect times
+ * carrying an explicit TZID or UTC marker. */
+void ad_ical_set_default_zone(const char *tzid);
+
 /* Append FREEBUSY period lines ("start/end\r\n", UTC) for every busy
  * occurrence of the component overlapping [start,end). TRANSPARENT
  * components contribute nothing. Returns 0 ok. */

@@ -445,6 +445,37 @@ static long limit_of(const ad_xml_node_t *root) {
     return -1;
 }
 
+/* The collection's calendar-timezone value (RFC 4791 Sec. 7.3), an
+ * iCalendar object carrying one VTIMEZONE, or NULL when unset. The
+ * TZID is extracted here because libadical zones floating and DATE
+ * values through ad_ical_set_default_zone() by name only. Caller
+ * frees. */
+static char *collection_tzid(dav_store_t *store, const char *path) {
+    if (!store->ops->collection_info)
+        return NULL;
+    dav_collection_info_t info;
+    dav_collection_info_init(&info);
+    if (store->ops->collection_info(store, path, &info) != DAV_OK) {
+        dav_collection_info_free(&info);
+        return NULL;
+    }
+    char *tzid = NULL;
+    for (size_t i = 0; i < info.props.nprops && !tzid; i++) {
+        const dav_prop_t *pr = &info.props.props[i];
+        if (strcmp(pr->local, "calendar-timezone") != 0 || !pr->value)
+            continue;
+        const char *z = strstr(pr->value, "TZID:");
+        if (!z)
+            continue;
+        z += 5;
+        const char *eol = strpbrk(z, "\r\n");
+        /* a bare zone name, not a VTIMEZONE object, is taken as-is */
+        tzid = ad_xstrndup(z, eol ? (size_t)(eol - z) : strlen(z));
+    }
+    dav_collection_info_free(&info);
+    return tzid;
+}
+
 /* Depth: 1 lists members; 0/absent -> only the target itself.
  * Returns 0 ok. Members are stat'd by caller. */
 static int depth_of(const dav_request_t *req) {
@@ -478,6 +509,11 @@ static dav_err_t report_calendar_query(dav_store_t *store, const dav_request_t *
         resp->status = 403;
         return DAV_OK;
     }
+    /* Floating times and DATE values take the collection timezone
+       (RFC 4791 Sec. 7.3); § expand below reads the same way. */
+    char *tzid = collection_tzid(store, req->path);
+    ad_ical_set_default_zone(tzid);
+    free(tzid);
     const ad_xml_node_t *filter = child_ns(root, DAV_NS_CALDAV, "filter");
     const ad_xml_node_t *vcf = filter ? child_ns(filter, DAV_NS_CALDAV, "comp-filter") : NULL;
     const ad_xml_node_t *propn = child_ns(root, DAV_NS, "prop");
@@ -720,6 +756,11 @@ static dav_err_t report_freebusy(dav_store_t *store, const dav_request_t *req, d
 
     ad_buf_t periods;
     ad_buf_init(&periods);
+    /* Busy time is placed in the collection timezone for floating
+       times and DATE values (RFC 4791 Sec. 7.3 + Sec. 7.10). */
+    char *tzid = collection_tzid(store, req->path);
+    ad_ical_set_default_zone(tzid);
+    free(tzid);
     /* gather busy periods from the collection members */
     dav_meta_t *targets = NULL;
     size_t ntargets = 0;
