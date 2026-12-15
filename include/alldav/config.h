@@ -52,6 +52,9 @@ typedef struct {
     long port;                      /* 1-65535, default 8080 */
     bool proxy_protocol;            /* [server] proxy_protocol (v1+v2) */
     long workers;                   /* [server] workers; 0 = auto (online CPUs) */
+    long job_workers;               /* [server] job_workers; 0 = same as workers,
+                                       -1 = inline execution (no handoff) */
+    long job_queue_capacity;        /* [server] job_queue_capacity; 0 = default 256 */
     const char *drop_user;          /* [server] user; NULL = no privilege drop */
     const char *drop_group;         /* [server] group; NULL = user's primary group */
     bool tls_enabled;               /* [tls] enabled */

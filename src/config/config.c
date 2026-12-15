@@ -55,6 +55,8 @@ static const cfg_key_spec_t SCHEMA[] = {
     {S_SERVER, "user", CT_STRING, 0, 0, NULL, false},
     {S_SERVER, "group", CT_STRING, 0, 0, NULL, false},
     {S_SERVER, "workers", CT_LONG, 0, 256, "0", false},
+    {S_SERVER, "job_workers", CT_LONG, -1, 256, "0", false},
+    {S_SERVER, "job_queue_capacity", CT_LONG, 0, 100000, "0", false},
     /* [tls] */
     {S_TLS, "enabled", CT_BOOL, 0, 0, "no", false},
     {S_TLS, "certificate_file", CT_STRING, 0, 0, NULL, false},
@@ -204,6 +206,8 @@ void ad_config_view(const ad_config_t *cfg, ad_config_view_t *view) {
     view->tls_enabled = ad_config_get_bool(cfg, S_TLS, "enabled", false);
     view->proxy_protocol = ad_config_get_bool(cfg, S_SERVER, "proxy_protocol", false);
     view->workers = ad_config_get_long(cfg, S_SERVER, "workers", 0);
+    view->job_workers = ad_config_get_long(cfg, S_SERVER, "job_workers", 0);
+    view->job_queue_capacity = ad_config_get_long(cfg, S_SERVER, "job_queue_capacity", 0);
     view->drop_user = ad_config_get(cfg, S_SERVER, "user");
     view->drop_group = ad_config_get(cfg, S_SERVER, "group");
     view->tls_cert = ad_config_get(cfg, S_TLS, "certificate_file");

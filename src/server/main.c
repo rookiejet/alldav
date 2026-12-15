@@ -190,8 +190,10 @@ int main(int argc, char **argv) {
 
     if (test_only) {
         printf("config ok: %s\n", cfgpath);
-        printf("  server:  host=%s port=%ld proxy_protocol=%s workers=%ld\n", v.host, v.port,
-               v.proxy_protocol ? "yes" : "no", resolve_workers(v.workers));
+        printf("  server:  host=%s port=%ld proxy_protocol=%s workers=%ld job_workers=%ld "
+               "job_queue_capacity=%ld\n",
+               v.host, v.port, v.proxy_protocol ? "yes" : "no", resolve_workers(v.workers),
+               v.job_workers, v.job_queue_capacity);
         printf("  tls:     enabled=%s cert=%s\n", v.tls_enabled ? "yes" : "no",
                v.tls_cert ? v.tls_cert : "(none)");
         printf("  storage: root=%s uid=%s\n", v.storage_root,
@@ -288,6 +290,8 @@ int main(int argc, char **argv) {
     opts.auth_max_failures = v.auth_max_failures;
     opts.auth_refill_seconds = v.auth_refill_seconds;
     opts.workers = (int)resolve_workers(v.workers);
+    opts.job_workers = (int)v.job_workers;
+    opts.job_queue_capacity = v.job_queue_capacity;
     opts.drop_user = v.drop_user;
     opts.drop_group = v.drop_group;
     opts.rights_mode = parse_rights_mode(v.rights_type);

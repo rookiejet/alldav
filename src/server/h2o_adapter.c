@@ -61,6 +61,12 @@ int main(int argc, char **argv) {
     const char *nw = getenv("ALLDAV_WORKERS");
     if (nw && nw[0])
         opts.workers = atoi(nw);
+    const char *njw = getenv("ALLDAV_JOB_WORKERS");
+    if (njw && njw[0])
+        opts.job_workers = atoi(njw);
+    const char *nqc = getenv("ALLDAV_JOB_QUEUE_CAPACITY");
+    if (nqc && nqc[0])
+        opts.job_queue_capacity = atol(nqc);
     signal(SIGPIPE, SIG_IGN);
     int rc = davh2o_serve(&opts);
     dav_store_close(store);
