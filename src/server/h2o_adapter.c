@@ -55,6 +55,9 @@ int main(int argc, char **argv) {
 #endif
     opts.basic_user = getenv("ALLDAV_BASIC_USER");
     opts.basic_pass = getenv("ALLDAV_BASIC_PASS");
+    /* Test adapter: access log to stderr at INFO (zeroed options
+       would mean DAVLOG_ERROR and silence it). */
+    opts.log_level = DAVLOG_INFO;
     signal(SIGPIPE, SIG_IGN);
     int rc = davh2o_serve(&opts);
     dav_store_close(store);

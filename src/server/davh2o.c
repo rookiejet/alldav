@@ -32,6 +32,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 typedef struct {
@@ -47,6 +48,19 @@ typedef struct {
     char *tls_key_file;
     bool proxy_protocol;
     long port;
+    /* observability (DESIGN Sec. 12) */
+    davlog_level_t log_level;
+    char *log_file; /* copied; NULL = stderr */
+    FILE *log_fp;
+    bool log_fp_owned;
+    bool metrics_enabled;
+    void (*on_sighup)(void *ud);
+    void *sighup_ud;
+    int hup_rfd;
+    int hup_wfd;
+    time_t started_at;
+    uint64_t n_req, n_2xx, n_3xx, n_4xx, n_5xx, n_other, n_bytes;
+    uint64_t n_auth_ok, n_auth_fail, n_auth_none;
     SSL_CTX *ssl_ctx;
     h2o_globalconf_t config;
     h2o_context_t ctx;
@@ -179,20 +193,165 @@ static bool auth_enabled(void) {
     return u && u[0];
 }
 
-static bool basic_ok(const dav_request_t *req) {
+/* On success, copies the authenticated principal (username) into
+ * user_out when provided. Never writes the password anywhere. */
+static bool basic_ok(const dav_request_t *req, char *user_out, size_t user_out_sz) {
     char user[256];
     char pass[256];
     if (!parse_basic(req, user, sizeof(user), pass, sizeof(pass)))
         return false;
+    bool ok = false;
     if (g_h2o && g_h2o->apppw_store_dir && g_h2o->apppw_store_dir[0]) {
         if (ad_apppw_verify_user(g_h2o->apppw_store_dir, user, pass) == AD_AUTH_OK)
-            return true;
+            ok = true;
     }
-    const char *want_u = g_h2o ? g_h2o->basic_user : NULL;
-    const char *want_p = g_h2o ? g_h2o->basic_pass : NULL;
-    if (want_u && want_u[0] && strcmp(user, want_u) == 0 && strcmp(pass, want_p ? want_p : "") == 0)
-        return true;
-    return false;
+    if (!ok) {
+        const char *want_u = g_h2o ? g_h2o->basic_user : NULL;
+        const char *want_p = g_h2o ? g_h2o->basic_pass : NULL;
+        if (want_u && want_u[0] && strcmp(user, want_u) == 0 &&
+            strcmp(pass, want_p ? want_p : "") == 0)
+            ok = true;
+    }
+    if (ok && user_out && user_out_sz > 0)
+        snprintf(user_out, user_out_sz, "%s", user);
+    explicit_bzero(pass, sizeof(pass));
+    return ok;
+}
+
+/* ---------- observability: access log + /metrics (Sec. 12) ---------- */
+
+/* Make a string safe for single-line log output: anything outside
+ * printable ASCII (incl. whitespace and newlines, which a crafted
+ * %-decoded path or username could carry) becomes '?'. */
+static void log_sanitise(char *s) {
+    for (; *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        if (c < 0x21 || c > 0x7E)
+            *s = '?';
+    }
+}
+
+/* Format the effective peer address. With PROXY protocol the
+ * parsed source address has replaced the socket peername, so this
+ * is the real client; without it, the TCP peer. Returns the buffer
+ * ("" on failure) and sets *is_loopback. */
+static const char *peer_string(h2o_req_t *req, char *buf, size_t bufsz, bool *is_loopback) {
+    *is_loopback = false;
+    buf[0] = '\0';
+    if (!req->conn || !req->conn->callbacks || !req->conn->callbacks->get_peername)
+        return buf;
+    struct sockaddr_storage ss;
+    socklen_t sl = req->conn->callbacks->get_peername(req->conn, (struct sockaddr *)&ss);
+    if (sl == 0)
+        return buf;
+    if (ss.ss_family == AF_INET) {
+        struct sockaddr_in *a = (struct sockaddr_in *)&ss;
+        inet_ntop(AF_INET, &a->sin_addr, buf, (socklen_t)bufsz);
+        unsigned char b0 = ((unsigned char *)&a->sin_addr)[0];
+        *is_loopback = (b0 == 127);
+    } else if (ss.ss_family == AF_INET6) {
+        struct sockaddr_in6 *a = (struct sockaddr_in6 *)&ss;
+        inet_ntop(AF_INET6, &a->sin6_addr, buf, (socklen_t)bufsz);
+        static const unsigned char lo6[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+        static const unsigned char v4map[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+        const unsigned char *b = (const unsigned char *)&a->sin6_addr;
+        if (memcmp(b, lo6, 16) == 0)
+            *is_loopback = true;
+        else if (memcmp(b, v4map, 12) == 0 && b[12] == 127)
+            *is_loopback = true;
+    }
+    return buf;
+}
+
+/* Count one completed request and write its access-log line (at
+ * INFO+). auth is "ok", "fail" or "none"; principal is only ever
+ * passed on success. path/peer/principal are sanitised in place on
+ * copies - callers pass scratch buffers. */
+static void note_request(const char *peer, const char *method, char *path, int status,
+                         uint64_t bytes, const char *auth, const char *principal) {
+    if (!g_h2o)
+        return;
+    g_h2o->n_req++;
+    g_h2o->n_bytes += bytes;
+    if (status >= 200 && status < 300)
+        g_h2o->n_2xx++;
+    else if (status >= 300 && status < 400)
+        g_h2o->n_3xx++;
+    else if (status >= 400 && status < 500)
+        g_h2o->n_4xx++;
+    else if (status >= 500 && status < 600)
+        g_h2o->n_5xx++;
+    else
+        g_h2o->n_other++;
+    if (strcmp(auth, "ok") == 0)
+        g_h2o->n_auth_ok++;
+    else if (strcmp(auth, "fail") == 0)
+        g_h2o->n_auth_fail++;
+    else
+        g_h2o->n_auth_none++;
+
+    if (g_h2o->log_level < DAVLOG_INFO || !g_h2o->log_fp)
+        return;
+    char ts[32];
+    time_t now = time(NULL);
+    struct tm tmv;
+    gmtime_r(&now, &tmv);
+    strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%SZ", &tmv);
+    log_sanitise(path);
+    char pbuf[80];
+    snprintf(pbuf, sizeof(pbuf), "%s", *peer ? peer : "-");
+    log_sanitise(pbuf);
+    char usrbuf[280];
+    snprintf(usrbuf, sizeof(usrbuf), "%s", (principal && principal[0]) ? principal : "-");
+    log_sanitise(usrbuf);
+    fprintf(g_h2o->log_fp,
+            "%s peer=%s method=%s path=%s status=%d bytes=%llu auth=%s principal=%s\n", ts, pbuf,
+            method[0] ? method : "-", path[0] ? path : "-", status, (unsigned long long)bytes, auth,
+            usrbuf);
+    fflush(g_h2o->log_fp);
+}
+
+/* Render the Prometheus counters and serve them. Caller has
+ * already verified: metrics enabled, exact /metrics path, GET,
+ * loopback peer (the effective peer, so PROXY-supplied remote
+ * addresses cannot reach this). */
+static void serve_metrics(h2o_req_t *req) {
+    char body[1024];
+    long up = g_h2o->started_at ? (long)(time(NULL) - g_h2o->started_at) : 0;
+    int n =
+        snprintf(body, sizeof(body),
+                 "# HELP alldav_requests_total Requests by status class\n"
+                 "# TYPE alldav_requests_total counter\n"
+                 "alldav_requests_total{class=\"2xx\"} %llu\n"
+                 "alldav_requests_total{class=\"3xx\"} %llu\n"
+                 "alldav_requests_total{class=\"4xx\"} %llu\n"
+                 "alldav_requests_total{class=\"5xx\"} %llu\n"
+                 "alldav_requests_total{class=\"other\"} %llu\n"
+                 "# HELP alldav_response_bytes_total Response body bytes (Content-Length basis)\n"
+                 "# TYPE alldav_response_bytes_total counter\n"
+                 "alldav_response_bytes_total %llu\n"
+                 "# HELP alldav_auth_total Authentication outcomes\n"
+                 "# TYPE alldav_auth_total counter\n"
+                 "alldav_auth_total{result=\"ok\"} %llu\n"
+                 "alldav_auth_total{result=\"fail\"} %llu\n"
+                 "alldav_auth_total{result=\"none\"} %llu\n"
+                 "# HELP alldav_uptime_seconds Seconds since server start\n"
+                 "# TYPE alldav_uptime_seconds gauge\n"
+                 "alldav_uptime_seconds %ld\n",
+                 (unsigned long long)g_h2o->n_2xx, (unsigned long long)g_h2o->n_3xx,
+                 (unsigned long long)g_h2o->n_4xx, (unsigned long long)g_h2o->n_5xx,
+                 (unsigned long long)g_h2o->n_other, (unsigned long long)g_h2o->n_bytes,
+                 (unsigned long long)g_h2o->n_auth_ok, (unsigned long long)g_h2o->n_auth_fail,
+                 (unsigned long long)g_h2o->n_auth_none, up);
+    if (n < 0)
+        n = 0;
+    if ((size_t)n >= sizeof(body))
+        n = (int)sizeof(body) - 1;
+    req->res.status = 200;
+    req->res.reason = "OK";
+    h2o_add_header_by_str(&req->pool, &req->res.headers, H2O_STRLIT("content-type"), 1,
+                          "content-type", H2O_STRLIT("text/plain; version=0.0.4"));
+    h2o_send_inline(req, body, (size_t)n);
 }
 
 static int dav_on_req(h2o_handler_t *self, h2o_req_t *req) {
@@ -217,10 +376,38 @@ static int dav_on_req(h2o_handler_t *self, h2o_req_t *req) {
         req->res.status = 414;
         req->res.reason = "URI Too Long";
         h2o_send_inline(req, "", 0);
+        {
+            char pbuf[DAV_MAX_PATH];
+            snprintf(pbuf, sizeof(pbuf), "%.*s",
+                     (int)(plen < sizeof(pbuf) - 1 ? plen : sizeof(pbuf) - 1), pvec.base);
+            char peer0[64];
+            bool pl0 = false;
+            peer_string(req, peer0, sizeof(peer0), &pl0);
+            note_request(peer0, dreq.method ? dreq.method : "", pbuf, 414, 0, "none", NULL);
+        }
         return 0;
     }
     memcpy(norm, pvec.base, plen);
     norm[plen] = '\0';
+
+    /* Observability: effective peer (PROXY-aware) for the access
+     * log and the loopback gate on /metrics. */
+    char peer[64];
+    bool peer_loop = false;
+    peer_string(req, peer, sizeof(peer), &peer_loop);
+    const char *req_method = dreq.method;
+
+    /* /metrics: exact root-relative path, GET only, loopback peer
+     * only. Anything else falls through to normal dispatch (no
+     * existence leak for remote callers). */
+    if (g_h2o->metrics_enabled && peer_loop && strcmp(norm, "/metrics") == 0 &&
+        strcmp(req_method, "GET") == 0) {
+        serve_metrics(req);
+        char mpath[DAV_MAX_PATH];
+        snprintf(mpath, sizeof(mpath), "%s", norm);
+        note_request(peer, req_method, mpath, 200, 0, "none", NULL);
+        return 0;
+    }
     /* dav paths are store-relative; norm is already decoded by h2o
        (path_normalized is percent-decoded). Treat it as the store path
        directly, modulo the mount prefix. */
@@ -241,6 +428,7 @@ static int dav_on_req(h2o_handler_t *self, h2o_req_t *req) {
         req->res.status = 400;
         req->res.reason = "Bad Request";
         h2o_send_inline(req, "", 0);
+        note_request(peer, req_method, norm, 400, 0, "none", NULL);
         return 0;
     }
     dreq.path = strdup(store_path);
@@ -256,7 +444,19 @@ static int dav_on_req(h2o_handler_t *self, h2o_req_t *req) {
 
     dav_response_t resp;
     dav_response_init(&resp);
-    if (auth_enabled() && !basic_ok(&dreq)) {
+    const char *auth_result = "none";
+    char principal[256];
+    principal[0] = '\0';
+    bool auth_failed = false;
+    if (auth_enabled()) {
+        if (basic_ok(&dreq, principal, sizeof(principal)))
+            auth_result = "ok";
+        else {
+            auth_result = "fail";
+            auth_failed = true;
+        }
+    }
+    if (auth_failed) {
         resp.status = 401;
         dav_response_set_header(&resp, "WWW-Authenticate", "Basic realm=\"alldav\"");
     } else {
@@ -303,10 +503,17 @@ static int dav_on_req(h2o_handler_t *self, h2o_req_t *req) {
     }
 
     adapter_gen_t *ag = make_generator(&resp);
+    /* Log path is the wire path (norm, pre-mount-strip was already
+       applied in place for the re-root case; store-relative is what
+       dispatch saw). Copy before resp teardown. */
+    char logpath[DAV_MAX_PATH];
+    snprintf(logpath, sizeof(logpath), "%s", norm);
     if (!ag) {
         req->res.status = 500;
         h2o_send_inline(req, "", 0);
         dav_response_free(&resp);
+        note_request(peer, req_method, logpath, 500, 0, auth_result,
+                     strcmp(auth_result, "ok") == 0 ? principal : NULL);
         return 0;
     }
     /* install body length when known so HTTP/1.1 keep-alive works */
@@ -318,6 +525,8 @@ static int dav_on_req(h2o_handler_t *self, h2o_req_t *req) {
         req->res.content_length = (size_t)core_clen;
     else
         req->res.content_length = 0;
+    note_request(peer, req_method, logpath, status, (uint64_t)req->res.content_length, auth_result,
+                 strcmp(auth_result, "ok") == 0 ? principal : NULL);
     h2o_start_response(req, &ag->gen);
     gen_proceed(&ag->gen, req);
     return 0;
@@ -329,9 +538,9 @@ static int dav_on_req(h2o_handler_t *self, h2o_req_t *req) {
  * protocol is enabled, accepted sockets first pass through a small
  * state machine that consumes a v1 (text) or v2 (binary) header
  * from sock->input before h2o_accept sees the connection. The
- * parsed source address is remembered per-socket in sock->data
- * only until handoff (later phases use it for auth logging and
- * rate limiting); connections without a valid header are closed. */
+ * parsed source address replaces the socket peername (see
+ * on_proxy_read), so logging and loopback checks downstream see
+ * the real client; connections without a valid header are closed. */
 
 typedef struct {
     unsigned char src[16]; /* network-order source address */
@@ -469,6 +678,22 @@ static void on_proxy_read(h2o_socket_t *sock, const char *err) {
         h2o_buffer_consume(&sock->input, (size_t)r);
         sock->data = NULL;
         h2o_socket_read_stop(sock);
+        /* Replace the socket peername with the PROXY-supplied
+           source address: the access log, the /metrics loopback
+           gate, and future authz all see the real client. */
+        if (st->family == AF_INET) {
+            struct sockaddr_in a;
+            memset(&a, 0, sizeof(a));
+            a.sin_family = AF_INET;
+            memcpy(&a.sin_addr, st->src, 4);
+            h2o_socket_setpeername(sock, (struct sockaddr *)&a, (socklen_t)sizeof(a));
+        } else if (st->family == AF_INET6) {
+            struct sockaddr_in6 a;
+            memset(&a, 0, sizeof(a));
+            a.sin6_family = AF_INET6;
+            memcpy(&a.sin6_addr, st->src, 16);
+            h2o_socket_setpeername(sock, (struct sockaddr *)&a, (socklen_t)sizeof(a));
+        }
         free(st);
         h2o_accept(&g_h2o->accept, sock);
     } else if (r < 0) {
@@ -556,6 +781,69 @@ static int create_listener(void) {
     return 0;
 }
 
+/* ---------- SIGHUP self-pipe (reload on the evloop thread) ---------- */
+
+static volatile sig_atomic_t g_hup_wfd = -1;
+
+static void sighup_handler(int sig) {
+    (void)sig;
+    int fd = (int)g_hup_wfd;
+    if (fd >= 0) {
+        char b = 1;
+        ssize_t r = write(fd, &b, 1); /* async-signal-safe */
+        (void)r;
+    }
+}
+
+static void on_hup_read(h2o_socket_t *sock, const char *err) {
+    if (err != NULL || !sock->input)
+        return;
+    h2o_buffer_consume(&sock->input, sock->input->size);
+    if (g_h2o && g_h2o->on_sighup)
+        g_h2o->on_sighup(g_h2o->sighup_ud);
+}
+
+/* Open the log sink for ctx. NULL path = stderr. On failure returns
+ * -1 with ctx untouched. */
+static int log_open_into(const char *path, FILE **fp_out, bool *owned_out) {
+    if (!path || !path[0]) {
+        *fp_out = stderr;
+        *owned_out = false;
+        return 0;
+    }
+    FILE *fp = fopen(path, "a");
+    if (!fp)
+        return -1;
+    setvbuf(fp, NULL, _IOLBF, 0);
+    *fp_out = fp;
+    *owned_out = true;
+    return 0;
+}
+
+int davh2o_reconfigure_log(davlog_level_t level, const char *log_file, bool metrics_enabled) {
+    if (!g_h2o)
+        return -1;
+    const char *cur = g_h2o->log_file;
+    bool same = (cur == log_file) || (cur && log_file && strcmp(cur, log_file) == 0);
+    if (!same) {
+        FILE *fp = NULL;
+        bool owned = false;
+        if (log_open_into(log_file, &fp, &owned) != 0)
+            return -1;
+        FILE *old = g_h2o->log_fp;
+        bool old_owned = g_h2o->log_fp_owned;
+        g_h2o->log_fp = fp;
+        g_h2o->log_fp_owned = owned;
+        free(g_h2o->log_file);
+        g_h2o->log_file = log_file ? strdup(log_file) : NULL;
+        if (old_owned && old)
+            fclose(old);
+    }
+    g_h2o->log_level = level;
+    g_h2o->metrics_enabled = metrics_enabled;
+    return 0;
+}
+
 int davh2o_serve(const davh2o_options_t *options) {
     if (!options || !options->store || options->port <= 0 || options->port > 65535)
         return -1;
@@ -575,6 +863,34 @@ int davh2o_serve(const davh2o_options_t *options) {
     ctx.tls_key_file = options->tls_key_file ? strdup(options->tls_key_file) : NULL;
     ctx.port = options->port;
     ctx.proxy_protocol = options->proxy_protocol;
+    ctx.log_level = options->log_level;
+    ctx.log_file = options->log_file ? strdup(options->log_file) : NULL;
+    ctx.log_fp = stderr;
+    ctx.log_fp_owned = false;
+    ctx.metrics_enabled = options->metrics_enabled;
+    ctx.on_sighup = options->on_sighup;
+    ctx.sighup_ud = options->sighup_ud;
+    ctx.hup_rfd = -1;
+    ctx.hup_wfd = -1;
+    ctx.started_at = time(NULL);
+    if (ctx.log_file && ctx.log_file[0]) {
+        FILE *fp = NULL;
+        bool owned = false;
+        if (log_open_into(ctx.log_file, &fp, &owned) != 0) {
+            fprintf(stderr, "davh2o: cannot open log file '%s': %s\n", ctx.log_file,
+                    strerror(errno));
+            free(ctx.basic_user);
+            free(ctx.basic_pass);
+            free(ctx.apppw_store_dir);
+            free(ctx.host);
+            free(ctx.tls_cert_file);
+            free(ctx.tls_key_file);
+            free(ctx.log_file);
+            return -1;
+        }
+        ctx.log_fp = fp;
+        ctx.log_fp_owned = owned;
+    }
     if ((ctx.tls_cert_file == NULL) != (ctx.tls_key_file == NULL)) {
         fprintf(stderr, "davh2o: TLS needs both cert and key files\n");
         free(ctx.basic_user);
@@ -583,6 +899,9 @@ int davh2o_serve(const davh2o_options_t *options) {
         free(ctx.host);
         free(ctx.tls_cert_file);
         free(ctx.tls_key_file);
+        free(ctx.log_file);
+        if (ctx.log_fp_owned)
+            fclose(ctx.log_fp);
         return -1;
     }
     g_h2o = &ctx;
@@ -606,6 +925,9 @@ int davh2o_serve(const davh2o_options_t *options) {
         free(ctx.host);
         free(ctx.tls_cert_file);
         free(ctx.tls_key_file);
+        free(ctx.log_file);
+        if (ctx.log_fp_owned)
+            fclose(ctx.log_fp);
         return -1;
     }
     int rc = create_listener();
@@ -617,24 +939,68 @@ int davh2o_serve(const davh2o_options_t *options) {
         free(ctx.host);
         free(ctx.tls_cert_file);
         free(ctx.tls_key_file);
+        free(ctx.log_file);
+        if (ctx.log_fp_owned)
+            fclose(ctx.log_fp);
         if (ctx.ssl_ctx)
             SSL_CTX_free(ctx.ssl_ctx);
         return -1;
     }
-    fprintf(stderr, "davh2o root=%s %s:%ld mount=%s%s%s\n",
+    /* SIGHUP self-pipe: the signal handler only writes a byte; the
+     * reload callback runs on the evloop thread. */
+    if (ctx.on_sighup) {
+        int fds[2];
+        if (pipe(fds) == 0) {
+            ctx.hup_rfd = fds[0];
+            ctx.hup_wfd = fds[1];
+            g_hup_wfd = fds[1];
+            struct sigaction sa;
+            memset(&sa, 0, sizeof(sa));
+            sa.sa_handler = sighup_handler;
+            sigemptyset(&sa.sa_mask);
+            sa.sa_flags = SA_RESTART;
+            sigaction(SIGHUP, &sa, NULL);
+            /* No DONT_READ flag (that is for listener sockets whose
+             * accept callback does its own reads): the evloop must
+             * drain the pipe itself, or the level-triggered epoll
+             * entry refires forever and the callback spins. */
+            h2o_socket_t *hsock = h2o_evloop_socket_create(ctx.ctx.loop, fds[0], 0);
+            h2o_socket_read_start(hsock, on_hup_read);
+        }
+    }
+    fprintf(ctx.log_fp, "davh2o root=%s %s:%ld mount=%s%s%s\n",
             options->root_label ? options->root_label : "?", ctx.host, options->port,
             ctx.mount[0] ? ctx.mount : "/", ctx.ssl_ctx ? " tls" : "",
             ctx.proxy_protocol ? " proxy" : "");
-    fflush(stderr);
-    while (h2o_evloop_run(ctx.ctx.loop, INT32_MAX) == 0)
-        ;
+    fflush(ctx.log_fp);
+    /* h2o_evloop_run returns -1 when epoll_wait is interrupted
+     * (EINTR, e.g. by SIGHUP): that is not a fatal error - the
+     * self-pipe byte is already queued and the next iteration
+     * delivers it. Any other -1 ends the loop. */
+    for (;;) {
+        errno = 0;
+        if (h2o_evloop_run(ctx.ctx.loop, INT32_MAX) == 0)
+            continue;
+        if (errno == EINTR)
+            continue;
+        break;
+    }
     g_h2o = NULL;
+    g_hup_wfd = -1;
+    signal(SIGHUP, SIG_DFL);
+    if (ctx.hup_rfd >= 0)
+        close(ctx.hup_rfd);
+    if (ctx.hup_wfd >= 0)
+        close(ctx.hup_wfd);
     free(ctx.basic_user);
     free(ctx.basic_pass);
     free(ctx.apppw_store_dir);
     free(ctx.host);
     free(ctx.tls_cert_file);
     free(ctx.tls_key_file);
+    free(ctx.log_file);
+    if (ctx.log_fp_owned)
+        fclose(ctx.log_fp);
     if (ctx.ssl_ctx)
         SSL_CTX_free(ctx.ssl_ctx);
     return 0;

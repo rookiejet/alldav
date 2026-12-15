@@ -13,6 +13,15 @@
 #include "alldav/nextcloud.h" /* options type only; linkage stays conditional */
 #include <stdbool.h>
 
+/* Log severity. The structured access log is emitted at INFO and
+ * above; ERROR/WARN suppress it. */
+typedef enum {
+    DAVLOG_ERROR = 0,
+    DAVLOG_WARN = 1,
+    DAVLOG_INFO = 2,
+    DAVLOG_DEBUG = 3
+} davlog_level_t;
+
 typedef struct {
     dav_store_t *store;        /* owned by caller */
     const char *root_label;    /* for the startup log line */
@@ -27,10 +36,23 @@ typedef struct {
     const char *basic_user;             /* copied; test stub, NULL = disabled */
     const char *basic_pass;             /* copied */
     const char *apppw_store_dir;        /* copied; NULL = app passwords off */
+    davlog_level_t log_level;           /* access-log verbosity */
+    const char *log_file;               /* copied; NULL = stderr */
+    bool metrics_enabled;               /* loopback-only GET /metrics (Prometheus text) */
+    /* SIGHUP reload hook: invoked on the evloop thread when SIGHUP
+     * arrives. NULL = default disposition (terminate). */
+    void (*on_sighup)(void *ud);
+    void *sighup_ud;
 } davh2o_options_t;
 
 /* Serve until the evloop exits. Returns 0 on clean exit, -1 on
  * setup/listen failure. */
 int davh2o_serve(const davh2o_options_t *options);
+
+/* Apply new log settings to the running server (SIGHUP reload path).
+ * Call only from the on_sighup callback or before serve. Returns 0
+ * on success; on a log-file open failure the previous sink stays in
+ * place and -1 is returned. */
+int davh2o_reconfigure_log(davlog_level_t level, const char *log_file, bool metrics_enabled);
 
 #endif /* ALLDAV_DAVH2O_H */

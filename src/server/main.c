@@ -11,7 +11,10 @@
  * protocol v1/v2. A non-loopback plaintext bind is refused: expose
  * the daemon only over TLS (or behind a TLS-terminating proxy that
  * speaks PROXY). Worker pools, privilege drop, and LDAP auth are
- * later daemon phases; SIGHUP reload and structured logging follow.
+ * later daemon phases. SIGHUP reloads the [log] settings live
+ * (level, file, /metrics toggle); limits/rights join the reload
+ * set when their consumers land. The structured access log and
+ * the loopback /metrics endpoint live in libdavh2o.
  */
 #include "alldav/config.h"
 #include "alldav/dav.h"
@@ -20,6 +23,52 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* Map [log] level strings (validated by libdavconfig) to the
+ * adapter enum. Unknown values - impossible after validation -
+ * fall back to INFO. */
+static davlog_level_t parse_log_level(const char *s) {
+    if (!s)
+        return DAVLOG_INFO;
+    if (strcmp(s, "error") == 0)
+        return DAVLOG_ERROR;
+    if (strcmp(s, "warn") == 0)
+        return DAVLOG_WARN;
+    if (strcmp(s, "debug") == 0)
+        return DAVLOG_DEBUG;
+    return DAVLOG_INFO;
+}
+
+/* SIGHUP reload (evloop thread, via libdavh2o's self-pipe):
+ * re-read the config and apply the [log] settings. A config that
+ * fails to load, or a log file that will not open, keeps the
+ * running settings and is reported on stderr. */
+typedef struct {
+    const char *cfgpath;
+} reload_state_t;
+
+static void on_sighup_reload(void *ud) {
+    reload_state_t *st = (reload_state_t *)ud;
+    char errbuf[512];
+    ad_config_t *cfg = NULL;
+    ad_cfg_err_t e = ad_config_load(st->cfgpath, &cfg, errbuf, sizeof(errbuf));
+    if (e != AD_CFG_OK) {
+        fprintf(stderr, "alldavd: SIGHUP reload refused, keeping current config: %s\n",
+                errbuf[0] ? errbuf : "config error");
+        return;
+    }
+    ad_config_view_t v;
+    ad_config_view(cfg, &v);
+    if (davh2o_reconfigure_log(parse_log_level(v.log_level), v.log_file, v.log_metrics) != 0) {
+        fprintf(stderr,
+                "alldavd: SIGHUP reload: cannot open log file '%s', keeping current log sink\n",
+                v.log_file ? v.log_file : "");
+    } else {
+        fprintf(stderr, "alldavd: SIGHUP reload applied (log level=%s metrics=%s)\n",
+                v.log_level ? v.log_level : "info", v.log_metrics ? "yes" : "no");
+    }
+    ad_config_free(cfg);
+}
 
 static void usage(const char *argv0, FILE *out) {
     fprintf(out,
@@ -90,6 +139,8 @@ int main(int argc, char **argv) {
         printf("  nextcloud: enabled=%s user=%s\n", v.nextcloud_enabled ? "yes" : "no",
                v.nextcloud_user ? v.nextcloud_user : "(any)");
         printf("  limits:  max_body_bytes=%ld\n", v.max_body_bytes);
+        printf("  log:     level=%s file=%s metrics=%s\n", v.log_level ? v.log_level : "info",
+               v.log_file ? v.log_file : "(stderr)", v.log_metrics ? "yes" : "no");
         ad_config_free(cfg);
         return 0;
     }
@@ -144,6 +195,13 @@ int main(int argc, char **argv) {
      * real auth (libdavauth) replaces this in a later phase. */
     opts.basic_user = getenv("ALLDAV_BASIC_USER");
     opts.basic_pass = getenv("ALLDAV_BASIC_PASS");
+    opts.log_level = parse_log_level(v.log_level);
+    opts.log_file = v.log_file;
+    opts.metrics_enabled = v.log_metrics;
+    reload_state_t reload_state;
+    reload_state.cfgpath = cfgpath;
+    opts.on_sighup = on_sighup_reload;
+    opts.sighup_ud = &reload_state;
 
     fprintf(stderr, "alldavd serving config=%s host=%s port=%ld%s%s\n", cfgpath, v.host, v.port,
             v.tls_enabled ? " (TLS)" : " (plain HTTP)", v.proxy_protocol ? " [PROXY]" : "");
