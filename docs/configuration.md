@@ -87,6 +87,14 @@ settings. (`[server] workers`, `[server] job_workers`,
 `[server] job_queue_capacity`, and `[auth_ldap]` need a
 restart.)
 
+SIGTERM/SIGINT shut the daemon down gracefully: listeners stop
+accepting, in-flight requests on existing connections finish,
+queued jobs run to completion, and the process exits once
+everything drains or after `[limits] shutdown_timeout`
+seconds (default 10). Under systemd (`Type=notify`) the daemon
+sends `READY=1` once accepting and `STOPPING=1` when the drain
+begins.
+
 ## Worker threads
 
 `[server] workers = N` runs N loop threads (default 0 = number

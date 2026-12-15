@@ -33,7 +33,11 @@ startup). SIGHUP reloads the `[log]` settings (level, file,
 `/metrics` toggle), `[limits]` (body cap and auth rate limit),
 and `[rights]` (including the rights file's grants) live; an
 invalid reloaded config is refused and the running settings
-stay. HTTP/2 is negotiated by ALPN on TLS listeners (and
+stay. SIGTERM/SIGINT drain gracefully (in-flight requests
+finish; `[limits] shutdown_timeout`, default 10s, bounds the
+wait) and the daemon notifies systemd (`READY=1`/`STOPPING=1`
+over `$NOTIFY_SOCKET` when set) for `Type=notify` units.
+HTTP/2 is negotiated by ALPN on TLS listeners (and
 auto-detected cleartext otherwise). `[server] workers` (0 =
 online CPUs) runs that many loop threads, each with its own
 h2o context on a SO_REUSEPORT listener. Requests are

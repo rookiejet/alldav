@@ -1,12 +1,11 @@
 # alldavd - production daemon (DESIGN Sec. 12)
 #
-# STATUS: example unit for the production daemon. The daemon binary
-# (alldavd, with INI config, TLS listeners, and privilege drop) is a
-# later-phase deliverable; today only the loopback test adapters
-# exist. This unit is written ahead against the DESIGN Sec. 12
-# hardening requirements so the eventual daemon has a reviewed
-# starting point, and so the test adapters can be supervised during
-# development by adjusting ExecStart.
+# The daemon sends READY=1 over $NOTIFY_SOCKET once its listeners
+# are accepting (Type=notify), and STOPPING=1 when SIGTERM begins
+# the graceful drain ([limits] shutdown_timeout bounds it).
+# ExecReload delivers SIGHUP: [log], [limits] (body cap, auth rate
+# limit) and [rights] reload live; a bad reload keeps the running
+# settings.
 #
 # Hardening, per DESIGN Sec. 12: NoNewPrivileges, ProtectSystem=strict
 # with read-write access only to StateDirectory, PrivateTmp, and a
@@ -49,10 +48,12 @@ MemoryDenyWriteExecute=true
 SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM
 
-# The daemon drops privileges itself after bind (DESIGN Sec. 12);
-# AmbientCapabilities is only for the initial low-port bind and the
-# CAP_NET_BIND_SERVICE bounding set is re-acquired by the daemon
-# before dropping. Remove if binding ports >= 1024 only.
+# The daemon drops privileges itself when [server] user/group is
+# set (DESIGN Sec. 12). AmbientCapabilities is only for the
+# initial low-port bind; the daemon must re-acquire
+# CAP_NET_BIND_SERVICE before dropping if it relies on it. Remove
+# if binding ports >= 1024 only. Note the daemon also drops to
+# User=/Group= via systemd itself - pick one mechanism.
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 
