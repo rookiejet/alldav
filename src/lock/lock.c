@@ -24,6 +24,7 @@
  * ignored by treating only newline-terminated records as replayed.
  */
 #define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE 1
 #include "alldav/lock.h"
 
 #include <errno.h>
