@@ -32,8 +32,8 @@ user`/`group` drop privileges after bind (any failure refuses
 startup). SIGHUP reloads the `[log]` settings (level, file,
 `/metrics` toggle), `[limits]` (body cap and auth rate limit),
 and `[rights]` (including the rights file's grants) live; an
-invalid reloaded
-config is refused and the running settings stay. Worker pools
+invalid reloaded config is refused and the running settings
+stay. Worker pools
 and LDAP authentication are later phases (DESIGN Sec. 11-12).
 Request bodies over `[limits] max_body_bytes` are rejected
 with 413 before dispatch; `[rights]` denies unauthorised
