@@ -188,6 +188,8 @@ void dav_lock_info_list_free(dav_lock_info_t *list, size_t n) {
 }
 
 static int info_copy(dav_lock_info_t *dst, const dav_lock_info_t *src) {
+    if (!dst || !src)
+        return -1;
     memset(dst, 0, sizeof(*dst));
     dst->token = xstrdup_or_empty(src->token);
     dst->root_path = xstrdup_or_empty(src->root_path);

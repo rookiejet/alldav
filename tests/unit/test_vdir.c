@@ -171,8 +171,8 @@ int main(void) {
             while ((de = readdir(hd)) != NULL) {
                 if (de->d_name[0] == '.')
                     continue;
-                char fp[640];
-                snprintf(fp, sizeof(fp), "%s/%s", hdir, de->d_name);
+                char fp[1024];
+                CHECK(snprintf(fp, sizeof(fp), "%s/%s", hdir, de->d_name) < (int)sizeof(fp));
                 FILE *f = fopen(fp, "r");
                 CHECK(f != NULL);
                 int c;

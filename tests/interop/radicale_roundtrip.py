@@ -27,7 +27,21 @@ import tempfile
 import time
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-RADICALE_PY = os.path.join(ROOT, "build", "radicale-venv", "bin", "python")
+
+
+def _find_venv_python(name):
+    # .venvs/ is the gate layout (kept out of build/, which build
+    # stages wipe); build/ kept for older local setups.
+    for base in (".venvs", "build"):
+        cand = os.path.join(ROOT, base, name, "bin", "python")
+        if os.path.exists(cand):
+            return cand, os.path.join(ROOT, base, name)
+    return os.path.join(ROOT, ".venvs", name, "bin", "python"), os.path.join(
+        ROOT, ".venvs", name
+    )
+
+
+RADICALE_PY, _RADICALE_VENV = _find_venv_python("radicale-venv")
 ALLDAVD = os.path.join(ROOT, "build", "alldavd-standalone")
 RADICALE_PORT = 18781
 ALLDAVD_PORT = 18782
@@ -85,7 +99,7 @@ def start_radicale(storage, logpath):
     with open(serve, "w") as f:
         f.write(
             "import sys\n"
-            f"sys.path.insert(0, {os.path.join(ROOT, 'build', 'radicale-venv', 'lib', 'python3.14', 'site-packages')!r})\n"
+            f"sys.path.insert(0, {os.path.join(_RADICALE_VENV, 'lib', 'python3.14', 'site-packages')!r})\n"
             "from radicale.config import load as config_load\n"
             "from radicale.app import Application\n"
             "from wsgiref.simple_server import make_server, WSGIServer\n"

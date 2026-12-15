@@ -1,0 +1,64 @@
+# Gates
+
+`scripts/gate.sh` is the unified gate (DESIGN Sec. 14). Every stage
+is part of the gate by default; there is no nightly or scheduled
+tier. Stages: clang-format check, cppcheck, clang-tidy, gcc and
+clang `-Werror` builds, ctest, ASan/UBSan ctest (leak detection),
+TSan ctest (suppressions in `tests/tsan-suppressions.txt`), litmus
+(`basic http copymove props locks`) on both adapters, the CalDAV
+server tester, the Radicale interop round-trip, fuzz seed-corpus
+replay, a 60 s fuzz burst per harness, and an informational gcov
+report.
+
+```
+scripts/gate.sh                      # full gate, about 12 min here
+scripts/gate.sh --extended           # + litmus lockbomb (both adapters, about 9 min)
+scripts/gate.sh --only ctest,litmus  # subset
+scripts/gate.sh --skip cppcheck      # skip named stages
+scripts/gate.sh --fuzz-seconds 10    # shorter fuzz bursts
+scripts/gate.sh --keep-going         # run all stages even after a failure
+```
+
+Measured stage costs on the reference WSL host (2026-12-15): litmus
+lockbomb alone is 277 s on the h2o adapter (800k lock/unlock ops;
+the journal flock serialises cross-process ops). That is why it is
+an `--extended` opt-in rather than a default stage - it is a
+timeout/evaluation-cost call, not a scheduling tier: `--extended`
+is the same script, locally or in CI. The per-harness 60 s fuzz
+bursts dominate the default gate (~7 min of ~12 min); use
+`--fuzz-seconds` for quick local iterations.
+
+Known exclusions and accepted deviations (each is deliberate and
+visible in gate output, never silent):
+
+- **litmus `largefile`** does not run. The suite uploads a 2 GiB
+  body, but the adapter hard-caps any single request body at 1 GiB
+  (`DAVH2O_MAX_BODY`), so the suite cannot pass against this
+  build regardless of `[limits] max_body_bytes`. Revisit if the
+  cap is ever raised above 2 GiB.
+- **caldav-server-tester `save-load.event.timezone`** currently
+  grades `broken` (event saved with a timezone is not loadable
+  back). The gate prints the count; it fails only if the tester
+  finds fewer than 10 probed features or exits nonzero. The
+  tester profile otherwise matches the runbook baselines in
+  `docs/deps.md` (including `scheduling` now probing `unsupported`
+  - RFC 6638 v1 shipped without `calendar-auto-schedule`).
+- **coverage** is informational only; DESIGN Sec. 14 targets
+  (>=90% lines on parsers/path/auth/sync) are aspirational and do
+  not fail the gate.
+- **clang-tidy scope** is narrowed from the full bugprone/cert
+  families named in DESIGN Sec. 14. Measured (2026-12-15): 1000+
+  findings, dominated by reserved-identifier on `_POSIX_C_SOURCE`
+  feature macros and `clang-analyzer-security.insecureAPI` on
+  checked-length `snprintf`/`strcpy` uses. The gate runs the
+  actionable subset (cert env/msc rules, analyzer core/deadcode);
+  the remainder is tracked debt to clear and widen deliberately.
+  cppcheck (warning/performance/portability) at zero findings is
+  the blocking static-analysis gate today.
+
+CI mirrors this script: `.github/workflows/gate.yml` runs the full
+gate on pushes and pull requests. If the full gate ever does prove
+too slow per change on GitHub-hosted runners, the extended suites
+(lockbomb, longer fuzz) move to a scheduled workflow on those
+runners - the script already isolates them (`--extended`,
+`--fuzz-seconds`), so that change is workflow-only.

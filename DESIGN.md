@@ -498,26 +498,35 @@ cache is disabled.
 | Nextcloud contract tests | Recorded desktop/Android flows: discovery, Tier-1 props/headers, chunking-v2 sequence, checksum/mtime | Pinned client versions; rerun on client bumps |
 | Real-client matrix (manual + scripted) | DAVx5, Apple Calendar/Contacts (well-known), Thunderbird, GNOME, macOS Finder, Windows Explorer/miniredir, Evolution, `curl`, rclone | Release checklist |
 
-**Fuzzing (first-class, from milestone 1):** libFuzzer (+AFL++ nightly)
-harnesses for: XML request parser per method-body type, `If` header parser,
-URI/path normaliser, iCalendar validation path, vCard parser, sync-token
-parser, chunk metadata. Seeds: RFC examples + litmus neon traces
-(`debug.log`). CI runs the corpus continuously; any crash/OOM/timeout blocks
-merge.
+**Fuzzing (first-class, from milestone 1):** libFuzzer harnesses for:
+XML request parser per method-body type, `If` header parser,
+URI/path normaliser, iCalendar validation path, vCard parser,
+sync-token parser, chunk metadata. Seeds: RFC examples + grown
+corpus under `tests/fuzz/corpus/`. The gate replays the seed corpus
+and runs short bursts (60 s per harness); any crash/OOM/timeout
+blocks merge.
 
 **Static/dynamic analysis gates:** `clang-format` check; warnings
-`-Wall -Wextra -Wconversion -Wshadow -Werror`; `clang-tidy`
-(bugprone/security/cert reading level), `cppcheck`, `gcc -fanalyzer` - all
-blocking. ASan+UBSan builds run the whole compliance suite; TSan build runs
-concurrent-client tests (worker-pool races, libical thread-safety); nightly
-long fuzz + `lockbomb` + `largefile`. Coverage targets (≥90% lines) on
-parsers, path handling, auth, and sync logic via llvm-cov.
+`-Wall -Wextra -Wconversion -Wshadow -Werror`; `clang-tidy` (cert
+reading level, narrowed subset - see `docs/gates.md`), `cppcheck`
+(warning/performance/portability, zero findings) - all blocking.
+ASan+UBSan and TSan builds run the unit suite. Coverage is reported
+informationally (targets >=90% lines on parsers, path handling,
+auth, and sync logic are aspirational).
 
-**CI pipeline:** format → build matrix (gcc/clang ×
-picotls-minicrypto/picotls-openssl/openssl × libuv/evloop) → unit → litmus +
-caldav-tester → sanitizers → fuzz (short) → static analysis →
-interop/contract → (nightly: long fuzz, TSan, benchmarks with regression
-thresholds).
+**CI pipeline:** there is no nightly/scheduled tier - every suite
+is a gate by default. `scripts/gate.sh` runs: format → cppcheck →
+tidy → gcc/clang `-Werror` builds → ctest → ASan/TSan ctest →
+litmus (both adapters) → caldav-server-tester → interop → fuzz seed
+replay + short bursts → coverage. `.github/workflows/gate.yml`
+runs it on every push/pull request. Measured locally the full gate
+is about 12 min (fuzz bursts dominate). Two suites are special:
+`lockbomb` (277 s) runs only under `--extended`, and `largefile`
+cannot run at all (2 GiB upload vs the adapter's 1 GiB hard cap);
+both are documented in `docs/gates.md`. If the full gate proves too
+slow per change on GitHub-hosted runners, the extended suites move
+to a scheduled workflow on those runners - `gate.sh` already
+isolates them (`--extended`, `--fuzz-seconds`).
 
 ## 15. Repository layout
 

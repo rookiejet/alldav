@@ -13,3 +13,9 @@ deps/
 # litmus runtime artifacts
 debug.log
 child.log
+
+# gate scratch (scripts/gate.sh)
+.gate-work/
+
+# python venvs for gates (scripts/gate.sh)
+.venvs/

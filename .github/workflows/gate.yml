@@ -1,0 +1,60 @@
+name: gate
+
+# CI plumbing for scripts/gate.sh (DESIGN Sec. 14, docs/gates.md).
+# The full gate runs on every push/pull request; there is no
+# nightly tier. If the full gate proves too slow per change on
+# GitHub-hosted runners, the extended suites (litmus lockbomb,
+# longer fuzz bursts) move to a scheduled workflow on these same
+# runners - gate.sh already isolates them behind --extended and
+# --fuzz-seconds, so that change is workflow-only.
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+
+      - name: Install host dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            gcc clang cmake pkg-config \
+            libical-dev libldap2-dev libssl-dev zlib1g-dev \
+            libneon27-dev neon-apps \
+            clang-format cppcheck clang-tidy \
+            python3 python3-venv
+
+      - name: Fetch vendored deps (git-ignored in this repo)
+        run: |
+          git clone --recurse-submodules https://github.com/h2o/h2o deps/h2o
+          git clone --recurse-submodules https://github.com/notroj/litmus deps/litmus
+          (cd deps/litmus && ./configure --with-neon=/usr && make -j"$(nproc)")
+
+      - name: Create python venvs (tester + radicale)
+        run: |
+          python3 -m venv .venvs/tester-venv
+          .venvs/tester-venv/bin/pip install --upgrade pip
+          .venvs/tester-venv/bin/pip install caldav==3.7.0 icalendar vobject
+          git clone https://github.com/python-caldav/caldav-server-tester deps/caldav-server-tester
+          .venvs/tester-venv/bin/pip install deps/caldav-server-tester
+          python3 -m venv .venvs/radicale-venv
+          .venvs/radicale-venv/bin/pip install --upgrade pip
+          .venvs/radicale-venv/bin/pip install radicale==3.9.3
+
+      - name: Run the gate
+        run: scripts/gate.sh
+
+      - name: Upload gate logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate-logs
+          path: .gate-work/logs/
+          retention-days: 14

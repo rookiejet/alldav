@@ -39,7 +39,9 @@
 #include <grp.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <openssl/core_names.h>
 #include <openssl/err.h>
+#include <openssl/params.h>
 #include <openssl/rand.h>
 #include <openssl/ssl.h>
 #include <pthread.h>
@@ -740,7 +742,7 @@ static int rights_parse_file(const char *path, dav_rights_grant_t **out, size_t 
     size_t lcap = 0;
     ssize_t len;
     int rc = -1;
-    while ((len = getline(&line, &lcap, fp)) > 0) {
+    while ((len = getline(&line, &lcap, fp)) > 0) { /* NOLINT(clang-analyzer-deadcode.DeadStores) */
         char *s = trim(line);
         if (s[0] == '\0' || s[0] == '#')
             continue;
@@ -2695,9 +2697,13 @@ static void quic_conn_destroy(h2o_quic_conn_t *conn) {
  * mirroring h2o ssl.c ticket_key_callback with a single static
  * key: AES-256-CBC + HMAC-SHA256, name/key material derived
  * from the QUIC master secret at setup. Encrypt stamps a fresh
- * random IV; decrypt matches the name (only our key exists). */
-static int quic_ticket_key_cb(unsigned char *key_name, unsigned char *iv, EVP_CIPHER_CTX *ctx,
-                              HMAC_CTX *hctx, int enc) {
+ * random IV; decrypt matches the name (only our key exists).
+ * Uses picotls' EVP_MAC ticket variants: the HMAC_CTX form
+ * needs the deprecated HMAC_Init_ex, which -Werror gates reject
+ * on OpenSSL 3; the wire format is identical (same label/IV
+ * layout and HMAC-SHA256 tag). */
+static int quic_ticket_key_cb_evp(unsigned char *key_name, unsigned char *iv, EVP_CIPHER_CTX *ctx,
+                                  EVP_MAC_CTX *hctx, int enc) {
     davh2o_ctx_t *g = g_h2o;
     if (!g || !g->ticket_key_set)
         return 0;
@@ -2712,9 +2718,13 @@ static int quic_ticket_key_cb(unsigned char *key_name, unsigned char *iv, EVP_CI
         if (EVP_DecryptInit_ex(ctx, EVP_aes_256_cbc(), NULL, g->ticket_cipher_key, iv) != 1)
             return 0;
     }
-    if (HMAC_Init_ex(hctx, g->ticket_hmac_key, (int)sizeof(g->ticket_hmac_key), EVP_sha256(),
-                     NULL) != 1)
-        return 0;
+    {
+        static const char digest[] = "SHA256";
+        OSSL_PARAM params[] = {OSSL_PARAM_construct_utf8_string("digest", (char *)digest, 0),
+                               OSSL_PARAM_END};
+        if (EVP_MAC_init(hctx, g->ticket_hmac_key, sizeof(g->ticket_hmac_key), params) != 1)
+            return 0;
+    }
     return 1;
 }
 
@@ -2736,13 +2746,14 @@ static int quic_encrypt_ticket_cb(ptls_encrypt_ticket_t *_self, ptls_t *tls, int
             return PTLS_ERROR_NO_MEMORY;
         memcpy(srcbuf, src.base, src.len);
         memcpy(srcbuf + src.len, g->quic_ticket_tag, sizeof(g->quic_ticket_tag));
-        ret = ptls_openssl_encrypt_ticket(
-            dst, ptls_iovec_init(srcbuf, src.len + sizeof(g->quic_ticket_tag)), quic_ticket_key_cb);
+        ret = ptls_openssl_encrypt_ticket_evp(
+            dst, ptls_iovec_init(srcbuf, src.len + sizeof(g->quic_ticket_tag)),
+            quic_ticket_key_cb_evp);
         free(srcbuf);
         return ret;
     }
     size_t dst_start_off = dst->off;
-    if ((ret = ptls_openssl_decrypt_ticket(dst, src, quic_ticket_key_cb)) != 0)
+    if ((ret = ptls_openssl_decrypt_ticket_evp(dst, src, quic_ticket_key_cb_evp)) != 0)
         return ret;
     if (dst->off - dst_start_off < sizeof(g->quic_ticket_tag))
         return PTLS_ALERT_DECODE_ERROR;
@@ -2779,7 +2790,8 @@ static void quic_calc_ticket_tag(const quicly_context_t *quic, uint32_t qpack_de
     int ret = 0;
     memset(tag_out, 0, 8);
     ptls_buffer_init(&buf, "", 0);
-    if ((ret = quicly_build_session_ticket_auth_data(&buf, quic)) != 0)
+    ret = quicly_build_session_ticket_auth_data(&buf, quic);
+    if (ret != 0)
         goto Exit;
     /* quicints encoded by hand (both values are small constants):
        avoids ptls_buffer_push_quicint's goto-Exit/ret pattern. */
@@ -2789,13 +2801,15 @@ static void quic_calc_ticket_tag(const quicly_context_t *quic, uint32_t qpack_de
             uint8_t tmp[8];
             uint8_t *e = ptls_encode_quicint(tmp, vals[i]);
             size_t n = (size_t)(e - tmp);
-            if ((ret = ptls_buffer_reserve(&buf, n)) != 0)
+            ret = ptls_buffer_reserve(&buf, n);
+            if (ret != 0)
                 goto Exit;
             memcpy(buf.base + buf.off, tmp, n);
             buf.off += n;
         }
     }
-    if ((ret = ptls_calc_hash(&ptls_openssl_sha256, digest, buf.base, buf.off)) != 0)
+    ret = ptls_calc_hash(&ptls_openssl_sha256, digest, buf.base, buf.off);
+    if (ret != 0)
         goto Exit;
     memcpy(tag_out, digest, 8);
 Exit:

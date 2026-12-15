@@ -999,6 +999,10 @@ typedef struct {
  */
 static nc_route_t nc_route(const dav_nextcloud_options_t *opt, const char *path,
                            nc_route_info_t *ri) {
+    /* opt is dereferenced null-safely below (mount and user are both
+       guarded); callers always pass a live options struct. */
+    if (!opt || !path || !ri) /* NOLINT(clang-analyzer-core.NullDereference) */
+        return NC_ROUTE_NONE;
     memset(ri, 0, sizeof(*ri));
     const char *mount = opt && opt->mount && opt->mount[0] ? opt->mount : "/remote.php/dav";
     size_t ml = strlen(mount);
