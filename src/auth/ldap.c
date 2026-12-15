@@ -17,9 +17,11 @@
  * same AD_LDAP_DENIED, with a dummy bind on the unknown-user path
  * to rough-match round-trip timing.
  *
- * Plaintext credential binds are impossible by construction here:
- * ldap:// requires StartTLS (config validation refuses
- * use_start_tls=no on ldap://, and this backend refuses it too).
+ * Plaintext credential binds are off unless explicitly allowed:
+ * ldap:// requires StartTLS by default (config validation and
+ * this backend both refuse use_start_tls=no on ldap:// unless
+ * allow_plaintext is set - for loopback/container directories
+ * where the directory hop never leaves the host).
  */
 #define _POSIX_C_SOURCE 200809L
 #define _DEFAULT_SOURCE 1
@@ -57,6 +59,7 @@ struct ad_ldap {
     char *base_dn;
     char *user_filter;
     bool use_start_tls;
+    bool allow_plaintext;
     char *tls_cacert_file;
     bool is_ldaps;
     LDAP *svc; /* service connection; NULL until first use */
@@ -350,8 +353,8 @@ ad_ldap_err_t ad_ldap_open(const ad_ldap_config_t *cfg, ad_ldap_t **out) {
     bool is_ldap = strncmp(cfg->uri, "ldap://", 7) == 0;
     if (!is_ldaps && !is_ldap)
         return AD_LDAP_ERR_INVALID;
-    if (is_ldap && !cfg->use_start_tls)
-        return AD_LDAP_ERR_INVALID; /* plaintext credential binds refused */
+    if (is_ldap && !cfg->use_start_tls && !cfg->allow_plaintext)
+        return AD_LDAP_ERR_INVALID; /* plaintext credential binds refused by default */
     if (cfg->bind_dn && (!cfg->bind_password || !cfg->bind_password[0]))
         return AD_LDAP_ERR_INVALID;
     const char *filter = cfg->user_filter ? cfg->user_filter : "(uid={user})";
@@ -368,6 +371,7 @@ ad_ldap_err_t ad_ldap_open(const ad_ldap_config_t *cfg, ad_ldap_t **out) {
     l->user_filter = strdup(filter);
     l->tls_cacert_file = cfg->tls_cacert_file ? strdup(cfg->tls_cacert_file) : NULL;
     l->use_start_tls = cfg->use_start_tls;
+    l->allow_plaintext = cfg->allow_plaintext;
     l->is_ldaps = is_ldaps;
     if (!l->uri || !l->base_dn || !l->user_filter || (cfg->bind_dn && !l->bind_dn) ||
         (cfg->bind_password && !l->bind_password) ||

@@ -81,6 +81,11 @@ typedef struct {
     const char *base_dn;         /* search base (required) */
     const char *user_filter;     /* template with {user}; default "(uid={user})" */
     bool use_start_tls;          /* require StartTLS on ldap:// */
+    bool allow_plaintext;        /* permit ldap:// without StartTLS.
+                                    Off by default: plaintext binds put user
+                                    passwords (and the service-bind secret)
+                                    on the wire unencrypted - intended for
+                                    loopback/container directories only. */
     const char *tls_cacert_file; /* optional pinned CA file (NULL = system) */
 } ad_ldap_config_t;
 
