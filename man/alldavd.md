@@ -30,14 +30,17 @@ proxy_protocol`. A plaintext bind to a non-loopback host is
 refused unless TLS or PROXY protocol is enabled. `[server]
 user`/`group` drop privileges after bind (any failure refuses
 startup). SIGHUP reloads the `[log]` settings (level, file,
-`/metrics` toggle), `[limits] max_body_bytes`, and `[rights]`
-(including the rights file's grants) live; an invalid reloaded
+`/metrics` toggle), `[limits]` (body cap and auth rate limit),
+and `[rights]` (including the rights file's grants) live; an
+invalid reloaded
 config is refused and the running settings stay. Worker pools
 and LDAP authentication are later phases (DESIGN Sec. 11-12).
 Request bodies over `[limits] max_body_bytes` are rejected
 with 413 before dispatch; `[rights]` denies unauthorised
 principals with 403 (owner_only default; see
-**CONFIGURATION**).
+**CONFIGURATION**). Repeated auth failures from one peer and
+username are throttled with 429 and logged as `auth-failure`
+lines for fail2ban-style tooling.
 
 The structured access log (see `[log]` in **CONFIGURATION**)
 emits one line per request: timestamp, effective peer (the

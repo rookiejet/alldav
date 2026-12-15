@@ -124,6 +124,30 @@ the handler and get logged; memory stays bounded by cap+1).
 CalDAV member resources keep their own tighter core cap
 (10 MiB). The cap also bounds chunked uploads.
 
+## Auth rate limiting
+
+Failed-authentication throttling (DESIGN Sec. 11.1): a token
+bucket per (effective peer, attempted username) - `peer` is the
+PROXY-supplied source address when `proxy_protocol` is on.
+`[limits] auth_max_failures` is the bucket capacity (default
+10); one token refills every `[limits] auth_refill_seconds`
+(default 6). A failed verification spends a token; a successful
+one refills the bucket. With no token left, further attempts
+from that key are short-circuited with 429 and `Retry-After`
+*before* any password verification - which also caps Argon2
+CPU burn from app-password guessing. Every failure also writes
+a fail2ban-friendly line to the log sink at any log level:
+
+    auth-failure 2026-12-14T21:05:00Z peer=203.0.113.7 user=alice
+
+Attempts for unknown usernames consume their own bucket (keyed
+by the attempted name), so enumeration is throttled too.
+Buckets live in memory (1024 entries, LRU eviction) and die
+with the process. Both knobs are SIGHUP-reloadable; existing
+buckets keep their token counts. Response-delay exponential
+backoff (as opposed to the `Retry-After` signal) needs deferred
+handler responses and is not yet implemented.
+
 ## Privilege drop
 
 `[server] user` / `[server] group` drop privileges after bind,
