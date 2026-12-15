@@ -2882,13 +2882,23 @@ static dav_err_t handle_proppatch(dav_store_t *store, const dav_request_t *req,
  * remote recipients get 5.3 (no transport). REPLY partstat merging
  * into the organizer's calendar copy is deferred - replies are
  * filed in the organizer inbox like any scheduling object. */
+#ifdef ALLDAV_HAVE_ICAL
 static bool addr_is_local(const char *addr, const char *local_addr) {
     if (!addr || !local_addr)
         return false;
     return strcasecmp(addr, local_addr) == 0;
 }
+#endif
 
 static dav_err_t handle_post(dav_store_t *store, const dav_request_t *req, dav_response_t *resp) {
+#ifndef ALLDAV_HAVE_ICAL
+    /* Scheduling delivery needs the iCalendar parser; without
+     * libical the outbox POST has no implementation. */
+    (void)store;
+    (void)req;
+    resp->status = 405;
+    return DAV_OK;
+#else
     dav_collection_info_t info;
     dav_collection_info_init(&info);
     dav_err_t e = DAV_ERR_NOSUPP;
@@ -2996,6 +3006,7 @@ static dav_err_t handle_post(dav_store_t *store, const dav_request_t *req, dav_r
     }
     dav_collection_info_free(&info);
     return DAV_OK;
+#endif /* ALLDAV_HAVE_ICAL */
 }
 
 dav_err_t dav_dispatch(dav_store_t *store, const dav_request_t *req, const char *mount_prefix,
