@@ -297,6 +297,7 @@ int main(int argc, char **argv) {
     opts.auth_max_failures = v.auth_max_failures;
     opts.auth_refill_seconds = v.auth_refill_seconds;
     opts.workers = (int)resolve_workers(v.workers);
+    opts.shutdown_timeout = v.shutdown_timeout;
     opts.job_workers = (int)v.job_workers;
     opts.job_queue_capacity = v.job_queue_capacity;
     opts.drop_user = v.drop_user;
