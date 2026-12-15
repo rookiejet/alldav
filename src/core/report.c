@@ -12,6 +12,7 @@
  */
 #include "alldav/dav.h"
 #include "alldav/ical.h"
+#include "alldav/nextcloud.h"
 #include "alldav/util.h"
 #include "internal.h"
 #include <ctype.h>
@@ -536,6 +537,112 @@ static dav_err_t report_principal_search(dav_store_t *store, const dav_request_t
     return DAV_OK;
 }
 
+/* ---------------- Nextcloud filter-files (Tier 2) ---------------- */
+
+/* Walk one collection level (recursing when depth < 0), emitting
+   members whose oc:favorite dead prop is "true" when want_favorite.
+   Returns entries emitted. */
+static size_t filter_walk(dav_store_t *store, const char *mount, const char *path, long depth,
+                          bool want_favorite, const ad_xml_node_t *propn, ad_xmlw_t *w,
+                          size_t budget) {
+    dav_meta_t *members = NULL;
+    size_t n = 0;
+    if (store->ops->list(store, path, &members, &n) != DAV_OK)
+        return 0;
+    size_t emitted = 0;
+    for (size_t i = 0; i < n && emitted < budget; i++) {
+        dav_meta_t *mm = &members[i];
+        if (mm->kind == DAV_RES_COLLECTION) {
+            if (depth != 0 && mm->path)
+                emitted += filter_walk(store, mount, mm->path, depth - 1, want_favorite, propn, w,
+                                       budget - emitted);
+            continue;
+        }
+        dav_prop_list_t all;
+        dav_props_init(&all);
+        if (dav_collect_props(store, mount, mm, &all) != 0) {
+            dav_props_free(&all);
+            continue;
+        }
+        bool fav = false;
+        for (size_t pi = 0; pi < all.nprops; pi++) {
+            if (strcmp(all.props[pi].ns_uri, DAV_NS_NEXTCLOUD) == 0 &&
+                strcmp(all.props[pi].local, "favorite") == 0 && all.props[pi].value &&
+                strcmp(all.props[pi].value, "true") == 0)
+                fav = true;
+        }
+        if (!want_favorite || fav) {
+            (void)dav_write_prop_response(w, mount, mm, &all, propn, false);
+            emitted++;
+        }
+        dav_props_free(&all);
+    }
+    for (size_t i = 0; i < n; i++)
+        dav_meta_free(&members[i]);
+    free(members);
+    return emitted;
+}
+
+static dav_err_t report_filter_files(dav_store_t *store, const dav_request_t *req,
+                                     dav_response_t *resp, const char *mount,
+                                     const ad_xml_node_t *root) {
+    /* <oc:filter-rules><oc:favorite>true</oc:favorite></oc:filter-rules> */
+    bool want_favorite = false;
+    const ad_xml_node_t *rules = child_ns(root, DAV_NS_NEXTCLOUD, "filter-rules");
+    if (rules) {
+        const ad_xml_node_t *fav = child_ns(rules, DAV_NS_NEXTCLOUD, "favorite");
+        if (fav && strcmp(ntext(fav), "true") == 0)
+            want_favorite = true;
+    }
+    const char *depth_h = dav_request_header(req, "Depth");
+    long depth = -1;
+    if (depth_h) {
+        if (strcmp(depth_h, "0") == 0)
+            depth = 0;
+        else if (strcmp(depth_h, "1") == 0)
+            depth = 1;
+    }
+    const ad_xml_node_t *propn = report_prop_node(root);
+    ad_xmlw_t w;
+    ad_xmlw_init(&w, &resp->body);
+    resp->status = 207;
+    dav_response_set_header(resp, "Content-Type", "application/xml; charset=utf-8");
+    (void)ad_xmlw_raw(&w, "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
+    {
+        const char *attrs[] = {"xmlns:D", "DAV:", NULL};
+        (void)ad_xmlw_element_open(&w, "D:multistatus", attrs);
+    }
+    dav_meta_t meta;
+    dav_meta_init(&meta);
+    bool target_is_file =
+        store->ops->stat(store, req->path, &meta) == DAV_OK && meta.kind == DAV_RES_FILE;
+    if (target_is_file) {
+        dav_prop_list_t all;
+        dav_props_init(&all);
+        if (dav_collect_props(store, mount, &meta, &all) == 0) {
+            bool fav = false;
+            for (size_t pi = 0; pi < all.nprops; pi++)
+                if (strcmp(all.props[pi].ns_uri, DAV_NS_NEXTCLOUD) == 0 &&
+                    strcmp(all.props[pi].local, "favorite") == 0 && all.props[pi].value &&
+                    strcmp(all.props[pi].value, "true") == 0)
+                    fav = true;
+            if (!want_favorite || fav)
+                (void)dav_write_prop_response(&w, mount, &meta, &all, propn, false);
+        }
+        dav_props_free(&all);
+    } else if (depth != 0) {
+        (void)filter_walk(store, mount, req->path, depth - 1, want_favorite, propn, &w,
+                          REPORT_MAX_LIMIT);
+    }
+    dav_meta_free(&meta);
+    (void)davw_close(&w, "D:multistatus");
+    if (ad_xmlw_done(&w) != 0) {
+        resp->status = 500;
+        ad_buf_clear(&resp->body);
+    }
+    return DAV_OK;
+}
+
 /* Calendar/addressbook query + free-busy live in queries.c. */
 
 /* ---------------- entry ---------------- */
@@ -562,6 +669,8 @@ dav_err_t dav_report_handle(dav_store_t *store, const dav_request_t *req, dav_re
         rc = report_multiget(store, req, resp, mount, root, false);
     else if (node_is(root, DAV_NS, "principal-property-search"))
         rc = report_principal_search(store, req, resp, mount, root);
+    else if (node_is(root, DAV_NS_NEXTCLOUD, "filter-files"))
+        rc = report_filter_files(store, req, resp, mount, root);
     else if (node_is(root, DAV_NS_CALDAV, "calendar-query") ||
              node_is(root, DAV_NS_CARDDAV, "addressbook-query") ||
              node_is(root, DAV_NS_CALDAV, "free-busy-query"))

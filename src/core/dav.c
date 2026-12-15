@@ -1414,10 +1414,91 @@ static dav_err_t handle_get_head(dav_store_t *store, const dav_request_t *req, b
         return dav_err_resp(resp, dav_status_for_err(e), NULL);
     }
     if (meta.kind == DAV_RES_COLLECTION) {
-        /* GET on collection: no body by default (207 is for PROPFIND).
-           Return 403 per common server behaviour; litmus basic does not GET dirs. */
+        /* GET on a calendar collection is the webcal subscription
+           feed: one merged iCalendar stream (DESIGN Phase 6).
+           Other collections keep the 403. */
+        dav_collection_info_t cinfo;
+        dav_collection_info_init(&cinfo);
+        bool is_cal = store->ops->collection_info &&
+                      store->ops->collection_info(store, req->path, &cinfo) == DAV_OK &&
+                      cinfo.tag && strcmp(cinfo.tag, "VCALENDAR") == 0;
+        dav_collection_info_free(&cinfo);
+        if (!is_cal) {
+            dav_meta_free(&meta);
+            resp->status = 403;
+            return DAV_OK;
+        }
+        dav_meta_t *members = NULL;
+        size_t nmembers = 0;
+        if (store->ops->list(store, req->path, &members, &nmembers) != DAV_OK) {
+            dav_meta_free(&meta);
+            return dav_err_resp(resp, 500, NULL);
+        }
+        ad_buf_t feed;
+        ad_buf_init(&feed);
+        ad_buf_append_str(&feed,
+                          "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//alldav//webcal//EN\r\n");
+        uint64_t maxmt = 0;
+        size_t used = 0;
+        for (size_t i = 0; i < nmembers; i++) {
+            if (members[i].kind != DAV_RES_FILE)
+                continue;
+            if (members[i].mtime_ns > 0 && (uint64_t)members[i].mtime_ns > maxmt)
+                maxmt = (uint64_t)members[i].mtime_ns;
+            const char *mp = members[i].path;
+            if (!mp)
+                continue;
+            ad_buf_t content;
+            ad_buf_init(&content);
+            dav_meta_t rm;
+            dav_meta_init(&rm);
+            if (store->ops->read_all(store, mp, &content, &rm) == DAV_OK && content.data) {
+                /* splice member components: copy payload lines minus
+                   the outer BEGIN/END:VCALENDAR wrapper lines */
+                const char *d = content.data;
+                size_t left = content.len;
+                while (left > 0) {
+                    const char *nl = memchr(d, '\n', left);
+                    size_t ll = nl ? (size_t)(nl - d + 1) : left;
+                    char linebuf[64];
+                    size_t cl = ll < sizeof(linebuf) - 1 ? ll : sizeof(linebuf) - 1;
+                    memcpy(linebuf, d, cl);
+                    linebuf[cl] = 0;
+                    while (cl > 0 && (linebuf[cl - 1] == '\n' || linebuf[cl - 1] == '\r'))
+                        linebuf[--cl] = 0;
+                    if (strcmp(linebuf, "BEGIN:VCALENDAR") != 0 &&
+                        strcmp(linebuf, "END:VCALENDAR") != 0) {
+                        ad_buf_append(&feed, d, ll);
+                    }
+                    d += ll;
+                    left -= ll;
+                }
+                used++;
+            }
+            dav_meta_free(&rm);
+            ad_buf_free(&content);
+        }
+        ad_buf_append_str(&feed, "END:VCALENDAR\r\n");
+        for (size_t i = 0; i < nmembers; i++)
+            dav_meta_free(&members[i]);
+        free(members);
+        char etag[96];
+        snprintf(etag, sizeof(etag), "\"webcal-%zu-%llu\"", used, (unsigned long long)maxmt);
         dav_meta_free(&meta);
-        resp->status = 403;
+        const char *inm2 = dav_request_header(req, "If-None-Match");
+        if (inm2 && etag_matches(inm2, etag, false)) {
+            resp->status = 304;
+            dav_response_set_header(resp, "ETag", etag);
+            ad_buf_free(&feed);
+            return DAV_OK;
+        }
+        resp->status = 200;
+        dav_response_set_header(resp, "ETag", etag);
+        dav_response_set_header(resp, "Content-Type", "text/calendar; charset=utf-8");
+        if (!is_head && feed.data)
+            resp->body = feed;
+        else
+            ad_buf_free(&feed);
         return DAV_OK;
     }
     /* conditionals */

@@ -384,6 +384,13 @@ filter-files), comments endpoints, public-link mount
 mini-redirector when locks are disabled by config (with real LOCK on, it is
 unnecessary), trashbin/versions.
 
+Shipped so far from Tier 2: `oc:favorite` (dead prop) +
+`filter-files` REPORT (favorite rule, Depth-aware walk). Still
+deferred, each individually gated: bulk upload, comments, public
+links, trashbin/versions (fake-locker is unnecessary with real LOCK
+on, the default). Webcal subscriptions shipped as Phase 6: GET on a
+calendar collection returns the merged feed.
+
 **Out of scope:** OCS APIs, sharing/federation, web UI, 2FA flows (app
 passwords are the integration point).
 
@@ -533,7 +540,7 @@ cmake/ deps/ (vendored h2o + litmus)
 | **3. WebDAV complete** | COPY/MOVE, PROPPATCH dead props, LOCK/UNLOCK+If, quota | litmus 100% incl. `locks`; `lockbomb` clean |
 | **4. Nextcloud Tier 1** | files mount + `oc:` props, mtime/checksum headers, chunking v2, app passwords, AutoMkcol | desktop+Android contract tests green on pinned clients |
 | **5. Hardening/perf** | Index/cache tuning, benchmark baselines vs Radicale/Nextcloud (published methodology), TSan/ASan gates, packaging (systemd/FreeBSD), man pages | Sec. 14 pipeline fully blocking; perf targets set from measured baselines |
-| **6. Optional** | RFC 6638 scheduling, subscriptions/webcal, Tier-2 Nextcloud items, HTTP/3 evaluation | separate RFC/design per item |
+| **6. Optional** | RFC 6638 scheduling, subscriptions/webcal, Tier-2 Nextcloud items, HTTP/3 evaluation | separate RFC/design per item; scheduling + webcal feed + filter-files shipped, remaining Tier-2 items individually gated (Sec. 10) |
 
 ## 17. Risks and open decisions
 

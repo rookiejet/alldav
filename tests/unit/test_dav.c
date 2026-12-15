@@ -161,6 +161,21 @@ static void test_scheduling(void) {
     CHECK(r.status == 200);
     CHECK(body_contains(&r, "UID:sched-uid-1"));
     dav_response_free(&r);
+    /* webcal feed: GET on a calendar collection merges members */
+    CHECK(do_req("MKCALENDAR", "/feed", NULL, &r) == DAV_OK);
+    dav_response_free(&r);
+    const char *ev1 = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
+                      "BEGIN:VEVENT\r\nUID:feed-1\r\nDTSTAMP:20261215T120000Z\r\n"
+                      "DTSTART:20261216T100000Z\r\nDTEND:20261216T110000Z\r\nSUMMARY:One\r\n"
+                      "END:VEVENT\r\nEND:VCALENDAR\r\n";
+    CHECK(do_req("PUT", "/feed/a.ics", ev1, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    CHECK(do_req("GET", "/feed", NULL, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    CHECK(body_contains(&r, "UID:feed-1"));
+    CHECK(body_contains(&r, "BEGIN:VCALENDAR"));
+    dav_response_free(&r);
     /* POST somewhere else -> 405 */
     CHECK(do_req("POST", "/inbox", req_body, &r) == DAV_OK);
     CHECK(r.status == 405);
@@ -175,6 +190,32 @@ static void test_scheduling(void) {
     int rc = system(cmd);
     (void)rc;
     printf("scheduling ok\n");
+}
+
+static void test_filter_files(void) {
+    /* Nextcloud Tier 2: oc:favorite + filter-files REPORT. */
+    dav_response_t r;
+    CHECK(do_req("MKCOL", "/ff", NULL, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    put("/ff/a.txt", "A", 201);
+    put("/ff/b.txt", "B", 201);
+    const char *pp = "<?xml version=\"1.0\"?><D:propertyupdate xmlns:D=\"DAV:\" "
+                     "xmlns:oc=\"http://nextcloud.org/ns\"><D:set><D:prop>"
+                     "<oc:favorite>true</oc:favorite></D:prop></D:set></D:propertyupdate>";
+    CHECK(do_req("PROPPATCH", "/ff/a.txt", pp, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    dav_response_free(&r);
+    const char *rep = "<?xml version=\"1.0\"?><oc:filter-files xmlns:D=\"DAV:\" "
+                      "xmlns:oc=\"http://nextcloud.org/ns\"><D:prop><D:getetag/></D:prop>"
+                      "<oc:filter-rules><oc:favorite>true</oc:favorite></oc:filter-rules>"
+                      "</oc:filter-files>";
+    CHECK(do_req("REPORT", "/ff", rep, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(body_contains(&r, "a.txt"));
+    CHECK(!body_contains(&r, "b.txt"));
+    dav_response_free(&r);
+    printf("filter-files ok\n");
 }
 
 static void test_options(void) {
@@ -554,6 +595,7 @@ int main(void) {
 
     test_options();
     test_scheduling();
+    test_filter_files();
     test_quota();
     test_basic_cycle();
     test_put_errors();
