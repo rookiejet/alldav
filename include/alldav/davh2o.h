@@ -71,6 +71,13 @@ typedef struct {
                                            ALLDAV_HAVE_LDAP build. */
     int workers;                        /* loop threads (one h2o context + SO_REUSEPORT
                                            listener each, DESIGN Sec. 4); <=0 = 1 */
+    int job_workers;                    /* copy-to-worker handoff pool (Sec. 4):
+                                           threads executing auth+dispatch off the
+                                           loop threads. 0 = same as workers;
+                                           -1 = disabled (inline execution) */
+    long job_queue_capacity;            /* bounded handoff queue (queued+executing);
+                                           <=0 = 256. Overflow gets an immediate
+                                           503 + Retry-After */
     /* SIGHUP reload hook: invoked on the evloop thread when SIGHUP
      * arrives. NULL = default disposition (terminate). */
     void (*on_sighup)(void *ud);

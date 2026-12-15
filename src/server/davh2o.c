@@ -3,10 +3,15 @@
 /*
  * libdavh2o - h2o adapter over libdavcore (DESIGN Sec. 4).
  *
- * Event-loop thread owns all h2o types. on_req copies method/path/headers
- * into owned dav_request_t, runs dav_dispatch synchronously (worker pools
- * arrive with a later phase), then streams the plan back: in-memory
- * bodies via a generator, file bodies via pread on the plan fd.
+ * Event-loop thread owns all h2o types. on_req classifies the
+ * request (metrics shortcut, cheap auth gating), deep-copies it
+ * into an owned dav_request_t, and enqueues it on the bounded
+ * handoff queue; a job worker runs auth verification, rights and
+ * dispatch, then posts the finished dav_response_t back to the
+ * owning loop thread's multithread queue, where the response is
+ * installed and streamed (in-memory bodies via a generator, file
+ * bodies via pread on the plan fd). The loop thread never blocks
+ * on credential verification or dispatch (DESIGN Sec. 4).
  *
  * Request bodies use the buffered path (req->entity). Callers own the
  * store and its lifetime; davh2o_serve() blocks in the evloop until it
@@ -20,6 +25,7 @@
 #include "alldav/nextcloud.h"
 #endif
 #include "h2o.h"
+#include "h2o/multithread.h"
 #include "h2o/socket/evloop.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -52,7 +58,11 @@ typedef struct {
 /* Per-loop-thread state (DESIGN Sec. 4 threading): one h2o
  * context + evloop + SO_REUSEPORT listener per worker thread.
  * Handlers run on the owning loop thread; tls_worker identifies
- * the current thread's worker for the per-thread LDAP handle. */
+ * the current thread's loop worker -- job workers point it at
+ * their job-worker struct instead (same leading fields). */
+typedef struct dav_job_s dav_job_t;
+typedef struct dav_job_worker_s dav_job_worker_t;
+
 typedef struct {
     h2o_context_t ctx;
     h2o_accept_ctx_t accept;
@@ -61,7 +71,93 @@ typedef struct {
     pthread_t tid;
     bool started;
     ad_ldap_t *ldap; /* per-thread backend; NULL = LDAP off/unbuilt */
+    /* completion channel: one receiver per loop worker on the
+     * h2o context queue, posted to by the job worker that
+     * finished a job aimed at this loop. queue_failed means the
+     * handoff is unavailable for this loop and requests run
+     * inline on the loop thread instead. */
+    h2o_multithread_receiver_t receiver;
+    bool queue_failed;
 } davh2o_worker_t;
+
+/* One unit of handed-off work. Owned by the job worker that
+ * executes it; loop-thread fields are written before enqueue
+ * and read-only afterwards, result fields are written by the
+ * executing worker and read on the loop thread after the
+ * completion message (whose queue mutex supplies the
+ * happens-before edge). The executing worker never touches
+ * h2o_req_t: if the client went away mid-dispatch the loop
+ * thread sees it in the completion callback (cancelled latch
+ * set by the pool-destroy hook) and discards the result. */
+struct dav_job_s {
+    h2o_multithread_message_t msg; /* completion message (queue-owned) */
+    dav_request_t req;             /* deep copy owned by the job */
+    /* classification + log record (loop thread) */
+    char peer[64];
+    char logpath[DAV_MAX_PATH];
+    char method[32];
+    h2o_req_t *h2o_req;     /* completion target (loop only) */
+    davh2o_worker_t *loopw; /* owning loop worker */
+    /* cancellation latch: set on the loop thread (pool-destroy
+     * hook) when the request dies before completion; read on the
+     * loop thread only, so plain access is race-free. */
+    bool cancelled;
+    /* pointer to the dav_job_cancel_t chunk linked to the
+     * request pool (loop thread writes NULL into its job field
+     * when the job is delivered, before freeing the job). */
+    dav_job_t **cancel_latch_job; /* &(latch->job) */
+    /* refcount: loop thread (1) + pool latch (1) from enqueue,
+     * executing job worker (1) from dequeue to post. The last
+     * release frees. See job_unref sites. */
+    _Atomic int refcnt;
+    /* execution outcome (executing worker) */
+    dav_response_t resp;
+    char principal[256];
+    bool auth_ok;
+    long long core_clen;
+    /* inline rejections (429/413) complete without a worker:
+     * executed stays false but status/auth are already set. */
+    bool executed;
+};
+
+/* Pool-destroy cancellation latch for one handed-off request.
+ * Allocated as an h2o shared chunk linked to req->pool, so its
+ * dispose callback runs on the loop thread exactly when the
+ * request's pool is cleared (client gone, response finished) -
+ * at that point no completion may touch the request again.
+ * The chunk points at the job; the job worker holds the
+ * reference-counted job, so the pointer stays valid. */
+typedef struct {
+    dav_job_t *job;
+} dav_job_cancel_t;
+
+/* Bounded hand-off queue: loop threads push, job workers pop.
+ * `pending` counts jobs queued + executing so backpressure is
+ * visible as soon as workers saturate. */
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t not_empty;
+    dav_job_t **buf; /* ring buffer, capacity = queue_capacity */
+    size_t cap;
+    size_t head; /* pop position */
+    size_t tail; /* push position */
+    size_t count;
+    _Atomic uint64_t pending; /* count + executing */
+    bool shutdown;
+} dav_job_queue_t;
+
+/* Job worker: owns one LDAP handle (per-thread pool), executes
+ * jobs sequentially. `tls_worker` on a job-worker thread points
+ * at a davh2o_worker-shaped view: the first fields (ldap) are
+ * read through tls_worker by auth_try. To keep that type-stable,
+ * the job worker embeds a davh2o_worker_t header whose ldap
+ * field auth_try uses; loop-only fields stay unused. */
+struct dav_job_worker_s {
+    davh2o_worker_t hdr; /* hdr.ldap = this thread's backend */
+    pthread_t tid;
+    dav_job_queue_t *queue;
+    size_t index;
+};
 
 static _Thread_local davh2o_worker_t *tls_worker;
 
@@ -88,6 +184,14 @@ typedef struct {
     /* worker pool (Sec. 4) */
     davh2o_worker_t *workers;
     int nworkers;
+    /* copy-to-worker handoff (Sec. 4): bounded job queue fed by
+     * loop threads, drained by job workers. job_workers == 0 in
+     * options means "same as nworkers". */
+    dav_job_queue_t jobq;
+    dav_job_worker_t *job_workers;
+    int njob_workers; /* 0 = handoff disabled (inline execution) */
+    long job_queue_capacity;
+    _Atomic uint64_t n_jobs_done, n_jobs_rejected;
     const ad_ldap_config_t *ldap_cfg; /* borrowed; per-thread opens */
     pthread_mutex_t log_mu;           /* log_fp + log_level swaps */
     pthread_mutex_t rl_mu;            /* rl_buckets + rl params */
@@ -266,9 +370,16 @@ static void ldap_ctx_close(davh2o_ctx_t *ctx) {
             ctx->workers[i].ldap = NULL;
         }
     }
+    for (int i = 0; i < ctx->njob_workers; i++) {
+        if (ctx->job_workers[i].hdr.ldap) {
+            ad_ldap_close(ctx->job_workers[i].hdr.ldap);
+            ctx->job_workers[i].hdr.ldap = NULL;
+        }
+    }
 #else
     (void)ctx;
 #endif
+    (void)ctx;
 }
 
 /* Credential composition (Sec. 11.1): LDAP first (when built and
@@ -424,7 +535,7 @@ static void note_request(const char *peer, const char *method, char *path, int s
  * loopback peer (the effective peer, so PROXY-supplied remote
  * addresses cannot reach this). */
 static void serve_metrics(h2o_req_t *req) {
-    char body[1280];
+    char body[1536];
     long up = g_h2o->started_at ? (long)(time(NULL) - g_h2o->started_at) : 0;
     int n = snprintf(
         body, sizeof(body),
@@ -446,6 +557,13 @@ static void serve_metrics(h2o_req_t *req) {
         "# HELP alldav_auth_rate_limited_total Auth attempts short-circuited by the rate limiter\n"
         "# TYPE alldav_auth_rate_limited_total counter\n"
         "alldav_auth_rate_limited_total %llu\n"
+        "# HELP alldav_jobs_total Copied-to-worker handoff outcomes\n"
+        "# TYPE alldav_jobs_total counter\n"
+        "alldav_jobs_total{result=\"done\"} %llu\n"
+        "alldav_jobs_total{result=\"rejected\"} %llu\n"
+        "# HELP alldav_jobs_pending Handoff jobs queued or executing\n"
+        "# TYPE alldav_jobs_pending gauge\n"
+        "alldav_jobs_pending %llu\n"
         "# HELP alldav_uptime_seconds Seconds since server start\n"
         "# TYPE alldav_uptime_seconds gauge\n"
         "alldav_uptime_seconds %ld\n",
@@ -458,7 +576,10 @@ static void serve_metrics(h2o_req_t *req) {
         (unsigned long long)atomic_load_explicit(&g_h2o->n_auth_ok, memory_order_relaxed),
         (unsigned long long)atomic_load_explicit(&g_h2o->n_auth_fail, memory_order_relaxed),
         (unsigned long long)atomic_load_explicit(&g_h2o->n_auth_none, memory_order_relaxed),
-        (unsigned long long)atomic_load_explicit(&g_h2o->n_rate_limited, memory_order_relaxed), up);
+        (unsigned long long)atomic_load_explicit(&g_h2o->n_rate_limited, memory_order_relaxed),
+        (unsigned long long)atomic_load_explicit(&g_h2o->n_jobs_done, memory_order_relaxed),
+        (unsigned long long)atomic_load_explicit(&g_h2o->n_jobs_rejected, memory_order_relaxed),
+        (unsigned long long)atomic_load_explicit(&g_h2o->jobq.pending, memory_order_relaxed), up);
     if (n < 0)
         n = 0;
     if ((size_t)n >= sizeof(body))
@@ -841,6 +962,325 @@ static void rl_reset(const char *peer, const char *user) {
     pthread_mutex_unlock(&g_h2o->rl_mu);
 }
 
+/* Pending handoff jobs (mutex + cond ring). Jobs are heap
+ * allocated by the loop thread and owned by the executing job
+ * worker from dequeue to completion post. */
+static bool jobq_try_push(dav_job_t *job) {
+    dav_job_queue_t *q = &g_h2o->jobq;
+    uint64_t pend = atomic_load_explicit(&q->pending, memory_order_relaxed);
+    if (pend >= (uint64_t)g_h2o->job_queue_capacity)
+        return false;
+    pthread_mutex_lock(&q->mu);
+    if (q->count >= q->cap) {
+        pthread_mutex_unlock(&q->mu);
+        return false;
+    }
+    q->buf[q->tail] = job;
+    q->tail = (q->tail + 1) % q->cap;
+    q->count++;
+    atomic_fetch_add_explicit(&q->pending, 1, memory_order_relaxed);
+    pthread_cond_signal(&q->not_empty);
+    pthread_mutex_unlock(&q->mu);
+    return true;
+}
+
+static dav_job_t *jobq_pop(void) {
+    dav_job_queue_t *q = &g_h2o->jobq;
+    pthread_mutex_lock(&q->mu);
+    while (q->count == 0 && !q->shutdown)
+        pthread_cond_wait(&q->not_empty, &q->mu);
+    if (q->count == 0) { /* shutdown and drained */
+        pthread_mutex_unlock(&q->mu);
+        return NULL;
+    }
+    dav_job_t *job = q->buf[q->head];
+    q->buf[q->head] = NULL;
+    q->head = (q->head + 1) % q->cap;
+    q->count--;
+    pthread_mutex_unlock(&q->mu);
+    return job;
+}
+
+static void jobq_done(void) {
+    atomic_fetch_sub_explicit(&g_h2o->jobq.pending, 1, memory_order_relaxed);
+}
+
+static void jobq_shutdown(void) {
+    dav_job_queue_t *q = &g_h2o->jobq;
+    pthread_mutex_lock(&q->mu);
+    q->shutdown = true;
+    pthread_cond_broadcast(&q->not_empty);
+    pthread_mutex_unlock(&q->mu);
+}
+
+static dav_job_t *job_alloc(void) {
+    dav_job_t *job = calloc(1, sizeof(*job));
+    if (!job)
+        return NULL;
+    job->msg.link = (h2o_linklist_t){NULL};
+    dav_request_init(&job->req);
+    dav_response_init(&job->resp);
+    job->core_clen = -1;
+    atomic_store_explicit(&job->refcnt, 2, memory_order_relaxed); /* loop + latch */
+    return job;
+}
+
+static void job_free(dav_job_t *job) {
+    if (!job)
+        return;
+    dav_request_free(&job->req);
+    dav_response_free(&job->resp);
+    free(job);
+}
+
+/* Reference counting (see dav_job_s). Job starts with refs:
+ * loop (1) + latch (1) + executing worker (1, taken at dequeue).
+ * job_unref frees at zero. Delivery (on_job_complete) drops the
+ * loop ref, detaches the latch (dropping its ref with it) and
+ * the latch's dispose later is a no-op. Cancellation drops the
+ * latch ref in the dispose; the loop thread drops its ref when
+ * the completion is processed (job->cancelled). The worker
+ * drops its ref right after posting the completion. */
+static void job_unref(dav_job_t *job) {
+    if (!job)
+        return;
+    if (atomic_fetch_sub_explicit(&job->refcnt, 1, memory_order_acq_rel) == 1)
+        job_free(job);
+}
+
+/* Drop the loop thread's latch reference (delivery path):
+ * releases the shared chunk once (the pool's own reference
+ * remains and will fire job_cancel_dispose at pool clear,
+ * which then finds c->job NULL and no-ops). The latch chunk
+ * therefore outlives the job safely: dispose only ever
+ * touches c->job, never the job itself after detach. */
+static void job_detach_latch(dav_job_t *job) {
+    if (job->cancel_latch_job) {
+        *job->cancel_latch_job = NULL;
+        job->cancel_latch_job = NULL;
+        job_unref(job); /* latch ref */
+    }
+}
+
+/* Execute one handed-off request (job worker thread): auth
+ * composition, rights, then dispatch. Fills job->resp. Never
+ * touches h2o types. Caller owns the job afterwards. */
+static void job_execute(dav_job_t *job) {
+    dav_response_t *resp = &job->resp;
+    const char *auth_result = "none";
+    job->principal[0] = '\0';
+    job->auth_ok = false;
+    bool auth_failed = false;
+    bool auth_unavailable = false;
+    if (auth_enabled()) {
+        char cand[256];
+        cand[0] = '\0';
+        basic_user_of(&job->req, cand, sizeof(cand));
+        auth_outcome_t oc = auth_try(&job->req, job->principal, sizeof(job->principal));
+        if (oc == AUTH_OK) {
+            auth_result = "ok";
+            job->auth_ok = true;
+            rl_reset(job->peer, cand);
+        } else if (oc == AUTH_UNAVAILABLE) {
+            auth_result = "fail";
+            auth_unavailable = true;
+        } else {
+            auth_result = "fail";
+            auth_failed = true;
+            rl_fail(job->peer, cand);
+        }
+    }
+    if (auth_unavailable) {
+        resp->status = 503;
+        dav_response_set_header(resp, "WWW-Authenticate", "Basic realm=\"alldav\"");
+    } else if (auth_failed) {
+        resp->status = 401;
+        dav_response_set_header(resp, "WWW-Authenticate", "Basic realm=\"alldav\"");
+    } else if (strcmp(auth_result, "ok") == 0 && g_h2o->rights_mode != DAVRIGHTS_OFF &&
+               !rights_allows_request(&job->req, job->principal)) {
+        resp->status = 403;
+    } else {
+#ifdef ALLDAV_HAVE_LIBCRYPTO
+        if (g_h2o->nextcloud_enabled && dav_nextcloud_is_request(&g_h2o->nc_options, &job->req))
+            (void)dav_nextcloud_dispatch(g_h2o->store, &job->req, &g_h2o->nc_options, resp);
+        else
+#endif
+            (void)dav_dispatch(g_h2o->store, &job->req, g_h2o->mount, resp);
+    }
+    job->executed = true;
+    /* Capture the core Content-Length for HEAD responses (see the
+     * completion callback; duplicated there for the loop thread). */
+    for (size_t i = 0; i < resp->nheaders; i++) {
+        if (strcasecmp(resp->headers[i].name, "Content-Length") == 0) {
+            job->core_clen = strtoll(resp->headers[i].value, NULL, 10);
+            break;
+        }
+    }
+}
+
+/* Pool-clear hook for the cancellation latch (loop thread):
+ * fired when h2o_mem_clear_pool releases the latch chunk's
+ * reference count - for a handed-off request that is when the
+ * request is disposed (client gone, or response finished).
+ * Mark the job cancelled (if it was not already delivered,
+ * in which case the loop thread detached the latch first and
+ * this no-ops) and drop the latch's job reference.
+ *
+ * Lifetime: h2o_mem_alloc_shared(&req->pool, ...) starts the
+ * chunk at refcount 1 and links it to the pool; clear_pool
+ * releases once. We addref once at enqueue (the job's latch
+ * reference) and release it in job_detach_latch... - simpler:
+ * the job's latch ref is dropped exactly once, either here
+ * (pool cleared first) or in job_detach_latch (delivered
+ * first), guarded by c->job being non-NULL in exactly one of
+ * them. The chunk itself is freed by h2o when its total
+ * refcount reaches zero, which happens at the later of the
+ * two releases; both releases happen on the loop thread. */
+static void job_cancel_dispose(void *p) {
+    dav_job_cancel_t *c = (dav_job_cancel_t *)p;
+    dav_job_t *job = c->job;
+    c->job = NULL;
+    if (job) {
+        job->cancelled = true;
+        job->cancel_latch_job = NULL;
+        job_unref(job); /* latch ref */
+    }
+}
+
+/* Completion callback: runs on the owning loop thread with the
+ * job's result ready. Installs the response exactly as the
+ * synchronous path did (headers, content-length, generator,
+ * access log), then frees the job. If the request was
+ * cancelled while executing, the result is discarded. */
+static void install_response(h2o_req_t *req, dav_response_t *resp, long long core_clen,
+                             const char *peer, const char *method, char *logpath,
+                             const char *auth_result, const char *principal);
+
+static void on_job_complete(h2o_multithread_receiver_t *receiver, h2o_linklist_t *messages) {
+    (void)receiver;
+    while (!h2o_linklist_is_empty(messages)) {
+        dav_job_t *job = H2O_STRUCT_FROM_MEMBER(dav_job_t, msg, messages->next);
+        h2o_linklist_unlink(&job->msg.link);
+        jobq_done();
+        atomic_fetch_add_explicit(&g_h2o->n_jobs_done, 1, memory_order_relaxed);
+        const char *auth_result = job->auth_ok ? "ok" : (auth_enabled() ? "fail" : "none");
+        const char *principal = job->auth_ok ? job->principal : NULL;
+        if (job->cancelled || !job->h2o_req) {
+            /* Client went away mid-dispatch (or the request was
+             * disposed). Discard the result; still log it so the
+             * completed work is accounted for. The latch dropped
+             * its reference in job_cancel_dispose. */
+            int status = job->resp.status ? job->resp.status : 500;
+            note_request(job->peer, job->method, job->logpath, status, 0, auth_result, principal);
+            job_detach_latch(job); /* no-op if already cancelled */
+            job_unref(job);        /* loop ref */
+            continue;
+        }
+        install_response(job->h2o_req, &job->resp, job->core_clen, job->peer, job->method,
+                         job->logpath, auth_result, principal);
+        job_detach_latch(job);
+        job_unref(job); /* loop ref */
+    }
+}
+
+/* Job worker thread: pop jobs, execute, post the completion to
+ * the owning loop's receiver. tls_worker points at this worker's
+ * embedded header so auth_try finds its LDAP handle. */
+static void *job_worker_main(void *arg) {
+    dav_job_worker_t *jw = (dav_job_worker_t *)arg;
+    tls_worker = &jw->hdr;
+#ifdef ALLDAV_HAVE_LDAP
+    if (g_h2o->ldap_cfg) {
+        ad_ldap_err_t le = ad_ldap_open(g_h2o->ldap_cfg, &jw->hdr.ldap);
+        if (le != AD_LDAP_OK)
+            fprintf(
+                stderr,
+                "davh2o: job worker LDAP open failed (%d); LDAP auth unavailable on this thread\n",
+                (int)le);
+    }
+#endif
+    for (;;) {
+        dav_job_t *job = jobq_pop();
+        if (!job)
+            break;
+        atomic_fetch_add_explicit(&job->refcnt, 1, memory_order_acq_rel); /* worker ref */
+        job_execute(job);
+        h2o_multithread_send_message(&job->loopw->receiver, &job->msg);
+        job_unref(job); /* worker ref; loop+latch refs remain */
+        /* The loop thread frees the job at delivery and
+         * decrements `pending` there (see on_job_complete). */
+    }
+#ifdef ALLDAV_HAVE_LDAP
+    if (jw->hdr.ldap) {
+        ad_ldap_close(jw->hdr.ldap);
+        jw->hdr.ldap = NULL;
+    }
+#endif
+    return NULL;
+}
+
+/* Install a finished dav_response_t on a live request and
+ * stream it (loop thread). Shared by the completion callback
+ * and the inline fallback path. resp is consumed (ownership
+ * moves to the generator). auth_result/principal feed the
+ * access log exactly as the pre-handoff synchronous path did. */
+static void install_response(h2o_req_t *req, dav_response_t *resp, long long core_clen,
+                             const char *peer, const char *method, char *logpath,
+                             const char *auth_result, const char *principal) {
+    int status = resp->status ? resp->status : 500;
+    req->res.status = status;
+    {
+        const char *rs = resp->reason ? resp->reason : dav_reason_for_status(status);
+        req->res.reason = h2o_strdup(&req->pool, rs, strlen(rs)).base;
+    }
+    /* h2o emits Content-Length itself from res.content_length;
+       the core's header would duplicate it (neon rejects that).
+       core_clen (captured by the executor) covers HEAD. */
+    for (size_t i = 0; i < resp->nheaders; i++) {
+        if (strcasecmp(resp->headers[i].name, "Content-Length") == 0)
+            continue;
+        if (strcasecmp(resp->headers[i].name, "Connection") == 0)
+            continue;
+        char *lname =
+            h2o_strdup(&req->pool, resp->headers[i].name, strlen(resp->headers[i].name)).base;
+        for (char *q = lname; *q; q++)
+            if (*q >= 'A' && *q <= 'Z')
+                *q = (char)(*q - 'A' + 'a');
+        h2o_add_header_by_str(&req->pool, &req->res.headers, lname, strlen(lname), 1,
+                              resp->headers[i].name, resp->headers[i].value,
+                              strlen(resp->headers[i].value));
+    }
+    adapter_gen_t *ag = make_generator(resp);
+    if (!ag) {
+        req->res.status = 500;
+        h2o_send_inline(req, "", 0);
+        dav_response_free(resp);
+        note_request(peer, method, logpath, 500, 0, auth_result,
+                     strcmp(auth_result, "ok") == 0 ? principal : NULL);
+        return;
+    }
+    if (ag->fd >= 0)
+        req->res.content_length = (size_t)ag->resp.file_len;
+    else if (ag->resp.body.len > 0)
+        req->res.content_length = ag->resp.body.len;
+    else if (core_clen > 0)
+        req->res.content_length = (size_t)core_clen;
+    else
+        req->res.content_length = 0;
+    note_request(peer, method, logpath, status, (uint64_t)req->res.content_length, auth_result,
+                 strcmp(auth_result, "ok") == 0 ? principal : NULL);
+    h2o_start_response(req, &ag->gen);
+    gen_proceed(&ag->gen, req);
+}
+
+/* One request, loop thread. Classification (path sanity,
+ * /metrics shortcut, cheap auth gating) happens here; the
+ * expensive work (credential verification, rights, dispatch)
+ * runs on a job worker against a deep copy. Returns 0 with
+ * the response either already sent (inline paths) or pending
+ * in h2o's deferred state (handed off: on_req returns without
+ * h2o_start_response, and on_job_complete installs the plan
+ * when the worker posts back - the status.c/proxy pattern). */
 static int dav_on_req(h2o_handler_t *self, h2o_req_t *req) {
     (void)self;
     dav_request_t dreq;
@@ -849,7 +1289,6 @@ static int dav_on_req(h2o_handler_t *self, h2o_req_t *req) {
     /* path: req->path is unnormalised abs-path; use path_normalized when
        available (no dot segments, no query) else raw path minus query. */
     h2o_iovec_t pvec = req->path_normalized.base ? req->path_normalized : req->path;
-    /* strip query if present in the chosen vector */
     size_t plen = pvec.len;
     for (size_t i = 0; i < plen; i++) {
         if (pvec.base[i] == '?') {
@@ -925,138 +1364,144 @@ static int dav_on_req(h2o_handler_t *self, h2o_req_t *req) {
         char *value = h2o_strdup(&req->pool, hd->value.base, hd->value.len).base;
         dav_request_set_header(&dreq, name, value);
     }
-    dreq.body = req->entity.base;
+    /* Deep-copy the entity: the job outlives this call, and
+     * req->entity dies with the request pool. */
+    char *body_copy = NULL;
+    if (req->entity.base && req->entity.len > 0) {
+        body_copy = malloc(req->entity.len);
+        if (!body_copy) {
+            dav_request_free(&dreq);
+            req->res.status = 500;
+            req->res.reason = "Internal Server Error";
+            h2o_send_inline(req, "", 0);
+            note_request(peer, req_method, norm, 500, 0, "none", NULL);
+            return 0;
+        }
+        memcpy(body_copy, req->entity.base, req->entity.len);
+    }
+    dreq.body = body_copy;
     dreq.body_len = req->entity.len;
     dreq.has_body = req->entity.base != NULL;
 
-    dav_response_t resp;
-    dav_response_init(&resp);
-    const char *auth_result = "none";
-    char principal[256];
-    principal[0] = '\0';
-    bool auth_failed = false;
-    bool auth_limited = false;
-    bool auth_unavailable = false;
+    /* Cheap auth gating on the loop thread: the rate limiter
+     * short-circuit (429) must precede any verification cost,
+     * and it needs only the attempted username. Verification
+     * itself (Argon2 / LDAP bind) runs on the job worker. */
     long retry_after = 0;
     if (auth_enabled()) {
         char cand[256];
         cand[0] = '\0';
         basic_user_of(&dreq, cand, sizeof(cand));
         if (rl_limited(peer, cand, &retry_after)) {
-            auth_result = "fail";
-            auth_limited = true;
-        } else {
-            auth_outcome_t oc = auth_try(&dreq, principal, sizeof(principal));
-            if (oc == AUTH_OK) {
-                auth_result = "ok";
-                rl_reset(peer, cand);
-            } else if (oc == AUTH_UNAVAILABLE) {
-                /* Directory down and no other backend matched: 503,
-                 * no token spent (not the user's fault), no
-                 * fail2ban line. Counted as auth=fail in the access
-                 * log; the 503 status is the distinguishing signal. */
-                auth_result = "fail";
-                auth_unavailable = true;
-            } else {
-                auth_result = "fail";
-                auth_failed = true;
-                rl_fail(peer, cand);
-            }
+            dav_response_t resp;
+            dav_response_init(&resp);
+            char ra[32];
+            snprintf(ra, sizeof(ra), "%ld", retry_after);
+            resp.status = 429;
+            dav_response_set_header(&resp, "Retry-After", ra);
+            dav_response_set_header(&resp, "WWW-Authenticate", "Basic realm=\"alldav\"");
+            atomic_fetch_add_explicit(&g_h2o->n_rate_limited, 1, memory_order_relaxed);
+            dav_request_free(&dreq);
+            free(body_copy);
+            char logpath[DAV_MAX_PATH];
+            snprintf(logpath, sizeof(logpath), "%s", norm);
+            install_response(req, &resp, -1, peer, req_method, logpath, "fail", NULL);
+            return 0;
         }
     }
-    if (auth_limited) {
-        char ra[32];
-        snprintf(ra, sizeof(ra), "%ld", retry_after);
-        resp.status = 429;
-        dav_response_set_header(&resp, "Retry-After", ra);
-        dav_response_set_header(&resp, "WWW-Authenticate", "Basic realm=\"alldav\"");
-        atomic_fetch_add_explicit(&g_h2o->n_rate_limited, 1, memory_order_relaxed);
-    } else if (auth_unavailable) {
-        resp.status = 503;
-        dav_response_set_header(&resp, "WWW-Authenticate", "Basic realm=\"alldav\"");
-    } else if (auth_failed) {
-        resp.status = 401;
-        dav_response_set_header(&resp, "WWW-Authenticate", "Basic realm=\"alldav\"");
-    } else if ((long)dreq.body_len >
-               atomic_load_explicit(&g_h2o->max_body_bytes, memory_order_relaxed)) {
+    if ((long)dreq.body_len > atomic_load_explicit(&g_h2o->max_body_bytes, memory_order_relaxed)) {
         /* Adapter-level cap ([limits] max_body_bytes). h2o's own
          * entity cap is set one byte higher so oversize attempts
          * reach here and get logged/counted instead of dying in
          * the protocol layer unseen. */
+        dav_response_t resp;
+        dav_response_init(&resp);
         resp.status = 413;
-    } else if (strcmp(auth_result, "ok") == 0 && g_h2o->rights_mode != DAVRIGHTS_OFF &&
-               !rights_allows_request(&dreq, principal)) {
-        resp.status = 403;
-    } else {
-#ifdef ALLDAV_HAVE_LIBCRYPTO
-        if (g_h2o->nextcloud_enabled && dav_nextcloud_is_request(&g_h2o->nc_options, &dreq))
-            (void)dav_nextcloud_dispatch(g_h2o->store, &dreq, &g_h2o->nc_options, &resp);
-        else
-#endif
-            (void)dav_dispatch(g_h2o->store, &dreq, g_h2o->mount, &resp);
-    }
-    dav_request_free(&dreq);
-
-    int status = resp.status ? resp.status : 500;
-    req->res.status = status;
-    {
-        const char *rs = resp.reason ? resp.reason : dav_reason_for_status(status);
-        req->res.reason = h2o_strdup(&req->pool, rs, strlen(rs)).base;
-    }
-    /* NOTE: resp.reason is owned by resp; h2o copies the pointer value
-       into res.reason as a borrowed c-string during header serialisation
-       inside h2o_start_response/h2o_send, which happens before we free
-       resp (generator holds it). The generator owns resp, so the string
-       outlives the header write. */
-    long long core_clen = -1;
-    for (size_t i = 0; i < resp.nheaders; i++) {
-        /* h2o emits Content-Length itself from res.content_length; the
-           core's header would duplicate it (neon rejects that). Remember
-           it: HEAD responses carry Content-Length with no body at all. */
-        if (strcasecmp(resp.headers[i].name, "Content-Length") == 0) {
-            core_clen = strtoll(resp.headers[i].value, NULL, 10);
-            continue;
-        }
-        if (strcasecmp(resp.headers[i].name, "Connection") == 0)
-            continue;
-        /* copy name/value into the request pool (h2o may retain them) */
-        char *lname =
-            h2o_strdup(&req->pool, resp.headers[i].name, strlen(resp.headers[i].name)).base;
-        for (char *q = lname; *q; q++)
-            if (*q >= 'A' && *q <= 'Z')
-                *q = (char)(*q - 'A' + 'a');
-        h2o_add_header_by_str(&req->pool, &req->res.headers, lname, strlen(lname), 1,
-                              resp.headers[i].name, resp.headers[i].value,
-                              strlen(resp.headers[i].value));
-    }
-
-    adapter_gen_t *ag = make_generator(&resp);
-    /* Log path is the wire path (norm, pre-mount-strip was already
-       applied in place for the re-root case; store-relative is what
-       dispatch saw). Copy before resp teardown. */
-    char logpath[DAV_MAX_PATH];
-    snprintf(logpath, sizeof(logpath), "%s", norm);
-    if (!ag) {
-        req->res.status = 500;
-        h2o_send_inline(req, "", 0);
-        dav_response_free(&resp);
-        note_request(peer, req_method, logpath, 500, 0, auth_result,
-                     strcmp(auth_result, "ok") == 0 ? principal : NULL);
+        dav_request_free(&dreq);
+        free(body_copy);
+        char logpath[DAV_MAX_PATH];
+        snprintf(logpath, sizeof(logpath), "%s", norm);
+        install_response(req, &resp, -1, peer, req_method, logpath,
+                         auth_enabled() ? "fail" : "none", NULL);
         return 0;
     }
-    /* install body length when known so HTTP/1.1 keep-alive works */
-    if (ag->fd >= 0)
-        req->res.content_length = (size_t)ag->resp.file_len;
-    else if (ag->resp.body.len > 0)
-        req->res.content_length = ag->resp.body.len;
-    else if (core_clen > 0)
-        req->res.content_length = (size_t)core_clen;
-    else
-        req->res.content_length = 0;
-    note_request(peer, req_method, logpath, status, (uint64_t)req->res.content_length, auth_result,
-                 strcmp(auth_result, "ok") == 0 ? principal : NULL);
-    h2o_start_response(req, &ag->gen);
-    gen_proceed(&ag->gen, req);
+
+    davh2o_worker_t *loopw = tls_worker;
+    bool handoff = g_h2o->njob_workers > 0 && loopw && !loopw->queue_failed;
+    dav_job_t *job = job_alloc();
+    if (!job) {
+        dav_request_free(&dreq);
+        free(body_copy);
+        req->res.status = 500;
+        req->res.reason = "Internal Server Error";
+        h2o_send_inline(req, "", 0);
+        note_request(peer, req_method, norm, 500, 0, "none", NULL);
+        return 0;
+    }
+    /* Move (not copy) the prepared request into the job. */
+    job->req = dreq;
+    memset(&dreq, 0, sizeof(dreq));
+    snprintf(job->peer, sizeof(job->peer), "%s", peer);
+    snprintf(job->logpath, sizeof(job->logpath), "%s", norm);
+    snprintf(job->method, sizeof(job->method), "%s", req_method ? req_method : "");
+    job->h2o_req = req;
+    job->loopw = loopw;
+
+    if (!handoff) {
+        /* Inline fallback (no job workers configured, or this
+         * loop's completion queue failed to set up): execute
+         * here exactly as the pre-handoff handler did. The
+         * loop-thread LDAP handle (tls_worker->ldap) applies.
+         * The job was never queued, so `pending` (incremented
+         * in jobq_try_push, decremented at delivery) is
+         * untouched, and the latch refcount starts at loop=1
+         * only (job_alloc pre-counts latch=1 for the handoff
+         * path; unwind it here). */
+        atomic_fetch_sub_explicit(&job->refcnt, 1,
+                                  memory_order_acq_rel); /* latch ref (never taken) */
+        job_execute(job);
+        const char *auth_result = job->auth_ok ? "ok" : (auth_enabled() ? "fail" : "none");
+        install_response(req, &job->resp, job->core_clen, job->peer, job->method, job->logpath,
+                         auth_result, job->auth_ok ? job->principal : NULL);
+        job_unref(job); /* loop ref; resp was moved into the generator */
+        return 0;
+    }
+
+    /* Cancellation latch: shared chunk linked to the request
+     * pool. Its dispose fires when the pool is cleared -
+     * client gone or response finished - marking the job
+     * cancelled if not yet delivered. addref makes the chunk
+     * survive until we release in job_detach_latch. */
+    {
+        dav_job_cancel_t *latch =
+            h2o_mem_alloc_shared(&req->pool, sizeof(*latch), job_cancel_dispose);
+        latch->job = job;
+        job->cancel_latch_job = &latch->job;
+        h2o_mem_addref_shared(latch);
+    }
+
+    if (!jobq_try_push(job)) {
+        /* Backpressure: the bounded queue is full. Reject
+         * immediately with 503 rather than blocking the loop
+         * thread or growing memory without bound. No token
+         * was spent (verification never ran). */
+        atomic_fetch_add_explicit(&g_h2o->n_jobs_rejected, 1, memory_order_relaxed);
+        dav_response_t resp;
+        dav_response_init(&resp);
+        resp.status = 503;
+        dav_response_set_header(&resp, "Retry-After", "1");
+        dav_response_set_header(&resp, "WWW-Authenticate", "Basic realm=\"alldav\"");
+        job_detach_latch(job);
+        char logpath[DAV_MAX_PATH];
+        snprintf(logpath, sizeof(logpath), "%s", norm);
+        install_response(req, &resp, -1, peer, req_method, logpath,
+                         auth_enabled() ? "fail" : "none", NULL);
+        job_unref(job); /* loop ref; frees (resp untouched) */
+        return 0;
+    }
+    /* Deferred response: returning 0 without h2o_start_response
+     * leaves the request pending; on_job_complete installs the
+     * plan when the worker posts back. */
     return 0;
 }
 
@@ -1554,6 +1999,17 @@ static void *worker_main(void *arg) {
     w->accept.hosts = g_h2o->config.hosts;
     if (g_h2o->ssl_ctx)
         w->accept.ssl_ctx = g_h2o->ssl_ctx;
+    /* Completion receiver on this context's multithread queue:
+     * job workers post finished jobs here; the callback runs on
+     * this loop thread (the status.c pattern). Registration is
+     * safe from any thread (queue mutex), but must precede the
+     * first enqueue, which only happens after accept starts. */
+    if (g_h2o->njob_workers > 0) {
+        h2o_multithread_register_receiver(w->ctx.queue, &w->receiver, on_job_complete);
+        w->queue_failed = false;
+    } else {
+        w->queue_failed = true;
+    }
 #ifdef ALLDAV_HAVE_LDAP
     if (g_h2o->ldap_cfg) {
         ad_ldap_err_t le = ad_ldap_open(g_h2o->ldap_cfg, &w->ldap);
@@ -1625,6 +2081,44 @@ int davh2o_serve(const davh2o_options_t *options) {
                                                       : DAVH2O_DEFAULT_BODY,
                           memory_order_relaxed);
     ctx.nworkers = options->workers > 0 ? options->workers : 1;
+    /* Handoff pool sizing: job_workers 0 = same as loop workers,
+     * -1 (or any negative) = disabled (inline execution),
+     * positive = that many job workers. Queue capacity bounds
+     * queued+executing jobs; 0 = 256. */
+    ctx.njob_workers = options->job_workers < 0   ? 0
+                       : options->job_workers > 0 ? options->job_workers
+                                                  : ctx.nworkers;
+    ctx.job_queue_capacity = options->job_queue_capacity > 0 ? options->job_queue_capacity : 256;
+    if (ctx.njob_workers > 0) {
+        if (ctx.job_queue_capacity < 1)
+            ctx.job_queue_capacity = 256;
+        ctx.jobq.buf = calloc((size_t)ctx.job_queue_capacity, sizeof(dav_job_t *));
+        ctx.job_workers = calloc((size_t)ctx.njob_workers, sizeof(dav_job_worker_t));
+        if (!ctx.jobq.buf || !ctx.job_workers) {
+            free(ctx.basic_user);
+            free(ctx.basic_pass);
+            free(ctx.apppw_store_dir);
+            free(ctx.host);
+            free(ctx.tls_cert_file);
+            free(ctx.tls_key_file);
+            free(ctx.log_file);
+            free(ctx.drop_user);
+            free(ctx.drop_group);
+            free(ctx.rights_file);
+            free(ctx.storage_uid);
+            free(ctx.jobq.buf);
+            free(ctx.job_workers);
+            return -1;
+        }
+        ctx.jobq.cap = (size_t)ctx.job_queue_capacity;
+        pthread_mutex_init(&ctx.jobq.mu, NULL);
+        pthread_cond_init(&ctx.jobq.not_empty, NULL);
+        atomic_store_explicit(&ctx.jobq.pending, 0, memory_order_relaxed);
+        for (int i = 0; i < ctx.njob_workers; i++) {
+            ctx.job_workers[i].queue = &ctx.jobq;
+            ctx.job_workers[i].index = (size_t)i;
+        }
+    }
     pthread_mutex_init(&ctx.log_mu, NULL);
     pthread_mutex_init(&ctx.rl_mu, NULL);
     pthread_mutex_init(&ctx.rights_mu, NULL);
@@ -1870,12 +2364,42 @@ int davh2o_serve(const davh2o_options_t *options) {
     }
     {
         pthread_mutex_lock(&ctx.log_mu);
-        fprintf(ctx.log_fp, "davh2o root=%s %s:%ld mount=%s%s%s workers=%d\n",
+        fprintf(ctx.log_fp,
+                "davh2o root=%s %s:%ld mount=%s%s%s workers=%d job_workers=%d job_queue=%ld\n",
                 options->root_label ? options->root_label : "?", ctx.host, options->port,
                 ctx.mount[0] ? ctx.mount : "/", ctx.ssl_ctx ? " tls" : "",
-                ctx.proxy_protocol ? " proxy" : "", ctx.nworkers);
+                ctx.proxy_protocol ? " proxy" : "", ctx.nworkers, ctx.njob_workers,
+                ctx.job_queue_capacity);
         fflush(ctx.log_fp);
         pthread_mutex_unlock(&ctx.log_mu);
+    }
+    /* Job workers first: the completion channel must be
+     * drainable before any loop thread can accept work. Their
+     * LDAP handles open here (post-privdrop, like the loops);
+     * a failed open just means that worker has no LDAP backend
+     * (same degradation as loop threads). */
+    int job_spawned = 0;
+    for (int i = 0; i < ctx.njob_workers; i++) {
+        if (pthread_create(&ctx.job_workers[i].tid, NULL, job_worker_main, &ctx.job_workers[i]) !=
+            0) {
+            fprintf(stderr, "davh2o: pthread_create failed for job worker %d\n", i);
+            break;
+        }
+        job_spawned++;
+    }
+    if (ctx.njob_workers > 0 && job_spawned == 0) {
+        /* Cannot hand off at all: fall back to inline execution
+         * rather than refusing to serve. Loop threads see
+         * njob_workers > 0 but no queue progress - so disable
+         * the handoff explicitly. */
+        fprintf(stderr, "davh2o: no job workers spawned; falling back to inline execution\n");
+        ctx.njob_workers = 0;
+    } else if (job_spawned < ctx.njob_workers) {
+        fprintf(stderr, "davh2o: only %d of %d job workers spawned\n", job_spawned,
+                ctx.njob_workers);
+        /* The queue is drained by whoever spawned; record the
+         * live count for the drain loop at shutdown. */
+        ctx.njob_workers = job_spawned;
     }
     int spawned = 0;
     for (int i = 0; i < ctx.nworkers; i++) {
@@ -1916,6 +2440,17 @@ int davh2o_serve(const davh2o_options_t *options) {
     }
     for (int i = 0; i < spawned; i++)
         pthread_join(ctx.workers[i].tid, NULL);
+    /* Loops are down: no new jobs can arrive. Drain the queue
+     * (workers finish queued jobs and post completions to now-
+     * dead loops - the receiver callback will never run, so
+     * those jobs leak by design at shutdown; freeing them here
+     * would race the workers' posts. The process is exiting,
+     * so the leak is bounded and harmless), then stop them. */
+    if (ctx.njob_workers > 0) {
+        jobq_shutdown();
+        for (int i = 0; i < job_spawned; i++)
+            pthread_join(ctx.job_workers[i].tid, NULL);
+    }
     for (int i = 0; i < ctx.nworkers; i++)
         if (ctx.workers[i].listen_fd > 0)
             close(ctx.workers[i].listen_fd);
@@ -1940,6 +2475,12 @@ int davh2o_serve(const davh2o_options_t *options) {
     free(ctx.storage_uid);
     ldap_ctx_close(&ctx);
     free(ctx.workers);
+    free(ctx.job_workers);
+    free(ctx.jobq.buf);
+    if (ctx.njob_workers > 0 || ctx.jobq.buf) {
+        pthread_mutex_destroy(&ctx.jobq.mu);
+        pthread_cond_destroy(&ctx.jobq.not_empty);
+    }
     if (ctx.log_fp_owned)
         fclose(ctx.log_fp);
     if (ctx.ssl_ctx)
