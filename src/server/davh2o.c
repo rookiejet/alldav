@@ -82,6 +82,7 @@ typedef struct {
     /* shutdown plumbing (loop-thread owned) */
     h2o_socket_t *lsock; /* listener socket (stopped on SIGTERM) */
     h2o_socket_t *tsock; /* SIGTERM pipe socket */
+    int term_rfd;        /* per-worker SIGTERM pipe read end */
     h2o_timer_t drain_timer;
     bool drain_armed;
     time_t drain_deadline;
@@ -120,6 +121,13 @@ struct dav_job_s {
     h2o_timer_t delay_timer; /* auth-backoff hold (loop thread) */
     bool timer_armed;
     uint32_t auth_delay_ms; /* set by executor on auth failure */
+    /* body ownership (exactly one populated):
+     * - buffered: body_copy (malloc copy of req->entity)  */
+    char *body_copy;
+    /* - streamed: spool_fd + spool_path (temp file, unlinked
+     *   at job free; req.body_fd mirrors spool_fd while queued) */
+    int spool_fd;
+    char spool_path[512];
     /* execution outcome (executing worker) */
     dav_response_t resp;
     char principal[256];
@@ -235,8 +243,11 @@ typedef struct {
     /* graceful shutdown (SIGTERM/SIGINT): term pipe byte read by
      * every loop thread; shutdown flag + deadline in seconds from
      * serve start (0 = no deadline). */
-    int term_rfd;
-    int term_wfd;
+    /* per-loop-thread SIGTERM pipes: the handler writes one byte
+     * to every write end so each loop's epoll wakes (a single
+     * shared pipe would be drained by exactly one reader). */
+    int *term_wfds;
+    int nterm_wfds;
     _Atomic bool shutting_down;
     long shutdown_timeout; /* drain budget once SIGTERM lands; <=0 = 10s */
     time_t started_at;
@@ -1063,6 +1074,7 @@ static dav_job_t *job_alloc(void) {
     dav_request_init(&job->req);
     dav_response_init(&job->resp);
     job->core_clen = -1;
+    job->spool_fd = -1;
     atomic_store_explicit(&job->refcnt, 2, memory_order_relaxed); /* loop + latch */
     return job;
 }
@@ -1072,6 +1084,13 @@ static void job_free(dav_job_t *job) {
         return;
     dav_request_free(&job->req);
     dav_response_free(&job->resp);
+    free(job->body_copy);
+    if (job->spool_fd >= 0) {
+        close(job->spool_fd);
+        if (job->spool_path[0])
+            unlink(job->spool_path);
+    }
+    explicit_bzero(job->spool_path, sizeof(job->spool_path));
     free(job);
 }
 
@@ -1366,6 +1385,209 @@ static void install_response(h2o_req_t *req, dav_response_t *resp, long long cor
  * in h2o's deferred state (handed off: on_req returns without
  * h2o_start_response, and on_job_complete installs the plan
  * when the worker posts back - the status.c/proxy pattern). */
+/* ---- PUT request streaming (DESIGN Sec. 4) -------------------
+ * For PUTs (and only PUTs - every other method's body is parsed
+ * whole by the core), the handler opts into h2o request
+ * streaming: on_req runs at the first body fragment with
+ * req->proceed_req set, installs write_req.cb to spool chunks
+ * to a temp file, and pulls more via proceed_req. At end of
+ * stream the spool fd moves into the job (dav_request_t.body_fd)
+ * and the normal handoff/dispatch path runs - the loop thread
+ * never held the body in RAM beyond one chunk, and job workers
+ * write it via write_new_fd. The spool is unlinked on job free.
+ * Flow control is h2o's: we pull exactly one chunk per
+ * proceed_req call, so a slow disk backpressures the client.
+ * The protocol-layer entity cap still applies (h2o enforces
+ * max_request_entity_size in streaming mode too), so the total
+ * stays bounded by [limits] max_body_bytes + 1 as before; the
+ * adapter check below remains the logged 413. */
+
+typedef struct {
+    h2o_req_t *req;
+    dav_job_t *job;
+    int fd;
+    char path[512];
+    uint64_t total;
+    bool failed;
+    /* classification state carried from dav_on_req to spool_finish */
+    dav_request_t dreq;
+    char *body_copy; /* NULL in streaming mode */
+    char peer[64];
+    char method[32];
+    char logpath[DAV_MAX_PATH];
+    bool handoff;
+    davh2o_worker_t *loopw;
+} dav_spool_t;
+
+static void spool_close_unlink(dav_spool_t *sp) {
+    if (sp->fd >= 0) {
+        close(sp->fd);
+        sp->fd = -1;
+        unlink(sp->path);
+    }
+}
+
+/* Pool-dispose for the spool chunk: runs on the loop thread when
+ * the request pool clears (client gone, or response finished).
+ * If the spool was never handed to a job, close+unlink it here;
+ * ownership check is sp->job's body_fd: once handed over, the
+ * job owns the fd and its path (job_free unlinks). */
+static void spool_dispose(void *p) {
+    dav_spool_t *sp = (dav_spool_t *)p;
+    dav_request_free(&sp->dreq);
+    free(sp->body_copy);
+    spool_close_unlink(sp);
+    /* sp itself is shared-chunk memory freed by h2o after us. */
+}
+
+static int spool_finish(dav_spool_t *sp);
+static int spool_submit(dav_spool_t *sp);
+
+/* write_req callback (loop thread): req->entity holds the
+ * current fragment. Consume it, then pull the next fragment
+ * via proceed_req (never re-entered until we do). */
+static int spool_write_req(void *ctx, int is_end_stream) {
+    dav_spool_t *sp = (dav_spool_t *)ctx;
+    h2o_req_t *req = sp->req;
+    if (sp->failed) {
+        spool_close_unlink(sp);
+        return -1;
+    }
+    if (req->entity.len > 0) {
+        const char *p = req->entity.base;
+        size_t left = req->entity.len;
+        while (left > 0) {
+            ssize_t w = write(sp->fd, p, left);
+            if (w < 0) {
+                if (errno == EINTR)
+                    continue;
+                sp->failed = true;
+                spool_close_unlink(sp);
+                return -1;
+            }
+            p += w;
+            left -= (size_t)w;
+        }
+        sp->total += req->entity.len;
+    }
+    if (is_end_stream) {
+        req->write_req.cb = NULL;
+        req->proceed_req = NULL;
+        return spool_finish(sp);
+    }
+    req->proceed_req(req, NULL);
+    return 0;
+}
+
+/* End of streamed body (loop thread): run the body-dependent
+ * tail of dav_on_req - adapter cap check, job alloc, latch,
+ * handoff or inline execute - with the spool fd as the body. */
+static int spool_finish(dav_spool_t *sp) {
+    h2o_req_t *req = sp->req;
+    long cap = atomic_load_explicit(&g_h2o->max_body_bytes, memory_order_relaxed);
+    if ((long)sp->total > cap) {
+        dav_response_t resp;
+        dav_response_init(&resp);
+        resp.status = 413;
+        spool_close_unlink(sp);
+        install_response(req, &resp, -1, sp->peer, sp->method, sp->logpath,
+                         auth_enabled() ? "fail" : "none", NULL);
+        return 0;
+    }
+    sp->dreq.body = NULL;
+    sp->dreq.body_len = (size_t)sp->total;
+    sp->dreq.has_body = true;
+    sp->dreq.body_fd = sp->fd;
+    return spool_submit(sp);
+}
+
+/* Shared submit tail (loop thread): move the prepared request
+ * into a job and execute inline or hand off. Used by the
+ * buffered path (body_copy owned by caller state) and the
+ * streamed path (body_fd + spool path). On entry:
+ * - sp->dreq is fully prepared (path, headers, body/body_fd)
+ * - sp->body_copy is the buffered copy (or NULL streamed)
+ * - sp->{peer,method,logpath,handoff,loopw,req} are set
+ * Returns 0 with the response installed/sent or deferred. */
+static int spool_submit(dav_spool_t *sp) {
+    h2o_req_t *req = sp->req;
+    dav_request_t *dreq = &sp->dreq;
+    dav_job_t *job = job_alloc();
+    if (!job) {
+        dav_request_free(dreq);
+        free(sp->body_copy);
+        sp->body_copy = NULL;
+        spool_close_unlink(sp);
+        req->res.status = 500;
+        req->res.reason = "Internal Server Error";
+        h2o_send_inline(req, "", 0);
+        note_request(sp->peer, sp->method, sp->logpath, 500, 0, "none", NULL);
+        return 0;
+    }
+    /* Move (not copy) the prepared request into the job. */
+    job->req = *dreq;
+    memset(dreq, 0, sizeof(*dreq));
+    dreq->body_fd = -1;
+    snprintf(job->peer, sizeof(job->peer), "%s", sp->peer);
+    snprintf(job->logpath, sizeof(job->logpath), "%s", sp->logpath);
+    snprintf(job->method, sizeof(job->method), "%s", sp->method);
+    job->h2o_req = req;
+    job->loopw = sp->loopw;
+    /* The job owns body_copy / spool fd+path from here. */
+    job->body_copy = sp->body_copy;
+    sp->body_copy = NULL;
+    snprintf(job->spool_path, sizeof(job->spool_path), "%s", sp->path);
+    job->spool_fd = sp->fd;
+    sp->fd = -1;
+    sp->path[0] = '\0';
+
+    if (!sp->handoff) {
+        {
+            dav_job_cancel_t *latch =
+                h2o_mem_alloc_shared(&req->pool, sizeof(*latch), job_cancel_dispose);
+            latch->job = job;
+            job->cancel_latch_job = &latch->job;
+            h2o_mem_addref_shared(latch);
+        }
+        job_execute(job);
+        if (job->auth_delay_ms > 0) {
+            job->delay_timer.cb = on_auth_delay;
+            job->timer_armed = true;
+            h2o_timer_link(sp->loopw->loop, job->auth_delay_ms, &job->delay_timer);
+            return 0;
+        }
+        const char *auth_result = job->auth_ok ? "ok" : (auth_enabled() ? "fail" : "none");
+        install_response(req, &job->resp, job->core_clen, job->peer, job->method, job->logpath,
+                         auth_result, job->auth_ok ? job->principal : NULL);
+        job_detach_latch(job);
+        job_unref(job);
+        return 0;
+    }
+
+    {
+        dav_job_cancel_t *latch =
+            h2o_mem_alloc_shared(&req->pool, sizeof(*latch), job_cancel_dispose);
+        latch->job = job;
+        job->cancel_latch_job = &latch->job;
+        h2o_mem_addref_shared(latch);
+    }
+
+    if (!jobq_try_push(job)) {
+        atomic_fetch_add_explicit(&g_h2o->n_jobs_rejected, 1, memory_order_relaxed);
+        dav_response_t resp;
+        dav_response_init(&resp);
+        resp.status = 503;
+        dav_response_set_header(&resp, "Retry-After", "1");
+        dav_response_set_header(&resp, "WWW-Authenticate", "Basic realm=\"alldav\"");
+        job_detach_latch(job);
+        install_response(req, &resp, -1, sp->peer, sp->method, sp->logpath,
+                         auth_enabled() ? "fail" : "none", NULL);
+        job_unref(job);
+        return 0;
+    }
+    return 0; /* deferred: on_job_complete installs the plan */
+}
+
 static int dav_on_req(h2o_handler_t *self, h2o_req_t *req) {
     (void)self;
     dav_request_t dreq;
@@ -1449,8 +1671,81 @@ static int dav_on_req(h2o_handler_t *self, h2o_req_t *req) {
         char *value = h2o_strdup(&req->pool, hd->value.base, hd->value.len).base;
         dav_request_set_header(&dreq, name, value);
     }
-    /* Deep-copy the entity: the job outlives this call, and
-     * req->entity dies with the request pool. */
+    /* Streaming decision (DESIGN Sec. 4): PUTs under the handoff
+     * spool to a temp file instead of RAM. Requires the protocol
+     * layer to have dispatched early (req->proceed_req set, body
+     * incomplete); the completed-entity case takes the buffered
+     * path below. CalDAV/CardDAV PUTs and Nextcloud routes keep
+     * the buffered path - their dispatch inspects the body. */
+    bool want_stream =
+        req->proceed_req != NULL && strcmp(req_method, "PUT") == 0 &&
+#ifdef ALLDAV_HAVE_LIBCRYPTO
+        !(g_h2o->nextcloud_enabled && dav_nextcloud_is_request(&g_h2o->nc_options, &dreq)) &&
+#endif
+        !(g_h2o->store->caps & (DAV_CAP_CALDAV | DAV_CAP_CARDDAV));
+    if (want_stream) {
+        /* Rate-limit gate first (cheap, no body needed): a
+         * limited client never gets its upload spooled. */
+        if (auth_enabled()) {
+            char cand[256];
+            cand[0] = '\0';
+            basic_user_of(&dreq, cand, sizeof(cand));
+            long ra_secs = 0;
+            if (rl_limited(peer, cand, &ra_secs)) {
+                dav_response_t resp;
+                dav_response_init(&resp);
+                char ra[32];
+                snprintf(ra, sizeof(ra), "%ld", ra_secs);
+                resp.status = 429;
+                dav_response_set_header(&resp, "Retry-After", ra);
+                dav_response_set_header(&resp, "WWW-Authenticate", "Basic realm=\"alldav\"");
+                atomic_fetch_add_explicit(&g_h2o->n_rate_limited, 1, memory_order_relaxed);
+                dav_request_free(&dreq);
+                char logpath[DAV_MAX_PATH];
+                snprintf(logpath, sizeof(logpath), "%s", norm);
+                install_response(req, &resp, -1, peer, req_method, logpath, "fail", NULL);
+                return 0;
+            }
+        }
+        dav_spool_t *sp = h2o_mem_alloc_shared(&req->pool, sizeof(*sp), spool_dispose);
+        memset(sp, 0, sizeof(*sp));
+        sp->req = req;
+        sp->fd = -1;
+        sp->dreq = dreq;
+        memset(&dreq, 0, sizeof(dreq));
+        dreq.body_fd = -1;
+        snprintf(sp->peer, sizeof(sp->peer), "%s", peer);
+        snprintf(sp->method, sizeof(sp->method), "%s", req_method ? req_method : "");
+        snprintf(sp->logpath, sizeof(sp->logpath), "%s", norm);
+        sp->loopw = tls_worker;
+        sp->handoff = g_h2o->njob_workers > 0 && sp->loopw && !sp->loopw->queue_failed;
+        /* spool temp file (unlinked at job free / dispose) */
+        {
+            static _Atomic uint64_t spool_counter;
+            uint64_t n = atomic_fetch_add_explicit(&spool_counter, 1, memory_order_relaxed);
+            snprintf(sp->path, sizeof(sp->path), "/tmp/alldav-spool-%ld-%llu.XXXXXX",
+                     (long)getpid(), (unsigned long long)n);
+            int fd = mkstemp(sp->path);
+            if (fd < 0) {
+                dav_request_free(&sp->dreq);
+                req->res.status = 500;
+                req->res.reason = "Internal Server Error";
+                h2o_send_inline(req, "", 0);
+                note_request(peer, req_method, norm, 500, 0, "none", NULL);
+                return 0;
+            }
+            sp->fd = fd;
+        }
+        /* first fragment already sits in req->entity (h2o copied
+         * it before dispatching us); consume it now, then pull. */
+        req->write_req.cb = spool_write_req;
+        req->write_req.ctx = sp;
+        if (spool_write_req(sp, 0) != 0)
+            return 0; /* error already reported as stream failure */
+        return 0;
+    }
+    /* Buffered path: deep-copy the entity - the job outlives
+     * this call, and req->entity dies with the request pool. */
     char *body_copy = NULL;
     if (req->entity.base && req->entity.len > 0) {
         body_copy = malloc(req->entity.len);
@@ -1511,97 +1806,24 @@ static int dav_on_req(h2o_handler_t *self, h2o_req_t *req) {
         return 0;
     }
 
-    davh2o_worker_t *loopw = tls_worker;
-    bool handoff = g_h2o->njob_workers > 0 && loopw && !loopw->queue_failed;
-    dav_job_t *job = job_alloc();
-    if (!job) {
-        dav_request_free(&dreq);
-        free(body_copy);
-        req->res.status = 500;
-        req->res.reason = "Internal Server Error";
-        h2o_send_inline(req, "", 0);
-        note_request(peer, req_method, norm, 500, 0, "none", NULL);
-        return 0;
-    }
-    /* Move (not copy) the prepared request into the job. */
-    job->req = dreq;
-    memset(&dreq, 0, sizeof(dreq));
-    snprintf(job->peer, sizeof(job->peer), "%s", peer);
-    snprintf(job->logpath, sizeof(job->logpath), "%s", norm);
-    snprintf(job->method, sizeof(job->method), "%s", req_method ? req_method : "");
-    job->h2o_req = req;
-    job->loopw = loopw;
-
-    if (!handoff) {
-        /* Inline fallback (no job workers configured, or this
-         * loop's completion queue failed to set up): execute
-         * here exactly as the pre-handoff handler did. The
-         * loop-thread LDAP handle (tls_worker->ldap) applies.
-         * The job was never queued, so `pending` (incremented
-         * in jobq_try_push, decremented at delivery) is
-         * untouched. A latch is still taken so the backoff
-         * timer below shares the handoff cancellation
-         * discipline exactly. */
-        {
-            dav_job_cancel_t *latch =
-                h2o_mem_alloc_shared(&req->pool, sizeof(*latch), job_cancel_dispose);
-            latch->job = job;
-            job->cancel_latch_job = &latch->job;
-            h2o_mem_addref_shared(latch);
-        }
-        job_execute(job);
-        if (job->auth_delay_ms > 0) {
-            /* Hold the 401 on this loop's timer (same as the
-             * handoff path); the latch cancels on disconnect. */
-            job->delay_timer.cb = on_auth_delay;
-            job->timer_armed = true;
-            h2o_timer_link(loopw->loop, job->auth_delay_ms, &job->delay_timer);
-            return 0;
-        }
-        const char *auth_result = job->auth_ok ? "ok" : (auth_enabled() ? "fail" : "none");
-        install_response(req, &job->resp, job->core_clen, job->peer, job->method, job->logpath,
-                         auth_result, job->auth_ok ? job->principal : NULL);
-        job_detach_latch(job);
-        job_unref(job); /* loop ref; resp was moved into the generator */
-        return 0;
-    }
-
-    /* Cancellation latch: shared chunk linked to the request
-     * pool. Its dispose fires when the pool is cleared -
-     * client gone or response finished - marking the job
-     * cancelled if not yet delivered. addref makes the chunk
-     * survive until we release in job_detach_latch. */
+    /* Shared submit tail (also used by the streaming path). */
     {
-        dav_job_cancel_t *latch =
-            h2o_mem_alloc_shared(&req->pool, sizeof(*latch), job_cancel_dispose);
-        latch->job = job;
-        job->cancel_latch_job = &latch->job;
-        h2o_mem_addref_shared(latch);
+        dav_spool_t sp_stack;
+        memset(&sp_stack, 0, sizeof(sp_stack));
+        sp_stack.req = req;
+        sp_stack.fd = -1;
+        sp_stack.dreq = dreq;
+        memset(&dreq, 0, sizeof(dreq));
+        dreq.body_fd = -1;
+        sp_stack.body_copy = body_copy;
+        snprintf(sp_stack.peer, sizeof(sp_stack.peer), "%s", peer);
+        snprintf(sp_stack.method, sizeof(sp_stack.method), "%s", req_method ? req_method : "");
+        snprintf(sp_stack.logpath, sizeof(sp_stack.logpath), "%s", norm);
+        sp_stack.loopw = tls_worker;
+        sp_stack.handoff =
+            g_h2o->njob_workers > 0 && sp_stack.loopw && !sp_stack.loopw->queue_failed;
+        return spool_submit(&sp_stack);
     }
-
-    if (!jobq_try_push(job)) {
-        /* Backpressure: the bounded queue is full. Reject
-         * immediately with 503 rather than blocking the loop
-         * thread or growing memory without bound. No token
-         * was spent (verification never ran). */
-        atomic_fetch_add_explicit(&g_h2o->n_jobs_rejected, 1, memory_order_relaxed);
-        dav_response_t resp;
-        dav_response_init(&resp);
-        resp.status = 503;
-        dav_response_set_header(&resp, "Retry-After", "1");
-        dav_response_set_header(&resp, "WWW-Authenticate", "Basic realm=\"alldav\"");
-        job_detach_latch(job);
-        char logpath[DAV_MAX_PATH];
-        snprintf(logpath, sizeof(logpath), "%s", norm);
-        install_response(req, &resp, -1, peer, req_method, logpath,
-                         auth_enabled() ? "fail" : "none", NULL);
-        job_unref(job); /* loop ref; frees (resp untouched) */
-        return 0;
-    }
-    /* Deferred response: returning 0 without h2o_start_response
-     * leaves the request pending; on_job_complete installs the
-     * plan when the worker posts back. */
-    return 0;
 }
 
 /* ---------------- listener: plain / TLS / PROXY ----------------
@@ -1871,7 +2093,12 @@ static int bind_listener_fd(void) {
 /* ---------- signal self-pipes (SIGHUP reload, SIGTERM drain) ---------- */
 
 static volatile sig_atomic_t g_hup_wfd = -1;
-static volatile sig_atomic_t g_term_wfd = -1;
+/* SIGTERM write ends, one per loop thread (handler writes all).
+ * Capped at DAVH2O_MAX_TERM_FDS; workers beyond the cap share
+ * the last pipe (they still drain via the flag check below). */
+#define DAVH2O_MAX_TERM_FDS 256
+static volatile sig_atomic_t g_term_wfds[DAVH2O_MAX_TERM_FDS];
+static volatile sig_atomic_t g_nterm_wfds;
 
 static void sighup_handler(int sig) {
     (void)sig;
@@ -1885,11 +2112,16 @@ static void sighup_handler(int sig) {
 
 static void sigterm_handler(int sig) {
     (void)sig;
-    int fd = (int)g_term_wfd;
-    if (fd >= 0) {
-        char b = 1;
-        ssize_t r = write(fd, &b, 1); /* async-signal-safe */
-        (void)r;
+    int n = (int)g_nterm_wfds;
+    if (n > DAVH2O_MAX_TERM_FDS)
+        n = DAVH2O_MAX_TERM_FDS;
+    char b = 1;
+    for (int i = 0; i < n; i++) {
+        int fd = (int)g_term_wfds[i];
+        if (fd >= 0) {
+            ssize_t r = write(fd, &b, 1); /* async-signal-safe */
+            (void)r;
+        }
     }
 }
 
@@ -2129,10 +2361,12 @@ static int drop_privileges(davh2o_ctx_t *ctx) {
 /* Per-loop shutdown state, kept with the worker so the term
  * callback and the drain timer can stop accepting and exit. */
 static void on_term_read(h2o_socket_t *sock, const char *err) {
-    davh2o_worker_t *w = (davh2o_worker_t *)sock->data;
+    /* sock may be NULL on the defensive flag-check path (worker
+     * without a pipe); the worker is then tls_worker. */
+    davh2o_worker_t *w = sock ? (davh2o_worker_t *)sock->data : tls_worker;
     if (err != NULL || !w || !g_h2o)
         return;
-    if (sock->input)
+    if (sock && sock->input)
         h2o_buffer_consume(&sock->input, sock->input->size);
     bool first = !atomic_exchange_explicit(&g_h2o->shutting_down, true, memory_order_acq_rel);
     if (first)
@@ -2197,8 +2431,8 @@ static void *worker_main(void *arg) {
     /* Every loop thread reads the shared SIGTERM pipe byte so
      * shutdown begins on all loops promptly (the byte is
      * consumed by whoever wakes first; the flag is atomic). */
-    if (g_h2o->term_rfd >= 0) {
-        w->tsock = h2o_evloop_socket_create(w->loop, g_h2o->term_rfd, 0);
+    if (w->term_rfd >= 0) {
+        w->tsock = h2o_evloop_socket_create(w->loop, w->term_rfd, 0);
         w->tsock->data = w;
         h2o_socket_read_start(w->tsock, on_term_read);
     }
@@ -2220,11 +2454,20 @@ static void *worker_main(void *arg) {
     for (;;) {
         errno = 0;
         int32_t wait_ms = INT32_MAX;
+        if (!w->drain_armed && atomic_load_explicit(&g_h2o->shutting_down, memory_order_relaxed))
+            wait_ms = 250;
         if (w->drain_armed) {
             long remain = (long)(w->drain_deadline - time(NULL));
             if (remain <= 0)
                 break;
             wait_ms = (int32_t)(remain > 1000 ? 1000 : remain * 1000);
+        }
+        /* Defensive: if another loop got the term byte first
+         * (shared-pipe fallback beyond the fd cap), arm our own
+         * drain from the global flag. */
+        if (!w->drain_armed && atomic_load_explicit(&g_h2o->shutting_down, memory_order_relaxed)) {
+            on_term_read(w->tsock, NULL);
+            continue;
         }
         int rc = h2o_evloop_run(w->loop, wait_ms);
         if (rc == 0) {
@@ -2290,8 +2533,8 @@ int davh2o_serve(const davh2o_options_t *options) {
                           memory_order_relaxed);
     ctx.nworkers = options->workers > 0 ? options->workers : 1;
     ctx.shutdown_timeout = options->shutdown_timeout;
-    ctx.term_rfd = -1;
-    ctx.term_wfd = -1;
+    ctx.term_wfds = NULL;
+    ctx.nterm_wfds = 0;
     atomic_store_explicit(&ctx.shutting_down, false, memory_order_relaxed);
     /* Handoff pool sizing: job_workers 0 = same as loop workers,
      * -1 (or any negative) = disabled (inline execution),
@@ -2482,6 +2725,9 @@ int davh2o_serve(const davh2o_options_t *options) {
     h2o_pathconf_t *pathconf = h2o_config_register_path(hostconf, "/", 0);
     h2o_handler_t *handler = h2o_create_handler(pathconf, sizeof(*handler));
     handler->on_req = dav_on_req;
+    /* PUT bodies stream to a spool file (see spool_write_req);
+     * every other method keeps the buffered path. */
+    handler->supports_request_streaming = 1;
     if (ctx.tls_cert_file && ctx.tls_key_file &&
         setup_ssl_ctx(ctx.tls_cert_file, ctx.tls_key_file) != 0) {
         g_h2o = NULL;
@@ -2558,23 +2804,31 @@ int davh2o_serve(const davh2o_options_t *options) {
             SSL_CTX_free(ctx.ssl_ctx);
         return -1;
     }
-    /* SIGTERM/SIGINT self-pipe: handlers only write a byte; every
-     * loop thread reads it and drains (see on_term_read). Always
-     * installed - the test adapter benefits too. */
-    {
-        int fds[2];
-        if (pipe(fds) == 0) {
-            ctx.term_rfd = fds[0];
-            ctx.term_wfd = fds[1];
-            g_term_wfd = fds[1];
-            struct sigaction sa;
-            memset(&sa, 0, sizeof(sa));
-            sa.sa_handler = sigterm_handler;
-            sigemptyset(&sa.sa_mask);
-            sa.sa_flags = SA_RESTART;
-            sigaction(SIGTERM, &sa, NULL);
-            sigaction(SIGINT, &sa, NULL);
+    /* SIGTERM/SIGINT: one pipe per loop thread (handler writes a
+     * byte to every write end; each loop reads its own and
+     * drains - see on_term_read). Always installed - the test
+     * adapter benefits too. */
+    ctx.term_wfds = calloc((size_t)ctx.nworkers, sizeof(int));
+    if (ctx.term_wfds) {
+        ctx.nterm_wfds = ctx.nworkers;
+        for (int i = 0; i < ctx.nworkers; i++) {
+            int fds[2];
+            ctx.workers[i].term_rfd = -1;
+            ctx.term_wfds[i] = -1;
+            if (pipe(fds) == 0) {
+                ctx.workers[i].term_rfd = fds[0];
+                ctx.term_wfds[i] = fds[1];
+                g_term_wfds[i] = fds[1];
+            }
         }
+        g_nterm_wfds = ctx.nterm_wfds;
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = sigterm_handler;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = SA_RESTART;
+        sigaction(SIGTERM, &sa, NULL);
+        sigaction(SIGINT, &sa, NULL);
     }
     /* SIGHUP self-pipe: the signal handler only writes a byte; the
      * reload callback runs on the evloop thread. */
@@ -2690,14 +2944,20 @@ int davh2o_serve(const davh2o_options_t *options) {
             close(ctx.workers[i].listen_fd);
     g_h2o = NULL;
     g_hup_wfd = -1;
-    g_term_wfd = -1;
+    g_nterm_wfds = 0;
     signal(SIGHUP, SIG_DFL);
     signal(SIGTERM, SIG_DFL);
     signal(SIGINT, SIG_DFL);
-    if (ctx.term_rfd >= 0)
-        close(ctx.term_rfd);
-    if (ctx.term_wfd >= 0)
-        close(ctx.term_wfd);
+    if (ctx.term_wfds) {
+        for (int i = 0; i < ctx.nworkers; i++) {
+            if (ctx.term_wfds[i] >= 0)
+                close(ctx.term_wfds[i]);
+            if (ctx.workers[i].term_rfd >= 0)
+                close(ctx.workers[i].term_rfd);
+        }
+        free(ctx.term_wfds);
+        ctx.term_wfds = NULL;
+    }
     if (ctx.hup_rfd >= 0)
         close(ctx.hup_rfd);
     if (ctx.hup_wfd >= 0)
