@@ -24,6 +24,20 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+
+/* [server] workers: 0 = auto (online CPUs, clamped 1..64);
+ * explicit values pass through (schema range 0..256). */
+static long resolve_workers(long configured) {
+    if (configured > 0)
+        return configured;
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    if (n < 1)
+        n = 1;
+    if (n > 64)
+        n = 64;
+    return n;
+}
 
 /* Map [log] level strings (validated by libdavconfig) to the
  * adapter enum. Unknown values - impossible after validation -
@@ -176,8 +190,8 @@ int main(int argc, char **argv) {
 
     if (test_only) {
         printf("config ok: %s\n", cfgpath);
-        printf("  server:  host=%s port=%ld proxy_protocol=%s\n", v.host, v.port,
-               v.proxy_protocol ? "yes" : "no");
+        printf("  server:  host=%s port=%ld proxy_protocol=%s workers=%ld\n", v.host, v.port,
+               v.proxy_protocol ? "yes" : "no", resolve_workers(v.workers));
         printf("  tls:     enabled=%s cert=%s\n", v.tls_enabled ? "yes" : "no",
                v.tls_cert ? v.tls_cert : "(none)");
         printf("  storage: root=%s uid=%s\n", v.storage_root,
@@ -273,6 +287,7 @@ int main(int argc, char **argv) {
     opts.max_body_bytes = v.max_body_bytes;
     opts.auth_max_failures = v.auth_max_failures;
     opts.auth_refill_seconds = v.auth_refill_seconds;
+    opts.workers = (int)resolve_workers(v.workers);
     opts.drop_user = v.drop_user;
     opts.drop_group = v.drop_group;
     opts.rights_mode = parse_rights_mode(v.rights_type);

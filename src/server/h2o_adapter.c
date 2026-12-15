@@ -58,6 +58,9 @@ int main(int argc, char **argv) {
     /* Test adapter: access log to stderr at INFO (zeroed options
        would mean DAVLOG_ERROR and silence it). */
     opts.log_level = DAVLOG_INFO;
+    const char *nw = getenv("ALLDAV_WORKERS");
+    if (nw && nw[0])
+        opts.workers = atoi(nw);
     signal(SIGPIPE, SIG_IGN);
     int rc = davh2o_serve(&opts);
     dav_store_close(store);

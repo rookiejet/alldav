@@ -1,0 +1,11 @@
+# ThreadSanitizer suppressions for the vendored h2o/picotls stack.
+#
+# picotls has a known benign race in its logging fast path: the
+# read of a log-point flag in h2o_http1_accept (inlined from
+# picotls.h) is unsynchronised against ptls_log__recalc_point's
+# mutex-protected write of the same array element. Worst case is a
+# stale log-enabled bit for one accept; no memory safety impact.
+# Races in our own code (davh2o/core/auth) are NOT suppressed -
+# fix those instead.
+race:ptls_log__recalc_point
+race:h2o_http1_accept

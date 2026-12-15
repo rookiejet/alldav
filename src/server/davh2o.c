@@ -28,8 +28,10 @@
 #include <netinet/in.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
+#include <pthread.h>
 #include <pwd.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -46,6 +48,22 @@ typedef struct {
     bool can_read;
     bool can_write;
 } dav_rights_grant_t;
+
+/* Per-loop-thread state (DESIGN Sec. 4 threading): one h2o
+ * context + evloop + SO_REUSEPORT listener per worker thread.
+ * Handlers run on the owning loop thread; tls_worker identifies
+ * the current thread's worker for the per-thread LDAP handle. */
+typedef struct {
+    h2o_context_t ctx;
+    h2o_accept_ctx_t accept;
+    h2o_loop_t *loop;
+    int listen_fd;
+    pthread_t tid;
+    bool started;
+    ad_ldap_t *ldap; /* per-thread backend; NULL = LDAP off/unbuilt */
+} davh2o_worker_t;
+
+static _Thread_local davh2o_worker_t *tls_worker;
 
 typedef struct {
     dav_store_t *store;
@@ -65,8 +83,15 @@ typedef struct {
     char *log_file; /* copied; NULL = stderr */
     FILE *log_fp;
     bool log_fp_owned;
-    bool metrics_enabled;
-    long max_body_bytes;
+    _Atomic bool metrics_enabled;
+    _Atomic long max_body_bytes;
+    /* worker pool (Sec. 4) */
+    davh2o_worker_t *workers;
+    int nworkers;
+    const ad_ldap_config_t *ldap_cfg; /* borrowed; per-thread opens */
+    pthread_mutex_t log_mu;           /* log_fp + log_level swaps */
+    pthread_mutex_t rl_mu;            /* rl_buckets + rl params */
+    pthread_mutex_t rights_mu;        /* grants + mode swaps */
     /* auth rate limiting (Sec. 11.1): token buckets keyed by
      * (effective peer, attempted username) */
     long rl_max_failures;
@@ -88,18 +113,15 @@ typedef struct {
     char *storage_uid; /* copied; NULL = fs mode */
     dav_rights_grant_t *grants;
     size_t ngrants;
-    ad_ldap_t *ldap; /* opened backend; NULL = LDAP off */
     void (*on_sighup)(void *ud);
     void *sighup_ud;
     int hup_rfd;
     int hup_wfd;
     time_t started_at;
-    uint64_t n_req, n_2xx, n_3xx, n_4xx, n_5xx, n_other, n_bytes;
-    uint64_t n_auth_ok, n_auth_fail, n_auth_none, n_rate_limited;
+    _Atomic uint64_t n_req, n_2xx, n_3xx, n_4xx, n_5xx, n_other, n_bytes;
+    _Atomic uint64_t n_auth_ok, n_auth_fail, n_auth_none, n_rate_limited;
     SSL_CTX *ssl_ctx;
     h2o_globalconf_t config;
-    h2o_context_t ctx;
-    h2o_accept_ctx_t accept;
 } davh2o_ctx_t;
 
 static davh2o_ctx_t *g_h2o;
@@ -222,7 +244,7 @@ static bool parse_basic(const dav_request_t *req, char *user, size_t usz, char *
 }
 
 static bool auth_enabled(void) {
-    if (g_h2o && g_h2o->ldap)
+    if (g_h2o && g_h2o->ldap_cfg)
         return true;
     if (g_h2o && g_h2o->apppw_store_dir && g_h2o->apppw_store_dir[0])
         return true;
@@ -236,8 +258,12 @@ typedef enum { AUTH_OK = 0, AUTH_DENIED, AUTH_UNAVAILABLE } auth_outcome_t;
  * (cleanup paths are shared). */
 static void ldap_ctx_close(davh2o_ctx_t *ctx) {
 #ifdef ALLDAV_HAVE_LDAP
-    ad_ldap_close(ctx->ldap);
-    ctx->ldap = NULL;
+    for (int i = 0; i < ctx->nworkers; i++) {
+        if (ctx->workers[i].ldap) {
+            ad_ldap_close(ctx->workers[i].ldap);
+            ctx->workers[i].ldap = NULL;
+        }
+    }
 #else
     (void)ctx;
 #endif
@@ -261,9 +287,10 @@ static auth_outcome_t auth_try(const dav_request_t *req, char *principal_out,
     bool saw_unavailable = false;
     auth_outcome_t out = AUTH_DENIED;
 #ifdef ALLDAV_HAVE_LDAP
-    if (g_h2o && g_h2o->ldap) {
+    ad_ldap_t *ld = tls_worker ? tls_worker->ldap : NULL;
+    if (ld) {
         char princ[256];
-        ad_ldap_err_t e = ad_ldap_verify(g_h2o->ldap, user, pass, princ, sizeof(princ));
+        ad_ldap_err_t e = ad_ldap_verify(ld, user, pass, princ, sizeof(princ));
         if (e == AD_LDAP_OK) {
             snprintf(principal_out, principal_out_sz, "%s", princ);
             out = AUTH_OK;
@@ -346,27 +373,30 @@ static void note_request(const char *peer, const char *method, char *path, int s
                          uint64_t bytes, const char *auth, const char *principal) {
     if (!g_h2o)
         return;
-    g_h2o->n_req++;
-    g_h2o->n_bytes += bytes;
+    atomic_fetch_add_explicit(&g_h2o->n_req, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_h2o->n_bytes, bytes, memory_order_relaxed);
     if (status >= 200 && status < 300)
-        g_h2o->n_2xx++;
+        atomic_fetch_add_explicit(&g_h2o->n_2xx, 1, memory_order_relaxed);
     else if (status >= 300 && status < 400)
-        g_h2o->n_3xx++;
+        atomic_fetch_add_explicit(&g_h2o->n_3xx, 1, memory_order_relaxed);
     else if (status >= 400 && status < 500)
-        g_h2o->n_4xx++;
+        atomic_fetch_add_explicit(&g_h2o->n_4xx, 1, memory_order_relaxed);
     else if (status >= 500 && status < 600)
-        g_h2o->n_5xx++;
+        atomic_fetch_add_explicit(&g_h2o->n_5xx, 1, memory_order_relaxed);
     else
-        g_h2o->n_other++;
+        atomic_fetch_add_explicit(&g_h2o->n_other, 1, memory_order_relaxed);
     if (strcmp(auth, "ok") == 0)
-        g_h2o->n_auth_ok++;
+        atomic_fetch_add_explicit(&g_h2o->n_auth_ok, 1, memory_order_relaxed);
     else if (strcmp(auth, "fail") == 0)
-        g_h2o->n_auth_fail++;
+        atomic_fetch_add_explicit(&g_h2o->n_auth_fail, 1, memory_order_relaxed);
     else
-        g_h2o->n_auth_none++;
+        atomic_fetch_add_explicit(&g_h2o->n_auth_none, 1, memory_order_relaxed);
 
-    if (g_h2o->log_level < DAVLOG_INFO || !g_h2o->log_fp)
+    pthread_mutex_lock(&g_h2o->log_mu);
+    if (g_h2o->log_level < DAVLOG_INFO || !g_h2o->log_fp) {
+        pthread_mutex_unlock(&g_h2o->log_mu);
         return;
+    }
     char ts[32];
     time_t now = time(NULL);
     struct tm tmv;
@@ -384,6 +414,7 @@ static void note_request(const char *peer, const char *method, char *path, int s
             method[0] ? method : "-", path[0] ? path : "-", status, (unsigned long long)bytes, auth,
             usrbuf);
     fflush(g_h2o->log_fp);
+    pthread_mutex_unlock(&g_h2o->log_mu);
 }
 
 /* Render the Prometheus counters and serve them. Caller has
@@ -416,11 +447,16 @@ static void serve_metrics(h2o_req_t *req) {
         "# HELP alldav_uptime_seconds Seconds since server start\n"
         "# TYPE alldav_uptime_seconds gauge\n"
         "alldav_uptime_seconds %ld\n",
-        (unsigned long long)g_h2o->n_2xx, (unsigned long long)g_h2o->n_3xx,
-        (unsigned long long)g_h2o->n_4xx, (unsigned long long)g_h2o->n_5xx,
-        (unsigned long long)g_h2o->n_other, (unsigned long long)g_h2o->n_bytes,
-        (unsigned long long)g_h2o->n_auth_ok, (unsigned long long)g_h2o->n_auth_fail,
-        (unsigned long long)g_h2o->n_auth_none, (unsigned long long)g_h2o->n_rate_limited, up);
+        (unsigned long long)atomic_load_explicit(&g_h2o->n_2xx, memory_order_relaxed),
+        (unsigned long long)atomic_load_explicit(&g_h2o->n_3xx, memory_order_relaxed),
+        (unsigned long long)atomic_load_explicit(&g_h2o->n_4xx, memory_order_relaxed),
+        (unsigned long long)atomic_load_explicit(&g_h2o->n_5xx, memory_order_relaxed),
+        (unsigned long long)atomic_load_explicit(&g_h2o->n_other, memory_order_relaxed),
+        (unsigned long long)atomic_load_explicit(&g_h2o->n_bytes, memory_order_relaxed),
+        (unsigned long long)atomic_load_explicit(&g_h2o->n_auth_ok, memory_order_relaxed),
+        (unsigned long long)atomic_load_explicit(&g_h2o->n_auth_fail, memory_order_relaxed),
+        (unsigned long long)atomic_load_explicit(&g_h2o->n_auth_none, memory_order_relaxed),
+        (unsigned long long)atomic_load_explicit(&g_h2o->n_rate_limited, memory_order_relaxed), up);
     if (n < 0)
         n = 0;
     if ((size_t)n >= sizeof(body))
@@ -602,7 +638,9 @@ static bool rights_allows_path(bool write_op, const char *path, const char *prin
             return true;
         /* fall through to owner comparison */
         break;
-    case DAVRIGHTS_FILE:
+    case DAVRIGHTS_FILE: {
+        bool allowed = false;
+        pthread_mutex_lock(&g_h2o->rights_mu);
         for (size_t i = 0; i < g_h2o->ngrants; i++) {
             const dav_rights_grant_t *g = &g_h2o->grants[i];
             if (strcmp(g->user, "*") != 0 && strcmp(g->user, principal) != 0)
@@ -610,9 +648,12 @@ static bool rights_allows_path(bool write_op, const char *path, const char *prin
             size_t cl = strlen(g->collection);
             if (strncmp(path, g->collection, cl) != 0)
                 continue;
-            return write_op ? g->can_write : g->can_read;
+            allowed = write_op ? g->can_write : g->can_read;
+            break;
         }
-        return false;
+        pthread_mutex_unlock(&g_h2o->rights_mu);
+        return allowed;
+    }
     case DAVRIGHTS_OWNER_ONLY:
         break;
     }
@@ -750,22 +791,29 @@ static int rl_bucket(const char *peer, const char *user) {
 /* True when the bucket has no token to spend on a verification
  * attempt; *retry_after gets seconds until the next token. */
 static bool rl_limited(const char *peer, const char *user, long *retry_after) {
+    pthread_mutex_lock(&g_h2o->rl_mu);
     int idx = rl_bucket(peer, user);
     double tokens = g_h2o->rl_buckets[idx].tokens;
-    if (tokens >= 1.0)
+    if (tokens >= 1.0) {
+        pthread_mutex_unlock(&g_h2o->rl_mu);
         return false;
+    }
     double wait = (1.0 - tokens) * (double)g_h2o->rl_refill_seconds;
     long w = (long)(wait + 0.999);
     *retry_after = w < 1 ? 1 : w;
+    pthread_mutex_unlock(&g_h2o->rl_mu);
     return true;
 }
 
 static void rl_fail(const char *peer, const char *user) {
+    pthread_mutex_lock(&g_h2o->rl_mu);
     int idx = rl_bucket(peer, user);
     if (g_h2o->rl_buckets[idx].tokens > 0)
         g_h2o->rl_buckets[idx].tokens -= 1.0;
+    pthread_mutex_unlock(&g_h2o->rl_mu);
     /* fail2ban-friendly audit line, emitted at every log level.
      * Sanitised like the access log; never carries the password. */
+    pthread_mutex_lock(&g_h2o->log_mu);
     if (g_h2o->log_fp) {
         char ts[32];
         struct tm tmv;
@@ -781,11 +829,14 @@ static void rl_fail(const char *peer, const char *user) {
         fprintf(g_h2o->log_fp, "auth-failure %s peer=%s user=%s\n", ts, pbuf, ubuf);
         fflush(g_h2o->log_fp);
     }
+    pthread_mutex_unlock(&g_h2o->log_mu);
 }
 
 static void rl_reset(const char *peer, const char *user) {
+    pthread_mutex_lock(&g_h2o->rl_mu);
     int idx = rl_bucket(peer, user);
     g_h2o->rl_buckets[idx].tokens = (double)g_h2o->rl_max_failures;
+    pthread_mutex_unlock(&g_h2o->rl_mu);
 }
 
 static int dav_on_req(h2o_handler_t *self, h2o_req_t *req) {
@@ -834,8 +885,8 @@ static int dav_on_req(h2o_handler_t *self, h2o_req_t *req) {
     /* /metrics: exact root-relative path, GET only, loopback peer
      * only. Anything else falls through to normal dispatch (no
      * existence leak for remote callers). */
-    if (g_h2o->metrics_enabled && peer_loop && strcmp(norm, "/metrics") == 0 &&
-        strcmp(req_method, "GET") == 0) {
+    if (atomic_load_explicit(&g_h2o->metrics_enabled, memory_order_relaxed) && peer_loop &&
+        strcmp(norm, "/metrics") == 0 && strcmp(req_method, "GET") == 0) {
         serve_metrics(req);
         char mpath[DAV_MAX_PATH];
         snprintf(mpath, sizeof(mpath), "%s", norm);
@@ -917,14 +968,15 @@ static int dav_on_req(h2o_handler_t *self, h2o_req_t *req) {
         resp.status = 429;
         dav_response_set_header(&resp, "Retry-After", ra);
         dav_response_set_header(&resp, "WWW-Authenticate", "Basic realm=\"alldav\"");
-        g_h2o->n_rate_limited++;
+        atomic_fetch_add_explicit(&g_h2o->n_rate_limited, 1, memory_order_relaxed);
     } else if (auth_unavailable) {
         resp.status = 503;
         dav_response_set_header(&resp, "WWW-Authenticate", "Basic realm=\"alldav\"");
     } else if (auth_failed) {
         resp.status = 401;
         dav_response_set_header(&resp, "WWW-Authenticate", "Basic realm=\"alldav\"");
-    } else if ((long)dreq.body_len > g_h2o->max_body_bytes) {
+    } else if ((long)dreq.body_len >
+               atomic_load_explicit(&g_h2o->max_body_bytes, memory_order_relaxed)) {
         /* Adapter-level cap ([limits] max_body_bytes). h2o's own
          * entity cap is set one byte higher so oversize attempts
          * reach here and get logged/counted instead of dying in
@@ -1169,7 +1221,7 @@ static void on_proxy_read(h2o_socket_t *sock, const char *err) {
             h2o_socket_setpeername(sock, (struct sockaddr *)&a, (socklen_t)sizeof(a));
         }
         free(st);
-        h2o_accept(&g_h2o->accept, sock);
+        h2o_accept(&tls_worker->accept, sock);
     } else if (r < 0) {
         proxy_close_and_free(sock);
     }
@@ -1178,7 +1230,8 @@ static void on_proxy_read(h2o_socket_t *sock, const char *err) {
 
 static void on_accept(h2o_socket_t *listener, const char *err) {
     h2o_socket_t *sock;
-    if (err != NULL)
+    davh2o_worker_t *w = (davh2o_worker_t *)listener->data;
+    if (err != NULL || !w)
         return;
     if ((sock = h2o_evloop_socket_accept(listener)) == NULL)
         return;
@@ -1192,7 +1245,7 @@ static void on_accept(h2o_socket_t *listener, const char *err) {
         h2o_socket_read_start(sock, on_proxy_read);
         return;
     }
-    h2o_accept(&g_h2o->accept, sock);
+    h2o_accept(&w->accept, sock);
 }
 
 static int setup_ssl_ctx(const char *cert_file, const char *key_file) {
@@ -1215,14 +1268,17 @@ static int setup_ssl_ctx(const char *cert_file, const char *key_file) {
      * HTTP/1.1 request shape. HTTP/2 support is a later phase. */
     static const h2o_iovec_t http1_alpn[] = {{(char *)"http/1.1", 8}, {NULL, 0}};
     h2o_ssl_register_alpn_protocols(ssl_ctx, http1_alpn);
+    /* Per-thread accept contexts pick this up at thread start. */
     g_h2o->ssl_ctx = ssl_ctx;
-    g_h2o->accept.ssl_ctx = ssl_ctx;
     return 0;
 }
 
-static int create_listener(void) {
-    int fd, reuseaddr_flag = 1, v6only = 1;
-    h2o_socket_t *sock;
+/* Bind one listener (SO_REUSEPORT so N threads can share the
+ * port; with one worker it is just a normal bind). The fd is
+ * bound/listening here but registered with an evloop only inside
+ * its owning thread. */
+static int bind_listener_fd(void) {
+    int fd, reuseaddr_flag = 1, reuseport_flag = 1, v6only = 1;
     char portbuf[16];
     snprintf(portbuf, sizeof(portbuf), "%ld", g_h2o->port);
     struct addrinfo hints;
@@ -1241,6 +1297,9 @@ static int create_listener(void) {
         return -1;
     }
     (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuseaddr_flag, sizeof(reuseaddr_flag));
+#if defined(SO_REUSEPORT)
+    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &reuseport_flag, sizeof(reuseport_flag));
+#endif
     if (res->ai_family == AF_INET6)
         (void)setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
     if (bind(fd, res->ai_addr, res->ai_addrlen) != 0 || listen(fd, SOMAXCONN) != 0) {
@@ -1250,9 +1309,7 @@ static int create_listener(void) {
         return -1;
     }
     freeaddrinfo(res);
-    sock = h2o_evloop_socket_create(g_h2o->ctx.loop, fd, H2O_SOCKET_FLAG_DONT_READ);
-    h2o_socket_read_start(sock, on_accept);
-    return 0;
+    return fd;
 }
 
 /* ---------- SIGHUP self-pipe (reload on the evloop thread) ---------- */
@@ -1294,9 +1351,19 @@ static int log_open_into(const char *path, FILE **fp_out, bool *owned_out) {
     return 0;
 }
 
+static int reconfigure_log_locked(davlog_level_t level, const char *log_file, bool metrics_enabled);
+
 int davh2o_reconfigure_log(davlog_level_t level, const char *log_file, bool metrics_enabled) {
     if (!g_h2o)
         return -1;
+    pthread_mutex_lock(&g_h2o->log_mu);
+    int rc = reconfigure_log_locked(level, log_file, metrics_enabled);
+    pthread_mutex_unlock(&g_h2o->log_mu);
+    return rc;
+}
+
+static int reconfigure_log_locked(davlog_level_t level, const char *log_file,
+                                  bool metrics_enabled) {
     const char *cur = g_h2o->log_file;
     bool same = (cur == log_file) || (cur && log_file && strcmp(cur, log_file) == 0);
     if (!same) {
@@ -1314,7 +1381,7 @@ int davh2o_reconfigure_log(davlog_level_t level, const char *log_file, bool metr
             fclose(old);
     }
     g_h2o->log_level = level;
-    g_h2o->metrics_enabled = metrics_enabled;
+    atomic_store_explicit(&g_h2o->metrics_enabled, metrics_enabled, memory_order_relaxed);
     return 0;
 }
 
@@ -1334,12 +1401,14 @@ int davh2o_reconfigure_rights(davrights_mode_t mode, const char *rights_file) {
         if (rights_parse_file(rights_file, &grants, &n) != 0)
             return -1;
     }
+    pthread_mutex_lock(&g_h2o->rights_mu);
     rights_grants_free(g_h2o->grants, g_h2o->ngrants);
     g_h2o->grants = grants;
     g_h2o->ngrants = n;
     free(g_h2o->rights_file);
     g_h2o->rights_file = rights_file ? strdup(rights_file) : NULL;
     g_h2o->rights_mode = mode;
+    pthread_mutex_unlock(&g_h2o->rights_mu);
     return 0;
 }
 
@@ -1347,19 +1416,26 @@ int davh2o_reconfigure_rate_limit(long max_failures, long refill_seconds) {
     if (!g_h2o || max_failures < 1 || max_failures > 100000 || refill_seconds < 1 ||
         refill_seconds > 86400)
         return -1;
+    pthread_mutex_lock(&g_h2o->rl_mu);
     g_h2o->rl_max_failures = max_failures;
     g_h2o->rl_refill_seconds = refill_seconds;
+    pthread_mutex_unlock(&g_h2o->rl_mu);
     return 0;
 }
 
 int davh2o_reconfigure_limits(long max_body_bytes) {
     if (!g_h2o || max_body_bytes < DAVH2O_MIN_BODY || max_body_bytes > DAVH2O_MAX_BODY)
         return -1;
-    g_h2o->max_body_bytes = max_body_bytes;
-    /* Keep h2o's protocol-layer cap one byte above the adapter cap
-     * (see dav_on_req): oversize bodies still reach the handler,
-     * get a logged 413, and memory stays bounded by cap+1. */
-    g_h2o->config.max_request_entity_size = (size_t)max_body_bytes + 1;
+    atomic_store_explicit(&g_h2o->max_body_bytes, max_body_bytes, memory_order_relaxed);
+    /* The h2o protocol-layer entity cap is intentionally NOT
+     * updated here: globalconf is read by every worker thread's
+     * HTTP/1.1 reader (mutating it races; TSan-verified), and the
+     * adapter check above is the authoritative 413. The h2o cap
+     * remains at its startup value (startup cap+1; see dav_on_req)
+     * as a memory bound. Consequence: raising the limit beyond
+     * the startup value needs a restart to take full effect -
+     * bodies between the startup cap and the new cap get h2o's
+     * unlogged protocol-layer 413. */
     return 0;
 }
 
@@ -1454,6 +1530,60 @@ static int drop_privileges(davh2o_ctx_t *ctx) {
     return 0;
 }
 
+/* One loop thread: own evloop + h2o context + listener socket.
+ * Thread 0 additionally owns the SIGHUP pipe socket so the reload
+ * callback runs exactly once. */
+static void *worker_main(void *arg) {
+    davh2o_worker_t *w = (davh2o_worker_t *)arg;
+    tls_worker = w;
+    w->loop = h2o_evloop_create();
+    h2o_context_init(&w->ctx, w->loop, &g_h2o->config);
+    w->accept.ctx = &w->ctx;
+    w->accept.hosts = g_h2o->config.hosts;
+    if (g_h2o->ssl_ctx)
+        w->accept.ssl_ctx = g_h2o->ssl_ctx;
+#ifdef ALLDAV_HAVE_LDAP
+    if (g_h2o->ldap_cfg) {
+        ad_ldap_err_t le = ad_ldap_open(g_h2o->ldap_cfg, &w->ldap);
+        if (le != AD_LDAP_OK)
+            fprintf(stderr,
+                    "davh2o: worker LDAP open failed (%d); LDAP auth unavailable on this thread\n",
+                    (int)le);
+    }
+#endif
+    h2o_socket_t *lsock =
+        h2o_evloop_socket_create(w->loop, w->listen_fd, H2O_SOCKET_FLAG_DONT_READ);
+    lsock->data = w;
+    h2o_socket_read_start(lsock, on_accept);
+    if (w == &g_h2o->workers[0] && g_h2o->hup_rfd >= 0) {
+        /* No DONT_READ flag (that is for listener sockets whose
+         * accept callback does its own reads): the evloop must
+         * drain the pipe itself, or the level-triggered epoll
+         * entry refires forever and the callback spins. */
+        h2o_socket_t *hsock = h2o_evloop_socket_create(w->loop, g_h2o->hup_rfd, 0);
+        h2o_socket_read_start(hsock, on_hup_read);
+    }
+    /* h2o_evloop_run returns -1 when epoll_wait is interrupted
+     * (EINTR, e.g. by SIGHUP): that is not a fatal error - the
+     * self-pipe byte is already queued and the next iteration
+     * delivers it. Any other -1 ends this worker. */
+    for (;;) {
+        errno = 0;
+        if (h2o_evloop_run(w->loop, INT32_MAX) == 0)
+            continue;
+        if (errno == EINTR)
+            continue;
+        break;
+    }
+#ifdef ALLDAV_HAVE_LDAP
+    if (w->ldap) {
+        ad_ldap_close(w->ldap);
+        w->ldap = NULL;
+    }
+#endif
+    return NULL;
+}
+
 int davh2o_serve(const davh2o_options_t *options) {
     if (!options || !options->store || options->port <= 0 || options->port > 65535)
         return -1;
@@ -1477,9 +1607,30 @@ int davh2o_serve(const davh2o_options_t *options) {
     ctx.log_file = options->log_file ? strdup(options->log_file) : NULL;
     ctx.log_fp = stderr;
     ctx.log_fp_owned = false;
-    ctx.metrics_enabled = options->metrics_enabled;
-    ctx.max_body_bytes =
-        options->max_body_bytes > 0 ? options->max_body_bytes : DAVH2O_DEFAULT_BODY;
+    atomic_store_explicit(&ctx.metrics_enabled, options->metrics_enabled, memory_order_relaxed);
+    atomic_store_explicit(&ctx.max_body_bytes,
+                          options->max_body_bytes > 0 ? options->max_body_bytes
+                                                      : DAVH2O_DEFAULT_BODY,
+                          memory_order_relaxed);
+    ctx.nworkers = options->workers > 0 ? options->workers : 1;
+    pthread_mutex_init(&ctx.log_mu, NULL);
+    pthread_mutex_init(&ctx.rl_mu, NULL);
+    pthread_mutex_init(&ctx.rights_mu, NULL);
+    ctx.workers = calloc((size_t)ctx.nworkers, sizeof(davh2o_worker_t));
+    if (!ctx.workers) {
+        free(ctx.basic_user);
+        free(ctx.basic_pass);
+        free(ctx.apppw_store_dir);
+        free(ctx.host);
+        free(ctx.tls_cert_file);
+        free(ctx.tls_key_file);
+        free(ctx.log_file);
+        free(ctx.drop_user);
+        free(ctx.drop_group);
+        free(ctx.rights_file);
+        free(ctx.storage_uid);
+        return -1;
+    }
     ctx.rl_max_failures = options->auth_max_failures > 0 ? options->auth_max_failures : 10;
     ctx.rl_refill_seconds = options->auth_refill_seconds > 0 ? options->auth_refill_seconds : 6;
     ctx.drop_user = options->drop_user ? strdup(options->drop_user) : NULL;
@@ -1489,7 +1640,11 @@ int davh2o_serve(const davh2o_options_t *options) {
     ctx.storage_uid = options->storage_uid ? strdup(options->storage_uid) : NULL;
 #ifdef ALLDAV_HAVE_LDAP
     if (options->ldap) {
-        ad_ldap_err_t le = ad_ldap_open(options->ldap, &ctx.ldap);
+        /* Probe-open once here so a malformed LDAP configuration
+         * refuses startup on this thread; each worker thread then
+         * opens its own backend (per-thread pools, Sec. 11.1). */
+        ad_ldap_t *probe = NULL;
+        ad_ldap_err_t le = ad_ldap_open(options->ldap, &probe);
         if (le != AD_LDAP_OK) {
             fprintf(stderr, "davh2o: LDAP backend rejected configuration (%d)\n", (int)le);
             free(ctx.basic_user);
@@ -1503,9 +1658,11 @@ int davh2o_serve(const davh2o_options_t *options) {
             free(ctx.drop_group);
             free(ctx.rights_file);
             free(ctx.storage_uid);
-            ldap_ctx_close(&ctx);
+            free(ctx.workers);
             return -1;
         }
+        ad_ldap_close(probe);
+        ctx.ldap_cfg = options->ldap;
     }
 #else
     if (options->ldap) {
@@ -1521,7 +1678,7 @@ int davh2o_serve(const davh2o_options_t *options) {
         free(ctx.drop_group);
         free(ctx.rights_file);
         free(ctx.storage_uid);
-        ldap_ctx_close(&ctx);
+        free(ctx.workers);
         return -1;
     }
 #endif
@@ -1542,6 +1699,7 @@ int davh2o_serve(const davh2o_options_t *options) {
             free(ctx.rights_file);
             free(ctx.storage_uid);
             ldap_ctx_close(&ctx);
+            free(ctx.workers);
             return -1;
         }
     }
@@ -1568,6 +1726,7 @@ int davh2o_serve(const davh2o_options_t *options) {
             free(ctx.rights_file);
             free(ctx.storage_uid);
             ldap_ctx_close(&ctx);
+            free(ctx.workers);
             return -1;
         }
         ctx.log_fp = fp;
@@ -1588,6 +1747,7 @@ int davh2o_serve(const davh2o_options_t *options) {
         free(ctx.rights_file);
         free(ctx.storage_uid);
         ldap_ctx_close(&ctx);
+        free(ctx.workers);
         if (ctx.log_fp_owned)
             fclose(ctx.log_fp);
         return -1;
@@ -1597,15 +1757,13 @@ int davh2o_serve(const davh2o_options_t *options) {
     signal(SIGPIPE, SIG_IGN);
     h2o_config_init(&ctx.config);
     /* h2o protocol-layer entity cap: adapter cap + 1 (see above). */
-    ctx.config.max_request_entity_size = (size_t)ctx.max_body_bytes + 1;
+    ctx.config.max_request_entity_size =
+        (size_t)atomic_load_explicit(&ctx.max_body_bytes, memory_order_relaxed) + 1;
     h2o_hostconf_t *hostconf =
         h2o_config_register_host(&ctx.config, h2o_iovec_init(H2O_STRLIT("default")), 65535);
     h2o_pathconf_t *pathconf = h2o_config_register_path(hostconf, "/", 0);
     h2o_handler_t *handler = h2o_create_handler(pathconf, sizeof(*handler));
     handler->on_req = dav_on_req;
-    h2o_context_init(&ctx.ctx, h2o_evloop_create(), &ctx.config);
-    ctx.accept.ctx = &ctx.ctx;
-    ctx.accept.hosts = ctx.config.hosts;
     if (ctx.tls_cert_file && ctx.tls_key_file &&
         setup_ssl_ctx(ctx.tls_cert_file, ctx.tls_key_file) != 0) {
         g_h2o = NULL;
@@ -1622,12 +1780,21 @@ int davh2o_serve(const davh2o_options_t *options) {
         free(ctx.rights_file);
         free(ctx.storage_uid);
         ldap_ctx_close(&ctx);
+        free(ctx.workers);
         if (ctx.log_fp_owned)
             fclose(ctx.log_fp);
         return -1;
     }
-    int rc = create_listener();
+    int rc = 0;
+    for (int i = 0; i < ctx.nworkers && rc == 0; i++) {
+        ctx.workers[i].listen_fd = bind_listener_fd();
+        if (ctx.workers[i].listen_fd < 0)
+            rc = -1;
+    }
     if (rc != 0) {
+        for (int i = 0; i < ctx.nworkers; i++)
+            if (ctx.workers[i].listen_fd > 0)
+                close(ctx.workers[i].listen_fd);
         g_h2o = NULL;
         free(ctx.basic_user);
         free(ctx.basic_pass);
@@ -1642,6 +1809,7 @@ int davh2o_serve(const davh2o_options_t *options) {
         free(ctx.rights_file);
         free(ctx.storage_uid);
         ldap_ctx_close(&ctx);
+        free(ctx.workers);
         if (ctx.log_fp_owned)
             fclose(ctx.log_fp);
         if (ctx.ssl_ctx)
@@ -1665,6 +1833,7 @@ int davh2o_serve(const davh2o_options_t *options) {
         free(ctx.rights_file);
         free(ctx.storage_uid);
         ldap_ctx_close(&ctx);
+        free(ctx.workers);
         if (ctx.log_fp_owned)
             fclose(ctx.log_fp);
         if (ctx.ssl_ctx)
@@ -1685,31 +1854,59 @@ int davh2o_serve(const davh2o_options_t *options) {
             sigemptyset(&sa.sa_mask);
             sa.sa_flags = SA_RESTART;
             sigaction(SIGHUP, &sa, NULL);
-            /* No DONT_READ flag (that is for listener sockets whose
-             * accept callback does its own reads): the evloop must
-             * drain the pipe itself, or the level-triggered epoll
-             * entry refires forever and the callback spins. */
-            h2o_socket_t *hsock = h2o_evloop_socket_create(ctx.ctx.loop, fds[0], 0);
-            h2o_socket_read_start(hsock, on_hup_read);
         }
     }
-    fprintf(ctx.log_fp, "davh2o root=%s %s:%ld mount=%s%s%s\n",
-            options->root_label ? options->root_label : "?", ctx.host, options->port,
-            ctx.mount[0] ? ctx.mount : "/", ctx.ssl_ctx ? " tls" : "",
-            ctx.proxy_protocol ? " proxy" : "");
-    fflush(ctx.log_fp);
-    /* h2o_evloop_run returns -1 when epoll_wait is interrupted
-     * (EINTR, e.g. by SIGHUP): that is not a fatal error - the
-     * self-pipe byte is already queued and the next iteration
-     * delivers it. Any other -1 ends the loop. */
-    for (;;) {
-        errno = 0;
-        if (h2o_evloop_run(ctx.ctx.loop, INT32_MAX) == 0)
-            continue;
-        if (errno == EINTR)
-            continue;
-        break;
+    {
+        pthread_mutex_lock(&ctx.log_mu);
+        fprintf(ctx.log_fp, "davh2o root=%s %s:%ld mount=%s%s%s workers=%d\n",
+                options->root_label ? options->root_label : "?", ctx.host, options->port,
+                ctx.mount[0] ? ctx.mount : "/", ctx.ssl_ctx ? " tls" : "",
+                ctx.proxy_protocol ? " proxy" : "", ctx.nworkers);
+        fflush(ctx.log_fp);
+        pthread_mutex_unlock(&ctx.log_mu);
     }
+    int spawned = 0;
+    for (int i = 0; i < ctx.nworkers; i++) {
+        if (pthread_create(&ctx.workers[i].tid, NULL, worker_main, &ctx.workers[i]) != 0) {
+            fprintf(stderr, "davh2o: pthread_create failed for worker %d\n", i);
+            break;
+        }
+        ctx.workers[i].started = true;
+        spawned++;
+    }
+    if (spawned == 0) {
+        g_h2o = NULL;
+        for (int i = 0; i < ctx.nworkers; i++)
+            if (ctx.workers[i].listen_fd > 0)
+                close(ctx.workers[i].listen_fd);
+        free(ctx.basic_user);
+        free(ctx.basic_pass);
+        free(ctx.apppw_store_dir);
+        free(ctx.host);
+        free(ctx.tls_cert_file);
+        free(ctx.tls_key_file);
+        free(ctx.log_file);
+        free(ctx.drop_user);
+        free(ctx.drop_group);
+        rights_grants_free(ctx.grants, ctx.ngrants);
+        free(ctx.rights_file);
+        free(ctx.storage_uid);
+        ldap_ctx_close(&ctx);
+        free(ctx.workers);
+        if (ctx.log_fp_owned)
+            fclose(ctx.log_fp);
+        if (ctx.ssl_ctx)
+            SSL_CTX_free(ctx.ssl_ctx);
+        pthread_mutex_destroy(&ctx.log_mu);
+        pthread_mutex_destroy(&ctx.rl_mu);
+        pthread_mutex_destroy(&ctx.rights_mu);
+        return -1;
+    }
+    for (int i = 0; i < spawned; i++)
+        pthread_join(ctx.workers[i].tid, NULL);
+    for (int i = 0; i < ctx.nworkers; i++)
+        if (ctx.workers[i].listen_fd > 0)
+            close(ctx.workers[i].listen_fd);
     g_h2o = NULL;
     g_hup_wfd = -1;
     signal(SIGHUP, SIG_DFL);
@@ -1730,9 +1927,13 @@ int davh2o_serve(const davh2o_options_t *options) {
     free(ctx.rights_file);
     free(ctx.storage_uid);
     ldap_ctx_close(&ctx);
+    free(ctx.workers);
     if (ctx.log_fp_owned)
         fclose(ctx.log_fp);
     if (ctx.ssl_ctx)
         SSL_CTX_free(ctx.ssl_ctx);
+    pthread_mutex_destroy(&ctx.log_mu);
+    pthread_mutex_destroy(&ctx.rl_mu);
+    pthread_mutex_destroy(&ctx.rights_mu);
     return 0;
 }

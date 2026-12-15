@@ -69,6 +69,8 @@ typedef struct {
     const ad_ldap_config_t *ldap;       /* borrowed; opened (deep-copied) by
                                            serve; NULL = LDAP off. Requires
                                            ALLDAV_HAVE_LDAP build. */
+    int workers;                        /* loop threads (one h2o context + SO_REUSEPORT
+                                           listener each, DESIGN Sec. 4); <=0 = 1 */
     /* SIGHUP reload hook: invoked on the evloop thread when SIGHUP
      * arrives. NULL = default disposition (terminate). */
     void (*on_sighup)(void *ud);
