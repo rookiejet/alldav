@@ -38,14 +38,12 @@ jobs:
       - name: Fetch vendored deps (git-ignored in this repo)
         run: |
           git clone --recurse-submodules https://github.com/h2o/h2o deps/h2o
-          # Litmus 0.18 release tarball ships a pre-generated
-          # configure (a git clone needs autoreconf, which is
-          # toolchain-sensitive); the neon submodule is not
-          # needed since we link the system neon (--with-neon).
-          curl -fsSL https://www.webdav.org/neon/litmus/litmus-0.18.tar.gz \
-            | tar xz -C deps
-          mv deps/litmus-0.18 deps/litmus
-          (cd deps/litmus && ./configure --with-neon=/usr && make -j"$(nproc)")
+          # Litmus has no configure in git; upstream's own CI
+          # uses ./autogen.sh (aclocal -I neon/macros -I m4).
+          # Pin the 0.18 release commit for reproducibility.
+          git clone --recurse-submodules https://github.com/notroj/litmus deps/litmus
+          git -C deps/litmus checkout 397b8de0eb95e173d7326b2318d010e7873cbc28
+          (cd deps/litmus && ./autogen.sh && ./configure --with-neon=/usr && make -j"$(nproc)")
 
       - name: Create python venvs (tester + radicale)
         run: |
