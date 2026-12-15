@@ -1113,6 +1113,71 @@ static dav_store_t *nc_open_upload_store(dav_store_t *file_store) {
     return dav_store_open_fs(up, &err);
 }
 
+/* Newest mtime (ns) anywhere in an upload session tree: the
+ * session collection itself, its chunks, and anything nested.
+ * Returns 0 when nothing could be statted (ages unknown). */
+static int64_t nc_session_newest_mtime(dav_store_t *store, const char *path) {
+    dav_meta_t m;
+    dav_meta_init(&m);
+    if (store->ops->stat(store, path, &m) != DAV_OK) {
+        dav_meta_free(&m);
+        return 0;
+    }
+    int64_t newest = m.mtime_ns;
+    bool coll = m.kind == DAV_RES_COLLECTION;
+    dav_meta_free(&m);
+    if (!coll)
+        return newest;
+    dav_meta_t *kids = NULL;
+    size_t nk = 0;
+    if (store->ops->list(store, path, &kids, &nk) != DAV_OK)
+        return newest;
+    for (size_t i = 0; i < nk; i++) {
+        int64_t k = nc_session_newest_mtime(store, kids[i].path);
+        if (k > newest)
+            newest = k;
+        dav_meta_free(&kids[i]);
+    }
+    free(kids);
+    return newest;
+}
+
+static int64_t nc_upload_expiry_seconds(const dav_nextcloud_options_t *options) {
+    if (!options || options->upload_expiry_seconds == 0)
+        return DAV_NC_UPLOAD_EXPIRY_SECONDS;
+    return options->upload_expiry_seconds;
+}
+
+static int nc_sweep_store(dav_store_t *up, int64_t expiry_seconds) {
+    if (expiry_seconds < 0)
+        return 0;
+    int64_t now_ns = (int64_t)time(NULL) * 1000000000LL;
+    int64_t limit_ns = expiry_seconds * 1000000000LL;
+    dav_meta_t *users = NULL;
+    size_t nusers = 0;
+    if (up->ops->list(up, "/", &users, &nusers) != DAV_OK)
+        return 0;
+    int removed = 0;
+    for (size_t i = 0; i < nusers; i++) {
+        dav_meta_t *sessions = NULL;
+        size_t nsess = 0;
+        if (up->ops->list(up, users[i].path, &sessions, &nsess) == DAV_OK) {
+            for (size_t j = 0; j < nsess; j++) {
+                int64_t newest = nc_session_newest_mtime(up, sessions[j].path);
+                if (newest > 0 && now_ns - newest > limit_ns) {
+                    if (nc_remove_tree(up, sessions[j].path) == DAV_OK)
+                        removed++;
+                }
+                dav_meta_free(&sessions[j]);
+            }
+            free(sessions);
+        }
+        dav_meta_free(&users[i]);
+    }
+    free(users);
+    return removed;
+}
+
 /* Map a public Destination (under the NC mount) to (target kind,
  * store path). Returns 0 ok. */
 static int nc_destination_route(const dav_nextcloud_options_t *opt, const dav_request_t *req,
@@ -1126,6 +1191,17 @@ static int nc_destination_route(const dav_nextcloud_options_t *opt, const dav_re
 /* ------------------------------------------------------------------ */
 /* dispatch                                                           */
 /* ------------------------------------------------------------------ */
+
+int dav_nextcloud_sweep_uploads(dav_store_t *store, const dav_nextcloud_options_t *options) {
+    if (!store)
+        return -1;
+    dav_store_t *up = nc_open_upload_store(store);
+    if (!up)
+        return -1;
+    int removed = nc_sweep_store(up, nc_upload_expiry_seconds(options));
+    dav_store_close(up);
+    return removed;
+}
 
 bool dav_nextcloud_is_request(const dav_nextcloud_options_t *options, const dav_request_t *req) {
     if (!req || !req->path)
@@ -1165,6 +1241,17 @@ dav_err_t dav_nextcloud_dispatch(dav_store_t *store, const dav_request_t *req,
             r.path = orig_path;
             resp->status = 501;
             return DAV_OK;
+        }
+        /* Opportunistic expiry sweep of abandoned sessions,
+           throttled to once a minute per process and never on the
+           request's own session path. */
+        {
+            static _Thread_local time_t last_sweep;
+            time_t now = time(NULL);
+            if (now - last_sweep >= 60) {
+                last_sweep = now;
+                (void)nc_sweep_store(up, nc_upload_expiry_seconds(options));
+            }
         }
         char session[DAV_MAX_PATH];
         int okpath = nc_upload_session_path(ri.user, ri.upload_id, session, sizeof(session));

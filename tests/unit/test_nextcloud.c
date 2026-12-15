@@ -5,7 +5,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
+#include <utime.h>
 
 #define CHECK(x)                                                                                   \
     do {                                                                                           \
@@ -18,7 +21,7 @@
 static dav_store_t *g_store;
 static char g_dir[256];
 
-static const dav_nextcloud_options_t g_nc = {"/remote.php/dav", "alice"};
+static const dav_nextcloud_options_t g_nc = {"/remote.php/dav", "alice", 0};
 
 static dav_err_t nc_req(const char *method, const char *path, const char *body,
                         const char *const *hdrs, size_t nhdrs, dav_response_t *resp) {
@@ -456,6 +459,51 @@ int main(void) {
         CHECK(contains(&resp, "<total>128</total>"));
         dav_response_free(&resp);
         dav_store_set_quota(g_store, 0);
+    }
+
+    /* --- chunk-upload expiry sweep --- */
+    {
+        const char *hm[] = {"Destination: http://example.com/remote.php/dav/files/alice/old.bin"};
+        CHECK(nc_req("MKCOL", "/remote.php/dav/uploads/alice/old1", NULL, hm, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 201);
+        dav_response_free(&resp);
+        CHECK(nc_req("PUT", "/remote.php/dav/uploads/alice/old1/1", "x", NULL, 0, &resp) == DAV_OK);
+        CHECK(resp.status == 201);
+        dav_response_free(&resp);
+        CHECK(nc_req("MKCOL", "/remote.php/dav/uploads/alice/fresh1", NULL, hm, 1, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 201);
+        dav_response_free(&resp);
+
+        /* age the whole old1 tree (session dir + chunk) past 24 h */
+        char pathbuf[1024];
+        snprintf(pathbuf, sizeof(pathbuf), "%s/.alldav.d/uploads/alice/old1/1", g_dir);
+        struct utimbuf oldt = {0};
+        oldt.actime = oldt.modtime = time(NULL) - 25 * 3600;
+        CHECK(utime(pathbuf, &oldt) == 0);
+        snprintf(pathbuf, sizeof(pathbuf), "%s/.alldav.d/uploads/alice/old1", g_dir);
+        CHECK(utime(pathbuf, &oldt) == 0);
+
+        dav_nextcloud_options_t ncdefault = {"/remote.php/dav", "alice", 0};
+        CHECK(dav_nextcloud_sweep_uploads(g_store, &ncdefault) == 1);
+        /* aged session gone (PROPFIND on the uploads area), fresh kept */
+        const char *h0[] = {"Depth: 0"};
+        CHECK(nc_req("PROPFIND", "/remote.php/dav/uploads/alice/old1", NULL, h0, 1, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 404);
+        dav_response_free(&resp);
+        CHECK(nc_req("PROPFIND", "/remote.php/dav/uploads/alice/fresh1", NULL, h0, 1, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 207);
+        dav_response_free(&resp);
+        /* nothing left to sweep; negative expiry disables the sweep */
+        CHECK(dav_nextcloud_sweep_uploads(g_store, &ncdefault) == 0);
+        dav_nextcloud_options_t ncdisabled = {"/remote.php/dav", "alice", -1};
+        snprintf(pathbuf, sizeof(pathbuf), "%s/.alldav.d/uploads/alice/fresh1", g_dir);
+        CHECK(utime(pathbuf, &oldt) == 0);
+        CHECK(dav_nextcloud_sweep_uploads(g_store, &ncdisabled) == 0);
+        /* re-enable: the aged fresh1 goes too */
+        CHECK(dav_nextcloud_sweep_uploads(g_store, &ncdefault) == 1);
     }
 
     dav_store_close(g_store);

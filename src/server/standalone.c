@@ -49,7 +49,7 @@ static const char *g_mount = "";
  * files/{user} segment (ALLDAV_NC_USER). Per-connection children
  * inherit these (fork snapshot). */
 static int g_nextcloud = 0;
-static dav_nextcloud_options_t g_nc_options = {"/remote.php/dav", NULL};
+static dav_nextcloud_options_t g_nc_options = {"/remote.php/dav", NULL, 0};
 
 static int dav_dispatch_or_nextcloud(dav_store_t *store, const dav_request_t *req,
                                      const char *mount, dav_response_t *resp) {
