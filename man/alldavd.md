@@ -24,13 +24,12 @@ unknown sections or keys are fatal, because a typo must never
 silently weaken security. Run with **-t** to validate a config
 file and print a summary without serving.
 
-Current slice status: serving is plain HTTP on a loopback bind
-only. TLS listeners, worker pools, privilege drop after bind,
-LDAP authentication, app passwords, and SIGHUP reload are later
-phases (DESIGN Sec. 11-12). The daemon refuses to start if the
-config enables TLS or a non-loopback host, rather than serving
-plaintext - so a config that passes `-t` today is also the config
-shape later phases will accept.
+Listeners support plain HTTP, TLS via `[tls]` (TLS 1.2+,
+HTTP/1.1), and PROXY protocol v1/v2 via `[server]
+proxy_protocol`. A plaintext bind to a non-loopback host is
+refused unless TLS or PROXY protocol is enabled. Worker pools,
+privilege drop after bind, LDAP authentication, and SIGHUP
+reload are later phases (DESIGN Sec. 11-12).
 
 # OPTIONS
 
@@ -71,9 +70,9 @@ ALLDAV_BASIC_USER, ALLDAV_BASIC_PASS
 : Config test passed, or clean shutdown.
 
 1
-: Config invalid, store could not be opened, unsupported
-  setting for this phase (TLS enabled, non-loopback host), or
-  listener failure.
+: Config invalid, store could not be opened, refused
+  plaintext non-loopback bind, TLS setup failure, or listener
+  failure.
 
 2
 : Usage error.

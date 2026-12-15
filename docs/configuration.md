@@ -22,26 +22,32 @@ A worked example ships in `examples/alldavd.ini`.
 
 ## Secrets
 
-Password and key material is only ever read from `*_file` keys
-(`[tls] private_key_file`, `[auth_ldap] bind_password_file`).
-The file must exist, be regular, and have mode 0600 or 0400;
-contents are trimmed of trailing newlines, held in memory, and
-never logged. There are no inline password keys to typo into
-world-readable config files.
+Password material is only ever read from `*_file` secret keys
+(`[auth_ldap] bind_password_file`): the file must exist, be
+regular, and have mode 0600 or 0400; contents are trimmed of
+trailing newlines, held in memory, and never logged. There are
+no inline password keys to typo into world-readable config
+files. `[tls] private_key_file` is a path, not a secret load:
+when TLS is enabled the loader stats it and requires mode 0600
+or 0400, and the TLS stack reads it at listener setup.
 
-## Current-phase refusals (slice 1)
+## Listeners: plain HTTP, TLS, PROXY protocol
 
-The daemon is mid-build (DESIGN Sec. 11-12 land in stages), so
-two settings that parse and validate today are refused at serve
-time rather than silently ignored:
+`[server] proxy_protocol = yes` makes the listener expect a
+PROXY protocol header (v1 text or v2 binary) on every
+connection before TLS or HTTP; connections without a valid
+header are closed. Use it when a load balancer or TLS
+terminator in front of alldavd forwards the original client
+address this way.
 
-- `[tls] enabled = yes` - TLS listeners have not landed; serving
-  plaintext instead would be a security downgrade.
-- `[server] host` other than loopback - same reason.
+`[tls] enabled = yes` serves HTTPS (TLS 1.2+, HTTP/1.1) using
+`certificate_file` and `private_key_file`. HTTP/2 is not yet
+negotiated (ALPN offers `http/1.1` only).
 
-`alldavd -t` still accepts both (it reports facts), so configs
-can be written ahead; only serve mode refuses. Remove the
-refusals as the TLS listener and worker-pool phases land.
+A plaintext bind to a non-loopback `[server] host` is refused
+at startup unless TLS is enabled or `proxy_protocol` is on -
+expose the daemon over TLS, or bind loopback behind a
+terminating proxy.
 
 ## SIGHUP, logging, metrics
 
