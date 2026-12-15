@@ -80,3 +80,28 @@ too slow per change on GitHub-hosted runners, the extended suites
 (lockbomb, longer fuzz) move to a scheduled workflow on those
 runners - the script already isolates them (`--extended`,
 `--fuzz-seconds`), so that change is workflow-only.
+
+## Fuzz corpus policy
+
+The seed corpora under `tests/fuzz/corpus/<harness>/` are tracked
+in git. They are the deterministic starting point for both the
+`fuzz-seed` replay stage and the `fuzz-short` bursts, so local
+runs, CI runs, and archived results all start from the same
+inputs. Coverage-guided discoveries are not exactly reproducible
+(a re-run may find equivalent inputs but rarely the same ones),
+which is why valuable discoveries are committed rather than left
+only in a developer's work directory.
+
+When a fuzz run produces new inputs:
+
+- Commit crash and regression inputs promptly, with the harness
+  fix or other reason they matter.
+- Commit grown inputs selectively when they add coverage or
+  preserve a useful parser state; avoid near-duplicates that
+  differ only by line endings or incidental bytes.
+- Keep temporary libFuzzer output and crash artifacts outside
+  the tracked corpus (the gate already writes them under
+  `.gate-work/`).
+- Treat corpus files as binary. `.gitattributes` marks
+  `tests/fuzz/corpus/**` binary so Git does not normalize CRLF,
+  LF, or embedded bytes on checkout.
