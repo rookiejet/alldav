@@ -4,10 +4,12 @@
 /*
  * Authentication backends (libdavauth, DESIGN Sec. 11).
  *
- * This slice implements the app-password backend: per-device
- * credentials verified against Argon2id PHC hashes in a 0600 store
- * file per user. LDAP composes in front of it in a later phase
- * behind the same verify entry point. Passwords themselves are
+ * The app-password backend verifies per-device credentials
+ * against Argon2id PHC hashes in a 0600 store file per user. The
+ * LDAP backend does a service-bind search + user rebind and
+ * returns the canonical uid attribute as principal. The adapter
+ * composes LDAP first, then app passwords, then the test stub.
+ * Passwords themselves are
  * never stored, logged, or compared in plaintext anywhere.
  */
 
@@ -61,5 +63,43 @@ ad_auth_err_t ad_apppw_list(const char *store_dir, const char *user, ad_apppw_en
  * AD_AUTH_ERR_NOTFOUND covers unknown user, unknown password, and
  * revoked credentials indistinguishably. */
 ad_auth_err_t ad_apppw_verify_user(const char *store_dir, const char *user, const char *password);
+
+/* ---- LDAP backend (DESIGN Sec. 11.1) ---- */
+
+typedef enum {
+    AD_LDAP_OK = 0,
+    AD_LDAP_DENIED,      /* unknown user or bad password (indistinguishable) */
+    AD_LDAP_UNAVAILABLE, /* directory unreachable/erroring (adapter -> 503) */
+    AD_LDAP_ERR_INVALID, /* bad configuration or argument shape */
+    AD_LDAP_ERR_NOMEM
+} ad_ldap_err_t;
+
+typedef struct {
+    const char *uri;             /* ldap:// or ldaps:// (required) */
+    const char *bind_dn;         /* service-bind DN; NULL = anonymous search */
+    const char *bind_password;   /* service-bind secret; NULL with bind_dn = refused */
+    const char *base_dn;         /* search base (required) */
+    const char *user_filter;     /* template with {user}; default "(uid={user})" */
+    bool use_start_tls;          /* require StartTLS on ldap:// */
+    const char *tls_cacert_file; /* optional pinned CA file (NULL = system) */
+} ad_ldap_config_t;
+
+typedef struct ad_ldap ad_ldap_t;
+
+/* Open the backend: connects lazily on first verify (connect
+ * failures surface as AD_LDAP_UNAVAILABLE there, not here), but
+ * invalid configuration is refused here. */
+ad_ldap_err_t ad_ldap_open(const ad_ldap_config_t *cfg, ad_ldap_t **out);
+void ad_ldap_close(ad_ldap_t *ldap);
+
+/* Verify (user, password) by directory search + user simple-bind.
+ * On AD_LDAP_OK, principal_out holds the canonical uid attribute
+ * (falling back to the entry DN). Unknown users pay a dummy bind
+ * so the LDAP round-trips roughly match the bad-password path.
+ * Positive results are cached <=60s keyed by HMAC under a
+ * per-process random key. Empty passwords are denied without a
+ * bind (LDAP would treat them as anonymous). */
+ad_ldap_err_t ad_ldap_verify(ad_ldap_t *ldap, const char *user, const char *password,
+                             char *principal_out, size_t principal_outsz);
 
 #endif /* ALLDAV_AUTH_H */
