@@ -108,7 +108,7 @@ MOVE checks source and destination, COPY checks destination
 for write and source for read. Denials are 403.
 
 Enforcement needs a principal, so it only bites when an auth
-backend is configured (app passwords today; LDAP later). With
+backend is configured (LDAP and app passwords). With
 no auth backend the daemon serves open, rights included - that
 mode is for loopback testing, and the plaintext non-loopback
 refusal still applies.
@@ -175,11 +175,59 @@ t=3, m=64MiB, p=4; hashes only, 0600 store):
     store_dir = /var/lib/alldav/app-passwords
 
 Issue and revoke credentials with `alldav-admin` (see
-alldav-admin(1)). Verification order in the daemon: app-password
-store first, then the test-adapter Basic stub when
-ALLDAV_BASIC_USER is set. Unknown users and wrong passwords are
-indistinguishable (401; unknown users still pay one Argon2
-verification against a dummy hash).
+alldav-admin(1)). Verification order in the daemon: LDAP first
+(when configured), then the app-password store, then the
+test-adapter Basic stub when ALLDAV_BASIC_USER is set. Unknown
+users and wrong passwords are indistinguishable (401; unknown
+users still pay one Argon2 verification against a dummy hash).
+
+## LDAP authentication
+
+With libldap present at build time, `[auth_ldap]` verifies
+Basic credentials against a directory (DESIGN Sec. 11.1):
+
+    [auth_ldap]
+    uri = ldaps://ldap.example.com
+    base_dn = dc=example,dc=com
+    bind_dn = cn=alldav,ou=services,dc=example,dc=com
+    bind_password_file = /etc/alldav/ldap-bind.secret
+    user_filter = (|(uid={user})(mail={user}))
+    use_start_tls = yes
+
+Flow: service-bind (or anonymous search when no `bind_dn`) ->
+subtree search with `user_filter` (`{user}` is RFC 4515-escaped;
+every occurrence is substituted) -> simple-bind as the found DN
+with the supplied password. The principal is the entry's `uid`
+attribute, never the raw login name, so mail logins canonicalise
+to the uid. Unknown users pay a dummy bind to roughly match
+bad-password timing; both answer the same 401. An empty password
+is denied without binding (anonymous-bind semantics). Directory
+failures answer 503 - after app-password/stub fallthrough, so an
+app-password-only user still gets in during an outage - and
+never drain the auth rate-limit bucket.
+
+Transport rules are strict: `ldaps://`, or `ldap://` with
+`use_start_tls = yes`. Plaintext `ldap://` is refused at config
+load, and LDAP on a plaintext *listener* (no `[tls]`, no PROXY
+protocol terminator) is refused at serve time, because Basic
+credentials cross this listener too. Pin the directory CA with
+the `ALLDAV_LDAP_CACERT` environment variable (path to a CA
+file); otherwise the system default store is used. Referrals
+are never followed; network/op timeouts are 3s/5s. Positive
+results are cached for 60s keyed by HMAC-SHA256 under a
+per-process random key, so a directory blip does not log out
+active DAV clients (and cached successes keep working through
+an outage until expiry).
+
+Caveats of this slice: a single service connection (per-worker
+connection pools arrive with the worker pool), verification runs
+synchronously on the serving thread (a slow directory stalls
+requests for up to the op timeout, same as the rate limiter's
+Retry-After design note), and `[auth_ldap]` changes need a
+restart (SIGHUP reload covers `[log]`, `[limits]`, `[rights]`).
+LDAP-over-TLS-only is also a hard requirement for the daemon's
+own listener pairing: the combination is refused rather than
+downgraded, per DESIGN Sec. 11.1.
 
 Without libargon2 at build time the library and admin tool are
 not built; enabling app passwords in config then fails at serve

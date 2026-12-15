@@ -33,8 +33,11 @@ startup). SIGHUP reloads the `[log]` settings (level, file,
 `/metrics` toggle), `[limits]` (body cap and auth rate limit),
 and `[rights]` (including the rights file's grants) live; an
 invalid reloaded config is refused and the running settings
-stay. Worker pools
-and LDAP authentication are later phases (DESIGN Sec. 11-12).
+stay. Worker pools are a later phase (DESIGN Sec. 11-12).
+`[auth_ldap]` verifies against a directory over ldaps:// or
+StartTLS (plaintext refused); the principal is the directory's
+uid attribute. LDAP on a plaintext listener is refused at
+startup.
 Request bodies over `[limits] max_body_bytes` are rejected
 with 413 before dispatch; `[rights]` denies unauthorised
 principals with 403 (owner_only default; see
@@ -79,8 +82,13 @@ Sections: `[server]`, `[tls]`, `[auth_ldap]`,
 ALLDAV_BASIC_USER, ALLDAV_BASIC_PASS
 : Test-only Basic-auth stub inherited from the adapters. When
   the user variable is set, requests must present matching
-  credentials. Real authentication (LDAP, app passwords) is a
-  later phase; do not expose this stub beyond loopback testing.
+  credentials (checked after LDAP and app passwords when those
+  are configured). Do not expose this stub beyond loopback
+  testing.
+
+ALLDAV_LDAP_CACERT
+: Path to a CA file pinning the LDAP server certificate
+  (ldaps/StartTLS). Unset uses the system default store.
 
 # EXIT STATUS
 
