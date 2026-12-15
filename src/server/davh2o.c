@@ -2351,13 +2351,14 @@ static quicly_generate_resumption_token_t quic_resumption_token_cb = {quic_gen_r
 static ptls_aead_context_t *worker_token_aead(davh2o_worker_t *w, int slot, bool enc) {
     uint64_t gen = atomic_load_explicit(&g_h2o->quic_key_generation, memory_order_relaxed);
     ptls_aead_context_t **cache = enc ? &w->addr_token_enc[slot] : &w->addr_token_dec[slot];
-    if (*cache && w->addr_token_gen[slot] == gen)
-        return *cache;
+    ptls_aead_context_t *hit = *cache;
+    if (hit && w->addr_token_gen[slot] == gen)
+        return hit;
     pthread_mutex_lock(&g_h2o->quic_keys_mu);
-    if (*cache && w->addr_token_gen[slot] == gen) {
-        ptls_aead_context_t *r = *cache;
+    hit = *cache;
+    if (hit && w->addr_token_gen[slot] == gen) {
         pthread_mutex_unlock(&g_h2o->quic_keys_mu);
-        return r;
+        return hit;
     }
     if (*cache) {
         ptls_aead_free(*cache);
