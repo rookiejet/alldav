@@ -51,10 +51,11 @@ static const cfg_key_spec_t SCHEMA[] = {
     /* [server] */
     {S_SERVER, "host", CT_STRING, 0, 0, "127.0.0.1", false},
     {S_SERVER, "port", CT_PORT, 1, 65535, "8080", false},
+    {S_SERVER, "proxy_protocol", CT_BOOL, 0, 0, "no", false},
     /* [tls] */
     {S_TLS, "enabled", CT_BOOL, 0, 0, "no", false},
     {S_TLS, "certificate_file", CT_STRING, 0, 0, NULL, false},
-    {S_TLS, "private_key_file", CT_SECRET_FILE, 0, 0, NULL, false},
+    {S_TLS, "private_key_file", CT_STRING, 0, 0, NULL, false},
     /* [auth_ldap] */
     {S_AUTH_LDAP, "uri", CT_STRING, 0, 0, NULL, false},
     {S_AUTH_LDAP, "bind_dn", CT_STRING, 0, 0, NULL, false},
@@ -195,6 +196,7 @@ void ad_config_view(const ad_config_t *cfg, ad_config_view_t *view) {
     view->host = ad_config_get(cfg, S_SERVER, "host");
     view->port = ad_config_get_long(cfg, S_SERVER, "port", 8080);
     view->tls_enabled = ad_config_get_bool(cfg, S_TLS, "enabled", false);
+    view->proxy_protocol = ad_config_get_bool(cfg, S_SERVER, "proxy_protocol", false);
     view->tls_cert = ad_config_get(cfg, S_TLS, "certificate_file");
     view->tls_key = ad_config_get(cfg, S_TLS, "private_key_file");
     view->storage_root = ad_config_get(cfg, S_STORAGE, "root");
@@ -486,6 +488,22 @@ ad_cfg_err_t ad_config_load(const char *path, ad_config_t **out, char *errbuf, s
                     "[tls] enabled = yes requires certificate_file and private_key_file");
             ad_config_free(cfg);
             return AD_CFG_ERR_VALUE;
+        }
+        if (v.tls_enabled && v.tls_key) {
+            struct stat kst;
+            if (stat(v.tls_key, &kst) != 0 || !S_ISREG(kst.st_mode)) {
+                set_err(errbuf, errbufsz, path, 0,
+                        "[tls] private_key_file '%s' is not a regular file", v.tls_key);
+                ad_config_free(cfg);
+                return AD_CFG_ERR_SECRET;
+            }
+            if ((kst.st_mode & 0777) != 0600 && (kst.st_mode & 0777) != 0400) {
+                set_err(errbuf, errbufsz, path, 0,
+                        "[tls] private_key_file '%s' has mode %03o, must be 0600 or 0400",
+                        v.tls_key, (unsigned)(kst.st_mode & 0777));
+                ad_config_free(cfg);
+                return AD_CFG_ERR_SECRET;
+            }
         }
         const char *rights = v.rights_type ? v.rights_type : "";
         if (!(strcmp(rights, "owner_only") == 0 || strcmp(rights, "owner_write") == 0 ||

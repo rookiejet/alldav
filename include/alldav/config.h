@@ -50,6 +50,7 @@ long ad_config_get_long(const ad_config_t *cfg, const char *section, const char 
 typedef struct {
     const char *host;         /* bind address, default "127.0.0.1" */
     long port;                /* 1-65535, default 8080 */
+    bool proxy_protocol;      /* [server] proxy_protocol (v1+v2) */
     bool tls_enabled;         /* [tls] enabled */
     const char *tls_cert;     /* [tls] certificate_file */
     const char *tls_key;      /* [tls] private_key_file */

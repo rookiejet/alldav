@@ -120,6 +120,23 @@ int main(void) {
                    "enabled = yes\n",
                    &cfg) == AD_CFG_ERR_VALUE);
 
+    /* --- tls key file with loose mode refused at load --- */
+    {
+        char key[512];
+        snprintf(key, sizeof(key), "%s/loose-key.pem", g_dir);
+        write_file(key, "-----BEGIN PRIVATE KEY-----\nFAKE\n-----END PRIVATE KEY-----\n", 0644);
+        char body[1024];
+        snprintf(body, sizeof(body),
+                 "[storage]\n"
+                 "root = /x\n"
+                 "[tls]\n"
+                 "enabled = yes\n"
+                 "certificate_file = /etc/alldav/cert.pem\n"
+                 "private_key_file = %s\n",
+                 key);
+        CHECK(try_load("tlskey-loose.ini", body, &cfg) == AD_CFG_ERR_SECRET);
+    }
+
     /* --- secret file: good (0600), loose mode refused, missing refused --- */
     {
         char secret[512];
@@ -188,7 +205,9 @@ int main(void) {
         ad_config_view(cfg, &v);
         CHECK(v.port == 18765);
         CHECK(v.tls_enabled == true);
-        CHECK(v.tls_key && strstr(v.tls_key, "BEGIN PRIVATE KEY") != NULL);
+        /* private_key_file is a path; the secret contents are never
+         * substituted into the view (the TLS loader reads the file). */
+        CHECK(v.tls_key && strcmp(v.tls_key, secret) == 0);
         CHECK(v.storage_uid && strcmp(v.storage_uid, "alice") == 0);
         CHECK(v.dav_mount && strcmp(v.dav_mount, "/dav") == 0);
         CHECK(v.nextcloud_enabled == true);
