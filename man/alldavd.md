@@ -37,9 +37,8 @@ stay. HTTP/2 is negotiated by ALPN on TLS listeners (and
 auto-detected cleartext otherwise). `[server] workers` (0 =
 online CPUs) runs that many loop threads, each with its own
 h2o context on a SO_REUSEPORT listener; dispatch remains
-synchronous per connection (the
-bounded copy-to-worker handoff of DESIGN Sec. 4 is a later
-phase).
+synchronous per connection (the bounded copy-to-worker handoff
+of DESIGN Sec. 4 is a later phase).
 `[auth_ldap]` verifies against a directory over ldaps:// or
 StartTLS (plaintext refused); the principal is the directory's
 uid attribute. LDAP on a plaintext listener is refused at
