@@ -173,6 +173,32 @@ int main(void) {
         cfg = NULL;
     }
 
+    /* --- privilege drop keys land in the view --- */
+    {
+        ad_config_view_t lv;
+        CHECK(try_load("drop.ini",
+                       "[server]\n"
+                       "user = alldav\n"
+                       "group = alldav\n"
+                       "[storage]\n"
+                       "root = /x\n",
+                       &cfg) == AD_CFG_OK);
+        ad_config_view(cfg, &lv);
+        CHECK(lv.drop_user && strcmp(lv.drop_user, "alldav") == 0);
+        CHECK(lv.drop_group && strcmp(lv.drop_group, "alldav") == 0);
+        ad_config_free(cfg);
+        cfg = NULL;
+
+        CHECK(try_load("dropdef.ini",
+                       "[storage]\n"
+                       "root = /x\n",
+                       &cfg) == AD_CFG_OK);
+        ad_config_view(cfg, &lv);
+        CHECK(lv.drop_user == NULL && lv.drop_group == NULL);
+        ad_config_free(cfg);
+        cfg = NULL;
+    }
+
     /* --- secret file: good (0600), loose mode refused, missing refused --- */
     {
         char secret[512];

@@ -52,6 +52,8 @@ static const cfg_key_spec_t SCHEMA[] = {
     {S_SERVER, "host", CT_STRING, 0, 0, "127.0.0.1", false},
     {S_SERVER, "port", CT_PORT, 1, 65535, "8080", false},
     {S_SERVER, "proxy_protocol", CT_BOOL, 0, 0, "no", false},
+    {S_SERVER, "user", CT_STRING, 0, 0, NULL, false},
+    {S_SERVER, "group", CT_STRING, 0, 0, NULL, false},
     /* [tls] */
     {S_TLS, "enabled", CT_BOOL, 0, 0, "no", false},
     {S_TLS, "certificate_file", CT_STRING, 0, 0, NULL, false},
@@ -198,6 +200,8 @@ void ad_config_view(const ad_config_t *cfg, ad_config_view_t *view) {
     view->port = ad_config_get_long(cfg, S_SERVER, "port", 8080);
     view->tls_enabled = ad_config_get_bool(cfg, S_TLS, "enabled", false);
     view->proxy_protocol = ad_config_get_bool(cfg, S_SERVER, "proxy_protocol", false);
+    view->drop_user = ad_config_get(cfg, S_SERVER, "user");
+    view->drop_group = ad_config_get(cfg, S_SERVER, "group");
     view->tls_cert = ad_config_get(cfg, S_TLS, "certificate_file");
     view->tls_key = ad_config_get(cfg, S_TLS, "private_key_file");
     view->storage_root = ad_config_get(cfg, S_STORAGE, "root");
