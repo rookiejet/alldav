@@ -14,7 +14,7 @@ client wins and the deviation is documented in `docs/protocol-matrix.md`.
 | Area | Decision |
 |---|---|
 | Language/build | C17, POSIX (Linux primary, FreeBSD portable), CMake. No C++ in first-party code. |
-| HTTP/TLS engine | `libh2o` / `libh2o-evloop` as a library, not the standalone `h2o` binary. HTTP/1.1 + HTTP/2. HTTP/3 disabled until the pinned quicly/picotls stack is judged production-ready. |
+| HTTP/TLS engine | `libh2o` / `libh2o-evloop` as a library, not the standalone `h2o` binary. HTTP/1.1 + HTTP/2. HTTP/3 (vendored quicly/picotls) behind `[tls] http3`, off by default. |
 | TLS backend | Selected at h2o build time: picotls with bundled minicrypto, picotls with its OpenSSL provider, or h2o's OpenSSL-API integration (OpenSSL/LibreSSL-family). Current h2o CMake locates OpenSSL even with bundled picotls, so the build matrix verifies all three. |
 | Cal/Card storage | Radicale `multifilesystem`-compatible vdir layout: one directory per collection, one file per member, `.Radicale.props` JSON, deletable `.Radicale.cache/`. Data must be interchangeable with Radicale. |
 | File (WebDAV) storage | Plain per-user filesystem tree, sidecar dead-property files, no database server. |
@@ -178,7 +178,14 @@ current-user-principal` → principal `PROPFIND calendar-home-set` /
   `Retry-After` rather than unbounded memory. This is what makes HTTP/2
   multiplexing useful: a slow REPORT must not stall sibling requests.
 - **TLS.** ALPN `h2` + `http/1.1`; session tickets/resumption shared across
-  loop threads; OCSP stapling where the backend exposes it.
+  loop threads; OCSP stapling where the backend exposes it. HTTP/3
+  (`[tls] http3`) runs vendored quicly/picotls on per-loop UDP sockets
+  (SO_REUSEPORT, same port) with one shared picotls context built from
+  the OpenSSL identity and one static QUIC keyset (CID encryptor +
+  address-token AEADs from a single random master secret); the acceptor
+  always sends Retry first. Migration across client addresses is not
+  supported in v1 (no cross-thread forwarding); graceful shutdown uses
+  h2o GOAWAY (`http3.graceful_shutdown_timeout` = half the drain budget).
 - **Threading.** One h2o context per core on `SO_REUSEPORT` listeners (or
   systemd socket activation). Per-collection mutexes serialise writers;
   libical objects are per-job, never shared across threads.

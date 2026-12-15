@@ -38,7 +38,11 @@ finish; `[limits] shutdown_timeout`, default 10s, bounds the
 wait) and the daemon notifies systemd (`READY=1`/`STOPPING=1`
 over `$NOTIFY_SOCKET` when set) for `Type=notify` units.
 HTTP/2 is negotiated by ALPN on TLS listeners (and
-auto-detected cleartext otherwise). `[server] workers` (0 =
+auto-detected cleartext otherwise). `[tls] http3 = yes`
+additionally serves HTTP/3 (QUIC) on the same port over UDP
+with the `[tls]` certificate (requires `[tls] enabled`);
+connection migration across client addresses is not
+supported. `[server] workers` (0 =
 online CPUs) runs that many loop threads, each with its own
 h2o context on a SO_REUSEPORT listener. Requests are
 deep-copied to a bounded job queue (`[server]

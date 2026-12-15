@@ -42,7 +42,14 @@ address this way.
 
 `[tls] enabled = yes` serves HTTPS (TLS 1.2+) using
 `certificate_file` and `private_key_file`, negotiating HTTP/2
-or HTTP/1.1 by ALPN (`h2` preferred). Plaintext listeners also
+or HTTP/1.1 by ALPN (`h2` preferred). `[tls] http3 = yes`
+additionally serves HTTP/3 (QUIC, TLS 1.3) on the same port
+over UDP, using the same certificate and key; clients must
+address the UDP port directly (no Alt-Svc advertisement is
+sent). HTTP/3 requires TLS enabled. Each loop thread owns one
+UDP socket (SO_REUSEPORT); connection migration across
+addresses is not supported in v1 - a client changing its
+address restarts the connection on the new path. Plaintext listeners also
 accept HTTP/2 cleartext (prior-knowledge and upgrade) via h2o's
 auto-detection. One handler serves all three shapes: PUT
 request bodies stream to a spool file chunk by chunk (the loop
