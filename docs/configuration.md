@@ -44,11 +44,15 @@ address this way.
 `certificate_file` and `private_key_file`, negotiating HTTP/2
 or HTTP/1.1 by ALPN (`h2` preferred). Plaintext listeners also
 accept HTTP/2 cleartext (prior-knowledge and upgrade) via h2o's
-auto-detection. One handler serves all three shapes: request
-entities are fully buffered before dispatch (which caps the
-benefit for multi-stream uploads), and dispatch itself runs on
-the job-worker pool (see "Worker threads" below), so a slow
-stream no longer serialises its loop thread.
+auto-detection. One handler serves all three shapes: PUT
+request bodies stream to a spool file chunk by chunk (the loop
+thread pulls exactly one fragment at a time, so slow storage
+backpressures the client and no full-body copy sits in RAM),
+while other methods' bodies are buffered whole for the core's
+parsers. Dispatch itself runs on the job-worker pool (see
+"Worker threads" below), so a slow stream no longer serialises
+its loop thread. Uploads stay bounded by
+`[limits] max_body_bytes`.
 
 A plaintext bind to a non-loopback `[server] host` is refused
 at startup unless TLS is enabled or `proxy_protocol` is on -

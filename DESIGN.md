@@ -158,12 +158,14 @@ current-user-principal` → principal `PROPFIND calendar-home-set` /
   from a worker** beyond the ownership rules: workers receive copies; they
   return a *response plan* (status, headers, owned buffers or owned fd +
   byte range) posted back to the owning loop, which registers the generator.
-- **Request streaming.** `supports_request_streaming = 1` for PUT/chunk
-  uploads: body chunks bypass h2o buffering into the worker sink with bounded
-  queue backpressure (temp-file spool above a threshold, counted against
-  quota as it arrives). Small XML bodies take the `req->entity` fast path.
-  `handles_expect` set so `Expect: 100-continue` is answered only after
-  auth/quota prechecks.
+- **Request streaming.** `supports_request_streaming = 1`: PUT bodies
+  spool chunk-by-chunk to a temp file on the loop thread (one `proceed_req`
+  pull per fragment; h2o flow control backpressures slow storage), then the
+  spool fd moves into the job and the store writes via `write_new_fd`.
+  CalDAV/CardDAV and Nextcloud PUTs keep the buffered `req->entity` path
+  (their dispatch inspects the body). `Expect: 100-continue` is answered by
+  h2o itself before classification, as before. The protocol-layer entity
+  cap (`max_request_entity_size`) still bounds streamed totals.
 - **Response streaming.** Generators (`proceed`/`stop`, `h2o_start_response`
   + `h2o_send`) give natural backpressure over HTTP/2 flow control. Large
   GETs use `h2o_file_send()` (sendfile) after authz/path checks inside the
