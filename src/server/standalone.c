@@ -1,5 +1,10 @@
+/* FreeBSD: _POSIX_C_SOURCE hides __BSD_VISIBLE (strcasestr,
+ * INADDR_LOOPBACK); leave feature macros unset there
+ * (see src/lock/lock.c). */
+#ifndef __FreeBSD__
 #define _POSIX_C_SOURCE 200809L
 #define _DEFAULT_SOURCE 1
+#endif
 /*
  * alldavd-standalone - minimal HTTP/1.1 adapter over libdavcore.
  *
