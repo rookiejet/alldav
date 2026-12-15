@@ -204,6 +204,62 @@ int main(void) {
         }
     }
 
+    /* scheduling helpers (RFC 6638): agent default, schedule-status
+       mutation + serialization, partstat mutation, REQUEST-STATUS. */
+    {
+        const char *sc = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nMETHOD:REPLY\r\n"
+                         "REQUEST-STATUS:2.0;Success\r\n"
+                         "BEGIN:VEVENT\r\nUID:sched-1@test\r\nDTSTAMP:20260101T000000Z\r\n"
+                         "DTSTART:20260110T100000Z\r\nDTEND:20260110T110000Z\r\nSUMMARY:Sync\r\n"
+                         "ORGANIZER;SCHEDULE-AGENT=CLIENT:mailto:org@example.com\r\n"
+                         "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:alice@localhost\r\n"
+                         "ATTENDEE:mailto:bob@example.com\r\n"
+                         "END:VEVENT\r\nEND:VCALENDAR\r\n";
+        ad_ical_t *sical = NULL;
+        CHECK(ad_ical_parse(sc, strlen(sc), &sical) == 0);
+        if (sical) {
+            const ad_ical_comp_t *sev = ad_ical_component(sical, 0);
+            ad_ical_attendee_t atts[4];
+            CHECK(ad_ical_comp_attendees(sev, atts, 4) == 2);
+            CHECK(atts[0].partstat && strcmp(atts[0].partstat, "NEEDS-ACTION") == 0);
+            CHECK(strcmp(ad_ical_comp_schedule_agent(sev), "CLIENT") == 0);
+            CHECK(ad_ical_nrequeststatus(sical) == 1);
+            ad_ical_reqstatus_t rs;
+            CHECK(ad_ical_requeststatus(sical, 0, &rs));
+            CHECK(rs.code && strncmp(rs.code, "2.0", 3) == 0);
+            time_t rs0 = 0, re0 = 0;
+            CHECK(ad_ical_comp_range(sev, &rs0, &re0));
+            CHECK(rs0 == T("20260110T100000Z") && re0 == T("20260110T110000Z"));
+            CHECK(ad_ical_comp_set_attendee_partstat(sev, "mailto:alice@localhost", "ACCEPTED"));
+            CHECK(ad_ical_comp_set_attendee_schedule_status(sev, "mailto:alice@localhost",
+                                                            "2.0;\"Success\""));
+            CHECK(ad_ical_comp_set_organizer_schedule_status(sev, "2.0"));
+            char *ser = ad_ical_serialize(sical);
+            CHECK(ser != NULL);
+            if (ser) {
+                CHECK(strstr(ser, "PARTSTAT=ACCEPTED") != NULL);
+                CHECK(strstr(ser, "SCHEDULE-STATUS") != NULL);
+                CHECK(strstr(ser, "ORGANIZER;SCHEDULE-AGENT=CLIENT;SCHEDULE-STATUS=2.0:mailto:") !=
+                      NULL);
+                free(ser);
+            }
+            CHECK(ad_ical_comp_set_attendee_partstat(sev, "mailto:nobody@example.com",
+                                                     "ACCEPTED") == false);
+            ad_ical_free(sical);
+        }
+        /* absent SCHEDULE-AGENT defaults to SERVER */
+        const char *sc2 = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
+                          "BEGIN:VEVENT\r\nUID:sched-2@test\r\nDTSTAMP:20260101T000000Z\r\n"
+                          "DTSTART:20260110T100000Z\r\nDTEND:20260110T110000Z\r\n"
+                          "ORGANIZER:mailto:org@example.com\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        ad_ical_t *sical2 = NULL;
+        CHECK(ad_ical_parse(sc2, strlen(sc2), &sical2) == 0);
+        if (sical2) {
+            CHECK(strcmp(ad_ical_comp_schedule_agent(ad_ical_component(sical2, 0)), "SERVER") == 0);
+            ad_ical_free(sical2);
+        }
+    }
+
     /* invalid inputs */
     ad_ical_t *bad = NULL;
     CHECK(ad_ical_parse("not icalendar", 13, &bad) == -1 && bad == NULL);

@@ -716,6 +716,25 @@ const char *ad_ical_comp_organizer(const ad_ical_comp_t *comp) {
     return prop_text(comp->comp, ICAL_ORGANIZER_PROPERTY);
 }
 
+const char *ad_ical_comp_uid(const ad_ical_comp_t *comp) {
+    if (!comp || !comp->comp)
+        return NULL;
+    return prop_text(comp->comp, ICAL_UID_PROPERTY);
+}
+
+const char *ad_ical_comp_recurrence_id(const ad_ical_comp_t *comp) {
+    if (!comp || !comp->comp)
+        return NULL;
+    return prop_text(comp->comp, ICAL_RECURRENCEID_PROPERTY);
+}
+
+bool ad_ical_comp_cancelled(const ad_ical_comp_t *comp) {
+    if (!comp || !comp->comp)
+        return false;
+    const char *s = prop_text(comp->comp, ICAL_STATUS_PROPERTY);
+    return s && strcasecmp(s, "CANCELLED") == 0;
+}
+
 size_t ad_ical_comp_attendees(const ad_ical_comp_t *comp, ad_ical_attendee_t *out, size_t cap) {
     size_t n = 0;
     if (!comp || !comp->comp)
@@ -725,6 +744,7 @@ size_t ad_ical_comp_attendees(const ad_ical_comp_t *comp, ad_ical_attendee_t *ou
         if (out && n < cap) {
             out[n].address = icalproperty_get_value_as_string(p);
             out[n].partstat = icalproperty_get_parameter_as_string(p, "PARTSTAT");
+            out[n].schedule_agent = icalproperty_get_parameter_as_string(p, "SCHEDULE-AGENT");
         }
         n++;
     }
@@ -1211,6 +1231,169 @@ int ad_ical_expand(const ad_ical_t *ical, time_t start, time_t end, size_t max_o
         return -1;
     *out_ical = s;
     return 0;
+}
+
+/* ---------------- scheduling mutation helpers (RFC 6638) ---------------- */
+
+size_t ad_ical_nrequeststatus(const ad_ical_t *ical) {
+    if (!ical || !ical->root)
+        return 0;
+    size_t n = 0;
+    for (icalproperty *p =
+             icalcomponent_get_first_property(ical->root, ICAL_REQUESTSTATUS_PROPERTY);
+         p; p = icalcomponent_get_next_property(ical->root, ICAL_REQUESTSTATUS_PROPERTY))
+        n++;
+    return n;
+}
+
+bool ad_ical_requeststatus(const ad_ical_t *ical, size_t index, ad_ical_reqstatus_t *out) {
+    if (!ical || !ical->root || !out)
+        return false;
+    size_t i = 0;
+    for (icalproperty *p =
+             icalcomponent_get_first_property(ical->root, ICAL_REQUESTSTATUS_PROPERTY);
+         p; p = icalcomponent_get_next_property(ical->root, ICAL_REQUESTSTATUS_PROPERTY), i++) {
+        if (i != index)
+            continue;
+        struct icalreqstattype rs = icalproperty_get_requeststatus(p);
+        out->code = icalproperty_get_value_as_string(p);
+        out->desc = rs.desc;
+        return true;
+    }
+    return false;
+}
+
+const char *ad_ical_comp_schedule_agent(const ad_ical_comp_t *comp) {
+    if (!comp || !comp->comp)
+        return "SERVER";
+    icalproperty *org = find_prop(comp->comp, ICAL_ORGANIZER_PROPERTY);
+    if (!org)
+        return "SERVER";
+    const char *v = icalproperty_get_parameter_as_string(org, "SCHEDULE-AGENT");
+    return v && v[0] ? v : "SERVER";
+}
+
+bool ad_ical_comp_range(const ad_ical_comp_t *comp, time_t *start_out, time_t *end_out) {
+    if (!comp || !comp->comp || !start_out || !end_out)
+        return false;
+    struct icaltimetype ds;
+    time_t dur = comp_duration(comp->comp, &ds);
+    if (icaltime_is_null_time(ds))
+        return false;
+    time_t s = tt_to_time(ds);
+    *start_out = s;
+    *end_out = s + dur;
+    return true;
+}
+
+char *ad_ical_serialize(const ad_ical_t *ical) {
+    if (!ical || !ical->root)
+        return NULL;
+    return icalcomponent_as_ical_string_r(ical->root);
+}
+
+static bool set_param_on_prop(icalproperty *prop, icalparameter_kind kind, const char *name,
+                              icalparameter *param) {
+    icalproperty_remove_parameter_by_kind(prop, kind);
+    (void)name;
+    if (!param)
+        return true;
+    icalproperty_add_parameter(prop, param);
+    return true;
+}
+
+static bool set_schedstatus_on_prop(icalproperty *prop, const char *status) {
+    icalproperty_remove_parameter_by_kind(prop, ICAL_SCHEDULESTATUS_PARAMETER);
+    icalproperty_remove_parameter_by_name(prop, "SCHEDULE-STATUS");
+    if (!status || !status[0])
+        return true;
+    icalparameter *pa = icalparameter_new_schedulestatus(status);
+    if (!pa)
+        return false;
+    icalproperty_add_parameter(prop, pa);
+    return true;
+}
+
+bool ad_ical_comp_set_attendee_schedule_status(const ad_ical_comp_t *comp, const char *address,
+                                               const char *status) {
+    if (!comp || !comp->comp || !address)
+        return false;
+    for (icalproperty *p = icalcomponent_get_first_property(comp->comp, ICAL_ATTENDEE_PROPERTY); p;
+         p = icalcomponent_get_next_property(comp->comp, ICAL_ATTENDEE_PROPERTY)) {
+        const char *v = icalproperty_get_value_as_string(p);
+        if (v && strcasecmp(v, address) == 0)
+            return set_schedstatus_on_prop(p, status);
+    }
+    return false;
+}
+
+bool ad_ical_comp_set_organizer_schedule_status(const ad_ical_comp_t *comp, const char *status) {
+    if (!comp || !comp->comp)
+        return false;
+    icalproperty *org = find_prop(comp->comp, ICAL_ORGANIZER_PROPERTY);
+    if (!org)
+        return false;
+    return set_schedstatus_on_prop(org, status);
+}
+
+bool ad_ical_comp_set_attendee_partstat(const ad_ical_comp_t *comp, const char *address,
+                                        const char *partstat) {
+    if (!comp || !comp->comp || !address)
+        return false;
+    for (icalproperty *p = icalcomponent_get_first_property(comp->comp, ICAL_ATTENDEE_PROPERTY); p;
+         p = icalcomponent_get_next_property(comp->comp, ICAL_ATTENDEE_PROPERTY)) {
+        const char *v = icalproperty_get_value_as_string(p);
+        if (!v || strcasecmp(v, address) != 0)
+            continue;
+        if (!partstat || !partstat[0]) {
+            icalproperty_remove_parameter_by_kind(p, ICAL_PARTSTAT_PARAMETER);
+            icalproperty_remove_parameter_by_name(p, "PARTSTAT");
+            return true;
+        }
+        /* libical's partstat enum covers the RFC 5545 values. Map by
+           the textual value; unknown values are stored as an X
+           parameter so the round trip keeps the client's spelling. */
+        icalparameter_partstat ps = ICAL_PARTSTAT_X;
+        if (strcasecmp(partstat, "NEEDS-ACTION") == 0)
+            ps = ICAL_PARTSTAT_NEEDSACTION;
+        else if (strcasecmp(partstat, "ACCEPTED") == 0)
+            ps = ICAL_PARTSTAT_ACCEPTED;
+        else if (strcasecmp(partstat, "DECLINED") == 0)
+            ps = ICAL_PARTSTAT_DECLINED;
+        else if (strcasecmp(partstat, "TENTATIVE") == 0)
+            ps = ICAL_PARTSTAT_TENTATIVE;
+        else if (strcasecmp(partstat, "DELEGATED") == 0)
+            ps = ICAL_PARTSTAT_DELEGATED;
+        else if (strcasecmp(partstat, "COMPLETED") == 0)
+            ps = ICAL_PARTSTAT_COMPLETED;
+        else if (strcasecmp(partstat, "IN-PROCESS") == 0)
+            ps = ICAL_PARTSTAT_INPROCESS;
+        else if (strcasecmp(partstat, "FAILED") == 0)
+            ps = ICAL_PARTSTAT_FAILED;
+        if (ps != ICAL_PARTSTAT_X) {
+            icalparameter *pa = icalparameter_new_partstat(ps);
+            if (!pa)
+                return false;
+            return set_param_on_prop(p, ICAL_PARTSTAT_PARAMETER, "PARTSTAT", pa);
+        }
+        /* Unknown value: remove the typed parameter and write the
+           literal X-PARTSTAT form via a from-string parameter. */
+        icalproperty_remove_parameter_by_kind(p, ICAL_PARTSTAT_PARAMETER);
+        icalproperty_remove_parameter_by_name(p, "PARTSTAT");
+        {
+            ad_buf_t b;
+            ad_buf_init(&b);
+            ad_buf_append_str(&b, "PARTSTAT=");
+            ad_buf_append_str(&b, partstat);
+            icalparameter *pa = b.data ? icalparameter_new_from_string(b.data) : NULL;
+            ad_buf_free(&b);
+            if (!pa)
+                return false;
+            icalproperty_add_parameter(p, pa);
+        }
+        return true;
+    }
+    return false;
 }
 
 int ad_ical_comp_freebusy(const ad_ical_comp_t *comp, time_t start, time_t end, ad_buf_t *out) {

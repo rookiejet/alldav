@@ -45,6 +45,13 @@ const char *ad_ical_comp_kind(const ad_ical_comp_t *comp);
 /* UID of the first component carrying one, else NULL. */
 const char *ad_ical_uid(const ad_ical_t *ical);
 
+/* UID / RECURRENCE-ID of one component (RFC 5545), else NULL. The
+ * RECURRENCE-ID value is the property value as written (a date-time
+ * string); range/identity comparisons use string equality after
+ * unfolding, which matches how overrides pair with masters here. */
+const char *ad_ical_comp_uid(const ad_ical_comp_t *comp);
+const char *ad_ical_comp_recurrence_id(const ad_ical_comp_t *comp);
+
 /* Validate for PUT into a calendar: every top-level component kind must
  * be in allowed_kinds (NULL-terminated, e.g. {"VEVENT","VTODO",NULL};
  * NULL allowed_kinds accepts the RFC 4791 defaults), and every
@@ -114,10 +121,61 @@ const char *ad_ical_comp_organizer(const ad_ical_comp_t *comp);
 typedef struct {
     const char *address;
     const char *partstat;
+    /* SCHEDULE-AGENT parameter of this ATTENDEE property (RFC 6638
+     * Sec. 7.1); NULL when absent (the RFC default is SERVER). */
+    const char *schedule_agent;
 } ad_ical_attendee_t;
 
 /* Fill ATTENDEE entries of comp (up to cap). Returns total count. */
 size_t ad_ical_comp_attendees(const ad_ical_comp_t *comp, ad_ical_attendee_t *out, size_t cap);
+
+/* One REQUEST-STATUS property of a reply component (RFC 5546). Values
+ * point into the parsed object; either may be NULL. */
+typedef struct {
+    const char *code;
+    const char *desc;
+} ad_ical_reqstatus_t;
+
+size_t ad_ical_nrequeststatus(const ad_ical_t *ical);
+bool ad_ical_requeststatus(const ad_ical_t *ical, size_t index, ad_ical_reqstatus_t *out);
+
+/* SCHEDULE-AGENT parameter of the component's ORGANIZER (RFC 6638
+ * Sec. 7.1). Returns "SERVER" when the parameter is absent (the RFC
+ * default), otherwise the parameter value as written (compared
+ * case-insensitively by callers). */
+const char *ad_ical_comp_schedule_agent(const ad_ical_comp_t *comp);
+
+/* DTSTART/DTEND instant range of a component for free-busy use.
+ * Returns false when the component has no usable DTSTART. */
+bool ad_ical_comp_range(const ad_ical_comp_t *comp, time_t *start_out, time_t *end_out);
+
+/* Serialize the parsed object back to a CRLF iCalendar stream.
+ * Caller frees. Returns NULL on failure. */
+char *ad_ical_serialize(const ad_ical_t *ical);
+
+/* Set (status non-NULL) or remove (status NULL) the SCHEDULE-STATUS
+ * iCalendar property parameter on the ATTENDEE property whose value
+ * matches address (case-insensitive) in comp. Returns true when a
+ * matching ATTENDEE was found. */
+bool ad_ical_comp_set_attendee_schedule_status(const ad_ical_comp_t *comp, const char *address,
+                                               const char *status);
+
+/* Set (status non-NULL) or remove (status NULL) the SCHEDULE-STATUS
+ * parameter on the ORGANIZER property of comp. Returns true when an
+ * ORGANIZER property exists. */
+bool ad_ical_comp_set_organizer_schedule_status(const ad_ical_comp_t *comp, const char *status);
+
+/* True when comp carries an ACTIVE status that hides it from busy
+ * time / scheduling views (STATUS:CANCELLED). Missing STATUS counts
+ * as active. */
+bool ad_ical_comp_cancelled(const ad_ical_comp_t *comp);
+
+/* Set (partstat non-NULL) or remove (partstat NULL) the PARTSTAT
+ * parameter on the ATTENDEE property whose value matches address
+ * (case-insensitive) in comp. Returns true when a matching ATTENDEE
+ * was found. */
+bool ad_ical_comp_set_attendee_partstat(const ad_ical_comp_t *comp, const char *address,
+                                        const char *partstat);
 
 /* ---- vCard (own minimal parser, RFC 6350/2426 subset) ---- */
 
