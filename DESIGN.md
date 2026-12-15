@@ -316,10 +316,19 @@ features actually pass their gates.
 - **calendar-multiget:** href list; missing hrefs reported per-response.
 - **free-busy REPORT:** VFREEBUSY generation over a time range from indexed
   DTSTART/DTEND/DURATION.
-- **Scheduling (RFC 6638):** phase 2. Hooks designed now (principal address
-  set, synthetic schedule-inbox/outbox collections, stable `schedule-tag`);
-  implicit scheduling/iTIP processing is deliberately not in v1's trusted
-  computing base.
+- **Scheduling (RFC 6638, v1 shipped):** each principal lazily gets
+  `/inbox` + `/outbox` collections (resourcetype markers
+  `schedule-inbox`/`schedule-outbox`), discovered via
+  `schedule-inbox-URL`/`schedule-outbox-URL`/`free-busy-set` and
+  `calendar-user-type=INDIVIDUAL`; the local address is
+  `mailto:{owner}@localhost`. POST to the outbox processes iTIP:
+  REQUEST/CANCEL objects naming the owner as attendee and REPLY
+  objects naming the owner as organizer are filed into `/inbox`
+  (`sched-{UID}.ics`), with per-recipient `SCHEDULE-STATUS`
+  (`2.0` local, `5.3` remote - no outbound transport in v1), and
+  REQUEST echoes the object in the response body. REPLY partstat
+  merging into the organizer's calendar copy and implicit
+  scheduling on PUT are follow-ups, kept out of the trusted path.
 
 ## 8. CardDAV (RFC 6352, vCard RFC 6350/2426)
 

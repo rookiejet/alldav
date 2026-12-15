@@ -104,6 +104,79 @@ static void put(const char *path, const char *data, int expect_status) {
     dav_response_free(&r);
 }
 
+static void test_scheduling(void) {
+    /* RFC 6638 on a vdir store owned by "alice". */
+    char tmpl[] = "/tmp/alldav-schedtest-XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    CHECK(dir != NULL);
+    dav_err_t err = DAV_OK;
+    dav_store_t *vs = dav_store_open_vdir(dir, "alice", &err);
+    CHECK(vs != NULL && err == DAV_OK);
+    dav_store_t *save = g_store;
+    g_store = vs;
+    dav_response_t r;
+    /* principal props: after first discovery, inbox/outbox exist */
+    CHECK(do_req("PROPFIND", "/", NULL, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(body_contains(&r, "schedule-inbox-URL"));
+    CHECK(body_contains(&r, "schedule-outbox-URL"));
+    CHECK(body_contains(&r, "free-busy-set"));
+    CHECK(body_contains(&r, "calendar-user-type"));
+    CHECK(body_contains(&r, "INDIVIDUAL"));
+    CHECK(body_contains(&r, "calendar-user-address-set"));
+    CHECK(body_contains(&r, "mailto:alice@localhost"));
+    dav_response_free(&r);
+    /* resourcetype markers on the scheduling collections */
+    CHECK(do_req("PROPFIND", "/inbox", NULL, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(body_contains(&r, "schedule-inbox"));
+    dav_response_free(&r);
+    CHECK(do_req("PROPFIND", "/outbox", NULL, &r) == DAV_OK);
+    CHECK(body_contains(&r, "schedule-outbox"));
+    dav_response_free(&r);
+    /* POST REQUEST with a self attendee -> filed into /inbox */
+    const char *req_body =
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nMETHOD:REQUEST\r\n"
+        "BEGIN:VEVENT\r\nUID:sched-uid-1\r\nDTSTAMP:20261215T120000Z\r\n"
+        "DTSTART:20261216T100000Z\r\nDTEND:20261216T110000Z\r\nSUMMARY:Sync\r\n"
+        "ORGANIZER:mailto:bob@example.com\r\n"
+        "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:alice@localhost\r\n"
+        "ATTENDEE:mailto:carol@example.com\r\n"
+        "END:VEVENT\r\nEND:VCALENDAR\r\n";
+    CHECK(do_req("POST", "/outbox", req_body, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    bool saw20 = false, saw53 = false;
+    for (size_t i = 0; i < r.nheaders; i++) {
+        if (strcmp(r.headers[i].name, "SCHEDULE-STATUS") == 0) {
+            if (strncmp(r.headers[i].value, "2.0", 3) == 0)
+                saw20 = true;
+            if (strncmp(r.headers[i].value, "5.3", 3) == 0)
+                saw53 = true;
+        }
+    }
+    CHECK(saw20 && saw53);
+    CHECK(body_contains(&r, "METHOD:REQUEST"));
+    dav_response_free(&r);
+    CHECK(do_req("GET", "/inbox/sched-sched-uid-1.ics", NULL, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    CHECK(body_contains(&r, "UID:sched-uid-1"));
+    dav_response_free(&r);
+    /* POST somewhere else -> 405 */
+    CHECK(do_req("POST", "/inbox", req_body, &r) == DAV_OK);
+    CHECK(r.status == 405);
+    dav_response_free(&r);
+    CHECK(do_req("POST", "/", req_body, &r) == DAV_OK);
+    CHECK(r.status == 405);
+    dav_response_free(&r);
+    g_store = save;
+    dav_store_close(vs);
+    char cmd[512];
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
+    int rc = system(cmd);
+    (void)rc;
+    printf("scheduling ok\n");
+}
+
 static void test_options(void) {
     dav_response_t r;
     CHECK(do_req("OPTIONS", "/", NULL, &r) == DAV_OK);
@@ -480,6 +553,7 @@ int main(void) {
     CHECK(g_store != NULL && err == DAV_OK);
 
     test_options();
+    test_scheduling();
     test_quota();
     test_basic_cycle();
     test_put_errors();

@@ -710,6 +710,16 @@ static int collect_live_props(dav_store_t *store, const char *mount, const dav_m
             ad_buf_append_str(&b, "<C:calendar xmlns:C=\"");
             ad_buf_append_str(&b, DAV_NS_CALDAV);
             ad_buf_append_str(&b, "\"/>");
+            /* RFC 6638 scheduling markers (inbox/outbox collections). */
+            if (have_info && info.schedule_kind == 1) {
+                ad_buf_append_str(&b, "<C:schedule-inbox xmlns:C=\"");
+                ad_buf_append_str(&b, DAV_NS_CALDAV);
+                ad_buf_append_str(&b, "\"/>");
+            } else if (have_info && info.schedule_kind == 2) {
+                ad_buf_append_str(&b, "<C:schedule-outbox xmlns:C=\"");
+                ad_buf_append_str(&b, DAV_NS_CALDAV);
+                ad_buf_append_str(&b, "\"/>");
+            }
         }
         if (is_addressbook) {
             ad_buf_append_str(&b, "<CR:addressbook xmlns:CR=\"");
@@ -943,6 +953,33 @@ static int collect_live_props(dav_store_t *store, const char *mount, const dav_m
             }
             free(home);
         }
+        /* RFC 6638: scheduling inbox/outbox under the calendar home
+           (vdir stores only - collection_info has no fs shape).
+           Lazily created on first principal discovery; clients
+           then POST iTIP messages to the outbox. Creation failure
+           just omits the scheduling props. */
+        if (caldav && store->ops->owner_id && store->ops->mkcol_ex) {
+            static const struct {
+                const char *path;
+                const char *dn;
+                const char *kind;
+            } sched_cols[] = {{"inbox", "Inbox", "inbox"}, {"outbox", "Outbox", "outbox"}};
+            for (size_t ci = 0; ci < 2; ci++) {
+                char pbuf[DAV_MAX_PATH];
+                snprintf(pbuf, sizeof(pbuf), "/%s", sched_cols[ci].path);
+                dav_meta_t sm;
+                dav_meta_init(&sm);
+                bool sexists = store->ops->stat(store, pbuf, &sm) == DAV_OK;
+                dav_meta_free(&sm);
+                if (!sexists) {
+                    char extra[256];
+                    snprintf(extra, sizeof(extra),
+                             "\"displayname\":\"%s\",\"schedule-kind\":\"%s\"", sched_cols[ci].dn,
+                             sched_cols[ci].kind);
+                    (void)store->ops->mkcol_ex(store, pbuf, "VCALENDAR", extra);
+                }
+            }
+        }
         if (caldav && store->ops->owner_id) {
             char *uid = NULL;
             if (store->ops->owner_id(store, &uid) == DAV_OK && uid) {
@@ -958,6 +995,43 @@ static int collect_live_props(dav_store_t *store, const char *mount, const dav_m
                     free(v);
                     dav_collection_info_free(&info);
                     return -1;
+                }
+                /* RFC 6638 scheduling discovery (v1): inbox/outbox
+                   URLs + free-busy-set when the collections exist;
+                   calendar-user-type INDIVIDUAL. */
+                {
+                    char *v2 = ad_xstrdup("INDIVIDUAL");
+                    if (v2)
+                        (void)add_live_prop_ns(out, "CS:calendar-user-type", DAV_NS_CALDAV,
+                                               "calendar-user-type", v2);
+                    static const struct {
+                        const char *path;
+                        const char *prop;
+                    } sprops[] = {
+                        {"inbox", "schedule-inbox-URL"},
+                        {"outbox", "schedule-outbox-URL"},
+                        {"inbox", "free-busy-set"},
+                    };
+                    for (size_t pi = 0; pi < 3; pi++) {
+                        char pbuf[DAV_MAX_PATH];
+                        snprintf(pbuf, sizeof(pbuf), "/%s", sprops[pi].path);
+                        dav_meta_t sm;
+                        dav_meta_init(&sm);
+                        bool sexists = store->ops->stat(store, pbuf, &sm) == DAV_OK;
+                        dav_meta_free(&sm);
+                        if (!sexists)
+                            continue;
+                        char *href = dav_href_for(mount, pbuf, true);
+                        if (!href)
+                            continue;
+                        char *hv = href_wrap(href);
+                        free(href);
+                        if (!hv)
+                            continue;
+                        if (add_live_prop_ns(out, sprops[pi].prop, DAV_NS_CALDAV, sprops[pi].prop,
+                                             hv) != 0)
+                            free(hv);
+                    }
                 }
             }
         }
@@ -1892,6 +1966,7 @@ typedef struct {
     bool has_body;
     bool want_calendar;
     bool want_addressbook;
+    int schedule_kind; /* RFC 6638: 0 none, 1 inbox, 2 outbox */
     char *displayname;
     char *timezone;
     char *color;
@@ -1950,6 +2025,12 @@ static int parse_mkcol_body(const dav_request_t *req, mkcol_body_t *out) {
                 if (strcmp(rt->ns_uri, DAV_NS_CARDDAV) == 0 &&
                     strcmp(rt->local, "addressbook") == 0)
                     out->want_addressbook = true;
+                if (strcmp(rt->ns_uri, DAV_NS_CALDAV) == 0 &&
+                    strcmp(rt->local, "schedule-inbox") == 0)
+                    out->schedule_kind = 1;
+                if (strcmp(rt->ns_uri, DAV_NS_CALDAV) == 0 &&
+                    strcmp(rt->local, "schedule-outbox") == 0)
+                    out->schedule_kind = 2;
             }
         } else if (strcmp(loc, "displayname") == 0) {
             free(out->displayname);
@@ -2009,9 +2090,15 @@ static char *mkcol_extra_json(const mkcol_body_t *b) {
     struct {
         const char *key;
         const char *val;
-    } kv[] = {{"displayname", b->displayname}, {"calendar-timezone", b->timezone},
-              {"calendar-color", b->color},    {"calendar-order", b->order},
-              {"description", b->description}, {"supported-calendar-component-set", b->comp_set}};
+    } kv[] = {{"displayname", b->displayname},
+              {"calendar-timezone", b->timezone},
+              {"calendar-color", b->color},
+              {"calendar-order", b->order},
+              {"description", b->description},
+              {"supported-calendar-component-set", b->comp_set},
+              {"schedule-kind", b->schedule_kind == 1   ? "inbox"
+                                : b->schedule_kind == 2 ? "outbox"
+                                                        : NULL}};
     for (size_t i = 0; i < sizeof(kv) / sizeof(kv[0]); i++) {
         if (!kv[i].val || !kv[i].val[0])
             continue;
@@ -2707,6 +2794,129 @@ static dav_err_t handle_proppatch(dav_store_t *store, const dav_request_t *req,
 
 /* ---------------- dispatch ---------------- */
 
+/* RFC 6638 scheduling (v1): POST to a schedule-outbox delivers an
+ * iTIP object. Self-addressed recipients (the store owner's
+ * mailto:{owner}@localhost address, when the backend provides one)
+ * get the object filed into /inbox and a 2.0 SCHEDULE-STATUS;
+ * remote recipients get 5.3 (no transport). REPLY partstat merging
+ * into the organizer's calendar copy is deferred - replies are
+ * filed in the organizer inbox like any scheduling object. */
+static bool addr_is_local(const char *addr, const char *local_addr) {
+    if (!addr || !local_addr)
+        return false;
+    return strcasecmp(addr, local_addr) == 0;
+}
+
+static dav_err_t handle_post(dav_store_t *store, const dav_request_t *req, dav_response_t *resp) {
+    dav_collection_info_t info;
+    dav_collection_info_init(&info);
+    dav_err_t e = DAV_ERR_NOSUPP;
+    if (store->ops->collection_info)
+        e = store->ops->collection_info(store, req->path, &info);
+    if (e != DAV_OK || info.schedule_kind != 2 || !store->ops->write_new) {
+        dav_collection_info_free(&info);
+        resp->status = 405;
+        return DAV_OK;
+    }
+    if (!req->body || req->body_len == 0 || req->body_fd >= 0) {
+        dav_collection_info_free(&info);
+        return dav_err_resp(resp, 400, NULL);
+    }
+    ad_ical_t *ical = NULL;
+    if (ad_ical_parse(req->body, req->body_len, &ical) != 0 || !ical) {
+        dav_collection_info_free(&info);
+        return dav_err_resp(resp, 400, NULL);
+    }
+    const char *method = ad_ical_method(ical);
+    if (!method)
+        method = "";
+    char *owner = NULL;
+    char local_addr[320];
+    local_addr[0] = 0;
+    if (store->ops->owner_id && store->ops->owner_id(store, &owner) == DAV_OK && owner) {
+        snprintf(local_addr, sizeof(local_addr), "mailto:%s@localhost", owner);
+    }
+    bool is_request = strcasecmp(method, "REQUEST") == 0;
+    bool is_reply = strcasecmp(method, "REPLY") == 0;
+    bool is_cancel = strcasecmp(method, "CANCEL") == 0;
+    const char *uid = ad_ical_uid(ical);
+    resp->status = 200;
+    bool filed = false;
+    for (size_t ci = 0; ci < ad_ical_ncomponents(ical); ci++) {
+        const ad_ical_comp_t *comp = ad_ical_component(ical, ci);
+        const char *kind = ad_ical_comp_kind(comp);
+        if (!(strcmp(kind, "VEVENT") == 0 || strcmp(kind, "VTODO") == 0 ||
+              strcmp(kind, "VJOURNAL") == 0))
+            continue;
+        const char *org = ad_ical_comp_organizer(comp);
+        /* Recipients: for REQUEST/CANCEL the attendees (when I am
+           one of them, the object is for my inbox); for REPLY the
+           organizer. */
+        ad_ical_attendee_t atts[32];
+        size_t natts = ad_ical_comp_attendees(comp, atts, 32);
+        if (is_reply) {
+            if (org && local_addr[0] && addr_is_local(org, local_addr)) {
+                dav_response_add_header(resp, "SCHEDULE-STATUS", "2.0;\"Success\"");
+                filed = true;
+            } else if (org) {
+                char hv[600];
+                snprintf(hv, sizeof(hv), "5.3;\"No scheduling transport for %s\"", org);
+                dav_response_add_header(resp, "SCHEDULE-STATUS", hv);
+            }
+            continue;
+        }
+        if (!(is_request || is_cancel))
+            continue;
+        for (size_t ai = 0; ai < natts; ai++) {
+            const char *a = atts[ai].address;
+            if (!a)
+                continue;
+            if (local_addr[0] && addr_is_local(a, local_addr)) {
+                dav_response_add_header(resp, "SCHEDULE-STATUS", "2.0;\"Success\"");
+                filed = true;
+            } else {
+                char hv[600];
+                snprintf(hv, sizeof(hv), "5.3;\"No scheduling transport for %s\"", a);
+                dav_response_add_header(resp, "SCHEDULE-STATUS", hv);
+            }
+        }
+        (void)org;
+    }
+    if (filed && uid) {
+        /* File a copy into /inbox under a UID-derived name (chars
+           outside [A-Za-z0-9._-] become '-'). Same-UID re-delivery
+           overwrites, matching scheduling-object replacement. */
+        char name[300];
+        size_t ni = 0;
+        const char *pre = "sched-";
+        while (*pre)
+            name[ni++] = *pre++;
+        for (const char *p = uid; *p && ni < sizeof(name) - 5; p++) {
+            char c = *p;
+            name[ni++] = (isalnum((unsigned char)c) || c == '.' || c == '_' || c == '-') ? c : '-';
+        }
+        const char *suf = ".ics";
+        memcpy(name + ni, suf, 4);
+        ni += 4;
+        name[ni] = 0;
+        char ipath[DAV_MAX_PATH];
+        snprintf(ipath, sizeof(ipath), "/inbox/%s", name);
+        dav_meta_t wm;
+        dav_meta_init(&wm);
+        (void)store->ops->write_new(store, ipath, req->body, req->body_len, &wm);
+        dav_meta_free(&wm);
+    }
+    free(owner);
+    ad_ical_free(ical);
+    /* RFC 6638: REQUEST gets the scheduling object back in the body. */
+    if (is_request) {
+        ad_buf_append(&resp->body, req->body, req->body_len);
+        dav_response_set_header(resp, "Content-Type", "text/calendar; charset=utf-8");
+    }
+    dav_collection_info_free(&info);
+    return DAV_OK;
+}
+
 dav_err_t dav_dispatch(dav_store_t *store, const dav_request_t *req, const char *mount_prefix,
                        dav_response_t *resp) {
     if (!store || !req || !req->method || !req->path || !resp)
@@ -2733,6 +2943,8 @@ dav_err_t dav_dispatch(dav_store_t *store, const dav_request_t *req, const char 
         return handle_get_head(store, req, false, resp);
     if (strcmp(m, "HEAD") == 0)
         return handle_get_head(store, req, true, resp);
+    if (strcmp(m, "POST") == 0)
+        return handle_post(store, req, resp);
     if (strcmp(m, "PUT") == 0)
         return handle_put(store, req, resp, mount_prefix);
     if (strcmp(m, "DELETE") == 0)

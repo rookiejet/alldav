@@ -110,6 +110,9 @@ typedef struct {
     /* supported-calendar-component-set as comma list ("VEVENT,VTODO"),
        NULL when the backend does not constrain components. */
     char *supported_components;
+    /* RFC 6638 scheduling kind: 0 = ordinary, 1 = schedule-inbox,
+       2 = schedule-outbox. Drives the resourcetype markers. */
+    int schedule_kind;
 } dav_collection_info_t;
 
 void dav_collection_info_init(dav_collection_info_t *i);

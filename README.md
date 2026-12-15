@@ -15,10 +15,10 @@ Status: Phases 0-4 complete (see DESIGN.md Sec. 16). All libraries
 are implemented with unit tests; the h2o adapter serves HTTP/1.1, HTTP/2
 and (opt-in) HTTP/3, LDAP/app-password auth, rights enforcement, worker
 pools and graceful shutdown are in. litmus is 100% and
-caldav-server-tester passes its full profile. Remaining work is
-hardening (Sec. 14 gates/CI), quota enforcement, journal pruning, and
-the optional Phase 6 items (RFC 6638 scheduling, subscriptions,
-Nextcloud Tier 2).
+caldav-server-tester passes its full profile. Quota enforcement and
+journal pruning ship in. The optional Phase 6 items are largely in:
+RFC 6638 scheduling (inbox/outbox with local iTIP delivery) is
+implemented; subscriptions and Nextcloud Tier 2 remain.
 
 ## Build
 

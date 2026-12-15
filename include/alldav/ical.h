@@ -93,6 +93,25 @@ int ad_ical_expand(const ad_ical_t *ical, time_t start, time_t end, size_t max_o
  * components contribute nothing. Returns 0 ok. */
 int ad_ical_comp_freebusy(const ad_ical_comp_t *comp, time_t start, time_t end, ad_buf_t *out);
 
+/* ---- iTIP scheduling extraction (RFC 5545 METHOD, RFC 6638) ---- */
+
+/* VCALENDAR METHOD value ("REQUEST", "REPLY", ...), or NULL. */
+const char *ad_ical_method(const ad_ical_t *ical);
+
+/* ORGANIZER cal-address value of a component (e.g. "mailto:a@b"), or
+ * NULL. Returned pointer is owned by the parsed object. */
+const char *ad_ical_comp_organizer(const ad_ical_comp_t *comp);
+
+/* One ATTENDEE of a component. address/partstat point into the
+ * parsed object (partstat NULL when absent). */
+typedef struct {
+    const char *address;
+    const char *partstat;
+} ad_ical_attendee_t;
+
+/* Fill ATTENDEE entries of comp (up to cap). Returns total count. */
+size_t ad_ical_comp_attendees(const ad_ical_comp_t *comp, ad_ical_attendee_t *out, size_t cap);
+
 /* ---- vCard (own minimal parser, RFC 6350/2426 subset) ---- */
 
 typedef struct {

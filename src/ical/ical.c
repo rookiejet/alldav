@@ -666,6 +666,36 @@ const char *ad_ical_comp_kind(const ad_ical_comp_t *comp) {
     return icalcomponent_kind_to_string(icalcomponent_isa(comp->comp));
 }
 
+const char *ad_ical_method(const ad_ical_t *ical) {
+    if (!ical || !ical->root)
+        return NULL;
+    icalproperty *p = icalcomponent_get_first_property(ical->root, ICAL_METHOD_PROPERTY);
+    if (!p)
+        return NULL;
+    return icalproperty_get_value_as_string(p);
+}
+
+const char *ad_ical_comp_organizer(const ad_ical_comp_t *comp) {
+    if (!comp || !comp->comp)
+        return NULL;
+    return prop_text(comp->comp, ICAL_ORGANIZER_PROPERTY);
+}
+
+size_t ad_ical_comp_attendees(const ad_ical_comp_t *comp, ad_ical_attendee_t *out, size_t cap) {
+    size_t n = 0;
+    if (!comp || !comp->comp)
+        return 0;
+    for (icalproperty *p = icalcomponent_get_first_property(comp->comp, ICAL_ATTENDEE_PROPERTY); p;
+         p = icalcomponent_get_next_property(comp->comp, ICAL_ATTENDEE_PROPERTY)) {
+        if (out && n < cap) {
+            out[n].address = icalproperty_get_value_as_string(p);
+            out[n].partstat = icalproperty_get_parameter_as_string(p, "PARTSTAT");
+        }
+        n++;
+    }
+    return n;
+}
+
 const char *ad_ical_uid(const ad_ical_t *ical) {
     if (!ical)
         return NULL;
