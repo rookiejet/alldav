@@ -10,11 +10,12 @@
  * Listeners support plain HTTP, TLS (OpenSSL via h2o), and PROXY
  * protocol v1/v2. A non-loopback plaintext bind is refused: expose
  * the daemon only over TLS (or behind a TLS-terminating proxy that
- * speaks PROXY). Worker pools, privilege drop, and LDAP auth are
- * later daemon phases. SIGHUP reloads the [log] settings live
- * (level, file, /metrics toggle); limits/rights join the reload
- * set when their consumers land. The structured access log and
- * the loopback /metrics endpoint live in libdavh2o.
+ * speaks PROXY). Worker pools and LDAP auth are later daemon
+ * phases. SIGHUP reloads [log] (level, file,
+ * /metrics toggle) and [limits] max_body_bytes live; [rights]
+ * joins the reload set when its consumer lands. The structured
+ * access log and the loopback /metrics endpoint live in
+ * libdavh2o. [server] user/group drops privileges after bind.
  */
 #include "alldav/config.h"
 #include "alldav/dav.h"
@@ -59,6 +60,11 @@ static void on_sighup_reload(void *ud) {
     }
     ad_config_view_t v;
     ad_config_view(cfg, &v);
+    if (davh2o_reconfigure_limits(v.max_body_bytes) != 0)
+        fprintf(stderr,
+                "alldavd: SIGHUP reload: [limits] max_body_bytes=%ld out of range, "
+                "keeping previous cap\n",
+                v.max_body_bytes);
     if (davh2o_reconfigure_log(parse_log_level(v.log_level), v.log_file, v.log_metrics) != 0) {
         fprintf(stderr,
                 "alldavd: SIGHUP reload: cannot open log file '%s', keeping current log sink\n",
@@ -198,6 +204,9 @@ int main(int argc, char **argv) {
     opts.log_level = parse_log_level(v.log_level);
     opts.log_file = v.log_file;
     opts.metrics_enabled = v.log_metrics;
+    opts.max_body_bytes = v.max_body_bytes;
+    opts.drop_user = v.drop_user;
+    opts.drop_group = v.drop_group;
     reload_state_t reload_state;
     reload_state.cfgpath = cfgpath;
     opts.on_sighup = on_sighup_reload;

@@ -39,6 +39,9 @@ typedef struct {
     davlog_level_t log_level;           /* access-log verbosity */
     const char *log_file;               /* copied; NULL = stderr */
     bool metrics_enabled;               /* loopback-only GET /metrics (Prometheus text) */
+    long max_body_bytes;                /* request-body cap; 0 = 16 MiB default */
+    const char *drop_user;              /* copied; setuid target after bind */
+    const char *drop_group;             /* copied; setgid target (default: user's group) */
     /* SIGHUP reload hook: invoked on the evloop thread when SIGHUP
      * arrives. NULL = default disposition (terminate). */
     void (*on_sighup)(void *ud);
@@ -54,5 +57,10 @@ int davh2o_serve(const davh2o_options_t *options);
  * on success; on a log-file open failure the previous sink stays in
  * place and -1 is returned. */
 int davh2o_reconfigure_log(davlog_level_t level, const char *log_file, bool metrics_enabled);
+
+/* Apply a new request-body cap (SIGHUP reload path). Bodies larger
+ * than the cap are rejected with 413 before dispatch. Returns 0, or
+ * -1 (previous cap kept) on an out-of-range value. */
+int davh2o_reconfigure_limits(long max_body_bytes);
 
 #endif /* ALLDAV_DAVH2O_H */

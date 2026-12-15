@@ -23,10 +23,12 @@
 #include "h2o/socket/evloop.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <grp.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <openssl/err.h>
 #include <openssl/ssl.h>
+#include <pwd.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -54,6 +56,9 @@ typedef struct {
     FILE *log_fp;
     bool log_fp_owned;
     bool metrics_enabled;
+    long max_body_bytes;
+    char *drop_user;  /* copied; NULL = no privilege drop */
+    char *drop_group; /* copied; NULL = target user's primary group */
     void (*on_sighup)(void *ud);
     void *sighup_ud;
     int hup_rfd;
@@ -459,6 +464,12 @@ static int dav_on_req(h2o_handler_t *self, h2o_req_t *req) {
     if (auth_failed) {
         resp.status = 401;
         dav_response_set_header(&resp, "WWW-Authenticate", "Basic realm=\"alldav\"");
+    } else if ((long)dreq.body_len > g_h2o->max_body_bytes) {
+        /* Adapter-level cap ([limits] max_body_bytes). h2o's own
+         * entity cap is set one byte higher so oversize attempts
+         * reach here and get logged/counted instead of dying in
+         * the protocol layer unseen. */
+        resp.status = 413;
     } else {
 #ifdef ALLDAV_HAVE_LIBCRYPTO
         if (g_h2o->nextcloud_enabled && dav_nextcloud_is_request(&g_h2o->nc_options, &dreq))
@@ -844,6 +855,113 @@ int davh2o_reconfigure_log(davlog_level_t level, const char *log_file, bool metr
     return 0;
 }
 
+/* [limits] range, mirroring the config schema bounds. */
+#define DAVH2O_MIN_BODY 1024L
+#define DAVH2O_MAX_BODY (1L << 30)
+#define DAVH2O_DEFAULT_BODY (16L << 20)
+
+int davh2o_reconfigure_limits(long max_body_bytes) {
+    if (!g_h2o || max_body_bytes < DAVH2O_MIN_BODY || max_body_bytes > DAVH2O_MAX_BODY)
+        return -1;
+    g_h2o->max_body_bytes = max_body_bytes;
+    /* Keep h2o's protocol-layer cap one byte above the adapter cap
+     * (see dav_on_req): oversize bodies still reach the handler,
+     * get a logged 413, and memory stays bounded by cap+1. */
+    g_h2o->config.max_request_entity_size = (size_t)max_body_bytes + 1;
+    return 0;
+}
+
+/* All-digit strings parse as numeric ids (container deployments
+ * often have no passwd/group database); anything else is a name
+ * for getpwnam/getgrnam. Returns false on junk. */
+static bool parse_numeric_id(const char *s, long *out) {
+    if (!s || !*s)
+        return false;
+    for (const char *p = s; *p; p++)
+        if (*p < '0' || *p > '9')
+            return false;
+    char *end = NULL;
+    errno = 0;
+    long v = strtol(s, &end, 10);
+    if (errno != 0 || !end || *end != '\0' || v < 0 || v > 0xFFFFF000L)
+        return false;
+    *out = v;
+    return true;
+}
+
+/* Drop privileges after bind (DESIGN Sec. 12). Order matters:
+ * supplementary groups and gid first, uid last, and verify the
+ * effective ids actually changed. Refuses (returns -1) on any
+ * failure rather than serving with the wrong privileges. */
+static int drop_privileges(davh2o_ctx_t *ctx) {
+    if (!ctx->drop_user && !ctx->drop_group)
+        return 0;
+    struct passwd *pw = NULL; /* set only for named users */
+    uid_t uid = (uid_t)-1;
+    gid_t gid = (gid_t)-1;
+    if (ctx->drop_group) {
+        long num;
+        if (parse_numeric_id(ctx->drop_group, &num)) {
+            gid = (gid_t)num;
+        } else {
+            struct group *gr = getgrnam(ctx->drop_group);
+            if (!gr) {
+                fprintf(ctx->log_fp, "davh2o: unknown group '%s'\n", ctx->drop_group);
+                return -1;
+            }
+            gid = gr->gr_gid;
+        }
+    }
+    if (ctx->drop_user) {
+        long num;
+        if (parse_numeric_id(ctx->drop_user, &num)) {
+            uid = (uid_t)num;
+            /* No passwd entry: supplementary groups are left as-is
+             * (no name to expand via initgroups) - container-style
+             * deployments run with a single group anyway. */
+            if (!ctx->drop_group) {
+                struct passwd *self = getpwuid(uid);
+                if (self)
+                    gid = self->pw_gid;
+                else
+                    gid = getgid(); /* keep current gid */
+            }
+        } else {
+            pw = getpwnam(ctx->drop_user);
+            if (!pw) {
+                fprintf(ctx->log_fp, "davh2o: unknown user '%s'\n", ctx->drop_user);
+                return -1;
+            }
+            uid = pw->pw_uid;
+            if (!ctx->drop_group)
+                gid = pw->pw_gid;
+        }
+    }
+    if (pw && initgroups(pw->pw_name, gid) != 0) {
+        fprintf(ctx->log_fp, "davh2o: initgroups(%s) failed: %s\n", pw->pw_name, strerror(errno));
+        return -1;
+    }
+    if (setgid(gid) != 0) {
+        fprintf(ctx->log_fp, "davh2o: setgid(%u) failed: %s\n", (unsigned)gid, strerror(errno));
+        return -1;
+    }
+    if (uid != (uid_t)-1 && setuid(uid) != 0) {
+        fprintf(ctx->log_fp, "davh2o: setuid(%u) failed: %s\n", (unsigned)uid, strerror(errno));
+        return -1;
+    }
+    if (uid != (uid_t)-1 && getuid() != uid) {
+        fprintf(ctx->log_fp, "davh2o: uid drop did not take effect\n");
+        return -1;
+    }
+    if (getgid() != gid) {
+        fprintf(ctx->log_fp, "davh2o: gid drop did not take effect\n");
+        return -1;
+    }
+    fprintf(ctx->log_fp, "davh2o: dropped privileges to uid=%u gid=%u\n", (unsigned)getuid(),
+            (unsigned)getgid());
+    return 0;
+}
+
 int davh2o_serve(const davh2o_options_t *options) {
     if (!options || !options->store || options->port <= 0 || options->port > 65535)
         return -1;
@@ -868,6 +986,10 @@ int davh2o_serve(const davh2o_options_t *options) {
     ctx.log_fp = stderr;
     ctx.log_fp_owned = false;
     ctx.metrics_enabled = options->metrics_enabled;
+    ctx.max_body_bytes =
+        options->max_body_bytes > 0 ? options->max_body_bytes : DAVH2O_DEFAULT_BODY;
+    ctx.drop_user = options->drop_user ? strdup(options->drop_user) : NULL;
+    ctx.drop_group = options->drop_group ? strdup(options->drop_group) : NULL;
     ctx.on_sighup = options->on_sighup;
     ctx.sighup_ud = options->sighup_ud;
     ctx.hup_rfd = -1;
@@ -886,6 +1008,8 @@ int davh2o_serve(const davh2o_options_t *options) {
             free(ctx.tls_cert_file);
             free(ctx.tls_key_file);
             free(ctx.log_file);
+            free(ctx.drop_user);
+            free(ctx.drop_group);
             return -1;
         }
         ctx.log_fp = fp;
@@ -900,6 +1024,8 @@ int davh2o_serve(const davh2o_options_t *options) {
         free(ctx.tls_cert_file);
         free(ctx.tls_key_file);
         free(ctx.log_file);
+        free(ctx.drop_user);
+        free(ctx.drop_group);
         if (ctx.log_fp_owned)
             fclose(ctx.log_fp);
         return -1;
@@ -908,6 +1034,8 @@ int davh2o_serve(const davh2o_options_t *options) {
 
     signal(SIGPIPE, SIG_IGN);
     h2o_config_init(&ctx.config);
+    /* h2o protocol-layer entity cap: adapter cap + 1 (see above). */
+    ctx.config.max_request_entity_size = (size_t)ctx.max_body_bytes + 1;
     h2o_hostconf_t *hostconf =
         h2o_config_register_host(&ctx.config, h2o_iovec_init(H2O_STRLIT("default")), 65535);
     h2o_pathconf_t *pathconf = h2o_config_register_path(hostconf, "/", 0);
@@ -926,6 +1054,8 @@ int davh2o_serve(const davh2o_options_t *options) {
         free(ctx.tls_cert_file);
         free(ctx.tls_key_file);
         free(ctx.log_file);
+        free(ctx.drop_user);
+        free(ctx.drop_group);
         if (ctx.log_fp_owned)
             fclose(ctx.log_fp);
         return -1;
@@ -940,6 +1070,27 @@ int davh2o_serve(const davh2o_options_t *options) {
         free(ctx.tls_cert_file);
         free(ctx.tls_key_file);
         free(ctx.log_file);
+        free(ctx.drop_user);
+        free(ctx.drop_group);
+        if (ctx.log_fp_owned)
+            fclose(ctx.log_fp);
+        if (ctx.ssl_ctx)
+            SSL_CTX_free(ctx.ssl_ctx);
+        return -1;
+    }
+    /* Privilege drop now that bind + TLS load + log open are done
+     * (DESIGN Sec. 12). Refusal to serve with the wrong ids. */
+    if (drop_privileges(&ctx) != 0) {
+        g_h2o = NULL;
+        free(ctx.basic_user);
+        free(ctx.basic_pass);
+        free(ctx.apppw_store_dir);
+        free(ctx.host);
+        free(ctx.tls_cert_file);
+        free(ctx.tls_key_file);
+        free(ctx.log_file);
+        free(ctx.drop_user);
+        free(ctx.drop_group);
         if (ctx.log_fp_owned)
             fclose(ctx.log_fp);
         if (ctx.ssl_ctx)
@@ -999,6 +1150,8 @@ int davh2o_serve(const davh2o_options_t *options) {
     free(ctx.tls_cert_file);
     free(ctx.tls_key_file);
     free(ctx.log_file);
+    free(ctx.drop_user);
+    free(ctx.drop_group);
     if (ctx.log_fp_owned)
         fclose(ctx.log_fp);
     if (ctx.ssl_ctx)
