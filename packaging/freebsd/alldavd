@@ -1,0 +1,74 @@
+#!/bin/sh
+#
+# alldavd - FreeBSD rc.d script (DESIGN Sec. 12)
+#
+# STATUS: example script for the production daemon. The daemon
+# binary (alldavd, with INI config and TLS listeners) is a
+# later-phase deliverable; today only the loopback test adapters
+# exist. This script is written ahead against DESIGN Sec. 12 so the
+# eventual daemon has a reviewed starting point.
+#
+# Install: cp packaging/freebsd/alldavd /usr/local/etc/rc.d/alldavd
+#          chmod +x /usr/local/etc/rc.d/alldavd
+# Enable:  echo 'alldavd_enable="YES"' >> /etc/rc.conf
+# Optional variables in rc.conf:
+#   alldavd_config   (default: /usr/local/etc/alldavd.ini)
+#   alldavd_user     (default: alldav)
+#   alldavd_group    (default: alldav)
+
+# PROVIDE: alldavd
+# REQUIRE: LOGIN
+# KEYWORD: shutdown
+
+# shellcheck disable=SC1091  # rc.subr is provided by the FreeBSD base system
+. /etc/rc.subr
+
+name="alldavd"
+# rcvar is consumed by rc.subr run_rc_command, not referenced locally.
+# shellcheck disable=SC2034
+rcvar="alldavd_enable"
+load_rc_config $name
+
+# shellcheck disable=SC2223  # rc.subr default-assignment idiom
+: ${alldavd_enable:="NO"}
+# shellcheck disable=SC2223  # rc.subr default-assignment idiom
+: ${alldavd_config:="/usr/local/etc/alldavd.ini"}
+# shellcheck disable=SC2223  # rc.subr default-assignment idiom
+: ${alldavd_user:="alldav"}
+# shellcheck disable=SC2223  # rc.subr default-assignment idiom
+: ${alldavd_group:="alldav"}
+
+command="/usr/local/libexec/alldavd"
+# shellcheck disable=SC2034  # consumed by rc.subr
+command_args="${alldavd_config}"
+pidfile="/var/run/alldavd.pid"
+# shellcheck disable=SC2034  # consumed by rc.subr
+procname="${command}"
+# shellcheck disable=SC2034  # consumed by rc.subr
+extra_commands="reload"
+# shellcheck disable=SC2034  # consumed by rc.subr
+reload_cmd="alldavd_reload"
+# shellcheck disable=SC2034  # consumed by rc.subr
+start_precmd="alldavd_precmd"
+
+alldavd_precmd()
+{
+	# The daemon drops privileges itself after bind; the rc script
+	# only ensures the runtime directory and pidfile location exist
+	# with the right ownership (mirrors the systemd note in
+	# packaging/systemd/alldavd.service).
+	install -d -o "${alldavd_user}" -g "${alldavd_group}" /var/run/alldavd
+	touch "${pidfile}"
+	chown "${alldavd_user}:${alldavd_group}" "${pidfile}"
+}
+
+alldavd_reload()
+{
+	# SIGHUP reloads limits/rights/cache flush in the production
+	# daemon (DESIGN Sec. 12); listeners and TLS need a restart.
+	if [ -s "${pidfile}" ]; then
+		kill -HUP "$(cat "${pidfile}")"
+	fi
+}
+
+run_rc_command "$1"

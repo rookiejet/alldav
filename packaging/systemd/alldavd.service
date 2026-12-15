@@ -1,0 +1,63 @@
+# alldavd - production daemon (DESIGN Sec. 12)
+#
+# STATUS: example unit for the production daemon. The daemon binary
+# (alldavd, with INI config, TLS listeners, and privilege drop) is a
+# later-phase deliverable; today only the loopback test adapters
+# exist. This unit is written ahead against the DESIGN Sec. 12
+# hardening requirements so the eventual daemon has a reviewed
+# starting point, and so the test adapters can be supervised during
+# development by adjusting ExecStart.
+#
+# Hardening, per DESIGN Sec. 12: NoNewPrivileges, ProtectSystem=strict
+# with read-write access only to StateDirectory, PrivateTmp, and a
+# restricted SystemCallFilter for the syscalls the engine uses.
+
+[Unit]
+Description=alldav DAV server (CalDAV/CardDAV/WebDAV)
+Documentation=file:///usr/share/doc/alldav/DESIGN.md
+After=network.target
+Wants=network.target
+
+[Service]
+Type=notify
+ExecStart=/usr/libexec/alldavd /etc/alldav/alldavd.ini
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=2s
+
+# Run as a dedicated system user; StateDirectory creates
+# /var/lib/alldav owned by this user (the daemon's storage root
+# default). Do not use RuntimeDirectory for the storage root: it is
+# always root-owned and is wiped at boot.
+User=alldav
+Group=alldav
+StateDirectory=alldav
+StateDirectoryMode=0750
+
+# Sandbox (DESIGN Sec. 12).
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/alldav
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+
+# The daemon drops privileges itself after bind (DESIGN Sec. 12);
+# AmbientCapabilities is only for the initial low-port bind and the
+# CAP_NET_BIND_SERVICE bounding set is re-acquired by the daemon
+# before dropping. Remove if binding ports >= 1024 only.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+
+LimitNOFILE=16384
+TasksMax=infinity
+
+[Install]
+WantedBy=multi-user.target
