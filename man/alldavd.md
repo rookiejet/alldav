@@ -33,7 +33,11 @@ startup). SIGHUP reloads the `[log]` settings (level, file,
 `/metrics` toggle), `[limits]` (body cap and auth rate limit),
 and `[rights]` (including the rights file's grants) live; an
 invalid reloaded config is refused and the running settings
-stay. Worker pools are a later phase (DESIGN Sec. 11-12).
+stay. `[server] workers` (0 = online CPUs) runs that many loop
+threads, each with its own h2o context on a SO_REUSEPORT
+listener; dispatch remains synchronous per connection (the
+bounded copy-to-worker handoff of DESIGN Sec. 4 is a later
+phase).
 `[auth_ldap]` verifies against a directory over ldaps:// or
 StartTLS (plaintext refused); the principal is the directory's
 uid attribute. LDAP on a plaintext listener is refused at
@@ -85,6 +89,9 @@ ALLDAV_BASIC_USER, ALLDAV_BASIC_PASS
   credentials (checked after LDAP and app passwords when those
   are configured). Do not expose this stub beyond loopback
   testing.
+
+ALLDAV_WORKERS
+: Test-adapter loop-thread count (alldavd-h2o only).
 
 ALLDAV_LDAP_CACERT
 : Path to a CA file pinning the LDAP server certificate

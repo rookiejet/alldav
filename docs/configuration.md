@@ -77,7 +77,23 @@ toggle), `[limits] max_body_bytes`, and `[rights]` (including
 re-reading the rights file) live on the serving thread; a
 config that fails validation, a rights file that will not
 parse, or a log file that will not open keeps the running
-settings.
+settings. (`[server] workers` and `[auth_ldap]` need a restart.)
+
+## Worker threads
+
+`[server] workers = N` runs N loop threads (default 0 = number
+of online CPUs, clamped 1-64), each with its own h2o context and
+`SO_REUSEPORT` listener on the same bind (DESIGN Sec. 4
+threading). Requests dispatch synchronously on the owning loop
+thread: a slow REPORT stalls only its own connection's thread,
+not siblings on other threads. Shared state (access log,
+rate-limit buckets, rights grants, counters) is mutex/atomic
+guarded; LDAP keeps a per-thread connection and cache. The
+bounded worker-pool handoff from Sec. 4 (loop thread never
+blocks, workers return response plans) is a later phase - until
+then, with workers=1 a slow request still serialises the
+daemon, so prefer workers > 1 in production. The body-limit
+reload caveat applies with multiple workers too: see below.
 
 ## Rights (authorisation)
 
@@ -122,7 +138,11 @@ The cap is enforced in the adapter after h2o's protocol-layer
 entity limit (set one byte higher so oversize attempts reach
 the handler and get logged; memory stays bounded by cap+1).
 CalDAV member resources keep their own tighter core cap
-(10 MiB). The cap also bounds chunked uploads.
+(10 MiB). The cap also bounds chunked uploads. On SIGHUP reload
+the adapter cap updates live, but h2o's protocol-layer bound
+stays at its startup value (it is read by every worker thread;
+mutating it would race) - raising the limit beyond the startup
+value therefore needs a restart to take full effect.
 
 ## Auth rate limiting
 
