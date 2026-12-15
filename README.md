@@ -9,21 +9,28 @@ See [DESIGN.md](DESIGN.md) for the full architecture, protocol scope
 checklist, Nextcloud clients for the `oc:` extension contract), and the
 testing plan (litmus, caldav-server-tester, fuzzing, static analysis).
 
-Status: design + phase 0/1 scaffold. `liballdav-util`, `libdavxml` and
-`libvdir` are implemented with unit tests and fuzz harnesses. The h2o adapter,
-LDAP backend, CalDAV/CardDAV/report engines and the daemon are in later
-phases of the roadmap in DESIGN.md Sec. 16.
+Status: Phases 0-4 complete (see DESIGN.md Sec. 16). All libraries
+(`liballdav-util`, `libdavxml`, `libvdir`, `liblockdav`, `libadical`,
+`libdavcore`, `libdavauth`, `libnextcloud`, `libdavh2o`, `libdavconfig`)
+are implemented with unit tests; the h2o adapter serves HTTP/1.1, HTTP/2
+and (opt-in) HTTP/3, LDAP/app-password auth, rights enforcement, worker
+pools and graceful shutdown are in. litmus is 100% and
+caldav-server-tester passes its full profile. Remaining work is
+hardening (Sec. 14 gates/CI), quota enforcement, journal pruning, and
+the optional Phase 6 items (RFC 6638 scheduling, subscriptions,
+Nextcloud Tier 2).
 
 ## Build
 
-Requires CMake ≥ 3.20 and a C17 compiler. No third-party libraries are needed
-for the current scaffold (threads only); h2o/libical/ldap dependencies are
-probed and added per phase.
+Requires CMake ≥ 3.20 and a C17 compiler. The core libraries need only
+threads; the h2o adapter, libical, LDAP and Argon2 integrations are
+probed at configure time and added per feature.
 
 ```sh
-cmake -S . -B build
+cmake -S . -B build -DALLDAV_USE_H2O=ON
 cmake --build build -j
 ctest --test-dir build --output-on-failure
+cmake --install build
 ```
 
 Options: `-DALLDAV_SANITIZE=ON` (ASan+UBSan), `-DALLDAV_WERROR=ON`,

@@ -500,13 +500,12 @@ thresholds).
 ## 15. Repository layout
 
 ```
-include/alldav/{util,davxml,davcore,davfs,vdir,caldav,carddav,lockdav,nextcloud,auth,ldap,davh2o}.h
-src/{util,xml,core,fsstore,webdav,locks,caldav,carddav,vcard,ical,nextcloud,auth,ldap,h2oadapter}/
-src/server/{main,config,tls,workers}.c
+include/alldav/{util,xml,vdir,lock,dav,ical,nextcloud,auth,config,davh2o}.h
+src/{util,xml,ical,core,store,lock,nextcloud,auth,config}/  src/server/{main,davh2o,h2o_adapter,standalone}.c
 tools/alldav-admin.c
-tests/{unit,fuzz/{corpus,harnesses},interop,contract}/  ci/{litmus.sh,caldav-tester.ini}
-docs/{protocol-matrix.md,on-disk-format.md,nextcloud-matrix.md,security-model.md} + man pages
-cmake/ deps/ (pinned h2o only if vendoring)
+tests/{unit,fuzz,interop,bench}/  ci/ (gate script, see Sec. 14)
+docs/{configuration,benchmarks,packaging,deps}.md + man pages
+cmake/ deps/ (vendored h2o + litmus)
 ```
 
 ## 16. Milestones

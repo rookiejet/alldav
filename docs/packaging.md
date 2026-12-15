@@ -1,9 +1,10 @@
 # Packaging and man pages
 
-Phase 5 packaging slice (DESIGN Sec. 12). The production daemon
-(`alldavd` with INI config, TLS listeners, privilege drop) is a
-later-phase deliverable; what exists today is the test-adapter pair
-plus written-ahead deployment examples.
+Packaging for the production daemon (DESIGN Sec. 12). `alldavd` with
+its INI config, TLS/HTTP2/HTTP3 listeners, privilege drop and
+systemd notify support exists; the systemd and FreeBSD units below are
+deployment examples to adapt, installed as documentation under
+`share/doc/alldav/examples/`.
 
 ## Man pages
 
@@ -12,7 +13,7 @@ Markdown sources live in `man/` and are the source of truth:
 | Page | Binary |
 |---|---|
 | `alldavd-standalone(1)` | loopback HTTP/1.1 test adapter |
-| `alldavd(1)` | daemon entry point (config-validated, loopback HTTP slice 1) |
+| `alldavd(1)` | production daemon (INI config, TLS/HTTP2/HTTP3, auth) |
 | `alldavd-h2o(1)` | libh2o test adapter |
 
 Build with lowdown when available (`-DALLDAV_BUILD_MAN=ON`, the
@@ -31,27 +32,21 @@ before assuming the post-processing is still needed.
 ## Service examples
 
 `packaging/systemd/alldavd.service` and
-`packaging/freebsd/alldavd` are example units for the future
-daemon, written against the DESIGN Sec. 12 hardening list
+`packaging/freebsd/alldavd` are example units for the daemon,
+written against the DESIGN Sec. 12 hardening list
 (NoNewPrivileges, ProtectSystem=strict with StateDirectory,
 PrivateTmp, restricted SystemCallFilter; rc.d equivalent with an
 install-created pidfile directory). They are installed under
 `share/doc/alldav/examples/` as documentation and are never
 enabled automatically.
 
-Both files state their ahead-of-daemon status in their headers
-(the daemon binary and config parser now exist in slice-1 form;
-TLS/workers/auth do not). Do not deploy them against the test adapters without adjusting
-ExecStart/command and understanding that the adapters bind
-loopback only and speak plain HTTP.
+Adapt `ExecStart`/command to your config path. The units assume
+the daemon is run with a config file (`alldavd /etc/alldav/alldavd.ini`);
+the test adapters (`alldavd-h2o`, `alldavd-standalone`) are not meant
+to be run under them.
 
 ## Gaps carried forward
 
-- `alldavd` slice 1 exists (strict INI config via libdavconfig,
-  `-t` validation, loopback plain-HTTP serving via libdavh2o) but
-  has no TLS listeners, worker pools, privilege drop, or auth;
-  the service units below remain ahead of those phases. No
-  `alldav-admin` CLI yet.
 - No package recipes (deb/rpm/FreeBSD port); examples only.
 - `systemd-analyze verify` has not been run (no systemd on the
   Void build host). The unit follows the documented keys only;
