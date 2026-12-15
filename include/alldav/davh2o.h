@@ -9,6 +9,7 @@
  * later daemon phase.
  */
 
+#include "alldav/auth.h" /* ad_ldap_config_t (options type only) */
 #include "alldav/dav.h"
 #include "alldav/nextcloud.h" /* options type only; linkage stays conditional */
 #include <stdbool.h>
@@ -65,6 +66,9 @@ typedef struct {
     const char *storage_uid;            /* copied; owning uid in vdir mode (all
                                            paths belong to it), NULL = fs mode
                                            (owner = first path segment) */
+    const ad_ldap_config_t *ldap;       /* borrowed; opened (deep-copied) by
+                                           serve; NULL = LDAP off. Requires
+                                           ALLDAV_HAVE_LDAP build. */
     /* SIGHUP reload hook: invoked on the evloop thread when SIGHUP
      * arrives. NULL = default disposition (terminate). */
     void (*on_sighup)(void *ud);

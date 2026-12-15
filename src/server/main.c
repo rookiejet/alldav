@@ -151,6 +151,25 @@ int main(int argc, char **argv) {
         ad_config_free(cfg);
         return 1;
     }
+    /* LDAP sends user passwords to the directory over its own TLS
+     * channel, but Basic credentials also cross *this* listener:
+     * refuse LDAP on a listener that is neither TLS nor behind a
+     * PROXY-speaking terminator (DESIGN Sec. 11.1). */
+    bool ldap_on = v.ldap_uri && v.ldap_uri[0];
+    if (ldap_on && !test_only && !v.tls_enabled && !v.proxy_protocol) {
+        fprintf(stderr, "alldavd: [auth_ldap] with a plaintext listener refused: credentials\n"
+                        "would cross the wire unencrypted. Enable [tls] or PROXY protocol\n"
+                        "behind a TLS terminator.\n");
+        ad_config_free(cfg);
+        return 1;
+    }
+#ifndef ALLDAV_HAVE_LDAP
+    if (ldap_on && !test_only) {
+        fprintf(stderr, "alldavd: [auth_ldap] configured but built without libldap support\n");
+        ad_config_free(cfg);
+        return 1;
+    }
+#endif
     if (v.tls_enabled && test_only) {
         /* -t reports facts; serve mode loads the cert/key via davh2o. */
     }
@@ -172,6 +191,10 @@ int main(int argc, char **argv) {
                v.max_body_bytes, v.auth_max_failures, v.auth_refill_seconds);
         printf("  log:     level=%s file=%s metrics=%s\n", v.log_level ? v.log_level : "info",
                v.log_file ? v.log_file : "(stderr)", v.log_metrics ? "yes" : "no");
+        printf("  ldap:    uri=%s base=%s bind=%s start_tls=%s\n",
+               v.ldap_uri ? v.ldap_uri : "(off)", v.ldap_base_dn ? v.ldap_base_dn : "(none)",
+               v.ldap_bind_dn ? v.ldap_bind_dn : "(anonymous)",
+               v.ldap_use_start_tls ? "yes" : "no");
         ad_config_free(cfg);
         return 0;
     }
@@ -219,6 +242,24 @@ int main(int argc, char **argv) {
             return 1;
         }
         opts.apppw_store_dir = sd;
+    }
+#endif
+#ifdef ALLDAV_HAVE_LDAP
+    if (ldap_on) {
+        /* Stack config borrowed by davh2o_serve, which deep-copies
+         * via ad_ldap_open. The CA pin comes from the environment
+         * (ALLDAV_LDAP_CACERT) so deployments can pin a private CA
+         * without a config key for a path. */
+        static ad_ldap_config_t ldapcfg;
+        memset(&ldapcfg, 0, sizeof(ldapcfg));
+        ldapcfg.uri = v.ldap_uri;
+        ldapcfg.bind_dn = v.ldap_bind_dn;
+        ldapcfg.bind_password = v.ldap_bind_password;
+        ldapcfg.base_dn = v.ldap_base_dn;
+        ldapcfg.user_filter = v.ldap_user_filter;
+        ldapcfg.use_start_tls = v.ldap_use_start_tls;
+        ldapcfg.tls_cacert_file = getenv("ALLDAV_LDAP_CACERT");
+        opts.ldap = &ldapcfg;
     }
 #endif
     /* Slice 1 keeps the test-adapter Basic stub available via env so

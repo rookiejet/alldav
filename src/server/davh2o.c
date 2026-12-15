@@ -88,6 +88,7 @@ typedef struct {
     char *storage_uid; /* copied; NULL = fs mode */
     dav_rights_grant_t *grants;
     size_t ngrants;
+    ad_ldap_t *ldap; /* opened backend; NULL = LDAP off */
     void (*on_sighup)(void *ud);
     void *sighup_ud;
     int hup_rfd;
@@ -221,35 +222,75 @@ static bool parse_basic(const dav_request_t *req, char *user, size_t usz, char *
 }
 
 static bool auth_enabled(void) {
+    if (g_h2o && g_h2o->ldap)
+        return true;
     if (g_h2o && g_h2o->apppw_store_dir && g_h2o->apppw_store_dir[0])
         return true;
     const char *u = g_h2o ? g_h2o->basic_user : NULL;
     return u && u[0];
 }
 
-/* On success, copies the authenticated principal (username) into
- * user_out when provided. Never writes the password anywhere. */
-static bool basic_ok(const dav_request_t *req, char *user_out, size_t user_out_sz) {
+typedef enum { AUTH_OK = 0, AUTH_DENIED, AUTH_UNAVAILABLE } auth_outcome_t;
+
+/* Close the LDAP backend when built with support; no-op otherwise
+ * (cleanup paths are shared). */
+static void ldap_ctx_close(davh2o_ctx_t *ctx) {
+#ifdef ALLDAV_HAVE_LDAP
+    ad_ldap_close(ctx->ldap);
+    ctx->ldap = NULL;
+#else
+    (void)ctx;
+#endif
+}
+
+/* Credential composition (Sec. 11.1): LDAP first (when built and
+ * configured), then app passwords, then the test-adapter stub.
+ * LDAP DENIED falls through to the next backend (a user may exist
+ * only as an app password); LDAP UNAVAILABLE also falls through
+ * but is remembered: if nothing else authenticates, the caller
+ * answers 503 rather than 401 so clients and operators can tell
+ * "directory down" from "bad credentials". On AUTH_OK,
+ * principal_out holds the canonical principal (LDAP uid attribute
+ * or the username). The password is never logged or retained. */
+static auth_outcome_t auth_try(const dav_request_t *req, char *principal_out,
+                               size_t principal_out_sz) {
     char user[256];
     char pass[256];
     if (!parse_basic(req, user, sizeof(user), pass, sizeof(pass)))
-        return false;
-    bool ok = false;
-    if (g_h2o && g_h2o->apppw_store_dir && g_h2o->apppw_store_dir[0]) {
-        if (ad_apppw_verify_user(g_h2o->apppw_store_dir, user, pass) == AD_AUTH_OK)
-            ok = true;
+        return AUTH_DENIED;
+    bool saw_unavailable = false;
+    auth_outcome_t out = AUTH_DENIED;
+#ifdef ALLDAV_HAVE_LDAP
+    if (g_h2o && g_h2o->ldap) {
+        char princ[256];
+        ad_ldap_err_t e = ad_ldap_verify(g_h2o->ldap, user, pass, princ, sizeof(princ));
+        if (e == AD_LDAP_OK) {
+            snprintf(principal_out, principal_out_sz, "%s", princ);
+            out = AUTH_OK;
+        } else if (e == AD_LDAP_UNAVAILABLE) {
+            saw_unavailable = true;
+        }
     }
-    if (!ok) {
+#endif
+    if (out != AUTH_OK && g_h2o && g_h2o->apppw_store_dir && g_h2o->apppw_store_dir[0]) {
+        if (ad_apppw_verify_user(g_h2o->apppw_store_dir, user, pass) == AD_AUTH_OK) {
+            snprintf(principal_out, principal_out_sz, "%s", user);
+            out = AUTH_OK;
+        }
+    }
+    if (out != AUTH_OK) {
         const char *want_u = g_h2o ? g_h2o->basic_user : NULL;
         const char *want_p = g_h2o ? g_h2o->basic_pass : NULL;
         if (want_u && want_u[0] && strcmp(user, want_u) == 0 &&
-            strcmp(pass, want_p ? want_p : "") == 0)
-            ok = true;
+            strcmp(pass, want_p ? want_p : "") == 0) {
+            snprintf(principal_out, principal_out_sz, "%s", user);
+            out = AUTH_OK;
+        }
     }
-    if (ok && user_out && user_out_sz > 0)
-        snprintf(user_out, user_out_sz, "%s", user);
+    if (out == AUTH_DENIED && saw_unavailable)
+        out = AUTH_UNAVAILABLE;
     explicit_bzero(pass, sizeof(pass));
-    return ok;
+    return out;
 }
 
 /* ---------- observability: access log + /metrics (Sec. 12) ---------- */
@@ -842,6 +883,7 @@ static int dav_on_req(h2o_handler_t *self, h2o_req_t *req) {
     principal[0] = '\0';
     bool auth_failed = false;
     bool auth_limited = false;
+    bool auth_unavailable = false;
     long retry_after = 0;
     if (auth_enabled()) {
         char cand[256];
@@ -850,13 +892,23 @@ static int dav_on_req(h2o_handler_t *self, h2o_req_t *req) {
         if (rl_limited(peer, cand, &retry_after)) {
             auth_result = "fail";
             auth_limited = true;
-        } else if (basic_ok(&dreq, principal, sizeof(principal))) {
-            auth_result = "ok";
-            rl_reset(peer, cand);
         } else {
-            auth_result = "fail";
-            auth_failed = true;
-            rl_fail(peer, cand);
+            auth_outcome_t oc = auth_try(&dreq, principal, sizeof(principal));
+            if (oc == AUTH_OK) {
+                auth_result = "ok";
+                rl_reset(peer, cand);
+            } else if (oc == AUTH_UNAVAILABLE) {
+                /* Directory down and no other backend matched: 503,
+                 * no token spent (not the user's fault), no
+                 * fail2ban line. Counted as auth=fail in the access
+                 * log; the 503 status is the distinguishing signal. */
+                auth_result = "fail";
+                auth_unavailable = true;
+            } else {
+                auth_result = "fail";
+                auth_failed = true;
+                rl_fail(peer, cand);
+            }
         }
     }
     if (auth_limited) {
@@ -866,6 +918,9 @@ static int dav_on_req(h2o_handler_t *self, h2o_req_t *req) {
         dav_response_set_header(&resp, "Retry-After", ra);
         dav_response_set_header(&resp, "WWW-Authenticate", "Basic realm=\"alldav\"");
         g_h2o->n_rate_limited++;
+    } else if (auth_unavailable) {
+        resp.status = 503;
+        dav_response_set_header(&resp, "WWW-Authenticate", "Basic realm=\"alldav\"");
     } else if (auth_failed) {
         resp.status = 401;
         dav_response_set_header(&resp, "WWW-Authenticate", "Basic realm=\"alldav\"");
@@ -1432,6 +1487,44 @@ int davh2o_serve(const davh2o_options_t *options) {
     ctx.rights_mode = options->rights_mode;
     ctx.rights_file = options->rights_file ? strdup(options->rights_file) : NULL;
     ctx.storage_uid = options->storage_uid ? strdup(options->storage_uid) : NULL;
+#ifdef ALLDAV_HAVE_LDAP
+    if (options->ldap) {
+        ad_ldap_err_t le = ad_ldap_open(options->ldap, &ctx.ldap);
+        if (le != AD_LDAP_OK) {
+            fprintf(stderr, "davh2o: LDAP backend rejected configuration (%d)\n", (int)le);
+            free(ctx.basic_user);
+            free(ctx.basic_pass);
+            free(ctx.apppw_store_dir);
+            free(ctx.host);
+            free(ctx.tls_cert_file);
+            free(ctx.tls_key_file);
+            free(ctx.log_file);
+            free(ctx.drop_user);
+            free(ctx.drop_group);
+            free(ctx.rights_file);
+            free(ctx.storage_uid);
+            ldap_ctx_close(&ctx);
+            return -1;
+        }
+    }
+#else
+    if (options->ldap) {
+        fprintf(stderr, "davh2o: LDAP configured but built without libldap support\n");
+        free(ctx.basic_user);
+        free(ctx.basic_pass);
+        free(ctx.apppw_store_dir);
+        free(ctx.host);
+        free(ctx.tls_cert_file);
+        free(ctx.tls_key_file);
+        free(ctx.log_file);
+        free(ctx.drop_user);
+        free(ctx.drop_group);
+        free(ctx.rights_file);
+        free(ctx.storage_uid);
+        ldap_ctx_close(&ctx);
+        return -1;
+    }
+#endif
     if (ctx.rights_mode == DAVRIGHTS_FILE) {
         if (!ctx.rights_file || !ctx.rights_file[0] ||
             rights_parse_file(ctx.rights_file, &ctx.grants, &ctx.ngrants) != 0) {
@@ -1448,6 +1541,7 @@ int davh2o_serve(const davh2o_options_t *options) {
             free(ctx.drop_group);
             free(ctx.rights_file);
             free(ctx.storage_uid);
+            ldap_ctx_close(&ctx);
             return -1;
         }
     }
@@ -1473,6 +1567,7 @@ int davh2o_serve(const davh2o_options_t *options) {
             free(ctx.drop_group);
             free(ctx.rights_file);
             free(ctx.storage_uid);
+            ldap_ctx_close(&ctx);
             return -1;
         }
         ctx.log_fp = fp;
@@ -1492,6 +1587,7 @@ int davh2o_serve(const davh2o_options_t *options) {
         rights_grants_free(ctx.grants, ctx.ngrants);
         free(ctx.rights_file);
         free(ctx.storage_uid);
+        ldap_ctx_close(&ctx);
         if (ctx.log_fp_owned)
             fclose(ctx.log_fp);
         return -1;
@@ -1525,6 +1621,7 @@ int davh2o_serve(const davh2o_options_t *options) {
         rights_grants_free(ctx.grants, ctx.ngrants);
         free(ctx.rights_file);
         free(ctx.storage_uid);
+        ldap_ctx_close(&ctx);
         if (ctx.log_fp_owned)
             fclose(ctx.log_fp);
         return -1;
@@ -1544,6 +1641,7 @@ int davh2o_serve(const davh2o_options_t *options) {
         rights_grants_free(ctx.grants, ctx.ngrants);
         free(ctx.rights_file);
         free(ctx.storage_uid);
+        ldap_ctx_close(&ctx);
         if (ctx.log_fp_owned)
             fclose(ctx.log_fp);
         if (ctx.ssl_ctx)
@@ -1566,6 +1664,7 @@ int davh2o_serve(const davh2o_options_t *options) {
         rights_grants_free(ctx.grants, ctx.ngrants);
         free(ctx.rights_file);
         free(ctx.storage_uid);
+        ldap_ctx_close(&ctx);
         if (ctx.log_fp_owned)
             fclose(ctx.log_fp);
         if (ctx.ssl_ctx)
@@ -1630,6 +1729,7 @@ int davh2o_serve(const davh2o_options_t *options) {
     rights_grants_free(ctx.grants, ctx.ngrants);
     free(ctx.rights_file);
     free(ctx.storage_uid);
+    ldap_ctx_close(&ctx);
     if (ctx.log_fp_owned)
         fclose(ctx.log_fp);
     if (ctx.ssl_ctx)
