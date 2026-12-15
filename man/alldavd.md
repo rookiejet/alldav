@@ -43,9 +43,11 @@ threads (default: same as `workers`; `-1` disables) run
 authentication and dispatch off the loop threads; a full queue
 answers 503 with `Retry-After: 1` instead of blocking.
 `[auth_ldap]` verifies against a directory over ldaps:// or
-StartTLS (plaintext refused); the principal is the directory's
-uid attribute. LDAP on a plaintext listener is refused at
-startup.
+StartTLS; the principal is the directory's uid attribute.
+Plaintext `ldap://` needs the explicit
+`[auth_ldap] allow_plaintext = yes` opt-in (loopback/container
+directories), and LDAP on a plaintext listener is refused at
+startup unless the listener is loopback with that same opt-in.
 Request bodies over `[limits] max_body_bytes` are rejected
 with 413 before dispatch; `[rights]` denies unauthorised
 principals with 403 (owner_only default; see

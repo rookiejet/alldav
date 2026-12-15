@@ -378,9 +378,12 @@ request Basic creds
   attribute, never raw input (login-by-email → canonical uid). Identical
   `401` body/timing for unknown user vs bad password; infrastructure
   failures → `503`.
-- `ldaps://` or `ldap://`+StartTLS **required**; CA pinned, timeouts set,
-  referrals off unless configured. A plaintext listener/auth combination is
-  refused at startup.
+- `ldaps://` or `ldap://`+StartTLS **required by default**; CA pinned,
+  timeouts set, referrals off unless configured. Plaintext `ldap://` is
+  available only behind the explicit `allow_plaintext` opt-in (single-host /
+  container directories on loopback or a private network - passwords cross
+  that hop unencrypted). A plaintext listener/auth combination is refused at
+  startup (loopback listener + the same opt-in excepted).
 - Connection pool per worker thread, reconnect with backoff; short positive
   cache (≤60 s, keyed by HMAC with a server secret - passwords never stored)
   to absorb DAV client reconnect storms.

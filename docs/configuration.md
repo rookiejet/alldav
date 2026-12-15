@@ -252,11 +252,18 @@ failures answer 503 - after app-password/stub fallthrough, so an
 app-password-only user still gets in during an outage - and
 never drain the auth rate-limit bucket.
 
-Transport rules are strict: `ldaps://`, or `ldap://` with
-`use_start_tls = yes`. Plaintext `ldap://` is refused at config
-load, and LDAP on a plaintext *listener* (no `[tls]`, no PROXY
-protocol terminator) is refused at serve time, because Basic
-credentials cross this listener too. Pin the directory CA with
+Transport rules are strict by default: `ldaps://`, or
+`ldap://` with `use_start_tls = yes`. Plaintext `ldap://`
+(no StartTLS) is refused at config load unless the operator
+explicitly opts in with `allow_plaintext = yes` - intended for
+single-host/container directories reachable only over loopback
+or a private container network, where user passwords and the
+service-bind secret cross an unencrypted hop that never leaves
+the host. LDAP on a plaintext *listener* (no `[tls]`, no PROXY
+protocol terminator) is likewise refused at serve time,
+because Basic credentials cross this listener too - with one
+exception: a loopback listener combined with
+`allow_plaintext = yes` serves without TLS. Pin the directory CA with
 the `ALLDAV_LDAP_CACERT` environment variable (path to a CA
 file); otherwise the system default store is used. Referrals
 are never followed; network/op timeouts are 3s/5s. Positive
@@ -265,15 +272,10 @@ per-process random key, so a directory blip does not log out
 active DAV clients (and cached successes keep working through
 an outage until expiry).
 
-Caveats of this slice: a single service connection (per-worker
-connection pools arrive with the worker pool), verification runs
-synchronously on the serving thread (a slow directory stalls
-requests for up to the op timeout, same as the rate limiter's
-Retry-After design note), and `[auth_ldap]` changes need a
-restart (SIGHUP reload covers `[log]`, `[limits]`, `[rights]`).
-LDAP-over-TLS-only is also a hard requirement for the daemon's
-own listener pairing: the combination is refused rather than
-downgraded, per DESIGN Sec. 11.1.
+Verification runs on the job-worker pool, so a slow directory
+stalls only the queued jobs (up to the op timeout), never the
+loop threads. `[auth_ldap]` changes need a restart (SIGHUP
+reload covers `[log]`, `[limits]`, `[rights]`).
 
 Without libargon2 at build time the library and admin tool are
 not built; enabling app passwords in config then fails at serve
