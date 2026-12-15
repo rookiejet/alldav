@@ -167,6 +167,37 @@ target_include_directories(davcore PUBLIC include)
 target_link_libraries(davcore PUBLIC alldav-util davxml vdir lockdav)
 alldav_harden(davcore)
 
+# ---- libdavauth app-password backend (needs libargon2) ----
+# Argon2id credential store (DESIGN Sec. 11.1). Optional like
+# libnextcloud: without libargon2 the daemon refuses app-password
+# configs at serve time instead of silently ignoring them.
+find_package(PkgConfig QUIET)
+if(PkgConfig_FOUND)
+  pkg_check_modules(LIBARGON2 QUIET libargon2)
+endif()
+if(NOT LIBARGON2_FOUND)
+  find_library(LIBARGON2_LIB argon2)
+  find_path(LIBARGON2_INCLUDE argon2.h)
+  if(LIBARGON2_LIB AND LIBARGON2_INCLUDE)
+    set(LIBARGON2_FOUND TRUE)
+    set(LIBARGON2_INCLUDE_DIRS ${LIBARGON2_INCLUDE})
+    set(LIBARGON2_LIBRARIES ${LIBARGON2_LIB})
+  endif()
+endif()
+option(ALLDAV_USE_APP_PASSWORDS "Build app-password auth (needs libargon2)" ON)
+if(ALLDAV_USE_APP_PASSWORDS AND LIBARGON2_FOUND)
+  set(ALLDAV_HAVE_ARGON2 ON CACHE BOOL "" FORCE)
+  add_library(davappauth STATIC
+    src/auth/apppw.c
+  )
+  target_include_directories(davappauth PUBLIC include ${LIBARGON2_INCLUDE_DIRS})
+  target_link_libraries(davappauth PUBLIC alldav-util ${LIBARGON2_LIBRARIES})
+  alldav_harden(davappauth)
+else()
+  set(ALLDAV_HAVE_ARGON2 OFF CACHE BOOL "" FORCE)
+  message(STATUS "libargon2 not found or ALLDAV_USE_APP_PASSWORDS=OFF: app passwords disabled")
+endif()
+
 # ---- libnextcloud (Nextcloud Tier-1 file sync, DESIGN s10) ----
 # Optional mount-scoped wrapper library. Built and linked into the test
 # adapters so ALLDAV_NEXTCLOUD=1 can enable /remote.php/dav file sync in
@@ -194,6 +225,13 @@ add_library(davconfig STATIC
 target_include_directories(davconfig PUBLIC include)
 target_link_libraries(davconfig PUBLIC alldav-util)
 alldav_harden(davconfig)
+
+if(ALLDAV_BUILD_TESTS AND ALLDAV_HAVE_ARGON2)
+  add_executable(test-apppw tests/unit/test_apppw.c)
+  target_link_libraries(test-apppw PRIVATE davappauth)
+alldav_harden(test-apppw)
+  add_test(NAME apppw COMMAND test-apppw)
+endif()
 
 if(ALLDAV_BUILD_TESTS)
   add_executable(test-config tests/unit/test_config.c)
@@ -255,6 +293,10 @@ if(ALLDAV_USE_H2O)
   )
   target_include_directories(davh2o PUBLIC include)
   target_link_libraries(davh2o PUBLIC davcore libh2o-evloop)
+  if(ALLDAV_HAVE_ARGON2)
+    target_link_libraries(davh2o PUBLIC davappauth)
+    target_compile_definitions(davh2o PRIVATE ALLDAV_HAVE_ARGON2=1)
+  endif()
   if(ALLDAV_HAVE_NEXTCLOUD)
     target_link_libraries(davh2o PUBLIC nextcloud)
     target_compile_definitions(davh2o PRIVATE ALLDAV_HAVE_LIBCRYPTO=1)
@@ -273,6 +315,9 @@ if(ALLDAV_USE_H2O)
   # plain-HTTP loopback serving via libdavh2o; TLS/pools/auth later).
   add_executable(alldavd src/server/main.c)
   target_link_libraries(alldavd PRIVATE davh2o davconfig)
+  if(ALLDAV_HAVE_ARGON2)
+    target_compile_definitions(alldavd PRIVATE ALLDAV_HAVE_ARGON2=1)
+  endif()
   if(ALLDAV_HAVE_NEXTCLOUD)
     target_compile_definitions(alldavd PRIVATE ALLDAV_HAVE_LIBCRYPTO=1)
   endif()
@@ -291,7 +336,7 @@ if(ALLDAV_BUILD_MAN)
   find_program(LOWDOWN lowdown)
   find_program(AWKPROG awk)
   if(LOWDOWN AND AWKPROG)
-    foreach(page alldavd-standalone alldavd-h2o alldavd)
+    foreach(page alldavd-standalone alldavd-h2o alldavd alldav-admin)
       string(TOUPPER ${page} page_upper)
       add_custom_command(
         OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/man/${page}.1
@@ -329,4 +374,11 @@ if(ALLDAV_INSTALL_PACKAGING)
   install(FILES packaging/freebsd/alldavd
           DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/alldav/examples/freebsd
           PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE WORLD_READ WORLD_EXECUTE)
+endif()
+
+# ---- alldav-admin (credential administration) ----
+if(ALLDAV_HAVE_ARGON2)
+  add_executable(alldav-admin tools/alldav-admin.c)
+  target_link_libraries(alldav-admin PRIVATE davappauth)
+  alldav_harden(alldav-admin)
 endif()
