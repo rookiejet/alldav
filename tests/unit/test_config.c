@@ -137,6 +137,42 @@ int main(void) {
         CHECK(try_load("tlskey-loose.ini", body, &cfg) == AD_CFG_ERR_SECRET);
     }
 
+    /* --- log section: bad level fatal, defaults, explicit values --- */
+    CHECK(try_load("badloglevel.ini",
+                   "[storage]\n"
+                   "root = /x\n"
+                   "[log]\n"
+                   "level = chatty\n",
+                   &cfg) == AD_CFG_ERR_VALUE);
+    {
+        ad_config_view_t lv;
+        CHECK(try_load("logdef.ini",
+                       "[storage]\n"
+                       "root = /x\n",
+                       &cfg) == AD_CFG_OK);
+        ad_config_view(cfg, &lv);
+        CHECK(lv.log_level && strcmp(lv.log_level, "info") == 0);
+        CHECK(lv.log_file == NULL);
+        CHECK(lv.log_metrics == false);
+        ad_config_free(cfg);
+        cfg = NULL;
+
+        CHECK(try_load("logfull.ini",
+                       "[storage]\n"
+                       "root = /x\n"
+                       "[log]\n"
+                       "level = debug\n"
+                       "file = /tmp/alldav.log\n"
+                       "metrics = yes\n",
+                       &cfg) == AD_CFG_OK);
+        ad_config_view(cfg, &lv);
+        CHECK(lv.log_level && strcmp(lv.log_level, "debug") == 0);
+        CHECK(lv.log_file && strcmp(lv.log_file, "/tmp/alldav.log") == 0);
+        CHECK(lv.log_metrics == true);
+        ad_config_free(cfg);
+        cfg = NULL;
+    }
+
     /* --- secret file: good (0600), loose mode refused, missing refused --- */
     {
         char secret[512];

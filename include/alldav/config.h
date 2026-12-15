@@ -61,6 +61,9 @@ typedef struct {
     const char *nextcloud_user;
     const char *dav_mount; /* [dav] mount, default "" */
     long max_body_bytes;   /* [limits] max_body_bytes, default 16 MiB */
+    const char *log_level; /* [log] level: error|warn|info|debug, default "info" */
+    const char *log_file;  /* [log] file; NULL = stderr */
+    bool log_metrics;      /* [log] metrics: loopback /metrics endpoint */
 } ad_config_view_t;
 
 void ad_config_view(const ad_config_t *cfg, ad_config_view_t *view);

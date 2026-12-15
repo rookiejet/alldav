@@ -82,6 +82,7 @@ static const cfg_key_spec_t SCHEMA[] = {
     /* [log] */
     {S_LOG, "level", CT_STRING, 0, 0, "info", false},
     {S_LOG, "file", CT_STRING, 0, 0, NULL, false},
+    {S_LOG, "metrics", CT_BOOL, 0, 0, "no", false},
     {NULL, NULL, CT_STRING, 0, 0, NULL, false}};
 
 typedef struct {
@@ -206,6 +207,9 @@ void ad_config_view(const ad_config_t *cfg, ad_config_view_t *view) {
     view->nextcloud_user = ad_config_get(cfg, S_NEXTCLOUD, "user");
     view->dav_mount = ad_config_get(cfg, S_DAV, "mount");
     view->max_body_bytes = ad_config_get_long(cfg, S_LIMITS, "max_body_bytes", 16L << 20);
+    view->log_level = ad_config_get(cfg, S_LOG, "level");
+    view->log_file = ad_config_get(cfg, S_LOG, "file");
+    view->log_metrics = ad_config_get_bool(cfg, S_LOG, "metrics", false);
 }
 
 /* Strict 0600 secret file load. Contents trimmed of one trailing
@@ -504,6 +508,13 @@ ad_cfg_err_t ad_config_load(const char *path, ad_config_t **out, char *errbuf, s
                 ad_config_free(cfg);
                 return AD_CFG_ERR_SECRET;
             }
+        }
+        const char *loglevel = v.log_level ? v.log_level : "info";
+        if (!(strcmp(loglevel, "error") == 0 || strcmp(loglevel, "warn") == 0 ||
+              strcmp(loglevel, "info") == 0 || strcmp(loglevel, "debug") == 0)) {
+            set_err(errbuf, errbufsz, path, 0, "[log] level '%s' is not recognised", loglevel);
+            ad_config_free(cfg);
+            return AD_CFG_ERR_VALUE;
         }
         const char *rights = v.rights_type ? v.rights_type : "";
         if (!(strcmp(rights, "owner_only") == 0 || strcmp(rights, "owner_write") == 0 ||
