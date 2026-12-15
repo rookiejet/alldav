@@ -568,8 +568,13 @@ static int ensure_incarnation(ad_vdir_t *v, const char *uid, const char *col, pr
     clock_gettime(CLOCK_REALTIME, &ts);
     snprintf(inc, sizeof(inc), "%lld-%ld-%02x%02x%02x%02x%02x%02x%02x%02x", (long long)ts.tv_sec,
              (long)getpid(), rnd[0], rnd[1], rnd[2], rnd[3], rnd[4], rnd[5], rnd[6], rnd[7]);
+    /* NOTE: seq is stored as a JSON string, not a number. Radicale's
+     * .Radicale.props loader requires every value to be a string and
+     * rejects the whole file otherwise (found by the Radicale
+     * interop round-trip). Readers parse with strtoull, which works
+     * for both the string form and any legacy numeric form. */
     if (props_set(props, AD_VDIR_PROP_INCARNATION, inc, true) != 0 ||
-        props_set(props, AD_VDIR_PROP_SEQ, "0", false) != 0)
+        props_set(props, AD_VDIR_PROP_SEQ, "0", true) != 0)
         return AD_VDIR_ERR_NOMEM;
     *inc_out = strdup(inc);
     return *inc_out ? AD_VDIR_OK : AD_VDIR_ERR_NOMEM;
@@ -1100,7 +1105,7 @@ int ad_vdir_write(ad_vdir_t *v, const char *uid, const char *collection, const c
     seq++;
     char seqbuf[32];
     snprintf(seqbuf, sizeof(seqbuf), "%llu", (unsigned long long)seq);
-    props_set(&props, AD_VDIR_PROP_SEQ, seqbuf, false);
+    props_set(&props, AD_VDIR_PROP_SEQ, seqbuf, true);
     save_props_file(cdir, &props);
     props_free(&props);
 
@@ -1143,7 +1148,7 @@ int ad_vdir_delete(ad_vdir_t *v, const char *uid, const char *collection, const 
         seq++;
         char seqbuf[32];
         snprintf(seqbuf, sizeof(seqbuf), "%llu", (unsigned long long)seq);
-        props_set(&props, AD_VDIR_PROP_SEQ, seqbuf, false);
+        props_set(&props, AD_VDIR_PROP_SEQ, seqbuf, true);
         save_props_file(cdir, &props);
         char *etag = strdup("\"\"");
         journal_append(v, uid, collection, href, etag, true, seq);
