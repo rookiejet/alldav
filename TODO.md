@@ -44,17 +44,14 @@ list (gate exclusions included, since they are also targets).
 
 ## Gate and CI debt (docs/gates.md exclusions, as targets)
 
-- **Run `--extended` on a schedule.** `largefile` (2 GiB via the 16 TiB
-  policy ceiling + disk spool) and `lockbomb` (~277 s, journal flock
-  serialises cross-process lock ops) currently have no automated
-  regression coverage: CI runs plain `scripts/gate.sh`. Add a
-  scheduled workflow running `--extended` on the same GitHub runners
-  (workflow-only change; the script already isolates the suites).
-- **Pin tester deviations.** The tester stage fails only on nonzero
-  exit or fewer than 10 probed features, so a feature silently
-  degrading from `full` to `unsupported` would not fail the gate.
-  Record an expected-deviation allowlist (currently `scheduling` and
-  `freebusy-query.floating`) and fail on anything new.
+- ~~**Run `--extended` on a schedule.**~~ **done 2026-12-15**:
+  `.github/workflows/gate-nightly.yml` runs `gate.sh --extended
+  --only litmus,tester` nightly (lockbomb + largefile regression
+  coverage; the per-push gate stays plain).
+- ~~**Pin tester deviations.**~~ **done 2026-12-15**: `stage_tester`
+  pins the non-`full` feature set in `scripts/gate.sh` and fails on
+  any new deviation or grade change; `scheduling` is the only
+  substantive pinned deviation left.
 - **Coverage reporting.** `stage_coverage` runs gcov over `src/core`
   only, discards the output, and prints no percentages, so the
   DESIGN Sec. 14 targets (>=90% lines on parsers/path/auth/sync) are

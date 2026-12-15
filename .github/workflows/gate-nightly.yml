@@ -1,0 +1,57 @@
+name: gate-nightly
+
+# Extended litmus suites (lockbomb, largefile) have no per-push
+# coverage: they are too slow and too disk-hungry for the push gate
+# (docs/gates.md). This scheduled run exercises them on the same
+# GitHub-hosted runners. gate.sh isolates them behind --extended;
+# --only keeps the nightly to the litmus stage plus the tester
+# profile check.
+on:
+  schedule:
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+
+jobs:
+  gate-extended:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+
+      - name: Install host dependencies
+        run: |
+          sudo apt-get update || true
+          sudo apt-get install -y \
+            gcc clang cmake pkg-config \
+            libical-dev libldap2-dev libssl-dev zlib1g-dev libargon2-dev \
+            libneon27-dev \
+            clang-format cppcheck clang-tidy \
+            python3 python3-venv
+
+      - name: Fetch vendored deps (git-ignored in this repo)
+        run: |
+          git clone --recurse-submodules https://github.com/h2o/h2o deps/h2o
+          git clone --recurse-submodules https://github.com/notroj/litmus deps/litmus
+          git -C deps/litmus checkout 397b8de0eb95e173d7326b2318d010e7873cbc28
+          (cd deps/litmus && ./autogen.sh && ./configure --with-neon=/usr && make -j"$(nproc)")
+
+      - name: Create python venvs (tester)
+        run: |
+          python3 -m venv .venvs/tester-venv
+          .venvs/tester-venv/bin/pip install --upgrade pip
+          .venvs/tester-venv/bin/pip install caldav==3.7.0 icalendar vobject
+          git clone https://github.com/python-caldav/caldav-server-tester deps/caldav-server-tester
+          .venvs/tester-venv/bin/pip install deps/caldav-server-tester
+
+      - name: Run extended gate (litmus lockbomb + largefile)
+        run: scripts/gate.sh --extended --only litmus,tester
+
+      - name: Upload gate logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gate-nightly-logs
+          path: .gate-work/logs/
+          retention-days: 14

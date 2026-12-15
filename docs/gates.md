@@ -51,10 +51,18 @@ visible in gate output, never silent):
   gate runs the tester `--verbose` (without it only deviation
   features print, which silently skips grading for most checks)
   and fails if fewer than 100 features are probed, if the tester
-  exits nonzero, or if `freebusy-query.floating` is not `full`.
-  Current known deviation: `scheduling` probes `unsupported`
-  (RFC 6638 v1 shipped without `calendar-auto-schedule`; see
-  `TODO.md`). `freebusy-query.floating` now probes `full`:
+  exits nonzero, if `freebusy-query.floating` is not `full`, or
+  if the probed deviations differ from the pinned allowlist in
+  `stage_tester` (`scripts/gate.sh`): every feature not grading
+  `full` must be listed there at its accepted grade, so a silent
+  regression - a feature degrading to `unsupported`, or a fix
+  that should shrink the list - fails loudly. `?` grades are
+  environmental (probe ordering) and are reported but not pinned.
+  Current pinned deviations: `scheduling` (unsupported; RFC 6638
+  v1 shipped without `calendar-auto-schedule`, see `TODO.md`),
+  `create-calendar.auto` and `url.encode-at.identity`
+  (unsupported, deliberate leniency), and the three `unknown`
+  features the profile cannot probe in this deployment. `freebusy-query.floating` now probes `full`:
   floating times and DATE values are placed in the collection
   `calendar-timezone` (RFC 4791 Sec. 7.3) in free/busy and
   time-range evaluation. `save-load.event.timezone` and the

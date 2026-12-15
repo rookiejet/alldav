@@ -282,7 +282,30 @@ stage_tester() {
     fb=$(grep -A1 "^## freebusy-query.floating$" "$WORK/logs/tester.log" \
          | grep "Feature support level" | grep -c "full" || true)
     echo "tester: $n features probed; freebusy-query.floating full=$fb (see docs/gates.md)"
-    [ "$n" -ge 100 ] && [ "$fb" = "1" ]
+    [ "$n" -ge 100 ] && [ "$fb" = "1" ] || return 1
+    # Deviation allowlist: every probed feature not grading "full"
+    # must be listed here at its accepted grade. A new deviation, a
+    # grade change, or a pinned feature reaching "full" (update the
+    # list) fails the gate. "?" grades are environmental (probe
+    # ordering), reported but not pinned.
+    grep -E "^## |Feature support level found:" "$WORK/logs/tester.log" \
+        | paste - - | sed 's/^## //; s/\tFeature support level found: / /' \
+        | awk '$2 != "full" && $2 != "?" {print $2, $1}' | sort > "$WORK/logs/tester-deviations.txt"
+    cat > "$WORK/logs/tester-deviation-allowlist.txt" <<'ALLOW'
+unknown freebusy-query.schedule-calendar-transp
+unknown url.encode-at.literal.principal
+unknown well-known
+unsupported create-calendar.auto
+unsupported scheduling
+unsupported url.encode-at.identity
+ALLOW
+    if ! cmp -s "$WORK/logs/tester-deviations.txt" "$WORK/logs/tester-deviation-allowlist.txt"; then
+        echo "tester: deviations differ from the allowlist (see docs/gates.md):"
+        diff "$WORK/logs/tester-deviation-allowlist.txt" "$WORK/logs/tester-deviations.txt" || true
+        return 1
+    fi
+    echo "tester: deviations match the allowlist ($(wc -l < "$WORK/logs/tester-deviations.txt") pinned)"
+    return 0
 }
 
 stage_interop() {
