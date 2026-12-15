@@ -52,6 +52,8 @@ typedef struct {
     const char *log_file;               /* copied; NULL = stderr */
     bool metrics_enabled;               /* loopback-only GET /metrics (Prometheus text) */
     long max_body_bytes;                /* request-body cap; 0 = 16 MiB default */
+    long auth_max_failures;             /* auth token-bucket capacity; 0 = 10 */
+    long auth_refill_seconds;           /* seconds per refill token; 0 = 6 */
     const char *drop_user;              /* copied; setuid target after bind */
     const char *drop_group;             /* copied; setgid target (default: user's group) */
     davrights_mode_t rights_mode;       /* authz mode; OFF = no enforcement */
@@ -88,5 +90,10 @@ int davh2o_reconfigure_limits(long max_body_bytes);
  * grants file is re-parsed; on a parse/open failure the previous
  * settings stay in place and -1 is returned. */
 int davh2o_reconfigure_rights(davrights_mode_t mode, const char *rights_file);
+
+/* Apply new auth rate-limit parameters (SIGHUP reload path).
+ * Existing buckets keep their token counts (clamped to the new
+ * capacity on next use). Returns 0, or -1 on out-of-range values. */
+int davh2o_reconfigure_rate_limit(long max_failures, long refill_seconds);
 
 #endif /* ALLDAV_DAVH2O_H */

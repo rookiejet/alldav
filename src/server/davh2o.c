@@ -67,6 +67,19 @@ typedef struct {
     bool log_fp_owned;
     bool metrics_enabled;
     long max_body_bytes;
+    /* auth rate limiting (Sec. 11.1): token buckets keyed by
+     * (effective peer, attempted username) */
+    long rl_max_failures;
+    long rl_refill_seconds;
+    struct {
+        char peer[64];
+        char user[128];
+        double tokens;
+        time_t last_refill;
+        time_t last_seen;
+        bool used;
+    } rl_buckets[1024];
+    size_t rl_nbuckets;
     char *drop_user;  /* copied; NULL = no privilege drop */
     char *drop_group; /* copied; NULL = target user's primary group */
     /* rights (Sec. 11.2) */
@@ -81,7 +94,7 @@ typedef struct {
     int hup_wfd;
     time_t started_at;
     uint64_t n_req, n_2xx, n_3xx, n_4xx, n_5xx, n_other, n_bytes;
-    uint64_t n_auth_ok, n_auth_fail, n_auth_none;
+    uint64_t n_auth_ok, n_auth_fail, n_auth_none, n_rate_limited;
     SSL_CTX *ssl_ctx;
     h2o_globalconf_t config;
     h2o_context_t ctx;
@@ -337,33 +350,36 @@ static void note_request(const char *peer, const char *method, char *path, int s
  * loopback peer (the effective peer, so PROXY-supplied remote
  * addresses cannot reach this). */
 static void serve_metrics(h2o_req_t *req) {
-    char body[1024];
+    char body[1280];
     long up = g_h2o->started_at ? (long)(time(NULL) - g_h2o->started_at) : 0;
-    int n =
-        snprintf(body, sizeof(body),
-                 "# HELP alldav_requests_total Requests by status class\n"
-                 "# TYPE alldav_requests_total counter\n"
-                 "alldav_requests_total{class=\"2xx\"} %llu\n"
-                 "alldav_requests_total{class=\"3xx\"} %llu\n"
-                 "alldav_requests_total{class=\"4xx\"} %llu\n"
-                 "alldav_requests_total{class=\"5xx\"} %llu\n"
-                 "alldav_requests_total{class=\"other\"} %llu\n"
-                 "# HELP alldav_response_bytes_total Response body bytes (Content-Length basis)\n"
-                 "# TYPE alldav_response_bytes_total counter\n"
-                 "alldav_response_bytes_total %llu\n"
-                 "# HELP alldav_auth_total Authentication outcomes\n"
-                 "# TYPE alldav_auth_total counter\n"
-                 "alldav_auth_total{result=\"ok\"} %llu\n"
-                 "alldav_auth_total{result=\"fail\"} %llu\n"
-                 "alldav_auth_total{result=\"none\"} %llu\n"
-                 "# HELP alldav_uptime_seconds Seconds since server start\n"
-                 "# TYPE alldav_uptime_seconds gauge\n"
-                 "alldav_uptime_seconds %ld\n",
-                 (unsigned long long)g_h2o->n_2xx, (unsigned long long)g_h2o->n_3xx,
-                 (unsigned long long)g_h2o->n_4xx, (unsigned long long)g_h2o->n_5xx,
-                 (unsigned long long)g_h2o->n_other, (unsigned long long)g_h2o->n_bytes,
-                 (unsigned long long)g_h2o->n_auth_ok, (unsigned long long)g_h2o->n_auth_fail,
-                 (unsigned long long)g_h2o->n_auth_none, up);
+    int n = snprintf(
+        body, sizeof(body),
+        "# HELP alldav_requests_total Requests by status class\n"
+        "# TYPE alldav_requests_total counter\n"
+        "alldav_requests_total{class=\"2xx\"} %llu\n"
+        "alldav_requests_total{class=\"3xx\"} %llu\n"
+        "alldav_requests_total{class=\"4xx\"} %llu\n"
+        "alldav_requests_total{class=\"5xx\"} %llu\n"
+        "alldav_requests_total{class=\"other\"} %llu\n"
+        "# HELP alldav_response_bytes_total Response body bytes (Content-Length basis)\n"
+        "# TYPE alldav_response_bytes_total counter\n"
+        "alldav_response_bytes_total %llu\n"
+        "# HELP alldav_auth_total Authentication outcomes\n"
+        "# TYPE alldav_auth_total counter\n"
+        "alldav_auth_total{result=\"ok\"} %llu\n"
+        "alldav_auth_total{result=\"fail\"} %llu\n"
+        "alldav_auth_total{result=\"none\"} %llu\n"
+        "# HELP alldav_auth_rate_limited_total Auth attempts short-circuited by the rate limiter\n"
+        "# TYPE alldav_auth_rate_limited_total counter\n"
+        "alldav_auth_rate_limited_total %llu\n"
+        "# HELP alldav_uptime_seconds Seconds since server start\n"
+        "# TYPE alldav_uptime_seconds gauge\n"
+        "alldav_uptime_seconds %ld\n",
+        (unsigned long long)g_h2o->n_2xx, (unsigned long long)g_h2o->n_3xx,
+        (unsigned long long)g_h2o->n_4xx, (unsigned long long)g_h2o->n_5xx,
+        (unsigned long long)g_h2o->n_other, (unsigned long long)g_h2o->n_bytes,
+        (unsigned long long)g_h2o->n_auth_ok, (unsigned long long)g_h2o->n_auth_fail,
+        (unsigned long long)g_h2o->n_auth_none, (unsigned long long)g_h2o->n_rate_limited, up);
     if (n < 0)
         n = 0;
     if ((size_t)n >= sizeof(body))
@@ -613,6 +629,124 @@ static bool rights_allows_request(const dav_request_t *req, const char *principa
     return rights_allows_path(!method_is_read(req->method), req->path, principal);
 }
 
+/* ---------------- auth rate limiting (DESIGN Sec. 11.1) ----------------
+ * Per-(effective peer, attempted username) token bucket guarding
+ * credential verification: failures consume tokens, success
+ * refills, an empty bucket short-circuits to 429 BEFORE any
+ * (expensive) password verification - that ordering is what stops
+ * Argon2 CPU-exhaustion via app-password guessing. The effective
+ * peer is PROXY-aware, so keying follows the real client behind a
+ * terminator. Single-threaded evloop: plain array, no locking.
+ * True response-delay exponential backoff would need deferred
+ * handler responses; the escalating Retry-After is the v1 client-
+ * visible backoff. */
+
+#define RL_TABLE_SIZE 1024
+
+/* Attempted username from the Authorization header, "" when the
+ * header is absent/invalid. No verification happens here. */
+static void basic_user_of(const dav_request_t *req, char *out, size_t outsz) {
+    char user[256];
+    char pass[256];
+    out[0] = '\0';
+    if (parse_basic(req, user, sizeof(user), pass, sizeof(pass)))
+        snprintf(out, outsz, "%s", user);
+    explicit_bzero(pass, sizeof(pass));
+}
+
+static int rl_find(const char *peer, const char *user) {
+    for (size_t i = 0; i < RL_TABLE_SIZE; i++) {
+        if (g_h2o->rl_buckets[i].used && strcmp(g_h2o->rl_buckets[i].peer, peer) == 0 &&
+            strcmp(g_h2o->rl_buckets[i].user, user) == 0)
+            return (int)i;
+    }
+    return -1;
+}
+
+static void rl_refill(int idx) {
+    time_t now = time(NULL);
+    double cap = (double)g_h2o->rl_max_failures;
+    double elapsed = (double)(now - g_h2o->rl_buckets[idx].last_refill);
+    if (elapsed > 0) {
+        g_h2o->rl_buckets[idx].tokens += elapsed / (double)g_h2o->rl_refill_seconds;
+        if (g_h2o->rl_buckets[idx].tokens > cap)
+            g_h2o->rl_buckets[idx].tokens = cap;
+        g_h2o->rl_buckets[idx].last_refill = now;
+    }
+}
+
+/* Fetch-or-create the bucket for (peer,user), refilled. Evicts the
+ * least-recently-seen entry when the table is full. */
+static int rl_bucket(const char *peer, const char *user) {
+    int idx = rl_find(peer, user);
+    time_t now = time(NULL);
+    if (idx < 0) {
+        for (size_t i = 0; i < RL_TABLE_SIZE; i++) {
+            if (!g_h2o->rl_buckets[i].used) {
+                idx = (int)i;
+                break;
+            }
+        }
+        if (idx < 0) { /* full: evict LRU */
+            idx = 0;
+            for (size_t i = 1; i < RL_TABLE_SIZE; i++)
+                if (g_h2o->rl_buckets[i].last_seen < g_h2o->rl_buckets[idx].last_seen)
+                    idx = (int)i;
+        }
+        memset(&g_h2o->rl_buckets[idx], 0, sizeof(g_h2o->rl_buckets[idx]));
+        g_h2o->rl_buckets[idx].used = true;
+        snprintf(g_h2o->rl_buckets[idx].peer, sizeof(g_h2o->rl_buckets[idx].peer), "%s", peer);
+        snprintf(g_h2o->rl_buckets[idx].user, sizeof(g_h2o->rl_buckets[idx].user), "%s", user);
+        g_h2o->rl_buckets[idx].tokens = (double)g_h2o->rl_max_failures;
+        g_h2o->rl_buckets[idx].last_refill = now;
+        g_h2o->rl_buckets[idx].last_seen = now;
+    }
+    g_h2o->rl_buckets[idx].last_seen = now;
+    rl_refill(idx);
+    return idx;
+}
+
+/* True when the bucket has no token to spend on a verification
+ * attempt; *retry_after gets seconds until the next token. */
+static bool rl_limited(const char *peer, const char *user, long *retry_after) {
+    int idx = rl_bucket(peer, user);
+    double tokens = g_h2o->rl_buckets[idx].tokens;
+    if (tokens >= 1.0)
+        return false;
+    double wait = (1.0 - tokens) * (double)g_h2o->rl_refill_seconds;
+    long w = (long)(wait + 0.999);
+    *retry_after = w < 1 ? 1 : w;
+    return true;
+}
+
+static void rl_fail(const char *peer, const char *user) {
+    int idx = rl_bucket(peer, user);
+    if (g_h2o->rl_buckets[idx].tokens > 0)
+        g_h2o->rl_buckets[idx].tokens -= 1.0;
+    /* fail2ban-friendly audit line, emitted at every log level.
+     * Sanitised like the access log; never carries the password. */
+    if (g_h2o->log_fp) {
+        char ts[32];
+        struct tm tmv;
+        time_t now = time(NULL);
+        gmtime_r(&now, &tmv);
+        strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%SZ", &tmv);
+        char ubuf[160];
+        snprintf(ubuf, sizeof(ubuf), "%s", user[0] ? user : "-");
+        log_sanitise(ubuf);
+        char pbuf[80];
+        snprintf(pbuf, sizeof(pbuf), "%s", peer[0] ? peer : "-");
+        log_sanitise(pbuf);
+        fprintf(g_h2o->log_fp, "auth-failure %s peer=%s user=%s\n", ts, pbuf, ubuf);
+        fflush(g_h2o->log_fp);
+    }
+}
+
+static void rl_reset(const char *peer, const char *user) {
+    int idx = rl_bucket(peer, user);
+    g_h2o->rl_buckets[idx].tokens = (double)g_h2o->rl_max_failures;
+}
+
 static int dav_on_req(h2o_handler_t *self, h2o_req_t *req) {
     (void)self;
     dav_request_t dreq;
@@ -707,15 +841,32 @@ static int dav_on_req(h2o_handler_t *self, h2o_req_t *req) {
     char principal[256];
     principal[0] = '\0';
     bool auth_failed = false;
+    bool auth_limited = false;
+    long retry_after = 0;
     if (auth_enabled()) {
-        if (basic_ok(&dreq, principal, sizeof(principal)))
+        char cand[256];
+        cand[0] = '\0';
+        basic_user_of(&dreq, cand, sizeof(cand));
+        if (rl_limited(peer, cand, &retry_after)) {
+            auth_result = "fail";
+            auth_limited = true;
+        } else if (basic_ok(&dreq, principal, sizeof(principal))) {
             auth_result = "ok";
-        else {
+            rl_reset(peer, cand);
+        } else {
             auth_result = "fail";
             auth_failed = true;
+            rl_fail(peer, cand);
         }
     }
-    if (auth_failed) {
+    if (auth_limited) {
+        char ra[32];
+        snprintf(ra, sizeof(ra), "%ld", retry_after);
+        resp.status = 429;
+        dav_response_set_header(&resp, "Retry-After", ra);
+        dav_response_set_header(&resp, "WWW-Authenticate", "Basic realm=\"alldav\"");
+        g_h2o->n_rate_limited++;
+    } else if (auth_failed) {
         resp.status = 401;
         dav_response_set_header(&resp, "WWW-Authenticate", "Basic realm=\"alldav\"");
     } else if ((long)dreq.body_len > g_h2o->max_body_bytes) {
@@ -1137,6 +1288,15 @@ int davh2o_reconfigure_rights(davrights_mode_t mode, const char *rights_file) {
     return 0;
 }
 
+int davh2o_reconfigure_rate_limit(long max_failures, long refill_seconds) {
+    if (!g_h2o || max_failures < 1 || max_failures > 100000 || refill_seconds < 1 ||
+        refill_seconds > 86400)
+        return -1;
+    g_h2o->rl_max_failures = max_failures;
+    g_h2o->rl_refill_seconds = refill_seconds;
+    return 0;
+}
+
 int davh2o_reconfigure_limits(long max_body_bytes) {
     if (!g_h2o || max_body_bytes < DAVH2O_MIN_BODY || max_body_bytes > DAVH2O_MAX_BODY)
         return -1;
@@ -1265,6 +1425,8 @@ int davh2o_serve(const davh2o_options_t *options) {
     ctx.metrics_enabled = options->metrics_enabled;
     ctx.max_body_bytes =
         options->max_body_bytes > 0 ? options->max_body_bytes : DAVH2O_DEFAULT_BODY;
+    ctx.rl_max_failures = options->auth_max_failures > 0 ? options->auth_max_failures : 10;
+    ctx.rl_refill_seconds = options->auth_refill_seconds > 0 ? options->auth_refill_seconds : 6;
     ctx.drop_user = options->drop_user ? strdup(options->drop_user) : NULL;
     ctx.drop_group = options->drop_group ? strdup(options->drop_group) : NULL;
     ctx.rights_mode = options->rights_mode;

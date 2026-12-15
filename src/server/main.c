@@ -80,6 +80,9 @@ static void on_sighup_reload(void *ud) {
                 "keeping previous rights\n",
                 v.rights_type ? v.rights_type : "owner_only",
                 v.rights_file ? v.rights_file : "(none)");
+    if (davh2o_reconfigure_rate_limit(v.auth_max_failures, v.auth_refill_seconds) != 0)
+        fprintf(stderr, "alldavd: SIGHUP reload: [limits] auth_max_failures/auth_refill_seconds "
+                        "out of range, keeping previous rate limit\n");
     if (davh2o_reconfigure_limits(v.max_body_bytes) != 0)
         fprintf(stderr,
                 "alldavd: SIGHUP reload: [limits] max_body_bytes=%ld out of range, "
@@ -165,7 +168,8 @@ int main(int argc, char **argv) {
         printf("  dav:     mount=%s\n", v.dav_mount[0] ? v.dav_mount : "/");
         printf("  nextcloud: enabled=%s user=%s\n", v.nextcloud_enabled ? "yes" : "no",
                v.nextcloud_user ? v.nextcloud_user : "(any)");
-        printf("  limits:  max_body_bytes=%ld\n", v.max_body_bytes);
+        printf("  limits:  max_body_bytes=%ld auth_max_failures=%ld auth_refill_seconds=%ld\n",
+               v.max_body_bytes, v.auth_max_failures, v.auth_refill_seconds);
         printf("  log:     level=%s file=%s metrics=%s\n", v.log_level ? v.log_level : "info",
                v.log_file ? v.log_file : "(stderr)", v.log_metrics ? "yes" : "no");
         ad_config_free(cfg);
@@ -226,6 +230,8 @@ int main(int argc, char **argv) {
     opts.log_file = v.log_file;
     opts.metrics_enabled = v.log_metrics;
     opts.max_body_bytes = v.max_body_bytes;
+    opts.auth_max_failures = v.auth_max_failures;
+    opts.auth_refill_seconds = v.auth_refill_seconds;
     opts.drop_user = v.drop_user;
     opts.drop_group = v.drop_group;
     opts.rights_mode = parse_rights_mode(v.rights_type);
