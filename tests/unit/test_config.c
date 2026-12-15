@@ -277,7 +277,7 @@ int main(void) {
     }
 
     /* --- LDAP config validation (Sec. 11.1) --- */
-    /* plaintext ldap:// without StartTLS refused */
+    /* plaintext ldap:// without StartTLS refused by default ... */
     CHECK(try_load("ldap-plain.ini",
                    "[storage]\n"
                    "root = /x\n"
@@ -286,6 +286,25 @@ int main(void) {
                    "base_dn = dc=example,dc=com\n"
                    "use_start_tls = no\n",
                    &cfg) == AD_CFG_ERR_VALUE);
+    /* ... but the explicit opt-in loads (single-host/container
+     * directories); use_start_tls defaults stay visible in the view. */
+    {
+        ad_config_view_t lv;
+        CHECK(try_load("ldap-plain-ok.ini",
+                       "[storage]\n"
+                       "root = /x\n"
+                       "[auth_ldap]\n"
+                       "uri = ldap://127.0.0.1:389\n"
+                       "base_dn = dc=example,dc=com\n"
+                       "use_start_tls = no\n"
+                       "allow_plaintext = yes\n",
+                       &cfg) == AD_CFG_OK);
+        ad_config_view(cfg, &lv);
+        CHECK(lv.ldap_use_start_tls == false);
+        CHECK(lv.ldap_allow_plaintext == true);
+        ad_config_free(cfg);
+        cfg = NULL;
+    }
     /* uri without base_dn refused */
     CHECK(try_load("ldap-nobase.ini",
                    "[storage]\n"
