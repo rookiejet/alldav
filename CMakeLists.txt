@@ -243,3 +243,52 @@ if(ALLDAV_USE_H2O)
   target_include_directories(alldavd-h2o SYSTEM PRIVATE deps/h2o/include deps/h2o/deps/picotls/include deps/h2o/deps/quicly/include)
 alldav_harden(alldavd-h2o)
 endif()
+
+# ---- man pages (markdown sources via lowdown, when available) ----
+# The markdown in man/ is the source of truth; lowdown renders roff
+# (man(1) output) at build time. Without lowdown the pages are
+# skipped with a warning, not an error: docs must never break builds.
+option(ALLDAV_BUILD_MAN "Build man pages from man/*.md (needs lowdown)" ON)
+if(ALLDAV_BUILD_MAN)
+  find_program(LOWDOWN lowdown)
+  find_program(AWKPROG awk)
+  if(LOWDOWN AND AWKPROG)
+    foreach(page alldavd-standalone alldavd-h2o)
+      string(TOUPPER ${page} page_upper)
+      add_custom_command(
+        OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/man/${page}.1
+        COMMAND ${CMAKE_COMMAND} -E make_directory ${CMAKE_CURRENT_BINARY_DIR}/man
+        COMMAND ${LOWDOWN} -t man
+                ${CMAKE_CURRENT_SOURCE_DIR}/man/${page}.md
+                -o ${CMAKE_CURRENT_BINARY_DIR}/man/${page}.1.raw
+        COMMAND ${AWKPROG} -v name=${page_upper}
+                -f ${CMAKE_CURRENT_SOURCE_DIR}/cmake/man-postprocess.awk
+                ${CMAKE_CURRENT_BINARY_DIR}/man/${page}.1.raw
+                > ${CMAKE_CURRENT_BINARY_DIR}/man/${page}.1.tmp
+        COMMAND ${CMAKE_COMMAND} -E rename
+                ${CMAKE_CURRENT_BINARY_DIR}/man/${page}.1.tmp
+                ${CMAKE_CURRENT_BINARY_DIR}/man/${page}.1
+        DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/man/${page}.md
+                ${CMAKE_CURRENT_SOURCE_DIR}/cmake/man-postprocess.awk
+        COMMENT "man ${page}.1 (lowdown)"
+        VERBATIM)
+      list(APPEND ALLDAV_MAN_OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/man/${page}.1)
+    endforeach()
+    add_custom_target(man ALL DEPENDS ${ALLDAV_MAN_OUTPUT})
+    install(FILES ${ALLDAV_MAN_OUTPUT} DESTINATION ${CMAKE_INSTALL_MANDIR}/man1)
+  else()
+    message(WARNING "lowdown/awk not found: man pages not built (sources in man/)")
+  endif()
+endif()
+
+# ---- packaging examples (systemd unit, FreeBSD rc.d script) ----
+# Written ahead against DESIGN Sec. 12 for the production daemon;
+# installed as documentation/examples, never auto-enabled.
+option(ALLDAV_INSTALL_PACKAGING "Install packaging examples" ON)
+if(ALLDAV_INSTALL_PACKAGING)
+  install(FILES packaging/systemd/alldavd.service
+          DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/alldav/examples/systemd)
+  install(FILES packaging/freebsd/alldavd
+          DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/alldav/examples/freebsd
+          PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE WORLD_READ WORLD_EXECUTE)
+endif()
