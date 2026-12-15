@@ -222,6 +222,38 @@ int main(void) {
         cfg = NULL;
     }
 
+    /* --- auth rate-limit knobs: defaults, explicit, range --- */
+    {
+        ad_config_view_t lv;
+        CHECK(try_load("rldef.ini",
+                       "[storage]\n"
+                       "root = /x\n",
+                       &cfg) == AD_CFG_OK);
+        ad_config_view(cfg, &lv);
+        CHECK(lv.auth_max_failures == 10 && lv.auth_refill_seconds == 6);
+        ad_config_free(cfg);
+        cfg = NULL;
+
+        CHECK(try_load("rlfull.ini",
+                       "[storage]\n"
+                       "root = /x\n"
+                       "[limits]\n"
+                       "auth_max_failures = 25\n"
+                       "auth_refill_seconds = 2\n",
+                       &cfg) == AD_CFG_OK);
+        ad_config_view(cfg, &lv);
+        CHECK(lv.auth_max_failures == 25 && lv.auth_refill_seconds == 2);
+        ad_config_free(cfg);
+        cfg = NULL;
+
+        CHECK(try_load("rlzero.ini",
+                       "[storage]\n"
+                       "root = /x\n"
+                       "[limits]\n"
+                       "auth_max_failures = 0\n",
+                       &cfg) == AD_CFG_ERR_VALUE);
+    }
+
     /* --- secret file: good (0600), loose mode refused, missing refused --- */
     {
         char secret[512];

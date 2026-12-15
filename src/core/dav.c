@@ -309,6 +309,8 @@ const char *dav_reason_for_status(int status) {
         return "Range Not Satisfiable";
     case 423:
         return "Locked";
+    case 429:
+        return "Too Many Requests";
     case 500:
         return "Internal Server Error";
     case 501:
