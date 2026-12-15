@@ -117,6 +117,9 @@ struct dav_job_s {
      * executing job worker (1) from dequeue to post. The last
      * release frees. See job_unref sites. */
     _Atomic int refcnt;
+    h2o_timer_t delay_timer; /* auth-backoff hold (loop thread) */
+    bool timer_armed;
+    uint32_t auth_delay_ms; /* set by executor on auth failure */
     /* execution outcome (executing worker) */
     dav_response_t resp;
     char principal[256];
@@ -213,6 +216,7 @@ typedef struct {
         double tokens;
         time_t last_refill;
         time_t last_seen;
+        unsigned streak; /* consecutive failures (backoff exponent) */
         bool used;
     } rl_buckets[1024];
     size_t rl_nbuckets;
@@ -855,10 +859,12 @@ static bool rights_allows_request(const dav_request_t *req, const char *principa
  * (expensive) password verification - that ordering is what stops
  * Argon2 CPU-exhaustion via app-password guessing. The effective
  * peer is PROXY-aware, so keying follows the real client behind a
- * terminator. Single-threaded evloop: plain array, no locking.
- * True response-delay exponential backoff would need deferred
- * handler responses; the escalating Retry-After is the v1 client-
- * visible backoff. */
+ * terminator. Failed verifications additionally hold their
+ * 401 for an exponentially increasing response delay (see
+ * rl_fail): the delay is paid on the owning loop thread's
+ * timer with the response already computed, so job workers
+ * are never occupied by it and a disconnecting client cancels
+ * it via the job latch. */
 
 #define RL_TABLE_SIZE 1024
 
@@ -942,12 +948,32 @@ static bool rl_limited(const char *peer, const char *user, long *retry_after) {
     return true;
 }
 
-static void rl_fail(const char *peer, const char *user) {
+/* Spend one token, bump the failure streak, and return the
+ * response-hold delay in milliseconds: 250ms * 2^(streak-1),
+ * capped at 30s, jittered +-25% so identical delays do not
+ * synchronise a botnet's retries. The caller (loop thread at
+ * delivery time) holds the 401 that long. */
+static uint32_t rl_fail(const char *peer, const char *user) {
     pthread_mutex_lock(&g_h2o->rl_mu);
     int idx = rl_bucket(peer, user);
     if (g_h2o->rl_buckets[idx].tokens > 0)
         g_h2o->rl_buckets[idx].tokens -= 1.0;
+    unsigned streak = ++g_h2o->rl_buckets[idx].streak;
     pthread_mutex_unlock(&g_h2o->rl_mu);
+    uint64_t ms = 250;
+    for (unsigned i = 1; i < streak && ms < 30000; i++)
+        ms *= 2;
+    if (ms > 30000)
+        ms = 30000;
+    uint32_t base = (uint32_t)ms;
+    /* jitter: scale by (75..125)% using a cheap counter mix;
+     * timing precision does not matter here. */
+    static _Atomic uint64_t jit;
+    uint64_t j = atomic_fetch_add_explicit(&jit, 2654435761u, memory_order_relaxed);
+    uint32_t pct = 75 + (uint32_t)((j >> 16) % 51);
+    uint32_t delay = (uint32_t)((uint64_t)base * pct / 100);
+    if (delay == 0)
+        delay = 1;
     /* fail2ban-friendly audit line, emitted at every log level.
      * Sanitised like the access log; never carries the password. */
     pthread_mutex_lock(&g_h2o->log_mu);
@@ -967,12 +993,14 @@ static void rl_fail(const char *peer, const char *user) {
         fflush(g_h2o->log_fp);
     }
     pthread_mutex_unlock(&g_h2o->log_mu);
+    return delay;
 }
 
 static void rl_reset(const char *peer, const char *user) {
     pthread_mutex_lock(&g_h2o->rl_mu);
     int idx = rl_bucket(peer, user);
     g_h2o->rl_buckets[idx].tokens = (double)g_h2o->rl_max_failures;
+    g_h2o->rl_buckets[idx].streak = 0;
     pthread_mutex_unlock(&g_h2o->rl_mu);
 }
 
@@ -1101,7 +1129,7 @@ static void job_execute(dav_job_t *job) {
         } else {
             auth_result = "fail";
             auth_failed = true;
-            rl_fail(job->peer, cand);
+            job->auth_delay_ms = rl_fail(job->peer, cand);
         }
     }
     if (auth_unavailable) {
@@ -1157,6 +1185,22 @@ static void job_cancel_dispose(void *p) {
     if (job) {
         job->cancelled = true;
         job->cancel_latch_job = NULL;
+        /* A pending backoff hold for this job must not fire
+         * into freed memory: unlink it (loop thread only, same
+         * thread as pool clear), then deliver the discard
+         * immediately instead of waiting for the timer. */
+        if (job->timer_armed) {
+            h2o_timer_unlink(&job->delay_timer);
+            job->timer_armed = false;
+            /* deliver now: logs, detaches (already NULL), drops refs */
+            const char *auth_result = job->auth_ok ? "ok" : (auth_enabled() ? "fail" : "none");
+            int status = job->resp.status ? job->resp.status : 500;
+            note_request(job->peer, job->method, job->logpath, status, 0, auth_result,
+                         job->auth_ok ? job->principal : NULL);
+            /* pending was already decremented in on_job_complete
+             * (or never incremented on the inline path). */
+            job_unref(job); /* loop ref */
+        }
         job_unref(job); /* latch ref */
     }
 }
@@ -1170,6 +1214,36 @@ static void install_response(h2o_req_t *req, dav_response_t *resp, long long cor
                              const char *peer, const char *method, char *logpath,
                              const char *auth_result, const char *principal);
 
+/* Deliver a completed job on its loop thread: install the
+ * response (unless cancelled) and drop the loop/latch refs.
+ * Shared by the completion callback and the backoff timer. */
+static void job_deliver(dav_job_t *job) {
+    const char *auth_result = job->auth_ok ? "ok" : (auth_enabled() ? "fail" : "none");
+    const char *principal = job->auth_ok ? job->principal : NULL;
+    if (job->cancelled || !job->h2o_req) {
+        int status = job->resp.status ? job->resp.status : 500;
+        note_request(job->peer, job->method, job->logpath, status, 0, auth_result, principal);
+        job_detach_latch(job); /* no-op if already cancelled */
+        job_unref(job);        /* loop ref */
+        return;
+    }
+    install_response(job->h2o_req, &job->resp, job->core_clen, job->peer, job->method, job->logpath,
+                     auth_result, principal);
+    job_detach_latch(job);
+    job_unref(job); /* loop ref */
+}
+
+/* Backoff hold expired (loop thread): deliver the 401 now. */
+static void on_auth_delay(h2o_timer_t *timer) {
+    dav_job_t *job = H2O_STRUCT_FROM_MEMBER(dav_job_t, delay_timer, timer);
+    job->timer_armed = false;
+    if (job->cancelled) {
+        job_deliver(job); /* discards + logs */
+        return;
+    }
+    job_deliver(job);
+}
+
 static void on_job_complete(h2o_multithread_receiver_t *receiver, h2o_linklist_t *messages) {
     (void)receiver;
     while (!h2o_linklist_is_empty(messages)) {
@@ -1177,23 +1251,20 @@ static void on_job_complete(h2o_multithread_receiver_t *receiver, h2o_linklist_t
         h2o_linklist_unlink(&job->msg.link);
         jobq_done();
         atomic_fetch_add_explicit(&g_h2o->n_jobs_done, 1, memory_order_relaxed);
-        const char *auth_result = job->auth_ok ? "ok" : (auth_enabled() ? "fail" : "none");
-        const char *principal = job->auth_ok ? job->principal : NULL;
-        if (job->cancelled || !job->h2o_req) {
-            /* Client went away mid-dispatch (or the request was
-             * disposed). Discard the result; still log it so the
-             * completed work is accounted for. The latch dropped
-             * its reference in job_cancel_dispose. */
-            int status = job->resp.status ? job->resp.status : 500;
-            note_request(job->peer, job->method, job->logpath, status, 0, auth_result, principal);
-            job_detach_latch(job); /* no-op if already cancelled */
-            job_unref(job);        /* loop ref */
+        if (!job->cancelled && job->auth_delay_ms > 0) {
+            /* Response-delay backoff: hold the finished 401 on
+             * this loop's timer. The job (and its latch) stays
+             * alive; a disconnect sets cancelled and the timer
+             * fire discards it. The timer is unlinked on pool
+             * clear via the latch dispose path below... timers
+             * are loop-owned and the pool clear runs on this
+             * same thread, so unlink here if cancelled first. */
+            job->delay_timer.cb = on_auth_delay;
+            job->timer_armed = true;
+            h2o_timer_link(job->loopw->loop, job->auth_delay_ms, &job->delay_timer);
             continue;
         }
-        install_response(job->h2o_req, &job->resp, job->core_clen, job->peer, job->method,
-                         job->logpath, auth_result, principal);
-        job_detach_latch(job);
-        job_unref(job); /* loop ref */
+        job_deliver(job);
     }
 }
 
@@ -1468,15 +1539,29 @@ static int dav_on_req(h2o_handler_t *self, h2o_req_t *req) {
          * loop-thread LDAP handle (tls_worker->ldap) applies.
          * The job was never queued, so `pending` (incremented
          * in jobq_try_push, decremented at delivery) is
-         * untouched, and the latch refcount starts at loop=1
-         * only (job_alloc pre-counts latch=1 for the handoff
-         * path; unwind it here). */
-        atomic_fetch_sub_explicit(&job->refcnt, 1,
-                                  memory_order_acq_rel); /* latch ref (never taken) */
+         * untouched. A latch is still taken so the backoff
+         * timer below shares the handoff cancellation
+         * discipline exactly. */
+        {
+            dav_job_cancel_t *latch =
+                h2o_mem_alloc_shared(&req->pool, sizeof(*latch), job_cancel_dispose);
+            latch->job = job;
+            job->cancel_latch_job = &latch->job;
+            h2o_mem_addref_shared(latch);
+        }
         job_execute(job);
+        if (job->auth_delay_ms > 0) {
+            /* Hold the 401 on this loop's timer (same as the
+             * handoff path); the latch cancels on disconnect. */
+            job->delay_timer.cb = on_auth_delay;
+            job->timer_armed = true;
+            h2o_timer_link(loopw->loop, job->auth_delay_ms, &job->delay_timer);
+            return 0;
+        }
         const char *auth_result = job->auth_ok ? "ok" : (auth_enabled() ? "fail" : "none");
         install_response(req, &job->resp, job->core_clen, job->peer, job->method, job->logpath,
                          auth_result, job->auth_ok ? job->principal : NULL);
+        job_detach_latch(job);
         job_unref(job); /* loop ref; resp was moved into the generator */
         return 0;
     }
