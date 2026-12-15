@@ -173,6 +173,42 @@ int main(void) {
         cfg = NULL;
     }
 
+    /* --- max_body_bytes: the mechanically supportable ceiling --- */
+    {
+        ad_config_view_t lv;
+        char body[256];
+        snprintf(body, sizeof(body),
+                 "[storage]\n"
+                 "root = /x\n"
+                 "[limits]\n"
+                 "max_body_bytes = %ld\n",
+                 AD_MAX_BODY_BYTES);
+        CHECK(try_load("bodymax.ini", body, &cfg) == AD_CFG_OK);
+        ad_config_view(cfg, &lv);
+        CHECK(lv.max_body_bytes == AD_MAX_BODY_BYTES);
+        ad_config_free(cfg);
+        cfg = NULL;
+
+        /* LONG_MAX itself stays reserved for h2o's cap+1 bound. */
+        snprintf(body, sizeof(body),
+                 "[storage]\n"
+                 "root = /x\n"
+                 "[limits]\n"
+                 "max_body_bytes = %ld\n",
+                 LONG_MAX);
+        CHECK(try_load("bodyover.ini", body, &cfg) == AD_CFG_ERR_VALUE);
+
+        /* Beyond the representable long range is a parse/range
+         * error, never a clamped or wrapped value. */
+        snprintf(body, sizeof(body),
+                 "[storage]\n"
+                 "root = /x\n"
+                 "[limits]\n"
+                 "max_body_bytes = %ld0\n",
+                 LONG_MAX);
+        CHECK(try_load("bodyoverflow.ini", body, &cfg) == AD_CFG_ERR_VALUE);
+    }
+
     /* --- limits: quota_bytes default and explicit --- */
     {
         ad_config_view_t lv;

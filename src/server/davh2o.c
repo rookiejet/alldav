@@ -20,6 +20,7 @@
  */
 #include "alldav/davh2o.h"
 #include "alldav/auth.h"
+#include "alldav/config.h"
 #include "alldav/dav.h"
 #ifdef ALLDAV_HAVE_LIBCRYPTO
 #include "alldav/nextcloud.h"
@@ -52,6 +53,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
@@ -235,6 +237,8 @@ typedef struct {
     bool log_fp_owned;
     _Atomic bool metrics_enabled;
     _Atomic long max_body_bytes;
+    char *spool_dir; /* PUT spool dir under the store root (copied);
+                        NULL = TMPDIR/P_tmpdir fallback */
     /* worker pool (Sec. 4) */
     davh2o_worker_t *workers;
     int nworkers;
@@ -1587,7 +1591,7 @@ static int spool_write_req(void *ctx, int is_end_stream) {
 static int spool_finish(dav_spool_t *sp) {
     h2o_req_t *req = sp->req;
     long cap = atomic_load_explicit(&g_h2o->max_body_bytes, memory_order_relaxed);
-    if ((long)sp->total > cap) {
+    if (sp->total > (uint64_t)cap) {
         dav_response_t resp;
         dav_response_init(&resp);
         resp.status = 413;
@@ -1821,11 +1825,20 @@ static int dav_on_req(h2o_handler_t *self, h2o_req_t *req) {
         snprintf(sp->logpath, sizeof(sp->logpath), "%s", norm);
         sp->loopw = tls_worker;
         sp->handoff = g_h2o->njob_workers > 0 && sp->loopw && !sp->loopw->queue_failed;
-        /* spool temp file (unlinked at job free / dispose) */
+        /* spool temp file (unlinked at job free / dispose). The
+           spool lives under the store root when known: /tmp may
+           be a small tmpfs, which would cap real uploads far
+           below [limits] max_body_bytes; the store filesystem is
+           the one that must hold the bytes anyway. */
         {
             static _Atomic uint64_t spool_counter;
             uint64_t n = atomic_fetch_add_explicit(&spool_counter, 1, memory_order_relaxed);
-            snprintf(sp->path, sizeof(sp->path), "/tmp/alldav-spool-%ld-%llu.XXXXXX",
+            const char *sdir = g_h2o->spool_dir && g_h2o->spool_dir[0] ? g_h2o->spool_dir : NULL;
+            if (!sdir) {
+                const char *td = getenv("TMPDIR");
+                sdir = td && td[0] ? td : P_tmpdir;
+            }
+            snprintf(sp->path, sizeof(sp->path), "%s/alldav-spool-%ld-%llu.XXXXXX", sdir,
                      (long)getpid(), (unsigned long long)n);
             int fd = mkstemp(sp->path);
             if (fd < 0) {
@@ -1844,6 +1857,27 @@ static int dav_on_req(h2o_handler_t *self, h2o_req_t *req) {
         req->write_req.ctx = sp;
         if (spool_write_req(sp, 0) != 0)
             return 0; /* error already reported as stream failure */
+        return 0;
+    }
+    /* Buffered-path cap check before allocating the owned copy.
+     * h2o has already buffered this entity under its startup
+     * protocol bound (adapter cap+1), so this does not bound the
+     * protocol layer's own memory; it keeps the adapter from
+     * duplicating an over-cap body and preserves the logged 413
+     * (including after a SIGHUP reload lowers the cap below the
+     * startup protocol bound). Bodies at or below the cap are
+     * still subject to narrower downstream limits (XML input,
+     * CalDAV/CardDAV resources, vdir members). */
+    if (req->entity.len >
+        (size_t)atomic_load_explicit(&g_h2o->max_body_bytes, memory_order_relaxed)) {
+        dav_response_t resp;
+        dav_response_init(&resp);
+        resp.status = 413;
+        dav_request_free(&dreq);
+        char logpath[DAV_MAX_PATH];
+        snprintf(logpath, sizeof(logpath), "%s", norm);
+        install_response(req, &resp, -1, peer, req_method, logpath,
+                         auth_enabled() ? "fail" : "none", NULL);
         return 0;
     }
     /* Buffered path: deep-copy the entity - the job outlives
@@ -1891,23 +1925,6 @@ static int dav_on_req(h2o_handler_t *self, h2o_req_t *req) {
             return 0;
         }
     }
-    if ((long)dreq.body_len > atomic_load_explicit(&g_h2o->max_body_bytes, memory_order_relaxed)) {
-        /* Adapter-level cap ([limits] max_body_bytes). h2o's own
-         * entity cap is set one byte higher so oversize attempts
-         * reach here and get logged/counted instead of dying in
-         * the protocol layer unseen. */
-        dav_response_t resp;
-        dav_response_init(&resp);
-        resp.status = 413;
-        dav_request_free(&dreq);
-        free(body_copy);
-        char logpath[DAV_MAX_PATH];
-        snprintf(logpath, sizeof(logpath), "%s", norm);
-        install_response(req, &resp, -1, peer, req_method, logpath,
-                         auth_enabled() ? "fail" : "none", NULL);
-        return 0;
-    }
-
     /* Shared submit tail (also used by the streaming path). */
     {
         dav_spool_t sp_stack;
@@ -3156,9 +3173,10 @@ static int reconfigure_log_locked(davlog_level_t level, const char *log_file,
     return 0;
 }
 
-/* [limits] range, mirroring the config schema bounds. */
+/* [limits] range, mirroring the config schema bounds. The
+ * ceiling reserves one byte for h2o's cap+1 protocol bound. */
 #define DAVH2O_MIN_BODY 1024L
-#define DAVH2O_MAX_BODY (1L << 30)
+#define DAVH2O_MAX_BODY AD_MAX_BODY_BYTES
 #define DAVH2O_DEFAULT_BODY (16L << 20)
 
 int davh2o_reconfigure_rights(davrights_mode_t mode, const char *rights_file) {
@@ -3594,6 +3612,33 @@ static void *worker_main(void *arg) {
     return NULL;
 }
 
+/* Create spool_dir and every missing parent below it. The
+ * directory lives below the store root, whose own tree is
+ * already created by dav_store_open_fs/vdir; this helper only
+ * has to supply the managed .alldav.d/spool tail. A failure
+ * leaves spool_dir unset so requests fall back to TMPDIR. */
+static int ensure_spool_dir(const char *path) {
+    char tmp[4096];
+    size_t len = strlen(path);
+    if (len == 0 || len >= sizeof(tmp))
+        return -1;
+    memcpy(tmp, path, len + 1);
+    for (size_t i = 1; i < len; i++) {
+        if (tmp[i] != '/')
+            continue;
+        tmp[i] = '\0';
+        if (mkdir(tmp, 0700) != 0 && errno != EEXIST)
+            return -1;
+        tmp[i] = '/';
+    }
+    if (mkdir(tmp, 0700) != 0 && errno != EEXIST)
+        return -1;
+    struct stat st;
+    if (stat(tmp, &st) != 0 || !S_ISDIR(st.st_mode))
+        return -1;
+    return 0;
+}
+
 int davh2o_serve(const davh2o_options_t *options) {
     if (!options || !options->store || options->port <= 0 || options->port > 65535)
         return -1;
@@ -3619,8 +3664,9 @@ int davh2o_serve(const davh2o_options_t *options) {
     ctx.log_fp_owned = false;
     atomic_store_explicit(&ctx.metrics_enabled, options->metrics_enabled, memory_order_relaxed);
     atomic_store_explicit(&ctx.max_body_bytes,
-                          options->max_body_bytes > 0 ? options->max_body_bytes
-                                                      : DAVH2O_DEFAULT_BODY,
+                          options->max_body_bytes > DAVH2O_MAX_BODY ? DAVH2O_MAX_BODY
+                          : options->max_body_bytes > 0             ? options->max_body_bytes
+                                                                    : DAVH2O_DEFAULT_BODY,
                           memory_order_relaxed);
     ctx.nworkers = options->workers > 0 ? options->workers : 1;
     ctx.shutdown_timeout = options->shutdown_timeout;
@@ -3646,6 +3692,7 @@ int davh2o_serve(const davh2o_options_t *options) {
             free(ctx.basic_user);
             free(ctx.basic_pass);
             free(ctx.apppw_store_dir);
+            free(ctx.spool_dir);
             free(ctx.host);
             free(ctx.tls_cert_file);
             free(ctx.tls_key_file);
@@ -3675,6 +3722,7 @@ int davh2o_serve(const davh2o_options_t *options) {
         free(ctx.basic_user);
         free(ctx.basic_pass);
         free(ctx.apppw_store_dir);
+        free(ctx.spool_dir);
         free(ctx.host);
         free(ctx.tls_cert_file);
         free(ctx.tls_key_file);
@@ -3704,6 +3752,7 @@ int davh2o_serve(const davh2o_options_t *options) {
             free(ctx.basic_user);
             free(ctx.basic_pass);
             free(ctx.apppw_store_dir);
+            free(ctx.spool_dir);
             free(ctx.host);
             free(ctx.tls_cert_file);
             free(ctx.tls_key_file);
@@ -3724,6 +3773,7 @@ int davh2o_serve(const davh2o_options_t *options) {
         free(ctx.basic_user);
         free(ctx.basic_pass);
         free(ctx.apppw_store_dir);
+        free(ctx.spool_dir);
         free(ctx.host);
         free(ctx.tls_cert_file);
         free(ctx.tls_key_file);
@@ -3744,6 +3794,7 @@ int davh2o_serve(const davh2o_options_t *options) {
             free(ctx.basic_user);
             free(ctx.basic_pass);
             free(ctx.apppw_store_dir);
+            free(ctx.spool_dir);
             free(ctx.host);
             free(ctx.tls_cert_file);
             free(ctx.tls_key_file);
@@ -3771,6 +3822,7 @@ int davh2o_serve(const davh2o_options_t *options) {
             free(ctx.basic_user);
             free(ctx.basic_pass);
             free(ctx.apppw_store_dir);
+            free(ctx.spool_dir);
             free(ctx.host);
             free(ctx.tls_cert_file);
             free(ctx.tls_key_file);
@@ -3791,6 +3843,7 @@ int davh2o_serve(const davh2o_options_t *options) {
         free(ctx.basic_user);
         free(ctx.basic_pass);
         free(ctx.apppw_store_dir);
+        free(ctx.spool_dir);
         free(ctx.host);
         free(ctx.tls_cert_file);
         free(ctx.tls_key_file);
@@ -3834,6 +3887,7 @@ int davh2o_serve(const davh2o_options_t *options) {
         free(ctx.basic_user);
         free(ctx.basic_pass);
         free(ctx.apppw_store_dir);
+        free(ctx.spool_dir);
         free(ctx.host);
         free(ctx.tls_cert_file);
         free(ctx.tls_key_file);
@@ -3855,6 +3909,7 @@ int davh2o_serve(const davh2o_options_t *options) {
         free(ctx.basic_user);
         free(ctx.basic_pass);
         free(ctx.apppw_store_dir);
+        free(ctx.spool_dir);
         free(ctx.host);
         free(ctx.tls_cert_file);
         free(ctx.tls_key_file);
@@ -3875,6 +3930,7 @@ int davh2o_serve(const davh2o_options_t *options) {
         free(ctx.basic_user);
         free(ctx.basic_pass);
         free(ctx.apppw_store_dir);
+        free(ctx.spool_dir);
         free(ctx.host);
         free(ctx.tls_cert_file);
         free(ctx.tls_key_file);
@@ -3951,6 +4007,7 @@ int davh2o_serve(const davh2o_options_t *options) {
         free(ctx.basic_user);
         free(ctx.basic_pass);
         free(ctx.apppw_store_dir);
+        free(ctx.spool_dir);
         free(ctx.host);
         free(ctx.tls_cert_file);
         free(ctx.tls_key_file);
@@ -3983,6 +4040,7 @@ int davh2o_serve(const davh2o_options_t *options) {
         free(ctx.basic_user);
         free(ctx.basic_pass);
         free(ctx.apppw_store_dir);
+        free(ctx.spool_dir);
         free(ctx.host);
         free(ctx.tls_cert_file);
         free(ctx.tls_key_file);
@@ -3999,6 +4057,28 @@ int davh2o_serve(const davh2o_options_t *options) {
         if (ctx.ssl_ctx)
             SSL_CTX_free(ctx.ssl_ctx);
         return -1;
+    }
+    /* Streamed PUTs spool below the store root when root_label
+     * names it (both production entry points do). The managed
+     * dot-directory keeps spool files out of DAV listings.
+     * Create it only after the privilege drop: a directory made
+     * by the initial (possibly root) process would not be
+     * writable by the serving user. Creation failure leaves
+     * spool_dir unset and requests fall back to TMPDIR. */
+    if (options->root_label && options->root_label[0]) {
+        size_t rl = strlen(options->root_label);
+        while (rl > 1 && options->root_label[rl - 1] == '/')
+            rl--;
+        const char suffix[] = "/.alldav.d/spool";
+        char *spool = malloc(rl + sizeof(suffix));
+        if (spool) {
+            memcpy(spool, options->root_label, rl);
+            memcpy(spool + rl, suffix, sizeof(suffix));
+            if (ensure_spool_dir(spool) == 0)
+                ctx.spool_dir = spool;
+            else
+                free(spool);
+        }
     }
     /* SIGTERM/SIGINT: one pipe per loop thread (handler writes a
      * byte to every write end; each loop reads its own and
@@ -4103,6 +4183,7 @@ int davh2o_serve(const davh2o_options_t *options) {
         free(ctx.basic_user);
         free(ctx.basic_pass);
         free(ctx.apppw_store_dir);
+        free(ctx.spool_dir);
         free(ctx.host);
         free(ctx.tls_cert_file);
         free(ctx.tls_key_file);
@@ -4170,6 +4251,7 @@ int davh2o_serve(const davh2o_options_t *options) {
     free(ctx.basic_user);
     free(ctx.basic_pass);
     free(ctx.apppw_store_dir);
+    free(ctx.spool_dir);
     free(ctx.host);
     free(ctx.tls_cert_file);
     free(ctx.tls_key_file);

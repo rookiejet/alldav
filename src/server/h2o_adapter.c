@@ -8,11 +8,14 @@
  *      ALLDAV_BASIC_USER/ALLDAV_BASIC_PASS enable the Basic stub;
  *      ALLDAV_NEXTCLOUD=1 enables /remote.php/dav (ALLDAV_NC_USER
  *      optionally restricts the user segment); ALLDAV_HTTP3=1 with
- *      ALLDAV_TLS_CERT/ALLDAV_TLS_KEY serves HTTP/3 on the same port.
+ *      ALLDAV_TLS_CERT/ALLDAV_TLS_KEY serves HTTP/3 on the same port;
+ *      ALLDAV_MAX_BODY sets the request-body cap in bytes (default
+ *      16 MiB; values above the adapter ceiling are clamped).
  * Plain HTTP on loopback; see davh2o.c and DESIGN Sec. 12.
  */
 #include "alldav/dav.h"
 #include "alldav/davh2o.h"
+#include <errno.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -68,6 +71,18 @@ int main(int argc, char **argv) {
     const char *nqc = getenv("ALLDAV_JOB_QUEUE_CAPACITY");
     if (nqc && nqc[0])
         opts.job_queue_capacity = atol(nqc);
+    const char *nmb = getenv("ALLDAV_MAX_BODY");
+    if (nmb && nmb[0]) {
+        char *end = NULL;
+        errno = 0;
+        long cap = strtol(nmb, &end, 10);
+        if (errno == ERANGE || !end || *end != '\0' || end == nmb || cap < 0) {
+            fprintf(stderr, "alldavd-h2o: bad ALLDAV_MAX_BODY '%s'\n", nmb);
+            dav_store_close(store);
+            return 2;
+        }
+        opts.max_body_bytes = cap;
+    }
     const char *h3 = getenv("ALLDAV_HTTP3");
     if (h3 && strcmp(h3, "1") == 0) {
         opts.http3_enabled = true;

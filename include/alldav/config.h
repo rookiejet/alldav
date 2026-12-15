@@ -15,9 +15,17 @@
  * password material in this slice.
  */
 
+#include <limits.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+
+/* Largest mechanically supportable request-body cap. The config
+ * and adapter carry the cap in a signed long, and the adapter
+ * sets h2o's protocol-layer entity bound to cap+1 in size_t.
+ * Reserving that one byte keeps every downstream comparison and
+ * file offset inside signed 64-bit range on LP64 hosts. */
+#define AD_MAX_BODY_BYTES (LONG_MAX - 1L)
 
 typedef enum {
     AD_CFG_OK = 0,
