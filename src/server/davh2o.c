@@ -40,6 +40,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <openssl/err.h>
+#include <openssl/rand.h>
 #include <openssl/ssl.h>
 #include <pthread.h>
 #include <pwd.h>
@@ -107,6 +108,10 @@ typedef struct {
      * own pair from the same master secret at thread start. */
     ptls_aead_context_t *addr_token_enc;
     ptls_aead_context_t *addr_token_dec;
+    /* Per-worker copy of H2O_HTTP3_CONN_CALLBACKS with the
+     * destroy_connection override for QUIC connection accounting. */
+    h2o_http3_conn_callbacks_t http3_conn_callbacks;
+    bool http3_conn_callbacks_set;
 } davh2o_worker_t;
 
 /* One unit of handed-off work. Owned by the job worker that
@@ -291,6 +296,19 @@ typedef struct {
     uint8_t addr_token_key[PTLS_SHA256_DIGEST_SIZE];
     bool addr_token_key_set;
     uint8_t quic_key_name; /* keyset prefix byte for CIDs/tokens */
+    /* Stateless session-ticket material (single static key,
+     * derived from the master secret like the address-token key;
+     * zeroed at teardown). The name is the 16-byte ticket key
+     * identifier picotls writes into each ticket. */
+    uint8_t ticket_name[16];
+    uint8_t ticket_cipher_key[32]; /* AES-256 */
+    uint8_t ticket_hmac_key[32];   /* HMAC-SHA256 */
+    uint8_t quic_ticket_tag[8];    /* 0-RTT auth-data tag (h2o ssl.c) */
+    bool ticket_key_set;
+    /* HTTP/3 connection accounting (acceptor increments on
+     * accept, the destroy override decrements). */
+    _Atomic uint64_t n_quic_conns;
+    _Atomic uint64_t n_quic_conns_total;
     h2o_globalconf_t config;
 } davh2o_ctx_t;
 
@@ -632,7 +650,13 @@ static void serve_metrics(h2o_req_t *req) {
         "alldav_jobs_pending %llu\n"
         "# HELP alldav_uptime_seconds Seconds since server start\n"
         "# TYPE alldav_uptime_seconds gauge\n"
-        "alldav_uptime_seconds %ld\n",
+        "alldav_uptime_seconds %ld\n"
+        "# HELP alldav_http3_connections_current Live HTTP/3 connections\n"
+        "# TYPE alldav_http3_connections_current gauge\n"
+        "alldav_http3_connections_current %llu\n"
+        "# HELP alldav_http3_connections_total Accepted HTTP/3 connections\n"
+        "# TYPE alldav_http3_connections_total counter\n"
+        "alldav_http3_connections_total %llu\n",
         (unsigned long long)atomic_load_explicit(&g_h2o->n_2xx, memory_order_relaxed),
         (unsigned long long)atomic_load_explicit(&g_h2o->n_3xx, memory_order_relaxed),
         (unsigned long long)atomic_load_explicit(&g_h2o->n_4xx, memory_order_relaxed),
@@ -645,7 +669,9 @@ static void serve_metrics(h2o_req_t *req) {
         (unsigned long long)atomic_load_explicit(&g_h2o->n_rate_limited, memory_order_relaxed),
         (unsigned long long)atomic_load_explicit(&g_h2o->n_jobs_done, memory_order_relaxed),
         (unsigned long long)atomic_load_explicit(&g_h2o->n_jobs_rejected, memory_order_relaxed),
-        (unsigned long long)atomic_load_explicit(&g_h2o->jobq.pending, memory_order_relaxed), up);
+        (unsigned long long)atomic_load_explicit(&g_h2o->jobq.pending, memory_order_relaxed), up,
+        (unsigned long long)atomic_load_explicit(&g_h2o->n_quic_conns, memory_order_relaxed),
+        (unsigned long long)atomic_load_explicit(&g_h2o->n_quic_conns_total, memory_order_relaxed));
     if (n < 0)
         n = 0;
     if ((size_t)n >= sizeof(body))
@@ -1397,6 +1423,19 @@ static void install_response(h2o_req_t *req, dav_response_t *resp, long long cor
         h2o_add_header_by_str(&req->pool, &req->res.headers, lname, strlen(lname), 1,
                               resp->headers[i].name, resp->headers[i].value,
                               strlen(resp->headers[i].value));
+    }
+    /* Alt-Svc: advertise HTTP/3 on this port for TCP-carried
+     * responses (HTTP/1.1, HTTP/2). On HTTP/3 responses the
+     * header is harmless but pointless; h2o_req_t has no cheap
+     * protocol discriminator here, so it is sent unconditionally
+     * when enabled. ALPN h3 is only negotiated on QUIC. */
+    if (g_h2o->http3_enabled) {
+        char altbuf[64];
+        snprintf(altbuf, sizeof(altbuf), "h3=\":%ld\"", g_h2o->port);
+        /* add_header stores the value by pointer: pool-copy it. */
+        h2o_iovec_t altval = h2o_strdup(&req->pool, altbuf, strlen(altbuf));
+        h2o_add_header_by_str(&req->pool, &req->res.headers, H2O_STRLIT("alt-svc"), 1, "alt-svc",
+                              altval.base, altval.len);
     }
     adapter_gen_t *ag = make_generator(resp);
     if (!ag) {
@@ -2359,16 +2398,133 @@ static h2o_quic_conn_t *quic_on_accept(h2o_quic_ctx_t *_ctx, quicly_address_t *d
         goto Exit;
     }
 
-    conn =
-        h2o_http3_server_accept(ctx, destaddr, srcaddr, packet, token, &H2O_HTTP3_CONN_CALLBACKS);
+    /* Per-worker callbacks copy (destroy override does the
+     * connection accounting); falls back to the stock table if
+     * this loop's copy was never installed. */
+    davh2o_worker_t *cw = tls_worker;
+    const h2o_http3_conn_callbacks_t *cbs = (cw && cw->http3_conn_callbacks_set)
+                                                ? &cw->http3_conn_callbacks
+                                                : &H2O_HTTP3_CONN_CALLBACKS;
+    conn = h2o_http3_server_accept(ctx, destaddr, srcaddr, packet, token, cbs);
     if (conn == NULL || &conn->super == &h2o_quic_accept_conn_decryption_failed)
         goto Exit;
     if (conn == &h2o_http3_accept_conn_closed)
         return NULL;
+    atomic_fetch_add_explicit(&g_h2o->n_quic_conns, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_h2o->n_quic_conns_total, 1, memory_order_relaxed);
     return &conn->super;
 
 Exit:
     return NULL;
+}
+
+/* HTTP/3 connection accounting: decrement on destroy (the
+ * acceptor increments on success). Mirrors h2o main.c's
+ * on_http3_conn_destroy wrapper. */
+static void quic_conn_destroy(h2o_quic_conn_t *conn) {
+    atomic_fetch_sub_explicit(&g_h2o->n_quic_conns, 1, memory_order_relaxed);
+    H2O_HTTP3_CONN_CALLBACKS.super.destroy_connection(conn);
+}
+
+/* ---------- HTTP/3 session tickets (stateless resumption) ---------- */
+
+/* Ticket key callback for picotls' OpenSSL ticket helpers,
+ * mirroring h2o ssl.c ticket_key_callback with a single static
+ * key: AES-256-CBC + HMAC-SHA256, name/key material derived
+ * from the QUIC master secret at setup. Encrypt stamps a fresh
+ * random IV; decrypt matches the name (only our key exists). */
+static int quic_ticket_key_cb(unsigned char *key_name, unsigned char *iv, EVP_CIPHER_CTX *ctx,
+                              HMAC_CTX *hctx, int enc) {
+    davh2o_ctx_t *g = g_h2o;
+    if (!g || !g->ticket_key_set)
+        return 0;
+    if (enc) {
+        RAND_bytes(iv, 16);
+        memcpy(key_name, g->ticket_name, sizeof(g->ticket_name));
+        if (EVP_EncryptInit_ex(ctx, EVP_aes_256_cbc(), NULL, g->ticket_cipher_key, iv) != 1)
+            return 0;
+    } else {
+        if (memcmp(key_name, g->ticket_name, sizeof(g->ticket_name)) != 0)
+            return 0;
+        if (EVP_DecryptInit_ex(ctx, EVP_aes_256_cbc(), NULL, g->ticket_cipher_key, iv) != 1)
+            return 0;
+    }
+    if (HMAC_Init_ex(hctx, g->ticket_hmac_key, (int)sizeof(g->ticket_hmac_key), EVP_sha256(),
+                     NULL) != 1)
+        return 0;
+    return 1;
+}
+
+/* encrypt_ticket with the QUIC 0-RTT tag appended, mirroring
+ * h2o ssl.c encrypt_ticket_ptls: the tag binds tickets to this
+ * transport-parameter/QPACK configuration, so resumption under
+ * a different config is rejected as early-data-unsafe. */
+static int quic_encrypt_ticket_cb(ptls_encrypt_ticket_t *_self, ptls_t *tls, int is_encrypt,
+                                  ptls_buffer_t *dst, ptls_iovec_t src) {
+    (void)_self;
+    (void)tls;
+    davh2o_ctx_t *g = g_h2o;
+    if (!g)
+        return PTLS_ERROR_LIBRARY;
+    int ret;
+    if (is_encrypt) {
+        uint8_t *srcbuf = malloc(src.len + sizeof(g->quic_ticket_tag));
+        if (!srcbuf)
+            return PTLS_ERROR_NO_MEMORY;
+        memcpy(srcbuf, src.base, src.len);
+        memcpy(srcbuf + src.len, g->quic_ticket_tag, sizeof(g->quic_ticket_tag));
+        ret = ptls_openssl_encrypt_ticket(
+            dst, ptls_iovec_init(srcbuf, src.len + sizeof(g->quic_ticket_tag)), quic_ticket_key_cb);
+        free(srcbuf);
+        return ret;
+    }
+    size_t dst_start_off = dst->off;
+    if ((ret = ptls_openssl_decrypt_ticket(dst, src, quic_ticket_key_cb)) != 0)
+        return ret;
+    if (dst->off - dst_start_off < sizeof(g->quic_ticket_tag))
+        return PTLS_ALERT_DECODE_ERROR;
+    dst->off -= sizeof(g->quic_ticket_tag);
+    if (memcmp(dst->base + dst->off, g->quic_ticket_tag, sizeof(g->quic_ticket_tag)) != 0)
+        return PTLS_ERROR_REJECT_EARLY_DATA;
+    return 0;
+}
+
+static ptls_encrypt_ticket_t quic_encrypt_ticket_cb_inst = {quic_encrypt_ticket_cb};
+
+/* Stateless resumption: picotls hands the ticket to the client
+ * itself (NewSessionTicket); save_ticket is the server-side
+ * cache hook, which stateless tickets do not need. Accept and
+ * drop. */
+static int quic_save_ticket_cb(ptls_save_ticket_t *_self, ptls_t *tls, ptls_iovec_t input,
+                               const ptls_save_ticket_properties_t *properties) {
+    (void)_self;
+    (void)tls;
+    (void)input;
+    (void)properties;
+    return 0;
+}
+
+static ptls_save_ticket_t quic_save_ticket_cb_inst = {quic_save_ticket_cb};
+
+/* Compute the QUIC ticket tag from the amended transport
+ * parameters + QPACK decoder capacity (h2o ssl.c
+ * calculate_quic_tag). Called after amend, before workers. */
+static void quic_calc_ticket_tag(const quicly_context_t *quic, uint32_t qpack_decoder_capacity,
+                                 uint8_t *tag_out) {
+    ptls_buffer_t buf;
+    uint8_t digest[PTLS_SHA256_DIGEST_SIZE];
+    int ret = 0;
+    memset(tag_out, 0, 8);
+    ptls_buffer_init(&buf, "", 0);
+    if ((ret = quicly_build_session_ticket_auth_data(&buf, quic)) != 0)
+        goto Exit;
+    ptls_buffer_push_quicint(&buf, H2O_HTTP3_SETTINGS_QPACK_MAX_TABLE_CAPACITY);
+    ptls_buffer_push_quicint(&buf, qpack_decoder_capacity);
+    if ((ret = ptls_calc_hash(&ptls_openssl_sha256, digest, buf.base, buf.off)) != 0)
+        goto Exit;
+    memcpy(tag_out, digest, 8);
+Exit: /* ptls_buffer_push_quicint relies on the goto-Exit pattern */
+    ptls_buffer_dispose(&buf);
 }
 
 /* Build the shared picotls + quicly contexts for HTTP/3 from the
@@ -2399,7 +2555,7 @@ static int setup_quic_ctx(h2o_globalconf_t *conf) {
         .cipher_suites = ptls_openssl_cipher_suites,
         .tls12_cipher_suites = ptls_openssl_tls12_cipher_suites,
         .on_client_hello = &fat->och,
-        .ticket_lifetime = 0, /* no session tickets in v1 */
+        .ticket_lifetime = 0, /* set after amend, with encrypt_ticket */
         .max_early_data_size = 8192,
         .require_dhe_on_psk = 1,
         .server_cipher_preference = 1,
@@ -2470,6 +2626,19 @@ static int setup_quic_ctx(h2o_globalconf_t *conf) {
     ret = ptls_hkdf_expand_label(&ptls_openssl_sha256, g->addr_token_key, sizeof(g->addr_token_key),
                                  ptls_iovec_init(master, sizeof(master)), "address-token",
                                  ptls_iovec_init(NULL, 0), "");
+    /* Stateless ticket keys, same master secret, distinct labels. */
+    if (ret == 0)
+        ret = ptls_hkdf_expand_label(
+            &ptls_openssl_sha256, g->ticket_cipher_key, sizeof(g->ticket_cipher_key),
+            ptls_iovec_init(master, sizeof(master)), "ticket-cipher", ptls_iovec_init(NULL, 0), "");
+    if (ret == 0)
+        ret = ptls_hkdf_expand_label(
+            &ptls_openssl_sha256, g->ticket_hmac_key, sizeof(g->ticket_hmac_key),
+            ptls_iovec_init(master, sizeof(master)), "ticket-hmac", ptls_iovec_init(NULL, 0), "");
+    if (ret == 0)
+        ret = ptls_hkdf_expand_label(&ptls_openssl_sha256, g->ticket_name, sizeof(g->ticket_name),
+                                     ptls_iovec_init(master, sizeof(master)), "ticket-name",
+                                     ptls_iovec_init(NULL, 0), "");
     ptls_clear_memory(master, sizeof(master));
     if (!g->cid_enc || ret != 0) {
         fprintf(stderr, "davh2o: HTTP/3 key setup failed\n");
@@ -2483,6 +2652,7 @@ static int setup_quic_ctx(h2o_globalconf_t *conf) {
         return -1;
     }
     g->addr_token_key_set = true;
+    g->ticket_key_set = true;
 
     quicly_context_t *quic = calloc(1, sizeof(*quic));
     if (!quic) {
@@ -2490,6 +2660,10 @@ static int setup_quic_ctx(h2o_globalconf_t *conf) {
         g->cid_enc = NULL;
         ptls_clear_memory(g->addr_token_key, sizeof(g->addr_token_key));
         g->addr_token_key_set = false;
+        ptls_clear_memory(g->ticket_cipher_key, sizeof(g->ticket_cipher_key));
+        ptls_clear_memory(g->ticket_hmac_key, sizeof(g->ticket_hmac_key));
+        ptls_clear_memory(g->ticket_name, sizeof(g->ticket_name));
+        g->ticket_key_set = false;
         ptls_openssl_dispose_sign_certificate(&fat->sc);
         free(fat);
         return -1;
@@ -2499,6 +2673,14 @@ static int setup_quic_ctx(h2o_globalconf_t *conf) {
     quic->cid_encryptor = &quic_cid_encryptor_cb;
     quic->generate_resumption_token = &quic_resumption_token_cb;
     h2o_http3_server_amend_quicly_context(conf, quic);
+
+    /* Stateless session tickets: 7-day lifetime, QUIC-tagged so
+       0-RTT-equivalent resumption stays bound to this transport
+       configuration. The tag must be computed after amend. */
+    quic_calc_ticket_tag(quic, 16384, g->quic_ticket_tag);
+    fat->ctx.ticket_lifetime = 7 * 24 * 60 * 60;
+    fat->ctx.encrypt_ticket = &quic_encrypt_ticket_cb_inst;
+    fat->ctx.save_ticket = &quic_save_ticket_cb_inst;
 
     g->ptls_fat_ctx = fat;
     g->ptls_ctx = &fat->ctx;
@@ -2532,6 +2714,12 @@ static void teardown_quic_ctx(void) {
     if (g->addr_token_key_set) {
         ptls_clear_memory(g->addr_token_key, sizeof(g->addr_token_key));
         g->addr_token_key_set = false;
+    }
+    if (g->ticket_key_set) {
+        ptls_clear_memory(g->ticket_cipher_key, sizeof(g->ticket_cipher_key));
+        ptls_clear_memory(g->ticket_hmac_key, sizeof(g->ticket_hmac_key));
+        ptls_clear_memory(g->ticket_name, sizeof(g->ticket_name));
+        g->ticket_key_set = false;
     }
     if (g->cid_enc) {
         quicly_free_default_cid_encryptor(g->cid_enc);
@@ -2904,6 +3092,10 @@ static void *worker_main(void *arg) {
                                           g_h2o->addr_token_key, "");
         w->addr_token_dec = ptls_aead_new(&ptls_openssl_aes128gcm, &ptls_openssl_sha256, 0,
                                           g_h2o->addr_token_key, "");
+        /* Connection-accounting callbacks copy for this loop. */
+        w->http3_conn_callbacks = H2O_HTTP3_CONN_CALLBACKS;
+        w->http3_conn_callbacks.super.destroy_connection = quic_conn_destroy;
+        w->http3_conn_callbacks_set = true;
         h2o_socket_t *usock =
             h2o_evloop_socket_create(w->loop, w->udp_fd, H2O_SOCKET_FLAG_DONT_READ);
         w->http3_ctx.accept_ctx = &w->accept;
