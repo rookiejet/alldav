@@ -521,9 +521,9 @@ litmus (both adapters) → caldav-server-tester → interop → fuzz seed
 replay + short bursts → coverage. `.github/workflows/gate.yml`
 runs it on every push/pull request. Measured locally the full gate
 is about 12 min (fuzz bursts dominate). Two suites are special:
-`lockbomb` (277 s) runs only under `--extended`, and `largefile`
-cannot run at all (2 GiB upload vs the adapter's 1 GiB hard cap);
-both are documented in `docs/gates.md`. If the full gate proves too
+`lockbomb` (277 s) and `largefile` (2 GiB streamed upload) run
+only under `--extended`; both are documented in `docs/gates.md`.
+If the full gate proves too
 slow per change on GitHub-hosted runners, the extended suites move
 to a scheduled workflow on those runners - `gate.sh` already
 isolates them (`--extended`, `--fuzz-seconds`).

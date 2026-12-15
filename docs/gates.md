@@ -17,7 +17,7 @@ checksum algorithms) without servers.
 
 ```
 scripts/gate.sh                      # full gate, about 12 min here
-scripts/gate.sh --extended           # + litmus lockbomb (both adapters, about 9 min)
+scripts/gate.sh --extended           # + litmus lockbomb (both adapters) and largefile (h2o only)
 scripts/gate.sh --only ctest,litmus  # subset
 scripts/gate.sh --skip cppcheck      # skip named stages
 scripts/gate.sh --fuzz-seconds 10    # shorter fuzz bursts
@@ -36,11 +36,15 @@ bursts dominate the default gate (~7 min of ~12 min); use
 Known exclusions and accepted deviations (each is deliberate and
 visible in gate output, never silent):
 
-- **litmus `largefile`** does not run. The suite uploads a 2 GiB
-  body, but the adapter hard-caps any single request body at 1 GiB
-  (`DAVH2O_MAX_BODY`), so the suite cannot pass against this
-  build regardless of `[limits] max_body_bytes`. Revisit if the
-  cap is ever raised above 2 GiB.
+- **litmus `largefile`** runs only under `--extended` on the h2o
+  adapter. The suite uploads 2147549184 bytes (8192 x 262152);
+  the adapter ceiling is LONG_MAX-1 and plain PUTs spool to
+  disk under the store root, so the run needs a little over
+  2 GiB free on the store filesystem. The standalone test
+  adapter keeps its separate 16 MiB in-memory cap and does not
+  run this suite. The h2o test adapter takes its body cap from
+  `ALLDAV_MAX_BODY` (default 16 MiB); the gate sets it above
+  the suite total.
 - **caldav-server-tester `save-load.event.timezone`** currently
   grades `broken` (event saved with a timezone is not loadable
   back). The gate prints the count; it fails only if the tester

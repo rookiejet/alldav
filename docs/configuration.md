@@ -15,7 +15,7 @@ A worked example ships in `examples/alldavd.ini`.
   for that principal.
 - Booleans are `yes`/`no` (also `true`/`false`, `1`/`0`).
   Integers are range-checked (`[server] port` 1-65535,
-  `[limits] max_body_bytes` 1024-1GiB).
+  `[limits] max_body_bytes` 1024 to LONG_MAX-1).
 - Duplicate keys are fatal. Keys before any section are fatal.
 - Inline comments are not supported: `#` inside a value is data.
   Full-line comments start with `#` or `;`.
@@ -193,15 +193,26 @@ refusal still applies.
 `[limits] max_body_bytes` (default 16 MiB) caps request bodies:
 anything larger is rejected with 413 before dispatch, and the
 attempt is access-logged and counted like any other request.
-The cap is enforced in the adapter after h2o's protocol-layer
-entity limit (set one byte higher so oversize attempts reach
-the handler and get logged; memory stays bounded by cap+1).
-CalDAV member resources keep their own tighter core cap
-(10 MiB). The cap also bounds chunked uploads. On SIGHUP reload
-the adapter cap updates live, but h2o's protocol-layer bound
-stays at its startup value (it is read by every worker thread;
-mutating it would race) - raising the limit beyond the startup
-value therefore needs a restart to take full effect.
+The maximum is LONG_MAX-1 (9223372036854775806 on LP64 hosts):
+the largest signed-long cap that still leaves h2o's cap+1
+protocol-layer bound representable. Plain filesystem PUTs
+stream to a spool file under the store root
+(`.alldav.d/spool`, falling back to TMPDIR), so the effective
+upload ceiling on that path is the store filesystem. The
+startup protocol bound is cap+1, so oversize attempts reach
+the adapter and get logged; memory stays bounded by cap+1.
+
+That ceiling is not reachable on every path. Non-PUT bodies
+and CalDAV/CardDAV/Nextcloud routes are buffered whole in
+memory before dispatch, XML request bodies are capped at
+4 MiB (`AD_XML_MAX_INPUT`), CalDAV/CardDAV member resources
+at 10 MiB, in-memory store reads at 64 MiB, and vdir member
+writes assemble the spool in memory. The cap also bounds
+chunked uploads. On SIGHUP reload the adapter cap updates
+live, but h2o's protocol-layer bound stays at its startup
+value (it is read by every worker thread; mutating it would
+race) - raising the limit beyond the startup value therefore
+needs a restart to take full effect.
 
 ## Auth rate limiting
 

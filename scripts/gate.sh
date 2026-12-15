@@ -23,8 +23,8 @@
 # Measured on this WSL host (2026-12-15): the full default gate is
 # about 12 min, dominated by fuzz-short. Two suites are treated
 # specially, loudly and never silently (see docs/gates.md):
-#   - litmus largefile: needs a body above the adapter hard cap
-#     (suite uploads 2 GiB, cap is 1 GiB), so it cannot run here.
+#   - litmus largefile: 2 GiB streamed PUT on the h2o adapter
+#     (--extended only; needs store-disk headroom).
 #   - litmus lockbomb: 277 s on the h2o adapter (800k lock/unlock
 #     ops, journal flock serialises). Runs only in --extended.
 #
@@ -228,7 +228,16 @@ litmus_run() {
     for suite in "$@"; do
         [ -x "$LITMUS_ROOT/$suite" ] || { echo "missing suite: $LITMUS_ROOT/$suite"; fail=1; continue; }
         rm -rf "$WORK/root"; mkdir -p "$WORK/root"
-        setsid "$bin" "$WORK/root" "$port" > "$WORK/logs/litmus-$label-server.log" 2>&1 &
+        if [ "$suite" = largefile ]; then
+            # 8192 * 262152 = 2147549184 bytes; the h2o test
+            # adapter defaults to 16 MiB, so raise its cap for
+            # this suite only. The standalone adapter keeps its
+            # fixed 16 MiB cap and never runs largefile.
+            ALLDAV_MAX_BODY=4294967296 setsid "$bin" "$WORK/root" "$port" \
+                > "$WORK/logs/litmus-$label-server.log" 2>&1 &
+        else
+            setsid "$bin" "$WORK/root" "$port" > "$WORK/logs/litmus-$label-server.log" 2>&1 &
+        fi
         srv=$!
         sleep 1
         out=$(timeout 900 "$LITMUS_ROOT/$suite" "http://127.0.0.1:$port/" 2>&1)
@@ -247,11 +256,8 @@ stage_litmus() {
     litmus_run h2o ./build/alldavd-h2o 18766 basic http copymove props locks || rc=1
     litmus_run standalone ./build/alldavd-standalone 18765 basic http copymove props locks || rc=1
     if [ "$EXTENDED" = 1 ]; then
-        litmus_run h2o ./build/alldavd-h2o 18766 lockbomb || rc=1
+        litmus_run h2o ./build/alldavd-h2o 18766 lockbomb largefile || rc=1
         litmus_run standalone ./build/alldavd-standalone 18765 lockbomb || rc=1
-        echo "NOTE: litmus largefile is excluded even in --extended:"
-        echo "  the suite uploads 2 GiB but the adapter hard-caps any"
-        echo "  request body at 1 GiB (DAVH2O_MAX_BODY); see docs/gates.md."
     fi
     return $rc
 }

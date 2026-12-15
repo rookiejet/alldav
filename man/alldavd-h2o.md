@@ -18,10 +18,10 @@ It exists to prove the h2o integration path and to give litmus and
 the benchmarking harness a second, independent adapter to measure.
 
 Response plans are streamed back through h2o generators;
-large GETs use the plan file descriptor with pread. Request bodies
-use h2o's buffered entity path. Streaming uploads and worker pools
-arrive with the production daemon (DESIGN Sec. 4); until then this
-adapter must not be treated as the production server.
+large GETs use the plan file descriptor with pread. Plain PUT
+bodies stream to a spool file under the store root; other
+request bodies keep h2o's buffered path. This adapter must not
+be treated as the production server.
 
 The DAV method and feature set is identical to the standalone
 adapter because both dispatch into the same libdavcore engine.
@@ -58,6 +58,11 @@ ALLDAV_NEXTCLOUD
 ALLDAV_NC_USER
 : Restrict the Nextcloud files/uploads user segment to this user
   when set.
+
+ALLDAV_MAX_BODY
+: Request-body cap in bytes. Unset or `0` means the 16 MiB
+  default; values above the adapter ceiling (LONG_MAX-1) are
+  clamped, and malformed values refuse startup.
 
 # BUILD NOTE
 
