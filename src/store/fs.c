@@ -580,49 +580,15 @@ static int fs_open_read(dav_store_t *s, const char *path, int *fd_out, dav_meta_
     return 0;
 }
 
-static dav_err_t fs_write_new(dav_store_t *s, const char *path, const char *data, size_t len,
-                              dav_meta_t *meta_out) {
-    fs_impl_t *im = (fs_impl_t *)s->impl;
-    char **segs = NULL;
-    char *copy = NULL;
-    int n = split_path(path, &segs, &copy);
-    if (n <= 0) {
-        free_split(segs, copy);
-        return DAV_ERR_INVALID;
-    }
-    dav_err_t err = DAV_OK;
-    int pfd = resolve_parent(im, segs, n, &err);
-    if (pfd < 0) {
-        free_split(segs, copy);
-        return err;
-    }
-    /* Unique per operation: pid alone collides between concurrent
-     * worker threads (and writers in other processes sharing the
-     * store) - the O_EXCL create below then fails intermittently
-     * and the unlink-at-start could remove a sibling's temp file.
-     * A process-wide atomic counter makes the name unique. */
-    static _Atomic uint64_t tmp_counter;
-    char tmpname[256];
-    snprintf(tmpname, sizeof(tmpname), ".alldav.tmp-%ld-%llu", (long)getpid(),
-             (unsigned long long)atomic_fetch_add_explicit(&tmp_counter, 1, memory_order_relaxed));
-    int fd = openat(pfd, tmpname, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
-    if (fd < 0) {
-        close(pfd);
-        free_split(segs, copy);
-        return DAV_ERR_IO;
-    }
-    size_t off = 0;
-    int bad = 0;
-    while (off < len) {
-        ssize_t w = write(fd, data + off, len - off);
-        if (w < 0) {
-            if (errno == EINTR)
-                continue;
-            bad = 1;
-            break;
-        }
-        off += (size_t)w;
-    }
+/* Shared tail of fs_write_new / fs_write_new_fd: the temp file
+ * `fd` already holds the complete body; fsync, close, rename
+ * onto the target, fsync the parent. Owns and closes fd in all
+ * paths. `bad` reports a body-copy failure detected by the
+ * caller before this point. */
+static dav_err_t fs_write_finish(fs_impl_t *im, dav_store_t *s, const char *path, int pfd,
+                                 const char *tmpname, int fd, int bad, char **segs, char *copy,
+                                 int n, dav_meta_t *meta_out) {
+    (void)im;
     if (fsync(fd) != 0) {
         /* best effort */
     }
@@ -643,10 +609,121 @@ static dav_err_t fs_write_new(dav_store_t *s, const char *path, const char *data
     (void)fsync(pfd);
     close(pfd);
     free_split(segs, copy);
-    (void)im;
+    (void)s;
     if (meta_out)
         return fill_meta(im, path, meta_out);
     return DAV_OK;
+}
+
+/* Open the unique temp file for a write under parent fd `pfd`.
+ * Returns fd >= 0 or -1. tmpname is filled on success.
+ * Uniqueness: pid + process-wide atomic counter - pid alone
+ * collides between concurrent worker threads (and writers in
+ * other processes sharing the store), failing the O_EXCL create
+ * intermittently. */
+static int fs_write_tmp_open(int pfd, char *tmpname, size_t tmpcap) {
+    static _Atomic uint64_t tmp_counter;
+    snprintf(tmpname, tmpcap, ".alldav.tmp-%ld-%llu", (long)getpid(),
+             (unsigned long long)atomic_fetch_add_explicit(&tmp_counter, 1, memory_order_relaxed));
+    return openat(pfd, tmpname, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0644);
+}
+
+static dav_err_t fs_write_new(dav_store_t *s, const char *path, const char *data, size_t len,
+                              dav_meta_t *meta_out) {
+    fs_impl_t *im = (fs_impl_t *)s->impl;
+    char **segs = NULL;
+    char *copy = NULL;
+    int n = split_path(path, &segs, &copy);
+    if (n <= 0) {
+        free_split(segs, copy);
+        return DAV_ERR_INVALID;
+    }
+    dav_err_t err = DAV_OK;
+    int pfd = resolve_parent(im, segs, n, &err);
+    if (pfd < 0) {
+        free_split(segs, copy);
+        return err;
+    }
+    char tmpname[256];
+    int fd = fs_write_tmp_open(pfd, tmpname, sizeof(tmpname));
+    if (fd < 0) {
+        close(pfd);
+        free_split(segs, copy);
+        return DAV_ERR_IO;
+    }
+    size_t off = 0;
+    int bad = 0;
+    while (off < len) {
+        ssize_t w = write(fd, data + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR)
+                continue;
+            bad = 1;
+            break;
+        }
+        off += (size_t)w;
+    }
+    return fs_write_finish(im, s, path, pfd, tmpname, fd, bad, segs, copy, n, meta_out);
+}
+
+static dav_err_t fs_write_new_fd(dav_store_t *s, const char *path, int src_fd, uint64_t len,
+                                 dav_meta_t *meta_out) {
+    fs_impl_t *im = (fs_impl_t *)s->impl;
+    char **segs = NULL;
+    char *copy = NULL;
+    int n = split_path(path, &segs, &copy);
+    if (n <= 0) {
+        free_split(segs, copy);
+        return DAV_ERR_INVALID;
+    }
+    dav_err_t err = DAV_OK;
+    int pfd = resolve_parent(im, segs, n, &err);
+    if (pfd < 0) {
+        free_split(segs, copy);
+        return err;
+    }
+    if (lseek(src_fd, 0, SEEK_SET) < 0) {
+        close(pfd);
+        free_split(segs, copy);
+        return DAV_ERR_IO;
+    }
+    char tmpname[256];
+    int fd = fs_write_tmp_open(pfd, tmpname, sizeof(tmpname));
+    if (fd < 0) {
+        close(pfd);
+        free_split(segs, copy);
+        return DAV_ERR_IO;
+    }
+    char buf[65536];
+    uint64_t off = 0;
+    int bad = 0;
+    while (off < len && !bad) {
+        size_t want = len - off < sizeof(buf) ? (size_t)(len - off) : sizeof(buf);
+        ssize_t r = read(src_fd, buf, want);
+        if (r < 0) {
+            if (errno == EINTR)
+                continue;
+            bad = 1;
+            break;
+        }
+        if (r == 0) {
+            bad = 1; /* short spool */
+            break;
+        }
+        size_t woff = 0;
+        while (woff < (size_t)r) {
+            ssize_t w = write(fd, buf + woff, (size_t)r - woff);
+            if (w < 0) {
+                if (errno == EINTR)
+                    continue;
+                bad = 1;
+                break;
+            }
+            woff += (size_t)w;
+        }
+        off += (uint64_t)r;
+    }
+    return fs_write_finish(im, s, path, pfd, tmpname, fd, bad, segs, copy, n, meta_out);
 }
 
 static dav_err_t fs_mkcol(dav_store_t *s, const char *path) {
@@ -1358,6 +1435,7 @@ static const dav_store_ops_t fs_ops = {
     .read_all = fs_read_all,
     .open_read = fs_open_read,
     .write_new = fs_write_new,
+    .write_new_fd = fs_write_new_fd,
     .mkcol = fs_mkcol,
     .remove = fs_remove,
     .move = fs_move,
@@ -1417,6 +1495,42 @@ static dav_err_t vdir_write_new(dav_store_t *s, const char *path, const char *da
     }
     free_split(segs, copy);
     return fs_write_new(s, path, data, len, meta_out);
+}
+
+/* vdir member writes go through libvdir's whole-buffer API; the
+ * adapter spools to a file either way, so reading the spool back
+ * here keeps one code path (the copy is bounded by the same
+ * [limits] cap the in-memory path used). */
+static dav_err_t vdir_write_new_fd(dav_store_t *s, const char *path, int src_fd, uint64_t len,
+                                   dav_meta_t *meta_out) {
+    if (lseek(src_fd, 0, SEEK_SET) < 0)
+        return DAV_ERR_IO;
+    ad_buf_t buf;
+    ad_buf_init(&buf);
+    char chunk[65536];
+    uint64_t off = 0;
+    while (off < len) {
+        size_t want = len - off < sizeof(chunk) ? (size_t)(len - off) : sizeof(chunk);
+        ssize_t r = read(src_fd, chunk, want);
+        if (r < 0) {
+            if (errno == EINTR)
+                continue;
+            ad_buf_free(&buf);
+            return DAV_ERR_IO;
+        }
+        if (r == 0) {
+            ad_buf_free(&buf);
+            return DAV_ERR_IO;
+        }
+        if (ad_buf_append(&buf, chunk, (size_t)r) != 0) {
+            ad_buf_free(&buf);
+            return DAV_ERR_NOMEM;
+        }
+        off += (uint64_t)r;
+    }
+    dav_err_t e = vdir_write_new(s, path, buf.data ? buf.data : "", buf.len, meta_out);
+    ad_buf_free(&buf);
+    return e;
 }
 
 static int rm_tree_path(const char *dirpath, int depth) {
@@ -1786,6 +1900,7 @@ static const dav_store_ops_t vdir_fs_ops = {
     .read_all = fs_read_all,
     .open_read = fs_open_read,
     .write_new = vdir_write_new,
+    .write_new_fd = vdir_write_new_fd,
     .mkcol = vdir_mkcol,
     .remove = vdir_remove,
     .move = vdir_move,

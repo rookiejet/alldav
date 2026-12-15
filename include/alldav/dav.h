@@ -132,6 +132,12 @@ typedef struct {
     /* write whole file atomically (temp+rename). Parent must exist. */
     dav_err_t (*write_new)(dav_store_t *s, const char *path, const char *data, size_t len,
                            dav_meta_t *meta_out);
+    /* streamed variant: copy exactly len bytes from fd (positioned
+     * at the start; the fd is NOT consumed past len) into the same
+     * temp+rename write. NULL when the backend cannot stream -
+     * core then falls back to read-all + write_new. */
+    dav_err_t (*write_new_fd)(dav_store_t *s, const char *path, int fd, uint64_t len,
+                              dav_meta_t *meta_out);
     dav_err_t (*mkcol)(dav_store_t *s, const char *path);
     dav_err_t (*remove)(dav_store_t *s, const char *path); /* file or empty dir; core recurses */
     dav_err_t (*move)(dav_store_t *s, const char *src, const char *dst, bool overwrite);
@@ -187,6 +193,11 @@ typedef struct {
     const char *body; /* may be NULL when body_len==0 */
     size_t body_len;
     bool has_body;
+    /* streamed body alternate: when body_fd >= 0 the body lives in
+     * this already-spooled file (owned by the request; must be
+     * closed+unlinked by the owner after dispatch) and body/body_len
+     * are unset. PUT uses it via write_new_fd. */
+    int body_fd;
 } dav_request_t;
 
 typedef struct {

@@ -130,7 +130,10 @@ void dav_meta_free(dav_meta_t *m) {
 
 /* ---------------- request/response ---------------- */
 
-void dav_request_init(dav_request_t *r) { memset(r, 0, sizeof(*r)); }
+void dav_request_init(dav_request_t *r) {
+    memset(r, 0, sizeof(*r));
+    r->body_fd = -1;
+}
 
 void dav_request_free(dav_request_t *r) {
     if (!r)
@@ -1675,7 +1678,12 @@ static dav_err_t handle_put(dav_store_t *store, const dav_request_t *req, dav_re
 #endif
     dav_meta_t out;
     dav_meta_init(&out);
-    e = store->ops->write_new(store, req->path, req->body ? req->body : "", req->body_len, &out);
+    if (req->body_fd >= 0 && store->ops->write_new_fd) {
+        e = store->ops->write_new_fd(store, req->path, req->body_fd, req->body_len, &out);
+    } else {
+        e = store->ops->write_new(store, req->path, req->body ? req->body : "", req->body_len,
+                                  &out);
+    }
     if (e != DAV_OK) {
         dav_meta_free(&out);
         return dav_err_resp(resp, dav_status_for_err(e), NULL);
