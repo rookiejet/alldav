@@ -254,6 +254,78 @@ int main(void) {
                        &cfg) == AD_CFG_ERR_VALUE);
     }
 
+    /* --- LDAP config validation (Sec. 11.1) --- */
+    /* plaintext ldap:// without StartTLS refused */
+    CHECK(try_load("ldap-plain.ini",
+                   "[storage]\n"
+                   "root = /x\n"
+                   "[auth_ldap]\n"
+                   "uri = ldap://ldap.example.com\n"
+                   "base_dn = dc=example,dc=com\n"
+                   "use_start_tls = no\n",
+                   &cfg) == AD_CFG_ERR_VALUE);
+    /* uri without base_dn refused */
+    CHECK(try_load("ldap-nobase.ini",
+                   "[storage]\n"
+                   "root = /x\n"
+                   "[auth_ldap]\n"
+                   "uri = ldaps://ldap.example.com\n",
+                   &cfg) == AD_CFG_ERR_VALUE);
+    /* bad scheme refused */
+    CHECK(try_load("ldap-badscheme.ini",
+                   "[storage]\n"
+                   "root = /x\n"
+                   "[auth_ldap]\n"
+                   "uri = http://ldap.example.com\n"
+                   "base_dn = dc=example,dc=com\n",
+                   &cfg) == AD_CFG_ERR_VALUE);
+    /* bind_dn without secret file refused */
+    CHECK(try_load("ldap-nobindpw.ini",
+                   "[storage]\n"
+                   "root = /x\n"
+                   "[auth_ldap]\n"
+                   "uri = ldaps://ldap.example.com\n"
+                   "base_dn = dc=example,dc=com\n"
+                   "bind_dn = cn=svc,dc=example,dc=com\n",
+                   &cfg) == AD_CFG_ERR_VALUE);
+    /* filter without {user} refused */
+    CHECK(try_load("ldap-badfilter.ini",
+                   "[storage]\n"
+                   "root = /x\n"
+                   "[auth_ldap]\n"
+                   "uri = ldaps://ldap.example.com\n"
+                   "base_dn = dc=example,dc=com\n"
+                   "user_filter = (uid=alice)\n",
+                   &cfg) == AD_CFG_ERR_VALUE);
+    /* valid ldaps + view fields */
+    {
+        ad_config_view_t lv;
+        char pwfile[512];
+        snprintf(pwfile, sizeof(pwfile), "%s/ldap-bind.secret", g_dir);
+        write_file(pwfile, "svc-secret\n", 0600);
+        char body[1024];
+        snprintf(body, sizeof(body),
+                 "[storage]\n"
+                 "root = /x\n"
+                 "[auth_ldap]\n"
+                 "uri = ldaps://ldap.example.com\n"
+                 "base_dn = dc=example,dc=com\n"
+                 "bind_dn = cn=svc,dc=example,dc=com\n"
+                 "bind_password_file = %s\n"
+                 "user_filter = (|(uid={user})(mail={user}))\n",
+                 pwfile);
+        CHECK(try_load("ldap-ok.ini", body, &cfg) == AD_CFG_OK);
+        ad_config_view(cfg, &lv);
+        CHECK(lv.ldap_uri && strcmp(lv.ldap_uri, "ldaps://ldap.example.com") == 0);
+        CHECK(lv.ldap_base_dn && strcmp(lv.ldap_base_dn, "dc=example,dc=com") == 0);
+        CHECK(lv.ldap_bind_password && strcmp(lv.ldap_bind_password, "svc-secret") == 0);
+        CHECK(lv.ldap_user_filter &&
+              strcmp(lv.ldap_user_filter, "(|(uid={user})(mail={user}))") == 0);
+        CHECK(lv.ldap_use_start_tls == true);
+        ad_config_free(cfg);
+        cfg = NULL;
+    }
+
     /* --- secret file: good (0600), loose mode refused, missing refused --- */
     {
         char secret[512];
@@ -289,6 +361,9 @@ int main(void) {
         char secret[512];
         snprintf(secret, sizeof(secret), "%s/key.pem", g_dir);
         write_file(secret, "-----BEGIN PRIVATE KEY-----\nFAKE\n-----END PRIVATE KEY-----\n", 0600);
+        char ldapsecret[512];
+        snprintf(ldapsecret, sizeof(ldapsecret), "%s/ldap-bind.secret", g_dir);
+        write_file(ldapsecret, "svc-secret\n", 0600);
         char body[2048];
         snprintf(body, sizeof(body),
                  "[server]\n"
@@ -301,6 +376,7 @@ int main(void) {
                  "[auth_ldap]\n"
                  "uri = ldaps://ldap.example.com\n"
                  "bind_dn = cn=alldav,ou=services,dc=example\n"
+                 "bind_password_file = %s\n"
                  "base_dn = dc=example\n"
                  "user_filter = (uid={user})\n"
                  "[rights]\n"
@@ -317,7 +393,7 @@ int main(void) {
                  "max_body_bytes = 1048576\n"
                  "[log]\n"
                  "level = debug\n",
-                 secret);
+                 secret, ldapsecret);
         CHECK(try_load("full.ini", body, &cfg) == AD_CFG_OK);
         ad_config_view(cfg, &v);
         CHECK(v.port == 18765);

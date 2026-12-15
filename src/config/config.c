@@ -210,6 +210,12 @@ void ad_config_view(const ad_config_t *cfg, ad_config_view_t *view) {
     view->storage_uid = ad_config_get(cfg, S_STORAGE, "uid");
     view->rights_type = ad_config_get(cfg, S_RIGHTS, "type");
     view->rights_file = ad_config_get(cfg, S_RIGHTS, "file");
+    view->ldap_uri = ad_config_get(cfg, S_AUTH_LDAP, "uri");
+    view->ldap_bind_dn = ad_config_get(cfg, S_AUTH_LDAP, "bind_dn");
+    view->ldap_bind_password = ad_config_get(cfg, S_AUTH_LDAP, "bind_password_file");
+    view->ldap_base_dn = ad_config_get(cfg, S_AUTH_LDAP, "base_dn");
+    view->ldap_user_filter = ad_config_get(cfg, S_AUTH_LDAP, "user_filter");
+    view->ldap_use_start_tls = ad_config_get_bool(cfg, S_AUTH_LDAP, "use_start_tls", true);
     view->nextcloud_enabled = ad_config_get_bool(cfg, S_NEXTCLOUD, "enabled", false);
     view->nextcloud_user = ad_config_get(cfg, S_NEXTCLOUD, "user");
     view->dav_mount = ad_config_get(cfg, S_DAV, "mount");
@@ -536,6 +542,43 @@ ad_cfg_err_t ad_config_load(const char *path, ad_config_t **out, char *errbuf, s
             set_err(errbuf, errbufsz, path, 0, "[rights] type = file requires a file key");
             ad_config_free(cfg);
             return AD_CFG_ERR_VALUE;
+        }
+        /* LDAP: uri requires base_dn; ldap:// without StartTLS is a
+         * plaintext credential bind and refused outright; a bind DN
+         * requires its secret file (contents loaded by the secret
+         * mechanism - NULL here means the key was absent). */
+        if (v.ldap_uri && v.ldap_uri[0]) {
+            if (!v.ldap_base_dn || !v.ldap_base_dn[0]) {
+                set_err(errbuf, errbufsz, path, 0, "[auth_ldap] uri requires base_dn");
+                ad_config_free(cfg);
+                return AD_CFG_ERR_VALUE;
+            }
+            bool is_ldaps = strncmp(v.ldap_uri, "ldaps://", 8) == 0;
+            bool is_ldap = strncmp(v.ldap_uri, "ldap://", 7) == 0;
+            if (!is_ldaps && !is_ldap) {
+                set_err(errbuf, errbufsz, path, 0,
+                        "[auth_ldap] uri '%s' must start with ldap:// or ldaps://", v.ldap_uri);
+                ad_config_free(cfg);
+                return AD_CFG_ERR_VALUE;
+            }
+            if (is_ldap && !v.ldap_use_start_tls) {
+                set_err(errbuf, errbufsz, path, 0,
+                        "[auth_ldap] plaintext ldap:// without StartTLS is refused");
+                ad_config_free(cfg);
+                return AD_CFG_ERR_VALUE;
+            }
+            if (v.ldap_bind_dn && v.ldap_bind_dn[0] &&
+                (!v.ldap_bind_password || !v.ldap_bind_password[0])) {
+                set_err(errbuf, errbufsz, path, 0,
+                        "[auth_ldap] bind_dn requires bind_password_file");
+                ad_config_free(cfg);
+                return AD_CFG_ERR_VALUE;
+            }
+            if (v.ldap_user_filter && !strstr(v.ldap_user_filter, "{user}")) {
+                set_err(errbuf, errbufsz, path, 0, "[auth_ldap] user_filter must contain {user}");
+                ad_config_free(cfg);
+                return AD_CFG_ERR_VALUE;
+            }
         }
     }
     *out = cfg;
