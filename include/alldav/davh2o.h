@@ -112,6 +112,14 @@ int davh2o_reconfigure_log(davlog_level_t level, const char *log_file, bool metr
 int davh2o_reconfigure_limits(long max_body_bytes);
 int davh2o_reconfigure_quota(long quota_bytes);
 
+/* Rotate the HTTP/3 key material (CID encryptor, address-token
+ * key, session-ticket keys) to a fresh random master secret.
+ * Two generations stay valid for CID/address-token decrypt;
+ * tickets from before the rotation stop resuming. No-op success
+ * when HTTP/3 is disabled. Returns 0 on success, -1 on failure
+ * (previous keys kept). Called on SIGHUP reload by alldavd. */
+int davh2o_rotate_quic_keys(void);
+
 /* Apply new rights settings (SIGHUP reload path). In FILE mode the
  * grants file is re-parsed; on a parse/open failure the previous
  * settings stay in place and -1 is returned. */

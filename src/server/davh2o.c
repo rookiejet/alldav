@@ -102,16 +102,24 @@ typedef struct {
     bool http3_enabled;
     h2o_http3_server_ctx_t http3_ctx;
     quicly_cid_plaintext_t next_cid;
-    /* Per-loop address-token AEADs: ptls AEAD contexts carry
-     * mutable per-call IV state (ptls_aead_set_iv), so a pair
-     * shared across loop threads races. Each loop derives its
-     * own pair from the same master secret at thread start. */
-    ptls_aead_context_t *addr_token_enc;
-    ptls_aead_context_t *addr_token_dec;
+    /* Per-loop, per-keyset-slot address-token AEADs: ptls AEAD
+     * contexts carry mutable per-call IV state (ptls_aead_set_iv),
+     * so pairs are never shared across loop threads. Each loop
+     * derives its own from the slot key; stale slots re-derive
+     * lazily after a rotation (see worker_token_aead). */
+    ptls_aead_context_t *addr_token_enc[2];
+    ptls_aead_context_t *addr_token_dec[2];
+    uint64_t addr_token_gen[2]; /* generation each pair was derived at; 0 = none */
     /* Per-worker copy of H2O_HTTP3_CONN_CALLBACKS with the
      * destroy_connection override for QUIC connection accounting. */
     h2o_http3_conn_callbacks_t http3_conn_callbacks;
     bool http3_conn_callbacks_set;
+    /* Cross-thread QUIC forwarding (migration): this loop reads
+     * fwd_rfd (packets other loops forwarded to it); sibling
+     * loops write to their own write ends targeting this loop -
+     * the write ends live in g_h2o->quic_fwd_wfds[] by index. */
+    int fwd_rfd;
+    h2o_socket_t *fwd_sock;
 } davh2o_worker_t;
 
 /* One unit of handed-off work. Owned by the job worker that
@@ -282,24 +290,30 @@ typedef struct {
     SSL_CTX *ssl_ctx;
     bool http3_enabled;
     /* HTTP/3 (quicly) process-wide state, built once in
-     * setup_quic_ctx() before any worker thread starts and
-     * read-only afterwards: the picotls context plus the
-     * QUIC key material (CID encryptor + address-token AEADs,
-     * single static keyset; see quic_keyset below). */
-    ptls_context_t *ptls_ctx;        /* owned via ptls_fat_ctx */
-    void *ptls_fat_ctx;              /* picotls context + signer storage */
-    quicly_context_t *quic_ctx;      /* owned; shared by all workers */
-    quicly_cid_encryptor_t *cid_enc; /* wrapped by quic_cid_encryptor_cb */
-    /* Derived address-token key (HKDF output of the master
-     * secret); each loop thread turns it into its own AEAD pair
-     * at start (see davh2o_worker_t). Zeroed after derivation. */
-    uint8_t addr_token_key[PTLS_SHA256_DIGEST_SIZE];
+     * setup_quic_ctx() before any worker thread starts. The
+     * picotls/quicly contexts are read-only afterwards; the QUIC
+     * key material rotates in two slots (current + previous)
+     * under quic_keys_mu - see davh2o_rotate_quic_keys. */
+    ptls_context_t *ptls_ctx;   /* owned via ptls_fat_ctx */
+    void *ptls_fat_ctx;         /* picotls context + signer storage */
+    quicly_context_t *quic_ctx; /* owned; shared by all workers */
+    /* Two keyset slots; slot = generation & 1, wire prefix byte
+     * = slot + 1. Decrypt dispatches on the prefix, so CIDs and
+     * tokens minted under the previous generation keep working
+     * until the next rotation. Guarded by quic_keys_mu. */
+    quicly_cid_encryptor_t *cid_enc[2]; /* wrapped by quic_cid_encryptor_cb */
+    _Atomic uint64_t quic_key_generation;
+    pthread_mutex_t quic_keys_mu;
+    /* Derived address-token keys per slot (HKDF of the slot's
+     * master secret); each loop thread turns the current slot's
+     * key into its own AEAD pair (see davh2o_worker_t). */
+    uint8_t addr_token_key[2][PTLS_SHA256_DIGEST_SIZE];
     bool addr_token_key_set;
-    uint8_t quic_key_name; /* keyset prefix byte for CIDs/tokens */
-    /* Stateless session-ticket material (single static key,
-     * derived from the master secret like the address-token key;
-     * zeroed at teardown). The name is the 16-byte ticket key
-     * identifier picotls writes into each ticket. */
+    /* Stateless session-ticket material for the current slot
+     * (zeroed at teardown). The name is the 16-byte ticket key
+     * identifier picotls writes into each ticket. Tickets from
+     * the previous slot fail decrypt after rotation (clients
+     * simply do a full handshake), which is acceptable. */
     uint8_t ticket_name[16];
     uint8_t ticket_cipher_key[32]; /* AES-256 */
     uint8_t ticket_hmac_key[32];   /* HMAC-SHA256 */
@@ -309,6 +323,9 @@ typedef struct {
      * accept, the destroy override decrements). */
     _Atomic uint64_t n_quic_conns;
     _Atomic uint64_t n_quic_conns_total;
+    /* Cross-thread QUIC forwarding write ends, indexed by loop
+     * thread_id (NULL when HTTP/3 is off). */
+    int *quic_fwd_wfds;
     h2o_globalconf_t config;
 } davh2o_ctx_t;
 
@@ -2216,15 +2233,30 @@ static int bind_udp_fd(void) {
 
 /* Single static QUIC keyset: one CID encryptor plus the
  * address-token AEAD pair, derived from one random master secret
- * at startup. Served connections live and die with the process,
- * so no key rotation is needed; the prefix byte is constant. */
+ * at startup. Two slots (generation parity) allow rotation via
+ * davh2o_rotate_quic_keys without dropping live connections:
+ * decrypt dispatches on the prefix byte. */
+static ptls_aead_context_t *worker_token_aead(davh2o_worker_t *w, int slot, bool enc);
+
+static int quic_current_slot(void) {
+    return (int)(atomic_load_explicit(&g_h2o->quic_key_generation, memory_order_relaxed) & 1);
+}
+
 static void quic_encrypt_cid_cb(quicly_cid_encryptor_t *self, quicly_cid_t *encrypted,
                                 void *stateless_reset_token,
                                 const quicly_cid_plaintext_t *plaintext) {
     (void)self;
     quicly_cid_t tmp_cid;
-    g_h2o->cid_enc->encrypt_cid(g_h2o->cid_enc, &tmp_cid, stateless_reset_token, plaintext);
-    encrypted->cid[0] = g_h2o->quic_key_name;
+    int slot = quic_current_slot();
+    quicly_cid_encryptor_t *enc;
+    pthread_mutex_lock(&g_h2o->quic_keys_mu);
+    enc = g_h2o->cid_enc[slot];
+    if (enc)
+        enc->encrypt_cid(enc, &tmp_cid, stateless_reset_token, plaintext);
+    pthread_mutex_unlock(&g_h2o->quic_keys_mu);
+    if (!enc)
+        return;
+    encrypted->cid[0] = (uint8_t)(slot + 1);
     memcpy(encrypted->cid + 1, tmp_cid.cid, tmp_cid.len);
     encrypted->len = tmp_cid.len + 1;
 }
@@ -2233,28 +2265,40 @@ static size_t quic_decrypt_cid_cb(quicly_cid_encryptor_t *self, quicly_cid_plain
                                   const void *_encrypted, size_t len) {
     (void)self;
     const uint8_t *encrypted = _encrypted;
-    if (len == 1)
+    if (len == 1 || encrypted[0] == 0 || encrypted[0] > 2)
         return SIZE_MAX;
-    if (encrypted[0] != g_h2o->quic_key_name)
+    int slot = encrypted[0] - 1;
+    quicly_cid_encryptor_t *enc;
+    pthread_mutex_lock(&g_h2o->quic_keys_mu);
+    enc = g_h2o->cid_enc[slot];
+    size_t r = SIZE_MAX;
+    if (enc)
+        r = enc->decrypt_cid(enc, plaintext, encrypted + 1, len != 0 ? len - 1 : 0);
+    pthread_mutex_unlock(&g_h2o->quic_keys_mu);
+    if (r == SIZE_MAX)
         return SIZE_MAX;
-    if ((len = g_h2o->cid_enc->decrypt_cid(g_h2o->cid_enc, plaintext, encrypted + 1,
-                                           len != 0 ? len - 1 : 0)) == SIZE_MAX)
-        return SIZE_MAX;
-    return 1 + len;
+    return 1 + r;
 }
 
 static int quic_gen_reset_token_cb(quicly_cid_encryptor_t *self, void *token,
                                    const void *_encrypted) {
     (void)self;
     const uint8_t *encrypted = _encrypted;
-    if (encrypted[0] != g_h2o->quic_key_name)
+    if (encrypted[0] == 0 || encrypted[0] > 2)
         return 0;
-    return g_h2o->cid_enc->generate_stateless_reset_token(g_h2o->cid_enc, token, encrypted + 1);
+    int slot = encrypted[0] - 1;
+    int r = 0;
+    pthread_mutex_lock(&g_h2o->quic_keys_mu);
+    quicly_cid_encryptor_t *enc = g_h2o->cid_enc[slot];
+    if (enc)
+        r = enc->generate_stateless_reset_token(enc, token, encrypted + 1);
+    pthread_mutex_unlock(&g_h2o->quic_keys_mu);
+    return r;
 }
 
 static uint64_t quic_cid_get_generation_cb(quicly_cid_encryptor_t *self) {
     (void)self;
-    return 0;
+    return atomic_load_explicit(&g_h2o->quic_key_generation, memory_order_relaxed);
 }
 
 static quicly_cid_encryptor_t quic_cid_encryptor_cb = {
@@ -2266,17 +2310,47 @@ static quicly_error_t quic_gen_resumption_token_cb(quicly_generate_resumption_to
     (void)self;
     (void)conn;
     davh2o_worker_t *w = tls_worker;
-    if (!w || !w->addr_token_enc)
+    if (!w)
+        return PTLS_ERROR_CLASS_INTERNAL;
+    int slot = quic_current_slot();
+    ptls_aead_context_t *aead = worker_token_aead(w, slot, true);
+    if (!aead)
         return PTLS_ERROR_CLASS_INTERNAL;
     int ret;
     if ((ret = ptls_buffer_reserve(buf, 1)) != 0)
         return ret;
-    buf->base[buf->off++] = g_h2o->quic_key_name;
-    return quicly_encrypt_address_token(ptls_openssl_random_bytes, w->addr_token_enc, buf,
-                                        buf->off - 1, token);
+    buf->base[buf->off++] = (uint8_t)(slot + 1);
+    return quicly_encrypt_address_token(ptls_openssl_random_bytes, aead, buf, buf->off - 1, token);
 }
 
 static quicly_generate_resumption_token_t quic_resumption_token_cb = {quic_gen_resumption_token_cb};
+
+/* Return this loop's AEAD for `slot` (encrypt when `enc`), deriving
+ * it from the slot key when the cached pair predates the current
+ * generation. Loop-thread only; the global key copy is read under
+ * quic_keys_mu so a concurrent rotation cannot tear it. */
+static ptls_aead_context_t *worker_token_aead(davh2o_worker_t *w, int slot, bool enc) {
+    uint64_t gen = atomic_load_explicit(&g_h2o->quic_key_generation, memory_order_relaxed);
+    ptls_aead_context_t **cache = enc ? &w->addr_token_enc[slot] : &w->addr_token_dec[slot];
+    if (*cache && w->addr_token_gen[slot] == gen)
+        return *cache;
+    pthread_mutex_lock(&g_h2o->quic_keys_mu);
+    if (*cache && w->addr_token_gen[slot] == gen) {
+        ptls_aead_context_t *r = *cache;
+        pthread_mutex_unlock(&g_h2o->quic_keys_mu);
+        return r;
+    }
+    if (*cache) {
+        ptls_aead_free(*cache);
+        *cache = NULL;
+    }
+    *cache = ptls_aead_new(&ptls_openssl_aes128gcm, &ptls_openssl_sha256, enc ? 1 : 0,
+                           g_h2o->addr_token_key[slot], "");
+    w->addr_token_gen[slot] = gen;
+    ptls_aead_context_t *r = *cache;
+    pthread_mutex_unlock(&g_h2o->quic_keys_mu);
+    return r;
+}
 
 /* ALPN for QUIC: accept only the negotiated "h3" family, like
  * h2o's main.c on_client_hello. The picotls context serves QUIC
@@ -2356,11 +2430,16 @@ static h2o_quic_conn_t *quic_on_accept(h2o_quic_ctx_t *_ctx, quicly_address_t *d
     if (packet->token.len != 0) {
         const char *err_desc = NULL;
         quicly_error_t ret;
-        if (packet->token.base[0] != g_h2o->quic_key_name || !w || !w->addr_token_dec) {
+        uint8_t tslot = packet->token.base[0];
+        if (tslot < 1 || tslot > 2 || !w) {
             goto Exit;
         }
-        ret = quicly_decrypt_address_token(w->addr_token_dec, &token_buf, packet->token.base,
-                                           packet->token.len, 1, &err_desc);
+        ptls_aead_context_t *taead = worker_token_aead(w, tslot - 1, false);
+        if (!taead) {
+            goto Exit;
+        }
+        ret = quicly_decrypt_address_token(taead, &token_buf, packet->token.base, packet->token.len,
+                                           1, &err_desc);
         if (ret == 0) {
             if (quic_validate_token(ctx, &srcaddr->sa, packet->cid.src, packet->cid.dest.encrypted,
                                     &token_buf))
@@ -2382,13 +2461,18 @@ static h2o_quic_conn_t *quic_on_accept(h2o_quic_ctx_t *_ctx, quicly_address_t *d
      * retry token (mirrors main.c send_retry handling). */
     if (token == NULL || token->type != QUICLY_ADDRESS_TOKEN_TYPE_RETRY) {
         uint8_t scid[16], payload[QUICLY_MIN_CLIENT_INITIAL_SIZE];
-        if (!w || !w->addr_token_enc)
+        if (!w)
             goto Exit;
+        int slot = quic_current_slot();
+        ptls_aead_context_t *taead = worker_token_aead(w, slot, true);
+        if (!taead)
+            goto Exit;
+        uint8_t prefix = (uint8_t)(slot + 1);
         ptls_openssl_random_bytes(scid, sizeof(scid));
         size_t payload_size = quicly_send_retry(
-            ctx->super.quic, w->addr_token_enc, packet->version, &srcaddr->sa, packet->cid.src,
-            &destaddr->sa, ptls_iovec_init(scid, sizeof(scid)), packet->cid.dest.encrypted,
-            ptls_iovec_init(&g_h2o->quic_key_name, 1), ptls_iovec_init(NULL, 0), NULL, payload);
+            ctx->super.quic, taead, packet->version, &srcaddr->sa, packet->cid.src, &destaddr->sa,
+            ptls_iovec_init(scid, sizeof(scid)), packet->cid.dest.encrypted,
+            ptls_iovec_init(&prefix, 1), ptls_iovec_init(NULL, 0), NULL, payload);
         if (ctx->super.quic_stats)
             ++ctx->super.quic_stats->packet_processed;
         if (payload_size != SIZE_MAX) {
@@ -2416,6 +2500,185 @@ static h2o_quic_conn_t *quic_on_accept(h2o_quic_ctx_t *_ctx, quicly_address_t *d
 
 Exit:
     return NULL;
+}
+
+/* ---------- HTTP/3 cross-thread forwarding (migration) ---------- */
+
+/* Forwarded-datagram envelope, mirroring h2o main.c: 0x80,
+ * version, destaddr, srcaddr (1-byte family + addr + port),
+ * ttl. The envelope is unauthenticated, hence the TTL clamp and
+ * family/port checks on receipt; socketpairs never leave the
+ * process, so spoofing would require local access already. */
+#define DAVH2O_QUIC_FORWARDED_VERSION 0x91c17000u
+#define DAVH2O_QUIC_FORWARDED_HEADER_MAX_SIZE (1 + 4 + (1 + 16 + 2) * 2 + 1)
+
+static uint8_t *davh2o_encode_quic_address(uint8_t *dst, const quicly_address_t *addr) {
+    switch (addr->sa.sa_family) {
+    case AF_INET:
+        *dst++ = 4;
+        memcpy(dst, &addr->sin.sin_addr.s_addr, 4);
+        dst += 4;
+        memcpy(dst, &addr->sin.sin_port, 2);
+        dst += 2;
+        break;
+    case AF_INET6:
+        *dst++ = 6;
+        memcpy(dst, addr->sin6.sin6_addr.s6_addr, 16);
+        dst += 16;
+        memcpy(dst, &addr->sin6.sin6_port, 2);
+        dst += 2;
+        break;
+    case AF_UNSPEC:
+        *dst++ = 0;
+        break;
+    default:
+        *dst++ = 0;
+        break;
+    }
+    return dst;
+}
+
+static int davh2o_decode_quic_address(quicly_address_t *addr, const uint8_t **src,
+                                      const uint8_t *end) {
+    memset(addr, 0, sizeof(*addr));
+    if (*src >= end)
+        return 0;
+    switch (*(*src)++) {
+    case 4:
+        if (end - *src < 6)
+            return 0;
+        addr->sin.sin_family = AF_INET;
+        memcpy(&addr->sin.sin_addr.s_addr, *src, 4);
+        *src += 4;
+        memcpy(&addr->sin.sin_port, *src, 2);
+        *src += 2;
+        break;
+    case 6:
+        if (end - *src < 18)
+            return 0;
+        addr->sin6.sin6_family = AF_INET6;
+        memcpy(addr->sin6.sin6_addr.s6_addr, *src, 16);
+        *src += 16;
+        memcpy(&addr->sin6.sin6_port, *src, 2);
+        *src += 2;
+        break;
+    case 0:
+        addr->sa.sa_family = AF_UNSPEC;
+        break;
+    default:
+        return 0;
+    }
+    return 1;
+}
+
+static size_t davh2o_encode_forwarded_header(void *buf, const quicly_address_t *destaddr,
+                                             const quicly_address_t *srcaddr, uint8_t ttl) {
+    uint8_t *dst = buf;
+    *dst++ = 0x80;
+    dst = quicly_encode32(dst, DAVH2O_QUIC_FORWARDED_VERSION);
+    dst = davh2o_encode_quic_address(dst, destaddr);
+    dst = davh2o_encode_quic_address(dst, srcaddr);
+    *dst++ = ttl;
+    return (size_t)(dst - (uint8_t *)buf);
+}
+
+static size_t davh2o_decode_forwarded_header(quicly_address_t *destaddr, quicly_address_t *srcaddr,
+                                             uint8_t *ttl, const uint8_t *base, size_t len) {
+    const uint8_t *src = base, *end = base + len;
+    if (end - src < 6)
+        return SIZE_MAX;
+    if (*src++ != 0x80)
+        return SIZE_MAX;
+    if (quicly_decode32(&src) != DAVH2O_QUIC_FORWARDED_VERSION)
+        return SIZE_MAX;
+    if (!davh2o_decode_quic_address(destaddr, &src, end))
+        return SIZE_MAX;
+    if (!davh2o_decode_quic_address(srcaddr, &src, end))
+        return SIZE_MAX;
+    if (end - src < 1)
+        return SIZE_MAX;
+    *ttl = *src++;
+    return (size_t)(src - base);
+}
+
+/* Forward packets to the loop thread owning the connection
+ * (intra-node only; node_id is always this process). Returns 1
+ * when forwarded. */
+static int davh2o_forward_quic_packets(h2o_quic_ctx_t *h3ctx, const uint64_t *node_id,
+                                       uint32_t thread_id, quicly_address_t *destaddr,
+                                       quicly_address_t *srcaddr, uint8_t ttl,
+                                       quicly_decoded_packet_t *packets, size_t num_packets) {
+    (void)h3ctx;
+    (void)node_id;
+    if (ttl == 0 || !g_h2o->quic_fwd_wfds)
+        return 0;
+    if (thread_id >= (uint32_t)g_h2o->nworkers)
+        return 0;
+    int fd = g_h2o->quic_fwd_wfds[thread_id];
+    if (fd < 0)
+        return 0;
+    char header_buf[DAVH2O_QUIC_FORWARDED_HEADER_MAX_SIZE];
+    size_t header_len = davh2o_encode_forwarded_header(header_buf, destaddr, srcaddr, ttl - 1);
+    for (size_t i = 0; i != num_packets; ++i) {
+        struct iovec vec[2] = {{header_buf, header_len},
+                               {packets[i].octets.base, packets[i].octets.len}};
+        struct msghdr mh;
+        memset(&mh, 0, sizeof(mh));
+        mh.msg_iov = vec;
+        mh.msg_iovlen = 2;
+        ssize_t w = sendmsg(fd, &mh, MSG_DONTWAIT);
+        (void)w;
+    }
+    return 1;
+}
+
+/* Unwrap a forwarded datagram on the receiving loop: rewrite
+ * dest/src addresses to the encapsulated originals and clamp
+ * TTL. Returns 1 when the (possibly rewritten) packet should be
+ * processed as-is, 0 to drop. */
+static int davh2o_preprocess_forwarded(h2o_quic_ctx_t *h3ctx, struct msghdr *msg,
+                                       quicly_address_t *destaddr, quicly_address_t *srcaddr,
+                                       uint8_t *ttl) {
+    quicly_address_t edest, esrc;
+    uint8_t ettl = 0;
+    if (msg->msg_iovlen != 1)
+        return 1;
+    size_t off = davh2o_decode_forwarded_header(
+        &edest, &esrc, &ettl, (const uint8_t *)msg->msg_iov[0].iov_base, msg->msg_iov[0].iov_len);
+    if (off == SIZE_MAX)
+        return 1; /* not encapsulated: process as-is */
+    if (!(esrc.sa.sa_family == AF_INET || esrc.sa.sa_family == AF_INET6))
+        return 0;
+    /* destination port must be this context's UDP port */
+    switch (edest.sa.sa_family) {
+    case AF_UNSPEC:
+        break;
+    case AF_INET:
+        if (edest.sin.sin_port != *h3ctx->sock.port)
+            return 1;
+        break;
+    case AF_INET6:
+        if (edest.sin6.sin6_port != *h3ctx->sock.port)
+            return 1;
+        break;
+    default:
+        return 1;
+    }
+    if (esrc.sa.sa_family != h3ctx->sock.addr.ss_family)
+        return 0; /* no alternate-family socket in v1 */
+    msg->msg_iov[0].iov_base = (char *)msg->msg_iov[0].iov_base + off;
+    msg->msg_iov[0].iov_len -= off;
+    *destaddr = edest;
+    *srcaddr = esrc;
+    *ttl = ettl < h3ctx->default_ttl ? ettl : h3ctx->default_ttl;
+    return 1;
+}
+
+static void davh2o_forwarded_on_read(h2o_socket_t *sock, const char *err) {
+    davh2o_worker_t *w = (davh2o_worker_t *)sock->data;
+    if (err != NULL || !w)
+        return;
+    h2o_quic_read_socket(&w->http3_ctx.super, sock);
 }
 
 /* HTTP/3 connection accounting: decrement on destroy (the
@@ -2518,12 +2781,24 @@ static void quic_calc_ticket_tag(const quicly_context_t *quic, uint32_t qpack_de
     ptls_buffer_init(&buf, "", 0);
     if ((ret = quicly_build_session_ticket_auth_data(&buf, quic)) != 0)
         goto Exit;
-    ptls_buffer_push_quicint(&buf, H2O_HTTP3_SETTINGS_QPACK_MAX_TABLE_CAPACITY);
-    ptls_buffer_push_quicint(&buf, qpack_decoder_capacity);
+    /* quicints encoded by hand (both values are small constants):
+       avoids ptls_buffer_push_quicint's goto-Exit/ret pattern. */
+    {
+        uint64_t vals[2] = {H2O_HTTP3_SETTINGS_QPACK_MAX_TABLE_CAPACITY, qpack_decoder_capacity};
+        for (int i = 0; i < 2; i++) {
+            uint8_t tmp[8];
+            uint8_t *e = ptls_encode_quicint(tmp, vals[i]);
+            size_t n = (size_t)(e - tmp);
+            if ((ret = ptls_buffer_reserve(&buf, n)) != 0)
+                goto Exit;
+            memcpy(buf.base + buf.off, tmp, n);
+            buf.off += n;
+        }
+    }
     if ((ret = ptls_calc_hash(&ptls_openssl_sha256, digest, buf.base, buf.off)) != 0)
         goto Exit;
     memcpy(tag_out, digest, 8);
-Exit: /* ptls_buffer_push_quicint relies on the goto-Exit pattern */
+Exit:
     ptls_buffer_dispose(&buf);
 }
 
@@ -2611,21 +2886,19 @@ static int setup_quic_ctx(h2o_globalconf_t *conf) {
     fat->ctx.ticket_context.is_set = 1;
     quicly_amend_ptls_context(&fat->ctx);
 
-    /* QUIC key material: one random master secret feeds the CID
-     * encryptor and the address-token key via HKDF, matching the
-     * h2o ssl.c derivation. The token key itself is kept (zeroed
-     * at teardown); each loop thread derives its own AEAD pair
-     * from it at start, because ptls AEAD contexts carry mutable
-     * per-call IV state and must not be shared across threads. */
+    /* QUIC key material, slot 0 / generation 0: one random master
+     * secret feeds the CID encryptor and the address-token key
+     * via HKDF, matching the h2o ssl.c derivation. Keys are kept
+     * (zeroed at teardown); loop threads derive their own AEAD
+     * pairs lazily (mutable IV state) and re-derive on rotation. */
     uint8_t master[PTLS_SHA256_DIGEST_SIZE];
     ptls_openssl_random_bytes(master, sizeof(master));
-    g->quic_key_name = 1;
-    g->cid_enc = quicly_new_default_cid_encryptor(&ptls_openssl_quiclb, &ptls_openssl_aes128ecb,
-                                                  &ptls_openssl_sha256,
-                                                  ptls_iovec_init(master, sizeof(master)));
-    ret = ptls_hkdf_expand_label(&ptls_openssl_sha256, g->addr_token_key, sizeof(g->addr_token_key),
-                                 ptls_iovec_init(master, sizeof(master)), "address-token",
-                                 ptls_iovec_init(NULL, 0), "");
+    g->cid_enc[0] = quicly_new_default_cid_encryptor(&ptls_openssl_quiclb, &ptls_openssl_aes128ecb,
+                                                     &ptls_openssl_sha256,
+                                                     ptls_iovec_init(master, sizeof(master)));
+    ret = ptls_hkdf_expand_label(
+        &ptls_openssl_sha256, g->addr_token_key[0], sizeof(g->addr_token_key[0]),
+        ptls_iovec_init(master, sizeof(master)), "address-token", ptls_iovec_init(NULL, 0), "");
     /* Stateless ticket keys, same master secret, distinct labels. */
     if (ret == 0)
         ret = ptls_hkdf_expand_label(
@@ -2640,25 +2913,30 @@ static int setup_quic_ctx(h2o_globalconf_t *conf) {
                                      ptls_iovec_init(master, sizeof(master)), "ticket-name",
                                      ptls_iovec_init(NULL, 0), "");
     ptls_clear_memory(master, sizeof(master));
-    if (!g->cid_enc || ret != 0) {
+    if (!g->cid_enc[0] || ret != 0) {
         fprintf(stderr, "davh2o: HTTP/3 key setup failed\n");
-        if (g->cid_enc) {
-            quicly_free_default_cid_encryptor(g->cid_enc);
-            g->cid_enc = NULL;
+        if (g->cid_enc[0]) {
+            quicly_free_default_cid_encryptor(g->cid_enc[0]);
+            g->cid_enc[0] = NULL;
         }
-        ptls_clear_memory(g->addr_token_key, sizeof(g->addr_token_key));
+        ptls_clear_memory(g->addr_token_key[0], sizeof(g->addr_token_key[0]));
+        ptls_clear_memory(g->ticket_cipher_key, sizeof(g->ticket_cipher_key));
+        ptls_clear_memory(g->ticket_hmac_key, sizeof(g->ticket_hmac_key));
+        ptls_clear_memory(g->ticket_name, sizeof(g->ticket_name));
         ptls_openssl_dispose_sign_certificate(&fat->sc);
         free(fat);
         return -1;
     }
     g->addr_token_key_set = true;
     g->ticket_key_set = true;
+    atomic_store_explicit(&g->quic_key_generation, 0, memory_order_relaxed);
+    pthread_mutex_init(&g->quic_keys_mu, NULL);
 
     quicly_context_t *quic = calloc(1, sizeof(*quic));
     if (!quic) {
-        quicly_free_default_cid_encryptor(g->cid_enc);
-        g->cid_enc = NULL;
-        ptls_clear_memory(g->addr_token_key, sizeof(g->addr_token_key));
+        quicly_free_default_cid_encryptor(g->cid_enc[0]);
+        g->cid_enc[0] = NULL;
+        ptls_clear_memory(g->addr_token_key[0], sizeof(g->addr_token_key[0]));
         g->addr_token_key_set = false;
         ptls_clear_memory(g->ticket_cipher_key, sizeof(g->ticket_cipher_key));
         ptls_clear_memory(g->ticket_hmac_key, sizeof(g->ticket_hmac_key));
@@ -2712,7 +2990,8 @@ static void teardown_quic_ctx(void) {
     }
     /* Per-loop AEAD pairs are freed by their owning threads. */
     if (g->addr_token_key_set) {
-        ptls_clear_memory(g->addr_token_key, sizeof(g->addr_token_key));
+        ptls_clear_memory(g->addr_token_key[0], sizeof(g->addr_token_key[0]));
+        ptls_clear_memory(g->addr_token_key[1], sizeof(g->addr_token_key[1]));
         g->addr_token_key_set = false;
     }
     if (g->ticket_key_set) {
@@ -2721,9 +3000,25 @@ static void teardown_quic_ctx(void) {
         ptls_clear_memory(g->ticket_name, sizeof(g->ticket_name));
         g->ticket_key_set = false;
     }
-    if (g->cid_enc) {
-        quicly_free_default_cid_encryptor(g->cid_enc);
-        g->cid_enc = NULL;
+    for (int i = 0; i < 2; i++) {
+        if (g->cid_enc[i]) {
+            quicly_free_default_cid_encryptor(g->cid_enc[i]);
+            g->cid_enc[i] = NULL;
+        }
+    }
+    pthread_mutex_destroy(&g->quic_keys_mu);
+    /* Forwarding socketpairs (read ends live on workers; on the
+     * normal path worker_main already adopted+closed them via
+     * fwd_sock, leaving fwd_rfd = -1). */
+    if (g->quic_fwd_wfds) {
+        for (int i = 0; i < g->nworkers; i++) {
+            if (g->workers[i].fwd_rfd >= 0)
+                close(g->workers[i].fwd_rfd);
+            if (g->quic_fwd_wfds[i] >= 0)
+                close(g->quic_fwd_wfds[i]);
+        }
+        free(g->quic_fwd_wfds);
+        g->quic_fwd_wfds = NULL;
     }
 }
 
@@ -2882,6 +3177,64 @@ int davh2o_reconfigure_rate_limit(long max_failures, long refill_seconds) {
     g_h2o->rl_max_failures = max_failures;
     g_h2o->rl_refill_seconds = refill_seconds;
     pthread_mutex_unlock(&g_h2o->rl_mu);
+    return 0;
+}
+
+int davh2o_rotate_quic_keys(void) {
+    if (!g_h2o || !g_h2o->http3_enabled)
+        return 0;
+    davh2o_ctx_t *g = g_h2o;
+    uint8_t master[PTLS_SHA256_DIGEST_SIZE];
+    uint8_t new_addr_key[PTLS_SHA256_DIGEST_SIZE];
+    uint8_t new_ticket_cipher[32], new_ticket_hmac[32], new_ticket_name[16];
+    ptls_openssl_random_bytes(master, sizeof(master));
+    int ret = ptls_hkdf_expand_label(&ptls_openssl_sha256, new_addr_key, sizeof(new_addr_key),
+                                     ptls_iovec_init(master, sizeof(master)), "address-token",
+                                     ptls_iovec_init(NULL, 0), "");
+    if (ret == 0)
+        ret = ptls_hkdf_expand_label(
+            &ptls_openssl_sha256, new_ticket_cipher, sizeof(new_ticket_cipher),
+            ptls_iovec_init(master, sizeof(master)), "ticket-cipher", ptls_iovec_init(NULL, 0), "");
+    if (ret == 0)
+        ret = ptls_hkdf_expand_label(&ptls_openssl_sha256, new_ticket_hmac, sizeof(new_ticket_hmac),
+                                     ptls_iovec_init(master, sizeof(master)), "ticket-hmac",
+                                     ptls_iovec_init(NULL, 0), "");
+    if (ret == 0)
+        ret = ptls_hkdf_expand_label(&ptls_openssl_sha256, new_ticket_name, sizeof(new_ticket_name),
+                                     ptls_iovec_init(master, sizeof(master)), "ticket-name",
+                                     ptls_iovec_init(NULL, 0), "");
+    quicly_cid_encryptor_t *new_cid = NULL;
+    if (ret == 0) {
+        new_cid = quicly_new_default_cid_encryptor(&ptls_openssl_quiclb, &ptls_openssl_aes128ecb,
+                                                   &ptls_openssl_sha256,
+                                                   ptls_iovec_init(master, sizeof(master)));
+        if (!new_cid)
+            ret = -1;
+    }
+    ptls_clear_memory(master, sizeof(master));
+    if (ret != 0) {
+        ptls_clear_memory(new_addr_key, sizeof(new_addr_key));
+        ptls_clear_memory(new_ticket_cipher, sizeof(new_ticket_cipher));
+        ptls_clear_memory(new_ticket_hmac, sizeof(new_ticket_hmac));
+        ptls_clear_memory(new_ticket_name, sizeof(new_ticket_name));
+        return -1;
+    }
+    pthread_mutex_lock(&g->quic_keys_mu);
+    int slot = (int)((atomic_load_explicit(&g->quic_key_generation, memory_order_relaxed) + 1) & 1);
+    /* retire the encryptor two generations old in this slot */
+    if (g->cid_enc[slot])
+        quicly_free_default_cid_encryptor(g->cid_enc[slot]);
+    g->cid_enc[slot] = new_cid;
+    memcpy(g->addr_token_key[slot], new_addr_key, sizeof(new_addr_key));
+    memcpy(g->ticket_name, new_ticket_name, sizeof(new_ticket_name));
+    memcpy(g->ticket_cipher_key, new_ticket_cipher, sizeof(new_ticket_cipher));
+    memcpy(g->ticket_hmac_key, new_ticket_hmac, sizeof(new_ticket_hmac));
+    atomic_fetch_add_explicit(&g->quic_key_generation, 1, memory_order_relaxed);
+    pthread_mutex_unlock(&g->quic_keys_mu);
+    ptls_clear_memory(new_addr_key, sizeof(new_addr_key));
+    ptls_clear_memory(new_ticket_cipher, sizeof(new_ticket_cipher));
+    ptls_clear_memory(new_ticket_hmac, sizeof(new_ticket_hmac));
+    ptls_clear_memory(new_ticket_name, sizeof(new_ticket_name));
     return 0;
 }
 
@@ -3085,13 +3438,8 @@ static void *worker_main(void *arg) {
      * (impossible before the read starts) would find the
      * acceptor and accept context already in place. */
     if (w->http3_enabled && w->udp_fd >= 0) {
-        /* This loop's own address-token AEAD pair (see the
-         * worker struct): derived here so no AEAD state is ever
-         * shared between threads. */
-        w->addr_token_enc = ptls_aead_new(&ptls_openssl_aes128gcm, &ptls_openssl_sha256, 1,
-                                          g_h2o->addr_token_key, "");
-        w->addr_token_dec = ptls_aead_new(&ptls_openssl_aes128gcm, &ptls_openssl_sha256, 0,
-                                          g_h2o->addr_token_key, "");
+        /* Address-token AEAD pairs derive lazily per slot on
+         * first use (worker_token_aead); nothing to do here. */
         /* Connection-accounting callbacks copy for this loop. */
         w->http3_conn_callbacks = H2O_HTTP3_CONN_CALLBACKS;
         w->http3_conn_callbacks.super.destroy_connection = quic_conn_destroy;
@@ -3110,6 +3458,15 @@ static void *worker_main(void *arg) {
         /* h2o_evloop_socket_create adopted the fd; the raw fd is
          * owned by the quic socket now (closed by dispose). */
         w->udp_fd = -1;
+        /* Cross-thread forwarding: packets for this loop's CIDs
+         * that arrived on a sibling's UDP socket come in here. */
+        h2o_quic_set_forwarding_context(&w->http3_ctx.super, 0, 4, davh2o_forward_quic_packets,
+                                        davh2o_preprocess_forwarded);
+        if (w->fwd_rfd >= 0) {
+            w->fwd_sock = h2o_evloop_socket_create(w->loop, w->fwd_rfd, H2O_SOCKET_FLAG_DONT_READ);
+            w->fwd_sock->data = w;
+            h2o_socket_read_start(w->fwd_sock, davh2o_forwarded_on_read);
+        }
     }
     /* Every loop thread reads the shared SIGTERM pipe byte so
      * shutdown begins on all loops promptly (the byte is
@@ -3197,13 +3554,21 @@ static void *worker_main(void *arg) {
             close(w->udp_fd);
             w->udp_fd = -1;
         }
-        if (w->addr_token_enc) {
-            ptls_aead_free(w->addr_token_enc);
-            w->addr_token_enc = NULL;
+        if (w->fwd_sock) {
+            h2o_socket_read_stop(w->fwd_sock);
+            h2o_socket_close(w->fwd_sock);
+            w->fwd_sock = NULL;
+            w->fwd_rfd = -1; /* adopted by the socket */
         }
-        if (w->addr_token_dec) {
-            ptls_aead_free(w->addr_token_dec);
-            w->addr_token_dec = NULL;
+        for (int s = 0; s < 2; s++) {
+            if (w->addr_token_enc[s]) {
+                ptls_aead_free(w->addr_token_enc[s]);
+                w->addr_token_enc[s] = NULL;
+            }
+            if (w->addr_token_dec[s]) {
+                ptls_aead_free(w->addr_token_dec[s]);
+                w->addr_token_dec[s] = NULL;
+            }
         }
     }
 #ifdef ALLDAV_HAVE_LDAP
@@ -3527,6 +3892,38 @@ int davh2o_serve(const davh2o_options_t *options) {
                 rc = -1;
         }
     }
+    /* Cross-thread QUIC forwarding pairs (one per loop): created
+     * here, before privdrop, like the UDP sockets. Read ends are
+     * registered by each worker thread; write ends are shared
+     * by index for the forward callback. */
+    if (rc == 0 && ctx.http3_enabled) {
+        ctx.quic_fwd_wfds = calloc((size_t)(ctx.nworkers > 0 ? ctx.nworkers : 1), sizeof(int));
+        if (!ctx.quic_fwd_wfds) {
+            fprintf(stderr, "davh2o: quic_fwd_wfds calloc failed; "
+                            "cross-thread forwarding disabled\n");
+        } else {
+            bool any_pair = false;
+            for (int i = 0; i < ctx.nworkers; i++) {
+                int fds[2];
+                ctx.workers[i].fwd_rfd = -1;
+                ctx.quic_fwd_wfds[i] = -1;
+                if (socketpair(AF_UNIX, SOCK_DGRAM, 0, fds) != 0) {
+                    /* Some sandboxes deny socketpair; forwarding is
+                     * an optimization (migration), never fatal. */
+                    continue;
+                }
+                any_pair = true;
+                ctx.workers[i].fwd_rfd = fds[0];
+                ctx.quic_fwd_wfds[i] = fds[1];
+            }
+            if (!any_pair) {
+                fprintf(stderr, "davh2o: socketpair unavailable; QUIC cross-thread "
+                                "forwarding disabled (migration unsupported)\n");
+                free(ctx.quic_fwd_wfds);
+                ctx.quic_fwd_wfds = NULL;
+            }
+        }
+    }
     if (rc != 0) {
         for (int i = 0; i < ctx.nworkers; i++) {
             if (ctx.workers[i].listen_fd > 0)
@@ -3735,7 +4132,7 @@ int davh2o_serve(const davh2o_options_t *options) {
     /* QUIC state is process-wide and read-only on the loops;
      * safe to release now that every worker thread joined. */
     if (ctx.http3_enabled)
-        teardown_quic_ctx();
+        teardown_quic_ctx(); /* also closes the forwarding pairs */
     g_h2o = NULL;
     g_hup_wfd = -1;
     g_nterm_wfds = 0;

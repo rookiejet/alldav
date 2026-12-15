@@ -97,6 +97,12 @@ static void on_sighup_reload(void *ud) {
     if (davh2o_reconfigure_rate_limit(v.auth_max_failures, v.auth_refill_seconds) != 0)
         fprintf(stderr, "alldavd: SIGHUP reload: [limits] auth_max_failures/auth_refill_seconds "
                         "out of range, keeping previous rate limit\n");
+    /* SIGHUP also rotates the HTTP/3 key material: reloading is
+     * an operator action, and periodic rotation bounds the
+     * exposure of any one CID/ticket key generation. */
+    if (davh2o_rotate_quic_keys() != 0)
+        fprintf(stderr, "alldavd: SIGHUP reload: HTTP/3 key rotation failed, "
+                        "keeping previous keys\n");
     if (davh2o_reconfigure_quota(v.quota_bytes) != 0)
         fprintf(stderr,
                 "alldavd: SIGHUP reload: [limits] quota_bytes=%ld out of range, "

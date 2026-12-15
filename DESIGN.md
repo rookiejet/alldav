@@ -181,11 +181,14 @@ current-user-principal` → principal `PROPFIND calendar-home-set` /
   loop threads; OCSP stapling where the backend exposes it. HTTP/3
   (`[tls] http3`) runs vendored quicly/picotls on per-loop UDP sockets
   (SO_REUSEPORT, same port) with one shared picotls context built from
-  the OpenSSL identity and one static QUIC keyset (CID encryptor +
-  address-token AEADs from a single random master secret); the acceptor
-  always sends Retry first. Migration across client addresses is not
-  supported in v1 (no cross-thread forwarding); graceful shutdown uses
-  h2o GOAWAY (`http3.graceful_shutdown_timeout` = half the drain budget).
+  the OpenSSL identity; the acceptor always sends Retry first.
+  Stateless session tickets (7 days, QUIC-tagged) and Alt-Svc
+  advertisement are on. Key material (CID encryptor, address-token
+  and ticket keys) rotates on SIGHUP in two slots by generation
+  parity, decrypt dispatching on the CID/token prefix byte; packets
+  forward between loop threads over socketpairs so client address
+  migration works in-process. Graceful shutdown uses h2o GOAWAY
+  (`http3.graceful_shutdown_timeout` = half the drain budget).
 - **Threading.** One h2o context per core on `SO_REUSEPORT` listeners (or
   systemd socket activation). Per-collection mutexes serialise writers;
   libical objects are per-job, never shared across threads.

@@ -41,8 +41,9 @@ HTTP/2 is negotiated by ALPN on TLS listeners (and
 auto-detected cleartext otherwise). `[tls] http3 = yes`
 additionally serves HTTP/3 (QUIC) on the same port over UDP
 with the `[tls]` certificate (requires `[tls] enabled`);
-connection migration across client addresses is not
-supported. `[server] workers` (0 =
+connection migration across client addresses is supported
+(packets forward between loop threads); QUIC keys rotate on
+SIGHUP reload. `[server] workers` (0 =
 online CPUs) runs that many loop threads, each with its own
 h2o context on a SO_REUSEPORT listener. Requests are
 deep-copied to a bounded job queue (`[server]
