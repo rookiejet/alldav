@@ -3174,9 +3174,10 @@ static int reconfigure_log_locked(davlog_level_t level, const char *log_file,
 }
 
 /* [limits] range, mirroring the config schema bounds. The
- * ceiling reserves one byte for h2o's cap+1 protocol bound. */
+ * advertised ceiling is the 16 TiB policy bound; the internal
+ * LONG_MAX-1 invariant stays one layer below it. */
 #define DAVH2O_MIN_BODY 1024L
-#define DAVH2O_MAX_BODY AD_MAX_BODY_BYTES
+#define DAVH2O_MAX_BODY AD_POLICY_MAX_BODY_BYTES
 #define DAVH2O_DEFAULT_BODY (16L << 20)
 
 int davh2o_reconfigure_rights(davrights_mode_t mode, const char *rights_file) {

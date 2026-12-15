@@ -86,7 +86,7 @@ static const cfg_key_spec_t SCHEMA[] = {
     {S_NEXTCLOUD, "enabled", CT_BOOL, 0, 0, "no", false},
     {S_NEXTCLOUD, "user", CT_STRING, 0, 0, NULL, false},
     /* [limits] */
-    {S_LIMITS, "max_body_bytes", CT_LONG, 1024, AD_MAX_BODY_BYTES, "16777216", false},
+    {S_LIMITS, "max_body_bytes", CT_LONG, 1024, AD_POLICY_MAX_BODY_BYTES, "16777216", false},
     {S_LIMITS, "auth_max_failures", CT_LONG, 1, 100000, "10", false},
     {S_LIMITS, "auth_refill_seconds", CT_LONG, 1, 86400, "6", false},
     {S_LIMITS, "shutdown_timeout", CT_LONG, 0, 3600, "0", false},

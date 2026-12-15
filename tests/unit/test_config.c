@@ -173,7 +173,7 @@ int main(void) {
         cfg = NULL;
     }
 
-    /* --- max_body_bytes: the mechanically supportable ceiling --- */
+    /* --- max_body_bytes: the 16 TiB user-facing policy ceiling --- */
     {
         ad_config_view_t lv;
         char body[256];
@@ -182,21 +182,32 @@ int main(void) {
                  "root = /x\n"
                  "[limits]\n"
                  "max_body_bytes = %ld\n",
-                 AD_MAX_BODY_BYTES);
+                 AD_POLICY_MAX_BODY_BYTES);
         CHECK(try_load("bodymax.ini", body, &cfg) == AD_CFG_OK);
         ad_config_view(cfg, &lv);
-        CHECK(lv.max_body_bytes == AD_MAX_BODY_BYTES);
+        CHECK(lv.max_body_bytes == AD_POLICY_MAX_BODY_BYTES);
         ad_config_free(cfg);
         cfg = NULL;
 
-        /* LONG_MAX itself stays reserved for h2o's cap+1 bound. */
+        /* One byte above the policy ceiling is out of range, even
+         * though the internal LONG_MAX-1 invariant would admit it. */
+        snprintf(body, sizeof(body),
+                 "[storage]\n"
+                 "root = /x\n"
+                 "[limits]\n"
+                 "max_body_bytes = %ld\n",
+                 AD_POLICY_MAX_BODY_BYTES + 1L);
+        CHECK(try_load("bodyover.ini", body, &cfg) == AD_CFG_ERR_VALUE);
+
+        /* The largest representable long is likewise above the
+         * policy ceiling. */
         snprintf(body, sizeof(body),
                  "[storage]\n"
                  "root = /x\n"
                  "[limits]\n"
                  "max_body_bytes = %ld\n",
                  LONG_MAX);
-        CHECK(try_load("bodyover.ini", body, &cfg) == AD_CFG_ERR_VALUE);
+        CHECK(try_load("bodylongmax.ini", body, &cfg) == AD_CFG_ERR_VALUE);
 
         /* Beyond the representable long range is a parse/range
          * error, never a clamped or wrapped value. */

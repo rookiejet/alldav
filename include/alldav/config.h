@@ -24,8 +24,21 @@
  * and adapter carry the cap in a signed long, and the adapter
  * sets h2o's protocol-layer entity bound to cap+1 in size_t.
  * Reserving that one byte keeps every downstream comparison and
- * file offset inside signed 64-bit range on LP64 hosts. */
+ * file offset inside signed 64-bit range on LP64 hosts. This is
+ * an internal invariant, not the advertised configuration
+ * maximum: see AD_POLICY_MAX_BODY_BYTES. */
 #define AD_MAX_BODY_BYTES (LONG_MAX - 1L)
+
+/* User-facing request-body ceiling: 16 TiB. That is the largest
+ * single-file size ext4 supports with 4 KiB blocks, and far
+ * beyond any plausible DAV upload (a 16 TiB PUT needs roughly
+ * four hours at a sustained 10 Gbit/s). Filesystems with larger
+ * limits still apply their own; the effective ceiling is the
+ * minimum of this value, the filesystem limit, available space,
+ * and quota. Keeping the advertised maximum at a round,
+ * filesystem-plausible number also avoids exposing the internal
+ * LONG_MAX-1 arithmetic bound in config validation and docs. */
+#define AD_POLICY_MAX_BODY_BYTES (16L << 40)
 
 typedef enum {
     AD_CFG_OK = 0,
