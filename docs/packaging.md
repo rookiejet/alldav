@@ -12,6 +12,7 @@ Markdown sources live in `man/` and are the source of truth:
 | Page | Binary |
 |---|---|
 | `alldavd-standalone(1)` | loopback HTTP/1.1 test adapter |
+| `alldavd(1)` | daemon entry point (config-validated, loopback HTTP slice 1) |
 | `alldavd-h2o(1)` | libh2o test adapter |
 
 Build with lowdown when available (`-DALLDAV_BUILD_MAN=ON`, the
@@ -38,15 +39,19 @@ install-created pidfile directory). They are installed under
 `share/doc/alldav/examples/` as documentation and are never
 enabled automatically.
 
-Both files state their ahead-of-daemon status in their headers.
-Do not deploy them against the test adapters without adjusting
+Both files state their ahead-of-daemon status in their headers
+(the daemon binary and config parser now exist in slice-1 form;
+TLS/workers/auth do not). Do not deploy them against the test adapters without adjusting
 ExecStart/command and understanding that the adapters bind
 loopback only and speak plain HTTP.
 
 ## Gaps carried forward
 
-- No `alldavd` daemon binary, config parser, or `alldav-admin`
-  CLI yet, so no man pages for them.
+- `alldavd` slice 1 exists (strict INI config via libdavconfig,
+  `-t` validation, loopback plain-HTTP serving via libdavh2o) but
+  has no TLS listeners, worker pools, privilege drop, or auth;
+  the service units below remain ahead of those phases. No
+  `alldav-admin` CLI yet.
 - No package recipes (deb/rpm/FreeBSD port); examples only.
 - `systemd-analyze verify` has not been run (no systemd on the
   Void build host). The unit follows the documented keys only;

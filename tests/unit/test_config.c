@@ -1,0 +1,202 @@
+#define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE 1
+#include "alldav/config.h"
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#define CHECK(x)                                                                                   \
+    do {                                                                                           \
+        if (!(x)) {                                                                                \
+            fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #x);                           \
+            abort();                                                                               \
+        }                                                                                          \
+    } while (0)
+
+static char g_dir[256];
+
+static void write_file(const char *path, const char *content, mode_t mode) {
+    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    CHECK(fd >= 0);
+    CHECK(write(fd, content, strlen(content)) == (ssize_t)strlen(content));
+    CHECK(close(fd) == 0);
+    if (mode)
+        CHECK(chmod(path, mode) == 0);
+}
+
+static ad_cfg_err_t try_load(const char *name, const char *content, ad_config_t **out) {
+    char path[512];
+    snprintf(path, sizeof(path), "%s/%s", g_dir, name);
+    write_file(path, content, 0);
+    char err[512];
+    err[0] = '\0';
+    ad_cfg_err_t e = ad_config_load(path, out, err, sizeof(err));
+    if (e != AD_CFG_OK)
+        fprintf(stderr, "  (%s: %s)\n", name, err);
+    return e;
+}
+
+int main(void) {
+    strcpy(g_dir, "/tmp/alldav-config-test-XXXXXX");
+    CHECK(mkdtemp(g_dir) != NULL);
+    ad_config_t *cfg = NULL;
+    ad_config_view_t v;
+
+    /* --- minimal valid config + defaults --- */
+    CHECK(try_load("minimal.ini",
+                   "[storage]\n"
+                   "root = /var/lib/alldav\n",
+                   &cfg) == AD_CFG_OK);
+    ad_config_view(cfg, &v);
+    CHECK(v.port == 8080);
+    CHECK(v.host && strcmp(v.host, "127.0.0.1") == 0);
+    CHECK(!v.tls_enabled);
+    CHECK(v.max_body_bytes == (16L << 20));
+    CHECK(v.nextcloud_enabled == false);
+    CHECK(v.rights_type && strcmp(v.rights_type, "owner_only") == 0);
+    ad_config_free(cfg);
+    cfg = NULL;
+
+    /* --- unknown section is fatal --- */
+    CHECK(try_load("badsec.ini",
+                   "[storage]\n"
+                   "root = /x\n"
+                   "[servre]\n"
+                   "port = 8080\n",
+                   &cfg) == AD_CFG_ERR_UNKNOWN);
+
+    /* --- unknown key is fatal (the Sec. 12 typo case) --- */
+    CHECK(try_load("badkey.ini",
+                   "[storage]\n"
+                   "root = /x\n"
+                   "[tls]\n"
+                   "enabeld = no\n",
+                   &cfg) == AD_CFG_ERR_UNKNOWN);
+
+    /* --- missing required storage.root --- */
+    CHECK(try_load("noroot.ini",
+                   "[server]\n"
+                   "port = 8080\n",
+                   &cfg) == AD_CFG_ERR_VALUE);
+
+    /* --- bad port / bad bool / bad long --- */
+    CHECK(try_load("badport.ini",
+                   "[storage]\n"
+                   "root = /x\n"
+                   "[server]\n"
+                   "port = 99999\n",
+                   &cfg) == AD_CFG_ERR_VALUE);
+    CHECK(try_load("badbool.ini",
+                   "[storage]\n"
+                   "root = /x\n"
+                   "[tls]\n"
+                   "enabled = perhaps\n",
+                   &cfg) == AD_CFG_ERR_VALUE);
+    CHECK(try_load("badlong.ini",
+                   "[storage]\n"
+                   "root = /x\n"
+                   "[limits]\n"
+                   "max_body_bytes = huge\n",
+                   &cfg) == AD_CFG_ERR_VALUE);
+
+    /* --- duplicate key fatal --- */
+    CHECK(try_load("dup.ini",
+                   "[storage]\n"
+                   "root = /x\n"
+                   "root = /y\n",
+                   &cfg) == AD_CFG_ERR_PARSE);
+
+    /* --- key outside section fatal --- */
+    CHECK(try_load("nosection.ini", "root = /x\n", &cfg) == AD_CFG_ERR_PARSE);
+
+    /* --- tls enabled without cert/key fatal --- */
+    CHECK(try_load("tlson.ini",
+                   "[storage]\n"
+                   "root = /x\n"
+                   "[tls]\n"
+                   "enabled = yes\n",
+                   &cfg) == AD_CFG_ERR_VALUE);
+
+    /* --- secret file: good (0600), loose mode refused, missing refused --- */
+    {
+        char secret[512];
+        snprintf(secret, sizeof(secret), "%s/secret.txt", g_dir);
+        write_file(secret, "hunter2\n", 0600);
+        char body[1024];
+        snprintf(body, sizeof(body),
+                 "[storage]\n"
+                 "root = /x\n"
+                 "[auth_ldap]\n"
+                 "bind_password_file = %s\n",
+                 secret);
+        CHECK(try_load("secret-ok.ini", body, &cfg) == AD_CFG_OK);
+        const char *pw = ad_config_get(cfg, "auth_ldap", "bind_password_file");
+        CHECK(pw && strcmp(pw, "hunter2") == 0);
+        ad_config_free(cfg);
+        cfg = NULL;
+
+        CHECK(chmod(secret, 0644) == 0);
+        CHECK(try_load("secret-loose.ini", body, &cfg) == AD_CFG_ERR_SECRET);
+
+        snprintf(body, sizeof(body),
+                 "[storage]\n"
+                 "root = /x\n"
+                 "[auth_ldap]\n"
+                 "bind_password_file = %s/does-not-exist\n",
+                 g_dir);
+        CHECK(try_load("secret-missing.ini", body, &cfg) == AD_CFG_ERR_SECRET);
+    }
+
+    /* --- full valid config exercises every section --- */
+    {
+        char secret[512];
+        snprintf(secret, sizeof(secret), "%s/key.pem", g_dir);
+        write_file(secret, "-----BEGIN PRIVATE KEY-----\nFAKE\n-----END PRIVATE KEY-----\n", 0600);
+        char body[2048];
+        snprintf(body, sizeof(body),
+                 "[server]\n"
+                 "host = 127.0.0.1\n"
+                 "port = 18765\n"
+                 "[tls]\n"
+                 "enabled = yes\n"
+                 "certificate_file = /etc/alldav/cert.pem\n"
+                 "private_key_file = %s\n"
+                 "[auth_ldap]\n"
+                 "uri = ldaps://ldap.example.com\n"
+                 "bind_dn = cn=alldav,ou=services,dc=example\n"
+                 "base_dn = dc=example\n"
+                 "user_filter = (uid={user})\n"
+                 "[rights]\n"
+                 "type = owner_write\n"
+                 "[storage]\n"
+                 "root = /var/lib/alldav\n"
+                 "uid = alice\n"
+                 "[dav]\n"
+                 "mount = /dav\n"
+                 "[nextcloud]\n"
+                 "enabled = yes\n"
+                 "user = alice\n"
+                 "[limits]\n"
+                 "max_body_bytes = 1048576\n"
+                 "[log]\n"
+                 "level = debug\n",
+                 secret);
+        CHECK(try_load("full.ini", body, &cfg) == AD_CFG_OK);
+        ad_config_view(cfg, &v);
+        CHECK(v.port == 18765);
+        CHECK(v.tls_enabled == true);
+        CHECK(v.tls_key && strstr(v.tls_key, "BEGIN PRIVATE KEY") != NULL);
+        CHECK(v.storage_uid && strcmp(v.storage_uid, "alice") == 0);
+        CHECK(v.dav_mount && strcmp(v.dav_mount, "/dav") == 0);
+        CHECK(v.nextcloud_enabled == true);
+        CHECK(v.max_body_bytes == 1048576);
+        ad_config_free(cfg);
+        cfg = NULL;
+    }
+
+    fprintf(stderr, "test_config: ok\n");
+    return 0;
+}
