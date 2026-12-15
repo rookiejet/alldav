@@ -198,9 +198,13 @@ Attempts for unknown usernames consume their own bucket (keyed
 by the attempted name), so enumeration is throttled too.
 Buckets live in memory (1024 entries, LRU eviction) and die
 with the process. Both knobs are SIGHUP-reloadable; existing
-buckets keep their token counts. Response-delay exponential
-backoff (as opposed to the `Retry-After` signal) needs deferred
-handler responses and is not yet implemented.
+buckets keep their token counts. On top of the bucket, every
+failed verification holds its 401 for an exponentially
+increasing delay (250 ms doubling per consecutive failure,
+capped at 30 s, jittered +-25%; a success resets the streak).
+The hold runs on the loop thread's timer with the response
+already computed, so job workers stay free and a client that
+disconnects cancels the wait immediately.
 
 ## Privilege drop
 
