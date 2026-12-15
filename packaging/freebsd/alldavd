@@ -2,11 +2,9 @@
 #
 # alldavd - FreeBSD rc.d script (DESIGN Sec. 12)
 #
-# STATUS: example script for the production daemon. The daemon
-# binary (alldavd, with INI config and TLS listeners) is a
-# later-phase deliverable; today only the loopback test adapters
-# exist. This script is written ahead against DESIGN Sec. 12 so the
-# eventual daemon has a reviewed starting point.
+# STATUS: example script for the production daemon (alldavd with
+# INI config, TLS listeners, privilege drop and graceful drain).
+# Adapt the variables below to your deployment.
 #
 # Install: cp packaging/freebsd/alldavd /usr/local/etc/rc.d/alldavd
 #          chmod +x /usr/local/etc/rc.d/alldavd
