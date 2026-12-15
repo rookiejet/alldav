@@ -25,6 +25,10 @@ typedef struct {
     const char *user;
 } dav_nextcloud_options_t;
 
+/* Chunking-v2 chunk name validation (numeric 1..10000); also the
+ * fuzz surface for chunk metadata. */
+bool dav_nextcloud_chunk_name(const char *name, long *out);
+
 /* Returns true when req falls under options->mount. */
 bool dav_nextcloud_is_request(const dav_nextcloud_options_t *options, const dav_request_t *req);
 

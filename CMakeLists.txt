@@ -261,6 +261,36 @@ else()
   message(STATUS "libcrypto not found or ALLDAV_USE_NEXTCLOUD=OFF: libnextcloud disabled")
 endif()
 
+# ---- fuzz harnesses needing the core libraries (DESIGN Sec. 14) ----
+if(ALLDAV_BUILD_FUZZ)
+  macro(alldav_fuzz_target name src)
+    add_executable(${name} ${src})
+    alldav_harden(${name})
+    target_compile_options(${name} PRIVATE -fsanitize=fuzzer,address)
+    target_link_options(${name} PRIVATE -fsanitize=fuzzer,address)
+  endmacro()
+
+  alldav_fuzz_target(fuzz-ifheader tests/fuzz/fuzz_ifheader.c)
+  target_link_libraries(fuzz-ifheader PRIVATE davcore)
+  target_include_directories(fuzz-ifheader PRIVATE src/core)
+
+  if(ALLDAV_HAVE_ICAL)
+    alldav_fuzz_target(fuzz-ical tests/fuzz/fuzz_ical.c)
+    target_link_libraries(fuzz-ical PRIVATE adical)
+    alldav_fuzz_target(fuzz-vcard tests/fuzz/fuzz_vcard.c)
+    target_link_libraries(fuzz-vcard PRIVATE adical)
+  endif()
+
+  alldav_fuzz_target(fuzz-synctoken tests/fuzz/fuzz_synctoken.c)
+  target_link_libraries(fuzz-synctoken PRIVATE vdir)
+  target_include_directories(fuzz-synctoken PRIVATE src/store)
+
+  if(ALLDAV_HAVE_NEXTCLOUD)
+    alldav_fuzz_target(fuzz-chunk tests/fuzz/fuzz_chunk.c)
+    target_link_libraries(fuzz-chunk PRIVATE nextcloud)
+  endif()
+endif()
+
 # ---- libdavconfig (strict INI config, DESIGN Sec. 12) ----
 add_library(davconfig STATIC
   src/config/config.c

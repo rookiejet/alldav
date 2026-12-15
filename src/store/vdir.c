@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #define _DEFAULT_SOURCE 1
 #include "alldav/vdir.h"
+#include "internal.h"
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -1340,6 +1341,15 @@ static int parse_token(const char *token, char **inc_out, uint64_t *seq_out, uin
     if (off_out)
         *off_out = off;
     return 0;
+}
+
+/* Fuzz/test surface (see store/internal.h). */
+int dav_vdir_sync_token_parse(const char *token, char **inc_out, uint64_t *seq_out,
+                              uint64_t *off_out) {
+    if (!token || !inc_out || !seq_out)
+        return -1;
+    *inc_out = NULL;
+    return parse_token(token, inc_out, seq_out, off_out);
 }
 
 static char *format_token_paged(const char *inc, uint64_t seq, uint64_t offset) {

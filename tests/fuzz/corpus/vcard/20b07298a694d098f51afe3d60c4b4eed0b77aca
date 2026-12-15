@@ -1,0 +1,6 @@
+BEGIN:VCARD
+VERSION:4.0
+FN:Example Person
+EMAIL;TYPE=worm:person@example.com
+TEL:+0-
+END:VCARD

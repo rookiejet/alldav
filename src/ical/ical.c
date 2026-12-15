@@ -33,6 +33,8 @@ struct ad_ical {
 /* ---------------- small helpers ---------------- */
 
 static bool kind_in(const char *kind, const char *const *set) {
+    if (!kind)
+        return false;
     if (!set)
         return true;
     for (size_t i = 0; set[i]; i++)
@@ -548,10 +550,13 @@ static void collect_vtimezone_zones(ad_ical_t *ical) {
         if (!clone)
             continue;
         icaltimezone *z = icaltimezone_new();
-        /* libical's set_component returns 1 on success */
+        /* libical's set_component returns 1 on success. On failure
+           the zone owns no component, but icaltimezone_free(z, 0)
+           leaks the zone struct itself; free(z, 1) is required and
+           our clone stays ours to free in both failure modes. */
         if (!z || icaltimezone_set_component(z, clone) != 1) {
             if (z)
-                icaltimezone_free(z, 0);
+                icaltimezone_free(z, 1);
             icalcomponent_free(clone);
             continue;
         }
@@ -560,6 +565,7 @@ static void collect_vtimezone_zones(ad_ical_t *ical) {
             icaltimezone **nv = realloc(ical->zones, nc * sizeof(*nv));
             if (!nv) {
                 icaltimezone_free(z, 1);
+                icalcomponent_free(clone);
                 continue;
             }
             ical->zones = nv;
@@ -663,7 +669,8 @@ const ad_ical_comp_t *ad_ical_component(const ad_ical_t *ical, size_t index) {
 const char *ad_ical_comp_kind(const ad_ical_comp_t *comp) {
     if (!comp || !comp->comp)
         return "";
-    return icalcomponent_kind_to_string(icalcomponent_isa(comp->comp));
+    const char *k = icalcomponent_kind_to_string(icalcomponent_isa(comp->comp));
+    return k ? k : ""; /* unknown kinds (garbled BEGIN) map to NULL */
 }
 
 const char *ad_ical_method(const ad_ical_t *ical) {

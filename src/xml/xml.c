@@ -259,7 +259,14 @@ int ad_xml_parse(const char *data, size_t len, const ad_xml_limits_t *lim, ad_xm
         sc.pos = 3;
     skip_ws(&sc);
     if (sc.pos + 5 <= len && memcmp(data + sc.pos, "<?xml", 5) == 0) {
-        const char *end = strstr(data + sc.pos, "?>");
+        /* bounded search: input is not NUL-terminated */
+        const char *end = NULL;
+        for (size_t i = sc.pos; i + 1 < len; i++) {
+            if (data[i] == '?' && data[i + 1] == '>') {
+                end = data + i;
+                break;
+            }
+        }
         if (!end) {
             if (err_pos)
                 *err_pos = sc.pos;

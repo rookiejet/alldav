@@ -411,6 +411,14 @@ static bool parse_if_header(const char *v, if_header_t *out) {
     return true;
 }
 
+/* Fuzz/test surface: parse fully and free; 1 = well-formed. */
+int dav_if_header_wellformed(const char *v) {
+    if_header_t h;
+    bool ok = parse_if_header(v, &h);
+    if_header_free(&h);
+    return ok ? 1 : 0;
+}
+
 /* Weak etag comparison for If etag conditions: strips an optional W/
  * prefix from both sides and compares the quoted strings. */
 static bool etag_cond_matches(const char *cond_etag, const char *current) {

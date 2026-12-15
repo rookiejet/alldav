@@ -1,0 +1,6 @@
+BEGIN:VCARD
+VERSION:4.0
+FN:Example Person
+EMAIL;TYPE=work:person@example.com
+TEL:+1-555-0100
+END:VCARD

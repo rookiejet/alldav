@@ -56,6 +56,9 @@ bool dav_precondition_gate(dav_store_t *store, const dav_request_t *req, const c
 char *dav_lockdiscovery_fragment(dav_store_t *store, const char *mount, const char *path);
 char *dav_supportedlock_fragment(void);
 
+/* If-header well-formedness (fuzz/test surface, locking.c). */
+int dav_if_header_wellformed(const char *v);
+
 /* REPORT entry point (report.c). Returns DAV_OK when handled (resp
  * filled, possibly with an error status); DAV_ERR_NOSUPP when the
  * report type is not implemented (caller answers 501). */

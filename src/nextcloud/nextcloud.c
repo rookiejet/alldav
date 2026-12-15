@@ -812,8 +812,9 @@ static int nc_upload_session_path(const char *user, const char *id, char *out, s
     return (n < 0 || (size_t)n >= outcap) ? -1 : 0;
 }
 
-/* numeric chunk name 1..10000 */
-static bool nc_chunk_name(const char *name, long *out) {
+/* numeric chunk name 1..10000 (non-static: fuzz/test surface,
+ * declared in nextcloud.h) */
+bool dav_nextcloud_chunk_name(const char *name, long *out) {
     if (!name || !*name)
         return false;
     char *end = NULL;
@@ -886,7 +887,7 @@ static int nc_assemble(dav_store_t *upload_store, dav_store_t *file_store, const
         memcpy(base, bn, bl);
         base[bl] = '\0';
         long n = 0;
-        if (nc_chunk_name(base, &n) && kids[i].kind == DAV_RES_FILE) {
+        if (dav_nextcloud_chunk_name(base, &n) && kids[i].kind == DAV_RES_FILE) {
             if (nch == ccap) {
                 size_t nc2 = ccap ? ccap * 2 : 16;
                 chunk_t *na = realloc(chunks, nc2 * sizeof(*na));
@@ -1215,7 +1216,7 @@ dav_err_t dav_nextcloud_dispatch(dav_store_t *store, const dav_request_t *req,
             memcpy(base, bn, bl);
             base[bl] = '\0';
             long cn = 0;
-            if (!nc_chunk_name(base, &cn)) {
+            if (!dav_nextcloud_chunk_name(base, &cn)) {
                 resp->status = 400;
             } else if (!nc_exists(up, session)) {
                 resp->status = 409;
