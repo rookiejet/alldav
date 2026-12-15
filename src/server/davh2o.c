@@ -37,6 +37,16 @@
 #include <time.h>
 #include <unistd.h>
 
+/* One parsed rights-file grant: `user:collection:perms`. The
+ * collection is a store-path prefix; perms chars: r/R = read,
+ * w/W = write. User "*" matches any authenticated principal. */
+typedef struct {
+    char *user;
+    char *collection;
+    bool can_read;
+    bool can_write;
+} dav_rights_grant_t;
+
 typedef struct {
     dav_store_t *store;
     const char *mount;
@@ -59,6 +69,12 @@ typedef struct {
     long max_body_bytes;
     char *drop_user;  /* copied; NULL = no privilege drop */
     char *drop_group; /* copied; NULL = target user's primary group */
+    /* rights (Sec. 11.2) */
+    davrights_mode_t rights_mode;
+    char *rights_file; /* copied */
+    char *storage_uid; /* copied; NULL = fs mode */
+    dav_rights_grant_t *grants;
+    size_t ngrants;
     void (*on_sighup)(void *ud);
     void *sighup_ud;
     int hup_rfd;
@@ -359,6 +375,244 @@ static void serve_metrics(h2o_req_t *req) {
     h2o_send_inline(req, body, (size_t)n);
 }
 
+/* ---------------- rights / authz (DESIGN Sec. 11.2) ----------------
+ * Evaluated in dav_on_req after authentication, before dispatch.
+ * Only authenticated principals are subject to checks: with no
+ * auth backend configured every request passes (the historic
+ * open/test behaviour), and with one configured, unauthenticated
+ * requests already died at the 401 gate. Denials are 403. */
+
+static void rights_grants_free(dav_rights_grant_t *g, size_t n) {
+    if (!g)
+        return;
+    for (size_t i = 0; i < n; i++) {
+        free(g[i].user);
+        free(g[i].collection);
+    }
+    free(g);
+}
+
+static char *trim(char *s) {
+    while (*s == ' ' || *s == '\t')
+        s++;
+    size_t n = strlen(s);
+    while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\r' || s[n - 1] == '\n'))
+        s[--n] = '\0';
+    return s;
+}
+
+/* Parse `user:collection:perms` lines (# comments, blank lines
+ * skipped). Malformed lines are an error - a typo must not
+ * silently widen or narrow grants at reload. On error the output
+ * parameters are untouched and partial allocations freed. */
+static int rights_parse_file(const char *path, dav_rights_grant_t **out, size_t *nout) {
+    FILE *fp = fopen(path, "r");
+    if (!fp)
+        return -1;
+    dav_rights_grant_t *arr = NULL;
+    size_t n = 0, cap = 0;
+    char *line = NULL;
+    size_t lcap = 0;
+    ssize_t len;
+    int rc = -1;
+    while ((len = getline(&line, &lcap, fp)) > 0) {
+        char *s = trim(line);
+        if (s[0] == '\0' || s[0] == '#')
+            continue;
+        char *c1 = strchr(s, ':');
+        if (!c1)
+            goto done;
+        char *c2 = strchr(c1 + 1, ':');
+        if (!c2)
+            goto done;
+        *c1 = '\0';
+        *c2 = '\0';
+        char *user = trim(s);
+        char *coll = trim(c1 + 1);
+        char *perms = trim(c2 + 1);
+        if (!user[0] || !coll[0] || !perms[0])
+            goto done;
+        bool cr = false, cw = false, bad = false;
+        for (const char *p = perms; *p; p++) {
+            if (*p == 'r' || *p == 'R')
+                cr = true;
+            else if (*p == 'w' || *p == 'W')
+                cw = true;
+            else
+                bad = true;
+        }
+        if (bad || (!cr && !cw))
+            goto done;
+        if (n == cap) {
+            size_t ncap = cap ? cap * 2 : 8;
+            dav_rights_grant_t *na = realloc(arr, ncap * sizeof(*na));
+            if (!na)
+                goto done;
+            arr = na;
+            cap = ncap;
+        }
+        char *colldup;
+        if (coll[0] != '/') {
+            size_t cl = strlen(coll);
+            colldup = malloc(cl + 2);
+            if (!colldup)
+                goto done;
+            colldup[0] = '/';
+            memcpy(colldup + 1, coll, cl + 1);
+        } else {
+            colldup = strdup(coll);
+            if (!colldup)
+                goto done;
+        }
+        arr[n].user = strdup(user);
+        arr[n].collection = colldup;
+        arr[n].can_read = cr;
+        arr[n].can_write = cw;
+        if (!arr[n].user) {
+            free(colldup);
+            goto done;
+        }
+        n++;
+    }
+    rc = 0;
+    *out = arr;
+    *nout = n;
+    arr = NULL;
+done:
+    free(line);
+    fclose(fp);
+    if (arr)
+        rights_grants_free(arr, n);
+    return rc;
+}
+
+static bool method_is_read(const char *m) {
+    return strcmp(m, "GET") == 0 || strcmp(m, "HEAD") == 0 || strcmp(m, "PROPFIND") == 0 ||
+           strcmp(m, "REPORT") == 0 || strcmp(m, "OPTIONS") == 0;
+}
+
+/* First path segment (after the leading '/') into buf. False for
+ * "/" itself. */
+static bool first_segment(const char *path, char *buf, size_t bufsz) {
+    if (!path || path[0] != '/' || path[1] == '\0')
+        return false;
+    const char *seg = path + 1;
+    const char *slash = strchr(seg, '/');
+    size_t n = slash ? (size_t)(slash - seg) : strlen(seg);
+    if (n >= bufsz)
+        n = bufsz - 1;
+    memcpy(buf, seg, n);
+    buf[n] = '\0';
+    return true;
+}
+
+/* Owning principal for a store-relative (or Nextcloud) path: the
+ * storage uid in vdir mode, the files/{user} segment for
+ * Nextcloud routes, else the first path segment. */
+static bool rights_owner_of(const char *path, char *buf, size_t bufsz) {
+    if (g_h2o->storage_uid && g_h2o->storage_uid[0]) {
+        snprintf(buf, bufsz, "%s", g_h2o->storage_uid);
+        return true;
+    }
+    const char *p = path;
+    const char *pfx1 = "/remote.php/dav/files/";
+    const char *pfx2 = "/remote.php/dav/uploads/";
+    if (strncmp(p, pfx1, strlen(pfx1)) == 0)
+        p = p + strlen(pfx1) - 1; /* keep leading '/' for first_segment */
+    else if (strncmp(p, pfx2, strlen(pfx2)) == 0)
+        p = p + strlen(pfx2) - 1;
+    return first_segment(p, buf, bufsz);
+}
+
+static bool rights_allows_path(bool write_op, const char *path, const char *principal) {
+    char seg[256];
+    bool have_seg = first_segment(path, seg, sizeof(seg));
+    /* Discovery allowance: root listing and well-known/principal
+     * collections are readable by any authenticated principal in
+     * every mode (clients cannot function without them). */
+    if (!write_op && (path[0] == '/' && path[1] == '\0'))
+        return true;
+    if (!write_op && have_seg &&
+        (strcmp(seg, "principals") == 0 || strcmp(seg, ".well-known") == 0))
+        return true;
+
+    switch (g_h2o->rights_mode) {
+    case DAVRIGHTS_OFF:
+    case DAVRIGHTS_AUTHENTICATED:
+        return true;
+    case DAVRIGHTS_OWNER_WRITE:
+        if (!write_op)
+            return true;
+        /* fall through to owner comparison */
+        break;
+    case DAVRIGHTS_FILE:
+        for (size_t i = 0; i < g_h2o->ngrants; i++) {
+            const dav_rights_grant_t *g = &g_h2o->grants[i];
+            if (strcmp(g->user, "*") != 0 && strcmp(g->user, principal) != 0)
+                continue;
+            size_t cl = strlen(g->collection);
+            if (strncmp(path, g->collection, cl) != 0)
+                continue;
+            return write_op ? g->can_write : g->can_read;
+        }
+        return false;
+    case DAVRIGHTS_OWNER_ONLY:
+        break;
+    }
+    /* OWNER_ONLY and (for writes) OWNER_WRITE */
+    char owner[256];
+    if (write_op) {
+        if (!rights_owner_of(path, owner, sizeof(owner)))
+            return false;
+        return strcmp(owner, principal) == 0;
+    }
+    if (g_h2o->rights_mode == DAVRIGHTS_OWNER_WRITE)
+        return true;
+    if (!rights_owner_of(path, owner, sizeof(owner)))
+        return true; /* root already handled above; defensive */
+    return strcmp(owner, principal) == 0;
+}
+
+/* Store-relative Destination path for MOVE/COPY, decoded and
+ * normalized exactly as dispatch will interpret it. */
+static bool dest_store_path(const dav_request_t *req, char *out, size_t outcap) {
+    const char *dest = dav_request_header(req, "Destination");
+    if (!dest)
+        return false;
+    const char *path = dest;
+    const char *scheme = strstr(dest, "://");
+    if (scheme) {
+        path = strchr(scheme + 3, '/');
+        if (!path)
+            return false;
+    }
+    char norm[DAV_MAX_PATH];
+    if (dav_normalize_path(path, norm, sizeof(norm)) != 0)
+        return false;
+    const char *sp = norm;
+    size_t ml = strlen(g_h2o->mount);
+    if (ml > 0 && strncmp(norm, g_h2o->mount, ml) == 0 && (norm[ml] == '/' || norm[ml] == '\0'))
+        sp = norm[ml] ? norm + ml : "/";
+    snprintf(out, outcap, "%s", sp);
+    return true;
+}
+
+static bool rights_allows_request(const dav_request_t *req, const char *principal) {
+    if (strcmp(req->method, "MOVE") == 0) {
+        char dest[DAV_MAX_PATH];
+        return rights_allows_path(true, req->path, principal) &&
+               dest_store_path(req, dest, sizeof(dest)) &&
+               rights_allows_path(true, dest, principal);
+    }
+    if (strcmp(req->method, "COPY") == 0) {
+        char dest[DAV_MAX_PATH];
+        return rights_allows_path(false, req->path, principal) &&
+               dest_store_path(req, dest, sizeof(dest)) &&
+               rights_allows_path(true, dest, principal);
+    }
+    return rights_allows_path(!method_is_read(req->method), req->path, principal);
+}
+
 static int dav_on_req(h2o_handler_t *self, h2o_req_t *req) {
     (void)self;
     dav_request_t dreq;
@@ -470,6 +724,9 @@ static int dav_on_req(h2o_handler_t *self, h2o_req_t *req) {
          * reach here and get logged/counted instead of dying in
          * the protocol layer unseen. */
         resp.status = 413;
+    } else if (strcmp(auth_result, "ok") == 0 && g_h2o->rights_mode != DAVRIGHTS_OFF &&
+               !rights_allows_request(&dreq, principal)) {
+        resp.status = 403;
     } else {
 #ifdef ALLDAV_HAVE_LIBCRYPTO
         if (g_h2o->nextcloud_enabled && dav_nextcloud_is_request(&g_h2o->nc_options, &dreq))
@@ -860,6 +1117,26 @@ int davh2o_reconfigure_log(davlog_level_t level, const char *log_file, bool metr
 #define DAVH2O_MAX_BODY (1L << 30)
 #define DAVH2O_DEFAULT_BODY (16L << 20)
 
+int davh2o_reconfigure_rights(davrights_mode_t mode, const char *rights_file) {
+    if (!g_h2o)
+        return -1;
+    dav_rights_grant_t *grants = NULL;
+    size_t n = 0;
+    if (mode == DAVRIGHTS_FILE) {
+        if (!rights_file || !rights_file[0])
+            return -1;
+        if (rights_parse_file(rights_file, &grants, &n) != 0)
+            return -1;
+    }
+    rights_grants_free(g_h2o->grants, g_h2o->ngrants);
+    g_h2o->grants = grants;
+    g_h2o->ngrants = n;
+    free(g_h2o->rights_file);
+    g_h2o->rights_file = rights_file ? strdup(rights_file) : NULL;
+    g_h2o->rights_mode = mode;
+    return 0;
+}
+
 int davh2o_reconfigure_limits(long max_body_bytes) {
     if (!g_h2o || max_body_bytes < DAVH2O_MIN_BODY || max_body_bytes > DAVH2O_MAX_BODY)
         return -1;
@@ -990,6 +1267,28 @@ int davh2o_serve(const davh2o_options_t *options) {
         options->max_body_bytes > 0 ? options->max_body_bytes : DAVH2O_DEFAULT_BODY;
     ctx.drop_user = options->drop_user ? strdup(options->drop_user) : NULL;
     ctx.drop_group = options->drop_group ? strdup(options->drop_group) : NULL;
+    ctx.rights_mode = options->rights_mode;
+    ctx.rights_file = options->rights_file ? strdup(options->rights_file) : NULL;
+    ctx.storage_uid = options->storage_uid ? strdup(options->storage_uid) : NULL;
+    if (ctx.rights_mode == DAVRIGHTS_FILE) {
+        if (!ctx.rights_file || !ctx.rights_file[0] ||
+            rights_parse_file(ctx.rights_file, &ctx.grants, &ctx.ngrants) != 0) {
+            fprintf(stderr, "davh2o: cannot load rights file '%s'\n",
+                    ctx.rights_file ? ctx.rights_file : "(none)");
+            free(ctx.basic_user);
+            free(ctx.basic_pass);
+            free(ctx.apppw_store_dir);
+            free(ctx.host);
+            free(ctx.tls_cert_file);
+            free(ctx.tls_key_file);
+            free(ctx.log_file);
+            free(ctx.drop_user);
+            free(ctx.drop_group);
+            free(ctx.rights_file);
+            free(ctx.storage_uid);
+            return -1;
+        }
+    }
     ctx.on_sighup = options->on_sighup;
     ctx.sighup_ud = options->sighup_ud;
     ctx.hup_rfd = -1;
@@ -1010,6 +1309,8 @@ int davh2o_serve(const davh2o_options_t *options) {
             free(ctx.log_file);
             free(ctx.drop_user);
             free(ctx.drop_group);
+            free(ctx.rights_file);
+            free(ctx.storage_uid);
             return -1;
         }
         ctx.log_fp = fp;
@@ -1026,6 +1327,9 @@ int davh2o_serve(const davh2o_options_t *options) {
         free(ctx.log_file);
         free(ctx.drop_user);
         free(ctx.drop_group);
+        rights_grants_free(ctx.grants, ctx.ngrants);
+        free(ctx.rights_file);
+        free(ctx.storage_uid);
         if (ctx.log_fp_owned)
             fclose(ctx.log_fp);
         return -1;
@@ -1056,6 +1360,9 @@ int davh2o_serve(const davh2o_options_t *options) {
         free(ctx.log_file);
         free(ctx.drop_user);
         free(ctx.drop_group);
+        rights_grants_free(ctx.grants, ctx.ngrants);
+        free(ctx.rights_file);
+        free(ctx.storage_uid);
         if (ctx.log_fp_owned)
             fclose(ctx.log_fp);
         return -1;
@@ -1072,6 +1379,9 @@ int davh2o_serve(const davh2o_options_t *options) {
         free(ctx.log_file);
         free(ctx.drop_user);
         free(ctx.drop_group);
+        rights_grants_free(ctx.grants, ctx.ngrants);
+        free(ctx.rights_file);
+        free(ctx.storage_uid);
         if (ctx.log_fp_owned)
             fclose(ctx.log_fp);
         if (ctx.ssl_ctx)
@@ -1091,6 +1401,9 @@ int davh2o_serve(const davh2o_options_t *options) {
         free(ctx.log_file);
         free(ctx.drop_user);
         free(ctx.drop_group);
+        rights_grants_free(ctx.grants, ctx.ngrants);
+        free(ctx.rights_file);
+        free(ctx.storage_uid);
         if (ctx.log_fp_owned)
             fclose(ctx.log_fp);
         if (ctx.ssl_ctx)
@@ -1152,6 +1465,9 @@ int davh2o_serve(const davh2o_options_t *options) {
     free(ctx.log_file);
     free(ctx.drop_user);
     free(ctx.drop_group);
+    rights_grants_free(ctx.grants, ctx.ngrants);
+    free(ctx.rights_file);
+    free(ctx.storage_uid);
     if (ctx.log_fp_owned)
         fclose(ctx.log_fp);
     if (ctx.ssl_ctx)

@@ -13,6 +13,18 @@
 #include "alldav/nextcloud.h" /* options type only; linkage stays conditional */
 #include <stdbool.h>
 
+/* Rights modes (DESIGN Sec. 11.2, Radicale-compatible semantics).
+ * OFF disables enforcement entirely (test adapters, open mode).
+ * Enforcement only bites when authentication produced a principal;
+ * with no auth backend configured every request passes. */
+typedef enum {
+    DAVRIGHTS_OFF = 0,
+    DAVRIGHTS_OWNER_ONLY,    /* read+write own tree only (+discovery) */
+    DAVRIGHTS_OWNER_WRITE,   /* any authenticated read; write own tree */
+    DAVRIGHTS_AUTHENTICATED, /* any authenticated principal: full access */
+    DAVRIGHTS_FILE           /* grants from rights_file (see header docs) */
+} davrights_mode_t;
+
 /* Log severity. The structured access log is emitted at INFO and
  * above; ERROR/WARN suppress it. */
 typedef enum {
@@ -42,6 +54,15 @@ typedef struct {
     long max_body_bytes;                /* request-body cap; 0 = 16 MiB default */
     const char *drop_user;              /* copied; setuid target after bind */
     const char *drop_group;             /* copied; setgid target (default: user's group) */
+    davrights_mode_t rights_mode;       /* authz mode; OFF = no enforcement */
+    const char *rights_file;            /* copied; DAVRIGHTS_FILE grants, one
+                                           `user:collection:perms` per line (perms
+                                           chars r/w; collection is a path prefix;
+                                           user "*" matches any authenticated
+                                           principal; first match decides) */
+    const char *storage_uid;            /* copied; owning uid in vdir mode (all
+                                           paths belong to it), NULL = fs mode
+                                           (owner = first path segment) */
     /* SIGHUP reload hook: invoked on the evloop thread when SIGHUP
      * arrives. NULL = default disposition (terminate). */
     void (*on_sighup)(void *ud);
@@ -62,5 +83,10 @@ int davh2o_reconfigure_log(davlog_level_t level, const char *log_file, bool metr
  * than the cap are rejected with 413 before dispatch. Returns 0, or
  * -1 (previous cap kept) on an out-of-range value. */
 int davh2o_reconfigure_limits(long max_body_bytes);
+
+/* Apply new rights settings (SIGHUP reload path). In FILE mode the
+ * grants file is re-parsed; on a parse/open failure the previous
+ * settings stay in place and -1 is returned. */
+int davh2o_reconfigure_rights(davrights_mode_t mode, const char *rights_file);
 
 #endif /* ALLDAV_DAVH2O_H */

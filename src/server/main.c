@@ -12,8 +12,8 @@
  * the daemon only over TLS (or behind a TLS-terminating proxy that
  * speaks PROXY). Worker pools and LDAP auth are later daemon
  * phases. SIGHUP reloads [log] (level, file,
- * /metrics toggle) and [limits] max_body_bytes live; [rights]
- * joins the reload set when its consumer lands. The structured
+ * /metrics toggle), [limits] max_body_bytes, and [rights] live.
+ * The structured
  * access log and the loopback /metrics endpoint live in
  * libdavh2o. [server] user/group drops privileges after bind.
  */
@@ -40,6 +40,20 @@ static davlog_level_t parse_log_level(const char *s) {
     return DAVLOG_INFO;
 }
 
+/* Map [rights] type strings (validated by libdavconfig) to the
+ * adapter enum. */
+static davrights_mode_t parse_rights_mode(const char *s) {
+    if (!s)
+        return DAVRIGHTS_OWNER_ONLY;
+    if (strcmp(s, "owner_write") == 0)
+        return DAVRIGHTS_OWNER_WRITE;
+    if (strcmp(s, "authenticated") == 0)
+        return DAVRIGHTS_AUTHENTICATED;
+    if (strcmp(s, "file") == 0)
+        return DAVRIGHTS_FILE;
+    return DAVRIGHTS_OWNER_ONLY;
+}
+
 /* SIGHUP reload (evloop thread, via libdavh2o's self-pipe):
  * re-read the config and apply the [log] settings. A config that
  * fails to load, or a log file that will not open, keeps the
@@ -60,6 +74,12 @@ static void on_sighup_reload(void *ud) {
     }
     ad_config_view_t v;
     ad_config_view(cfg, &v);
+    if (davh2o_reconfigure_rights(parse_rights_mode(v.rights_type), v.rights_file) != 0)
+        fprintf(stderr,
+                "alldavd: SIGHUP reload: cannot load rights (type=%s file=%s), "
+                "keeping previous rights\n",
+                v.rights_type ? v.rights_type : "owner_only",
+                v.rights_file ? v.rights_file : "(none)");
     if (davh2o_reconfigure_limits(v.max_body_bytes) != 0)
         fprintf(stderr,
                 "alldavd: SIGHUP reload: [limits] max_body_bytes=%ld out of range, "
@@ -140,7 +160,8 @@ int main(int argc, char **argv) {
                v.tls_cert ? v.tls_cert : "(none)");
         printf("  storage: root=%s uid=%s\n", v.storage_root,
                v.storage_uid ? v.storage_uid : "(fs)");
-        printf("  rights:  type=%s\n", v.rights_type);
+        printf("  rights:  type=%s file=%s\n", v.rights_type ? v.rights_type : "owner_only",
+               v.rights_file ? v.rights_file : "(none)");
         printf("  dav:     mount=%s\n", v.dav_mount[0] ? v.dav_mount : "/");
         printf("  nextcloud: enabled=%s user=%s\n", v.nextcloud_enabled ? "yes" : "no",
                v.nextcloud_user ? v.nextcloud_user : "(any)");
@@ -207,6 +228,9 @@ int main(int argc, char **argv) {
     opts.max_body_bytes = v.max_body_bytes;
     opts.drop_user = v.drop_user;
     opts.drop_group = v.drop_group;
+    opts.rights_mode = parse_rights_mode(v.rights_type);
+    opts.rights_file = v.rights_file;
+    opts.storage_uid = v.storage_uid;
     reload_state_t reload_state;
     reload_state.cfgpath = cfgpath;
     opts.on_sighup = on_sighup_reload;
