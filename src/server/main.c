@@ -119,6 +119,18 @@ int main(int argc, char **argv) {
         return 1;
     }
 #endif
+#ifdef ALLDAV_HAVE_ARGON2
+    if (ad_config_get_bool(cfg, "auth_app_password", "enabled", false)) {
+        const char *sd = ad_config_get(cfg, "auth_app_password", "store_dir");
+        if (!sd || !sd[0]) {
+            fprintf(stderr, "alldavd: [auth_app_password] enabled requires store_dir\n");
+            dav_store_close(store);
+            ad_config_free(cfg);
+            return 1;
+        }
+        opts.apppw_store_dir = sd;
+    }
+#endif
     /* Slice 1 keeps the test-adapter Basic stub available via env so
      * the CalDAV tester workflow keeps working against the daemon;
      * real auth (libdavauth) replaces this in a later phase. */

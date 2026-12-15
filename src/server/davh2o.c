@@ -14,6 +14,7 @@
  * matches every current deployment of this code.
  */
 #include "alldav/davh2o.h"
+#include "alldav/auth.h"
 #include "alldav/dav.h"
 #ifdef ALLDAV_HAVE_LIBCRYPTO
 #include "alldav/nextcloud.h"
@@ -37,6 +38,7 @@ typedef struct {
     dav_nextcloud_options_t nc_options;
     char *basic_user; /* copied; NULL/empty = stub disabled */
     char *basic_pass;
+    char *apppw_store_dir; /* copied; NULL = app passwords off */
     h2o_globalconf_t config;
     h2o_context_t ctx;
     h2o_accept_ctx_t accept;
@@ -121,16 +123,13 @@ static adapter_gen_t *make_generator(dav_response_t *resp) {
     return ag;
 }
 
-/* ---- Basic-auth test stub (adapters only; real LDAP auth is the
- * daemon's libdavauth in a later phase). Enabled when
- * ALLDAV_BASIC_USER is set. Constant-time-ish compare is unnecessary
- * for a loopback test stub; the parsed credential is checked here and
- * never reaches the core. */
-static bool basic_ok(const dav_request_t *req) {
-    const char *want_u = g_h2o ? g_h2o->basic_user : NULL;
-    if (!want_u || !want_u[0])
-        return true;
-    const char *want_p = g_h2o ? g_h2o->basic_pass : NULL;
+/* ---- Authentication composition (DESIGN Sec. 11).
+ *
+ * Order: app-password store (per-device credentials) first when
+ * configured, then the env Basic stub (test adapters / tester
+ * compatibility). LDAP composes in front in a later phase behind
+ * the same parse. The parsed password never reaches the core. */
+static bool parse_basic(const dav_request_t *req, char *user, size_t usz, char *pass, size_t psz) {
     const char *auth = dav_request_header(req, "Authorization");
     if (!auth || strncasecmp(auth, "Basic ", 6) != 0)
         return false;
@@ -151,17 +150,40 @@ static bool basic_ok(const dav_request_t *req) {
             decoded[dn++] = (char)((acc >> nbits) & 0xFF);
         }
     }
-    decoded[dn] = '\0';
+    decoded[dn] = 0;
     char *colon = strchr(decoded, ':');
     if (!colon)
         return false;
-    *colon = '\0';
-    return strcmp(decoded, want_u) == 0 && strcmp(colon + 1, want_p ? want_p : "") == 0;
+    *colon = 0;
+    if (strlen(decoded) + 1 > usz || strlen(colon + 1) + 1 > psz)
+        return false;
+    strcpy(user, decoded);
+    strcpy(pass, colon + 1);
+    explicit_bzero(decoded, sizeof(decoded));
+    return true;
 }
 
-static bool basic_enabled(void) {
+static bool auth_enabled(void) {
+    if (g_h2o && g_h2o->apppw_store_dir && g_h2o->apppw_store_dir[0])
+        return true;
     const char *u = g_h2o ? g_h2o->basic_user : NULL;
     return u && u[0];
+}
+
+static bool basic_ok(const dav_request_t *req) {
+    char user[256];
+    char pass[256];
+    if (!parse_basic(req, user, sizeof(user), pass, sizeof(pass)))
+        return false;
+    if (g_h2o && g_h2o->apppw_store_dir && g_h2o->apppw_store_dir[0]) {
+        if (ad_apppw_verify_user(g_h2o->apppw_store_dir, user, pass) == AD_AUTH_OK)
+            return true;
+    }
+    const char *want_u = g_h2o ? g_h2o->basic_user : NULL;
+    const char *want_p = g_h2o ? g_h2o->basic_pass : NULL;
+    if (want_u && want_u[0] && strcmp(user, want_u) == 0 && strcmp(pass, want_p ? want_p : "") == 0)
+        return true;
+    return false;
 }
 
 static int dav_on_req(h2o_handler_t *self, h2o_req_t *req) {
@@ -225,7 +247,7 @@ static int dav_on_req(h2o_handler_t *self, h2o_req_t *req) {
 
     dav_response_t resp;
     dav_response_init(&resp);
-    if (basic_enabled() && !basic_ok(&dreq)) {
+    if (auth_enabled() && !basic_ok(&dreq)) {
         resp.status = 401;
         dav_response_set_header(&resp, "WWW-Authenticate", "Basic realm=\"alldav\"");
     } else {
@@ -333,6 +355,7 @@ int davh2o_serve(const davh2o_options_t *options) {
         ctx.nc_options.mount = "/remote.php/dav";
     ctx.basic_user = options->basic_user ? strdup(options->basic_user) : NULL;
     ctx.basic_pass = options->basic_pass ? strdup(options->basic_pass) : NULL;
+    ctx.apppw_store_dir = options->apppw_store_dir ? strdup(options->apppw_store_dir) : NULL;
     g_h2o = &ctx;
 
     signal(SIGPIPE, SIG_IGN);
@@ -350,6 +373,7 @@ int davh2o_serve(const davh2o_options_t *options) {
         g_h2o = NULL;
         free(ctx.basic_user);
         free(ctx.basic_pass);
+        free(ctx.apppw_store_dir);
         return -1;
     }
     fprintf(stderr, "davh2o root=%s port=%ld mount=%s\n",
@@ -361,5 +385,6 @@ int davh2o_serve(const davh2o_options_t *options) {
     g_h2o = NULL;
     free(ctx.basic_user);
     free(ctx.basic_pass);
+    free(ctx.apppw_store_dir);
     return 0;
 }

@@ -22,6 +22,7 @@ typedef struct {
     dav_nextcloud_options_t nc_options; /* used when nextcloud_enabled */
     const char *basic_user;             /* copied; test stub, NULL = disabled */
     const char *basic_pass;             /* copied */
+    const char *apppw_store_dir;        /* copied; NULL = app passwords off */
 } davh2o_options_t;
 
 /* Serve until the evloop exits. Returns 0 on clean exit, -1 on
