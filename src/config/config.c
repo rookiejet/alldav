@@ -61,6 +61,7 @@ static const cfg_key_spec_t SCHEMA[] = {
     {S_TLS, "enabled", CT_BOOL, 0, 0, "no", false},
     {S_TLS, "certificate_file", CT_STRING, 0, 0, NULL, false},
     {S_TLS, "private_key_file", CT_STRING, 0, 0, NULL, false},
+    {S_TLS, "http3", CT_BOOL, 0, 0, "no", false},
     /* [auth_ldap] */
     {S_AUTH_LDAP, "uri", CT_STRING, 0, 0, NULL, false},
     {S_AUTH_LDAP, "bind_dn", CT_STRING, 0, 0, NULL, false},
@@ -214,6 +215,7 @@ void ad_config_view(const ad_config_t *cfg, ad_config_view_t *view) {
     view->drop_group = ad_config_get(cfg, S_SERVER, "group");
     view->tls_cert = ad_config_get(cfg, S_TLS, "certificate_file");
     view->tls_key = ad_config_get(cfg, S_TLS, "private_key_file");
+    view->tls_http3 = ad_config_get_bool(cfg, S_TLS, "http3", false);
     view->storage_root = ad_config_get(cfg, S_STORAGE, "root");
     view->storage_uid = ad_config_get(cfg, S_STORAGE, "uid");
     view->rights_type = ad_config_get(cfg, S_RIGHTS, "type");
@@ -513,6 +515,12 @@ ad_cfg_err_t ad_config_load(const char *path, ad_config_t **out, char *errbuf, s
         if (v.tls_enabled && (!v.tls_cert || !v.tls_key)) {
             set_err(errbuf, errbufsz, path, 0,
                     "[tls] enabled = yes requires certificate_file and private_key_file");
+            ad_config_free(cfg);
+            return AD_CFG_ERR_VALUE;
+        }
+        if (v.tls_http3 && !v.tls_enabled) {
+            set_err(errbuf, errbufsz, path, 0,
+                    "[tls] http3 = yes requires [tls] enabled = yes (HTTP/3 is QUIC over TLS)");
             ad_config_free(cfg);
             return AD_CFG_ERR_VALUE;
         }

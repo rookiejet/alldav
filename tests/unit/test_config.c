@@ -305,6 +305,50 @@ int main(void) {
         ad_config_free(cfg);
         cfg = NULL;
     }
+    /* --- HTTP/3 config validation --- */
+    /* http3 without TLS refused (QUIC is TLS 1.3 always) */
+    CHECK(try_load("h3-notls.ini",
+                   "[storage]\n"
+                   "root = /x\n"
+                   "[tls]\n"
+                   "http3 = yes\n",
+                   &cfg) == AD_CFG_ERR_VALUE);
+    /* http3 with TLS loads (tight-mode key fixture, like the
+     * tlskey-loose case above); the view flag is set. */
+    {
+        char key[512];
+        snprintf(key, sizeof(key), "%s/h3-key.pem", g_dir);
+        write_file(key, "-----BEGIN PRIVATE KEY-----\nFAKE\n-----END PRIVATE KEY-----\n", 0600);
+        char body[1024];
+        snprintf(body, sizeof(body),
+                 "[storage]\n"
+                 "root = /x\n"
+                 "[tls]\n"
+                 "enabled = yes\n"
+                 "certificate_file = /etc/alldav/cert.pem\n"
+                 "private_key_file = %s\n"
+                 "http3 = yes\n",
+                 key);
+        ad_config_view_t hv;
+        CHECK(try_load("h3-ok.ini", body, &cfg) == AD_CFG_OK);
+        ad_config_view(cfg, &hv);
+        CHECK(hv.tls_enabled == true);
+        CHECK(hv.tls_http3 == true);
+        ad_config_free(cfg);
+        cfg = NULL;
+    }
+    /* http3 defaults off */
+    {
+        ad_config_view_t hv;
+        CHECK(try_load("h3-default.ini",
+                       "[storage]\n"
+                       "root = /x\n",
+                       &cfg) == AD_CFG_OK);
+        ad_config_view(cfg, &hv);
+        CHECK(hv.tls_http3 == false);
+        ad_config_free(cfg);
+        cfg = NULL;
+    }
     /* uri without base_dn refused */
     CHECK(try_load("ldap-nobase.ini",
                    "[storage]\n"

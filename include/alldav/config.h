@@ -60,6 +60,7 @@ typedef struct {
     bool tls_enabled;               /* [tls] enabled */
     const char *tls_cert;           /* [tls] certificate_file */
     const char *tls_key;            /* [tls] private_key_file */
+    bool tls_http3;                 /* [tls] http3 (requires enabled) */
     const char *storage_root;       /* [storage] root (required) */
     const char *storage_uid;        /* [storage] uid (vdir mode; may be NULL) */
     const char *rights_type;        /* [rights] type, default "owner_only" */

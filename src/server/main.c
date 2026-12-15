@@ -200,8 +200,8 @@ int main(int argc, char **argv) {
                "job_queue_capacity=%ld\n",
                v.host, v.port, v.proxy_protocol ? "yes" : "no", resolve_workers(v.workers),
                v.job_workers, v.job_queue_capacity);
-        printf("  tls:     enabled=%s cert=%s\n", v.tls_enabled ? "yes" : "no",
-               v.tls_cert ? v.tls_cert : "(none)");
+        printf("  tls:     enabled=%s cert=%s http3=%s\n", v.tls_enabled ? "yes" : "no",
+               v.tls_cert ? v.tls_cert : "(none)", v.tls_http3 ? "yes" : "no");
         printf("  storage: root=%s uid=%s\n", v.storage_root,
                v.storage_uid ? v.storage_uid : "(fs)");
         printf("  rights:  type=%s file=%s\n", v.rights_type ? v.rights_type : "owner_only",
@@ -241,6 +241,7 @@ int main(int argc, char **argv) {
     if (v.tls_enabled) {
         opts.tls_cert_file = v.tls_cert;
         opts.tls_key_file = v.tls_key;
+        opts.http3_enabled = v.tls_http3;
     }
 #ifdef ALLDAV_HAVE_LIBCRYPTO
     opts.nextcloud_enabled = v.nextcloud_enabled;
@@ -310,8 +311,9 @@ int main(int argc, char **argv) {
     opts.on_sighup = on_sighup_reload;
     opts.sighup_ud = &reload_state;
 
-    fprintf(stderr, "alldavd serving config=%s host=%s port=%ld%s%s\n", cfgpath, v.host, v.port,
-            v.tls_enabled ? " (TLS)" : " (plain HTTP)", v.proxy_protocol ? " [PROXY]" : "");
+    fprintf(stderr, "alldavd serving config=%s host=%s port=%ld%s%s%s\n", cfgpath, v.host, v.port,
+            v.tls_enabled ? " (TLS)" : " (plain HTTP)", v.proxy_protocol ? " [PROXY]" : "",
+            v.tls_http3 ? " [HTTP/3]" : "");
     int rc = davh2o_serve(&opts);
     if (rc != 0)
         fprintf(stderr, "alldavd: failed to listen on %s:%ld\n", v.host, v.port);
