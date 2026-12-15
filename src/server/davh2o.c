@@ -523,12 +523,14 @@ static auth_outcome_t auth_try(const dav_request_t *req, char *principal_out,
         }
     }
 #endif
+#ifdef ALLDAV_HAVE_ARGON2
     if (out != AUTH_OK && g_h2o && g_h2o->apppw_store_dir && g_h2o->apppw_store_dir[0]) {
         if (ad_apppw_verify_user(g_h2o->apppw_store_dir, user, pass) == AD_AUTH_OK) {
             snprintf(principal_out, principal_out_sz, "%s", user);
             out = AUTH_OK;
         }
     }
+#endif
     if (out != AUTH_OK) {
         const char *want_u = g_h2o ? g_h2o->basic_user : NULL;
         const char *want_p = g_h2o ? g_h2o->basic_pass : NULL;
