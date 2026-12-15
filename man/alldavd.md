@@ -57,7 +57,8 @@ Plaintext `ldap://` needs the explicit
 directories), and LDAP on a plaintext listener is refused at
 startup unless the listener is loopback with that same opt-in.
 Request bodies over `[limits] max_body_bytes` are rejected
-with 413 before dispatch; `[rights]` denies unauthorised
+with 413 before dispatch; writes past `[limits] quota_bytes`
+(per owner, 0 = unlimited) fail with 507; `[rights]` denies unauthorised
 principals with 403 (owner_only default; see
 **CONFIGURATION**). Repeated auth failures from one peer and
 username are throttled with 429 and logged as `auth-failure`

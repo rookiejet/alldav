@@ -139,6 +139,7 @@ void dav_request_free(dav_request_t *r) {
     if (!r)
         return;
     free(r->path);
+    free(r->principal);
     /* headers array is borrowed-typed const in the struct but owned here;
        callers must not free until after this. */
     dav_header_t *h = (dav_header_t *)r->headers;
@@ -572,6 +573,86 @@ static uint64_t subtree_bytes(dav_store_t *store, const char *path, size_t *budg
     return total;
 }
 
+/* ---------------- quota (per-owner byte limits) ---------------- */
+
+/* Quota root for a store path: the whole store for single-owner
+ * (vdir) stores, otherwise the owner's top-level segment. Writes
+ * to the root collection itself (principal discovery paths) use
+ * "/". */
+static void quota_root_for(dav_store_t *store, const char *path, char *out, size_t outcap) {
+    bool single_owner = false;
+    if (store->ops->owner_id) {
+        char *oid = NULL;
+        if (store->ops->owner_id(store, &oid) == DAV_OK && oid) {
+            single_owner = true;
+            free(oid);
+        }
+    }
+    if (single_owner || !path || path[0] != '/' || path[1] == '\0') {
+        snprintf(out, outcap, "/");
+        return;
+    }
+    const char *slash = strchr(path + 1, '/');
+    size_t n = slash ? (size_t)(slash - path) : strlen(path);
+    if (n >= outcap)
+        n = outcap - 1;
+    memcpy(out, path, n);
+    out[n] = '\0';
+}
+
+/* Bytes currently used under the quota root for `path`. Returns
+ * false when the walk budget ran out (usage unknown - enforcement
+ * then fails open, reporting stays as before). */
+static bool quota_used(dav_store_t *store, const char *path, uint64_t *used_out) {
+    char root[DAV_MAX_PATH];
+    quota_root_for(store, path, root, sizeof(root));
+    size_t budget = 100000;
+    bool over = false;
+    uint64_t used;
+    if (strcmp(root, "/") == 0) {
+        /* subtree_bytes lists children; count files below root plus
+           nothing at root itself (root is a collection). */
+        used = subtree_bytes(store, "/", &budget, &over);
+    } else {
+        dav_meta_t m;
+        dav_meta_init(&m);
+        if (store->ops->stat(store, root, &m) != DAV_OK) {
+            dav_meta_free(&m);
+            *used_out = 0;
+            return true;
+        }
+        if (m.kind == DAV_RES_FILE) {
+            used = m.size;
+        } else {
+            used = subtree_bytes(store, root, &budget, &over);
+        }
+        dav_meta_free(&m);
+    }
+    if (over)
+        return false;
+    *used_out = used;
+    return true;
+}
+
+/* 507 gate: would adding `add` bytes (net of `credit`, bytes being
+ * replaced/removed by the same operation) under path's quota root
+ * exceed the store quota? No quota configured, or usage unknown,
+ * fails open. */
+static bool quota_would_exceed(dav_store_t *store, const char *path, uint64_t add,
+                               uint64_t credit) {
+    uint64_t quota = dav_store_quota(store);
+    if (quota == 0)
+        return false;
+    uint64_t used = 0;
+    if (!quota_used(store, path, &used))
+        return false;
+    if (used > credit)
+        used -= credit;
+    else
+        used = 0;
+    return add > quota || used > quota - add;
+}
+
 static int collect_live_props(dav_store_t *store, const char *mount, const dav_meta_t *meta,
                               dav_prop_list_t *out) {
     const bool caldav = (store->caps & DAV_CAP_CALDAV) != 0;
@@ -697,30 +778,32 @@ static int collect_live_props(dav_store_t *store, const char *mount, const dav_m
             }
         }
     }
-    /* RFC 4918 quota reporting (informational; enforcement arrives
-       with per-user quota configuration in a later phase).  Available
-       is -1 (no imposed quota).  Used bytes walk the subtree with a
-       hard entry cap; past the cap the property is omitted rather
-       than reporting a partial sum. */
+    /* RFC 4918 quota reporting. Used bytes are measured at the
+       quota root (the owner's top-level segment, or the store
+       root for single-owner stores) with a hard entry cap; past
+       the cap the properties are omitted rather than reporting a
+       partial sum. Available is the remaining quota when one is
+       configured, else -1 (no imposed quota). */
     {
-        uint64_t used = 0;
-        bool over = false;
-        if (meta->kind == DAV_RES_FILE) {
-            used = meta->size;
-        } else {
-            size_t budget = 100000;
-            used = subtree_bytes(store, meta->path, &budget, &over);
-        }
-        if (!over) {
+        uint64_t qroot_used = 0;
+        bool have_used = quota_used(store, meta->path, &qroot_used);
+        if (have_used) {
+            uint64_t quota = dav_store_quota(store);
             char buf[32];
-            snprintf(buf, sizeof(buf), "%llu", (unsigned long long)used);
+            snprintf(buf, sizeof(buf), "%llu", (unsigned long long)qroot_used);
             char *v = ad_xstrdup(buf);
             if (!v || add_live_prop(out, "D:quota-used-bytes", "quota-used-bytes", v) != 0) {
                 free(v);
                 dav_collection_info_free(&info);
                 return -1;
             }
-            v = ad_xstrdup("-1");
+            if (quota != 0) {
+                uint64_t avail = qroot_used < quota ? quota - qroot_used : 0;
+                snprintf(buf, sizeof(buf), "%llu", (unsigned long long)avail);
+            } else {
+                snprintf(buf, sizeof(buf), "-1");
+            }
+            v = ad_xstrdup(buf);
             if (!v ||
                 add_live_prop(out, "D:quota-available-bytes", "quota-available-bytes", v) != 0) {
                 free(v);
@@ -1629,6 +1712,14 @@ static dav_err_t handle_put(dav_store_t *store, const dav_request_t *req, dav_re
         dav_meta_free(&meta);
         return DAV_OK;
     }
+    /* Quota: net growth is the new body (body_len covers both the
+     * buffered and spooled-streamed shapes) minus the size of the
+     * file being replaced. */
+    if (quota_would_exceed(store, req->path, (uint64_t)req->body_len, existed ? meta.size : 0)) {
+        dav_meta_free(&meta);
+        resp->status = 507;
+        return DAV_OK;
+    }
     dav_meta_free(&meta);
     /* parent must exist (409) */
     {
@@ -2140,6 +2231,7 @@ static dav_err_t handle_copy_move(dav_store_t *store, const dav_request_t *req, 
         return dav_err_resp(resp, dav_status_for_err(e), NULL);
     }
     bool src_coll = (smeta.kind == DAV_RES_COLLECTION);
+    uint64_t src_size = smeta.size; /* smeta is freed below; quota needs it after */
     if (precondition_failed(req, &smeta)) {
         dav_meta_free(&smeta);
         resp->status = 412;
@@ -2188,6 +2280,53 @@ static dav_err_t handle_copy_move(dav_store_t *store, const dav_request_t *req, 
     if (!src_coll && depth == 0) {
         /* depth 0 copy of file is just a copy */
         depth = 1;
+    }
+    /* Quota: COPY charges the destination owner's root with the
+     * copied subtree size (credit: the destination subtree being
+     * overwritten). MOVE within one owner's root is free; MOVE
+     * across owners charges like COPY. */
+    if (dav_store_quota(store) != 0) {
+        char sroot[DAV_MAX_PATH], droot[DAV_MAX_PATH];
+        quota_root_for(store, req->path, sroot, sizeof(sroot));
+        quota_root_for(store, dst, droot, sizeof(droot));
+        bool cross_owner = strcmp(sroot, droot) != 0;
+        if (!is_move || cross_owner) {
+            uint64_t src_bytes = 0;
+            bool measured = true;
+            if (src_coll) {
+                size_t budget = 100000;
+                bool over = false;
+                if (depth == 0) {
+                    src_bytes = 0;
+                } else {
+                    src_bytes = subtree_bytes(store, req->path, &budget, &over);
+                    measured = !over;
+                }
+            } else {
+                src_bytes = src_size;
+            }
+            uint64_t credit = 0;
+            if (dst_exists && overwrite && measured) {
+                dav_meta_t dm;
+                dav_meta_init(&dm);
+                if (store->ops->stat(store, dst, &dm) == DAV_OK) {
+                    if (dm.kind == DAV_RES_FILE) {
+                        credit = dm.size;
+                    } else {
+                        size_t budget = 100000;
+                        bool over = false;
+                        /* size of the subtree about to be deleted */
+                        credit = subtree_bytes(store, dst, &budget, &over);
+                        measured = !over;
+                    }
+                }
+                dav_meta_free(&dm);
+            }
+            if (measured && quota_would_exceed(store, dst, src_bytes, credit)) {
+                resp->status = 507;
+                return DAV_OK;
+            }
+        }
     }
     if (is_move) {
         if (dst_exists && overwrite) {

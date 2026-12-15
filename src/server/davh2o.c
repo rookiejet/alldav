@@ -1198,6 +1198,13 @@ static void job_execute(dav_job_t *job) {
                !rights_allows_request(&job->req, job->principal)) {
         resp->status = 403;
     } else {
+        /* Stamp the authenticated principal for core quota
+           accounting (the job req is fresh from dav_request_init,
+           so principal starts NULL). */
+        if (job->principal[0]) {
+            free(job->req.principal);
+            job->req.principal = strdup(job->principal);
+        }
 #ifdef ALLDAV_HAVE_LIBCRYPTO
         if (g_h2o->nextcloud_enabled && dav_nextcloud_is_request(&g_h2o->nc_options, &job->req))
             (void)dav_nextcloud_dispatch(g_h2o->store, &job->req, &g_h2o->nc_options, resp);
@@ -2690,6 +2697,13 @@ int davh2o_reconfigure_rate_limit(long max_failures, long refill_seconds) {
     return 0;
 }
 
+int davh2o_reconfigure_quota(long quota_bytes) {
+    if (!g_h2o || quota_bytes < 0)
+        return -1;
+    dav_store_set_quota(g_h2o->store, (uint64_t)quota_bytes);
+    return 0;
+}
+
 int davh2o_reconfigure_limits(long max_body_bytes) {
     if (!g_h2o || max_body_bytes < DAVH2O_MIN_BODY || max_body_bytes > DAVH2O_MAX_BODY)
         return -1;
@@ -3039,6 +3053,8 @@ int davh2o_serve(const davh2o_options_t *options) {
                           memory_order_relaxed);
     ctx.nworkers = options->workers > 0 ? options->workers : 1;
     ctx.shutdown_timeout = options->shutdown_timeout;
+    if (options->quota_bytes > 0)
+        dav_store_set_quota(ctx.store, (uint64_t)options->quota_bytes);
     ctx.term_wfds = NULL;
     ctx.nterm_wfds = 0;
     atomic_store_explicit(&ctx.shutting_down, false, memory_order_relaxed);

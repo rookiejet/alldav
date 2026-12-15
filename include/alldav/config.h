@@ -77,6 +77,7 @@ typedef struct {
     const char *nextcloud_user;
     const char *dav_mount;    /* [dav] mount, default "" */
     long max_body_bytes;      /* [limits] max_body_bytes, default 16 MiB */
+    long quota_bytes;         /* [limits] quota_bytes per owner; 0 = unlimited */
     long shutdown_timeout;    /* [limits] shutdown_timeout (drain budget, s;
                                  0 = 10s default) */
     long auth_max_failures;   /* [limits] auth token-bucket capacity */

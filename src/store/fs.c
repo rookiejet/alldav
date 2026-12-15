@@ -2032,3 +2032,15 @@ void dav_store_close(dav_store_t *s) {
     if (s && s->ops && s->ops->close)
         s->ops->close(s);
 }
+
+void dav_store_set_quota(dav_store_t *s, uint64_t quota_bytes) {
+    if (!s)
+        return;
+    atomic_store_explicit(&s->quota_bytes, quota_bytes, memory_order_relaxed);
+}
+
+uint64_t dav_store_quota(const dav_store_t *s) {
+    if (!s)
+        return 0;
+    return atomic_load_explicit(&s->quota_bytes, memory_order_relaxed);
+}

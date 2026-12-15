@@ -180,6 +180,73 @@ static void test_basic_cycle(void) {
     printf("basic cycle ok\n");
 }
 
+static void test_quota(void) {
+    /* fs store: owner root = first segment. Quota 16 bytes under
+     * /alice; /bob is a separate owner root with its own budget. */
+    dav_response_t r;
+    CHECK(do_req("MKCOL", "/alice", NULL, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    CHECK(do_req("MKCOL", "/bob", NULL, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    /* occupy 1 byte under /bob so a 16-byte cross-owner MOVE
+     * cannot fit /bob's 16-byte budget */
+    CHECK(do_req("PUT", "/bob/tiny", "x", &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    dav_store_set_quota(g_store, 16);
+    /* 10-byte file fits */
+    CHECK(do_req("PUT", "/alice/f1", "0123456789", &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    /* another 10 would exceed 16 */
+    CHECK(do_req("PUT", "/alice/f2", "0123456789", &r) == DAV_OK);
+    CHECK(r.status == 507);
+    dav_response_free(&r);
+    /* overwrite credit: replacing the 10-byte file with 16 bytes fits */
+    CHECK(do_req("PUT", "/alice/f1", "0123456789abcdef", &r) == DAV_OK);
+    CHECK(r.status == 204);
+    dav_response_free(&r);
+    /* and 17 does not */
+    CHECK(do_req("PUT", "/alice/f1", "0123456789abcdefg", &r) == DAV_OK);
+    CHECK(r.status == 507);
+    dav_response_free(&r);
+    /* COPY charges the destination root */
+    {
+        const char *hdrs[] = {"Destination: /dav/alice/f3"};
+        CHECK(do_req_h("COPY", "/alice/f1", NULL, hdrs, 1, &r) == DAV_OK);
+        CHECK(r.status == 507);
+        dav_response_free(&r);
+    }
+    /* MOVE within the same owner root is free (201: fresh destination) */
+    {
+        const char *hdrs[] = {"Destination: /dav/alice/f1moved"};
+        CHECK(do_req_h("MOVE", "/alice/f1", NULL, hdrs, 1, &r) == DAV_OK);
+        CHECK(r.status == 201);
+        dav_response_free(&r);
+    }
+    /* cross-owner MOVE charges the destination root */
+    {
+        const char *hdrs[] = {"Destination: /dav/bob/big"};
+        CHECK(do_req_h("MOVE", "/alice/f1moved", NULL, hdrs, 1, &r) == DAV_OK);
+        CHECK(r.status == 507);
+        dav_response_free(&r);
+    }
+    /* PROPFIND reports remaining bytes under a quota */
+    CHECK(do_req("PROPFIND", "/alice", NULL, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(body_contains(&r, "quota-used-bytes"));
+    CHECK(body_contains(&r, "quota-available-bytes"));
+    dav_response_free(&r);
+    /* unlimited again: writes flow */
+    dav_store_set_quota(g_store, 0);
+    CHECK(do_req("PUT", "/alice/f2", "0123456789", &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    printf("quota ok\n");
+}
+
 static void test_put_errors(void) {
     dav_response_t r;
     /* no parent -> 409 */
@@ -413,6 +480,7 @@ int main(void) {
     CHECK(g_store != NULL && err == DAV_OK);
 
     test_options();
+    test_quota();
     test_basic_cycle();
     test_put_errors();
     test_propfind();

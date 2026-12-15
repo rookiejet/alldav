@@ -3,6 +3,7 @@
 
 #include "alldav/util.h"
 #include "alldav/xml.h"
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -171,6 +172,12 @@ struct dav_store {
     void *impl;
     uint32_t caps;
     dav_lock_table_t *locks; /* RFC 4918 lock table (liblockdav), may be NULL */
+    /* Per-owner quota in bytes; 0 = unlimited. Set at open or via
+     * dav_store_set_quota (atomic: job workers read it while the
+     * loop thread may reload it via SIGHUP). The quota root is
+     * the store root for single-owner (vdir) stores and the
+     * owner's top-level segment for fs stores. */
+    _Atomic uint64_t quota_bytes;
 };
 
 #define DAV_CAP_RANGES 0x01u
@@ -198,6 +205,11 @@ typedef struct {
      * closed+unlinked by the owner after dispatch) and body/body_len
      * are unset. PUT uses it via write_new_fd. */
     int body_fd;
+    /* Authenticated principal (owned; NULL = unauthenticated or
+     * unknown). Set by the transport adapter after auth; core
+     * uses it only for quota accounting (rights enforcement
+     * stays adapter-side). */
+    char *principal;
 } dav_request_t;
 
 typedef struct {
@@ -226,6 +238,12 @@ const char *dav_response_header(const dav_response_t *r, const char *name);
 dav_store_t *dav_store_open_fs(const char *root, dav_err_t *err_out);
 dav_store_t *dav_store_open_vdir(const char *root, const char *uid, dav_err_t *err_out);
 void dav_store_close(dav_store_t *s);
+
+/* Set the per-owner quota in bytes (0 = unlimited). Thread-safe;
+ * may be called while requests are in flight (SIGHUP reload). */
+void dav_store_set_quota(dav_store_t *s, uint64_t quota_bytes);
+/* Current quota in bytes (0 = unlimited). */
+uint64_t dav_store_quota(const dav_store_t *s);
 bool dav_store_is_managed_name(const char *name);
 
 /* Normalise a raw request-target path (percent-encoded, still encoded)

@@ -97,6 +97,11 @@ static void on_sighup_reload(void *ud) {
     if (davh2o_reconfigure_rate_limit(v.auth_max_failures, v.auth_refill_seconds) != 0)
         fprintf(stderr, "alldavd: SIGHUP reload: [limits] auth_max_failures/auth_refill_seconds "
                         "out of range, keeping previous rate limit\n");
+    if (davh2o_reconfigure_quota(v.quota_bytes) != 0)
+        fprintf(stderr,
+                "alldavd: SIGHUP reload: [limits] quota_bytes=%ld out of range, "
+                "keeping previous quota\n",
+                v.quota_bytes);
     if (davh2o_reconfigure_limits(v.max_body_bytes) != 0)
         fprintf(stderr,
                 "alldavd: SIGHUP reload: [limits] max_body_bytes=%ld out of range, "
@@ -299,6 +304,7 @@ int main(int argc, char **argv) {
     opts.auth_refill_seconds = v.auth_refill_seconds;
     opts.workers = (int)resolve_workers(v.workers);
     opts.shutdown_timeout = v.shutdown_timeout;
+    opts.quota_bytes = v.quota_bytes;
     opts.job_workers = (int)v.job_workers;
     opts.job_queue_capacity = v.job_queue_capacity;
     opts.drop_user = v.drop_user;

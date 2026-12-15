@@ -89,6 +89,7 @@ static const cfg_key_spec_t SCHEMA[] = {
     {S_LIMITS, "auth_max_failures", CT_LONG, 1, 100000, "10", false},
     {S_LIMITS, "auth_refill_seconds", CT_LONG, 1, 86400, "6", false},
     {S_LIMITS, "shutdown_timeout", CT_LONG, 0, 3600, "0", false},
+    {S_LIMITS, "quota_bytes", CT_LONG, 0, (1L << 40), "0", false},
     /* [log] */
     {S_LOG, "level", CT_STRING, 0, 0, "info", false},
     {S_LOG, "file", CT_STRING, 0, 0, NULL, false},
@@ -234,6 +235,7 @@ void ad_config_view(const ad_config_t *cfg, ad_config_view_t *view) {
     view->auth_max_failures = ad_config_get_long(cfg, S_LIMITS, "auth_max_failures", 10);
     view->auth_refill_seconds = ad_config_get_long(cfg, S_LIMITS, "auth_refill_seconds", 6);
     view->shutdown_timeout = ad_config_get_long(cfg, S_LIMITS, "shutdown_timeout", 0);
+    view->quota_bytes = ad_config_get_long(cfg, S_LIMITS, "quota_bytes", 0);
     view->log_level = ad_config_get(cfg, S_LOG, "level");
     view->log_file = ad_config_get(cfg, S_LOG, "file");
     view->log_metrics = ad_config_get_bool(cfg, S_LOG, "metrics", false);

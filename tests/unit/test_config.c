@@ -173,6 +173,35 @@ int main(void) {
         cfg = NULL;
     }
 
+    /* --- limits: quota_bytes default and explicit --- */
+    {
+        ad_config_view_t lv;
+        CHECK(try_load("quotadef.ini",
+                       "[storage]\n"
+                       "root = /x\n",
+                       &cfg) == AD_CFG_OK);
+        ad_config_view(cfg, &lv);
+        CHECK(lv.quota_bytes == 0);
+        ad_config_free(cfg);
+        cfg = NULL;
+        CHECK(try_load("quotafull.ini",
+                       "[storage]\n"
+                       "root = /x\n"
+                       "[limits]\n"
+                       "quota_bytes = 1073741824\n",
+                       &cfg) == AD_CFG_OK);
+        ad_config_view(cfg, &lv);
+        CHECK(lv.quota_bytes == 1073741824L);
+        ad_config_free(cfg);
+        cfg = NULL;
+        CHECK(try_load("quotaneg.ini",
+                       "[storage]\n"
+                       "root = /x\n"
+                       "[limits]\n"
+                       "quota_bytes = -5\n",
+                       &cfg) == AD_CFG_ERR_VALUE);
+    }
+
     /* --- privilege drop keys land in the view --- */
     {
         ad_config_view_t lv;

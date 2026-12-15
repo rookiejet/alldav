@@ -484,16 +484,31 @@ static int nc_inject_props(dav_store_t *store, dav_store_t *upload_store, const 
         }
     }
     /* quota: core already reports D:quota-*-bytes (-1 = unknown here,
-     * unlimited is -3 server-wide). oc:quota for the user root. */
+     * unlimited is -3 server-wide). oc:quota for the user root;
+     * with a store quota configured, free/total carry real remaining
+     * and total bytes instead of the -3 sentinels. */
     if (meta->kind == DAV_RES_COLLECTION && store_path && strcmp(store_path, "/") == 0) {
         ad_buf_t b;
         ad_buf_init(&b);
         uint64_t used = nc_subtree_bytes(store, "/");
-        ad_buf_append_str(&b, "<free>-3</free><used>");
-        char ub[32];
+        uint64_t quota = dav_store_quota(store);
+        char ub[32], fb[32], tb[32];
         snprintf(ub, sizeof(ub), "%llu", (unsigned long long)used);
+        if (quota != 0) {
+            uint64_t avail = used < quota ? quota - used : 0;
+            snprintf(fb, sizeof(fb), "%llu", (unsigned long long)avail);
+            snprintf(tb, sizeof(tb), "%llu", (unsigned long long)quota);
+        } else {
+            snprintf(fb, sizeof(fb), "-3");
+            snprintf(tb, sizeof(tb), "-3");
+        }
+        ad_buf_append_str(&b, "<free>");
+        ad_buf_append_str(&b, fb);
+        ad_buf_append_str(&b, "</free><used>");
         ad_buf_append_str(&b, ub);
-        ad_buf_append_str(&b, "</used><total>-3</total><relative>0</relative>");
+        ad_buf_append_str(&b, "</used><total>");
+        ad_buf_append_str(&b, tb);
+        ad_buf_append_str(&b, "</total><relative>0</relative>");
         if (b.data)
             NC_ADD("oc:quota", DAV_NS_OWNCLOUD, "quota", b.data);
         ad_buf_free(&b);
@@ -1401,11 +1416,21 @@ dav_err_t dav_nextcloud_dispatch(dav_store_t *store, const dav_request_t *req,
         const char *tlh = dav_request_header(req, "OC-Total-Length");
         if (tlh) {
             uint64_t tl = 0;
-            if (nc_parse_u64(tlh, &tl)) {
-                /* No quota is configured in this phase (unlimited),
-                 * and an unlimited quota never aborts: like the
-                 * server, only a known quota produces 507. */
-                (void)tl;
+            uint64_t quota = dav_store_quota(store);
+            if (quota != 0 && nc_parse_u64(tlh, &tl)) {
+                /* Early 507 when the declared total alone cannot
+                 * fit: usage under the user's root plus the total
+                 * would exceed the quota. The chunk writes and the
+                 * assembly MOVE still pass through core quota
+                 * enforcement, so this is a fast reject, not the
+                 * only check. */
+                uint64_t used = nc_subtree_bytes(store, "/");
+                if (tl > quota || used > quota - tl) {
+                    resp->status = 507;
+                    free(r.path);
+                    r.path = orig_path;
+                    return DAV_OK;
+                }
             }
         }
         bool existed = nc_exists(store, ri.store_path);

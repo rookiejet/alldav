@@ -56,6 +56,11 @@ typedef struct {
     const char *log_file;               /* copied; NULL = stderr */
     bool metrics_enabled;               /* loopback-only GET /metrics (Prometheus text) */
     long max_body_bytes;                /* request-body cap; 0 = 16 MiB default */
+    long quota_bytes;                   /* per-owner quota on the store;
+                                           0 (default) = unlimited. Applied
+                                           to options->store at serve start
+                                           and reloadable via
+                                           davh2o_reconfigure_limits. */
     long auth_max_failures;             /* auth token-bucket capacity; 0 = 10 */
     long auth_refill_seconds;           /* seconds per refill token; 0 = 6 */
     const char *drop_user;              /* copied; setuid target after bind */
@@ -105,6 +110,7 @@ int davh2o_reconfigure_log(davlog_level_t level, const char *log_file, bool metr
  * than the cap are rejected with 413 before dispatch. Returns 0, or
  * -1 (previous cap kept) on an out-of-range value. */
 int davh2o_reconfigure_limits(long max_body_bytes);
+int davh2o_reconfigure_quota(long quota_bytes);
 
 /* Apply new rights settings (SIGHUP reload path). In FILE mode the
  * grants file is re-parsed; on a parse/open failure the previous

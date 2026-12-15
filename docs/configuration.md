@@ -106,6 +106,17 @@ seconds (default 10). Under systemd (`Type=notify`) the daemon
 sends `READY=1` once accepting and `STOPPING=1` when the drain
 begins.
 
+`[limits] quota_bytes` (default 0 = unlimited) caps storage per
+owner: the top-level segment under the store root for fs
+stores, the whole store for single-owner vdir stores. PUT,
+COPY, cross-owner MOVE and Nextcloud chunked assembly that
+would exceed the quota fail with 507 before any bytes are
+written (overwrites credit the replaced bytes; same-owner MOVE
+is free). PROPFIND reports `quota-used-bytes` and
+`quota-available-bytes` against the same root, and
+`oc:quota` carries real free/total when a quota is set.
+SIGHUP-reloadable with the rest of `[limits]`.
+
 ## Worker threads
 
 `[server] workers = N` runs N loop threads (default 0 = number
