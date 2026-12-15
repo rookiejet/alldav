@@ -15,7 +15,7 @@ A worked example ships in `examples/alldavd.ini`.
   for that principal.
 - Booleans are `yes`/`no` (also `true`/`false`, `1`/`0`).
   Integers are range-checked (`[server] port` 1-65535,
-  `[limits] max_body_bytes` 1024 to LONG_MAX-1).
+  `[limits] max_body_bytes` 1024 to 16 TiB).
 - Duplicate keys are fatal. Keys before any section are fatal.
 - Inline comments are not supported: `#` inside a value is data.
   Full-line comments start with `#` or `;`.
@@ -193,10 +193,13 @@ refusal still applies.
 `[limits] max_body_bytes` (default 16 MiB) caps request bodies:
 anything larger is rejected with 413 before dispatch, and the
 attempt is access-logged and counted like any other request.
-The maximum is LONG_MAX-1 (9223372036854775806 on LP64 hosts):
-the largest signed-long cap that still leaves h2o's cap+1
-protocol-layer bound representable. Plain filesystem PUTs
-stream to a spool file under the store root
+The maximum is 16 TiB (17592186044416 bytes): the largest
+single-file size ext4 supports with 4 KiB blocks, and a policy
+ceiling rather than a promise - the effective limit is the
+minimum of this value, the filesystem limit, available space,
+and quota. Internally the cap is still carried in a signed
+long with h2o's protocol-layer bound at cap+1. Plain
+filesystem PUTs stream to a spool file under the store root
 (`.alldav.d/spool`, falling back to TMPDIR), so the effective
 upload ceiling on that path is the store filesystem. The
 startup protocol bound is cap+1, so oversize attempts reach

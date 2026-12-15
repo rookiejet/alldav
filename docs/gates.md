@@ -38,13 +38,15 @@ visible in gate output, never silent):
 
 - **litmus `largefile`** runs only under `--extended` on the h2o
   adapter. The suite uploads 2147549184 bytes (8192 x 262152);
-  the adapter ceiling is LONG_MAX-1 and plain PUTs spool to
+  the user-facing adapter ceiling is now the 16 TiB policy
+  bound (`AD_POLICY_MAX_BODY_BYTES`), and plain PUTs spool to
   disk under the store root, so the run needs a little over
-  2 GiB free on the store filesystem. The standalone test
-  adapter keeps its separate 16 MiB in-memory cap and does not
-  run this suite. The h2o test adapter takes its body cap from
-  `ALLDAV_MAX_BODY` (default 16 MiB); the gate sets it above
-  the suite total.
+  2 GiB free on the store filesystem - not the 256 MiB `/tmp`
+  tmpfs on the reference host. The standalone test adapter
+  keeps its separate 16 MiB in-memory cap and does not run
+  this suite. The h2o test adapter takes its body cap from
+  `ALLDAV_MAX_BODY` (default 16 MiB); the gate sets it to
+  4294967296, above the suite total.
 - **caldav-server-tester `save-load.event.timezone`** currently
   grades `broken` (event saved with a timezone is not loadable
   back). The gate prints the count; it fails only if the tester

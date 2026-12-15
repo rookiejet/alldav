@@ -61,7 +61,7 @@ ALLDAV_NC_USER
 
 ALLDAV_MAX_BODY
 : Request-body cap in bytes. Unset or `0` means the 16 MiB
-  default; values above the adapter ceiling (LONG_MAX-1) are
+  default; values above the 16 TiB policy ceiling are
   clamped, and malformed values refuse startup.
 
 # BUILD NOTE
