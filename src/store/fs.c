@@ -1760,6 +1760,10 @@ static bool vdir_coll_prop_key(const char *ns_uri, const char *local, const char
             *key_out = "description";
             return true;
         }
+        if (strcmp(local, "schedule-calendar-transp") == 0) {
+            *key_out = "schedule-calendar-transp";
+            return true;
+        }
     }
     return false;
 }
@@ -1832,6 +1836,12 @@ static dav_err_t vdir_collection_info(dav_store_t *s, const char *path,
                 out->schedule_kind = 1;
             else if (strcmp(v, "outbox") == 0)
                 out->schedule_kind = 2;
+        } else if (strcmp(k, "schedule-calendar-transp") == 0 && entries[i].is_string) {
+            const char *frag = strcmp(v, "transparent") == 0
+                                   ? "<C:transparent xmlns:C=\"urn:ietf:params:xml:ns:caldav\"/>"
+                                   : "<C:opaque xmlns:C=\"urn:ietf:params:xml:ns:caldav\"/>";
+            dav_props_add(&out->props, "C:schedule-calendar-transp", DAV_NS_CALDAV,
+                          "schedule-calendar-transp", strdup(frag));
         } else if (strcmp(k, "description") == 0 && entries[i].is_string) {
             dav_props_add(&out->props, "C:calendar-description", DAV_NS_CALDAV,
                           "calendar-description", strdup(v));

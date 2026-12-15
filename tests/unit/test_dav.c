@@ -134,6 +134,10 @@ static void test_scheduling(void) {
     CHECK(do_req("PROPFIND", "/outbox", NULL, &r) == DAV_OK);
     CHECK(body_contains(&r, "schedule-outbox"));
     dav_response_free(&r);
+    /* a calendar must exist before attendee delivery (Sec. 4.3) */
+    CHECK(do_req("MKCALENDAR", "/home-cal", NULL, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
     /* POST REQUEST with a self attendee -> filed into /inbox */
     const char *req_body =
         "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nMETHOD:REQUEST\r\n"
@@ -161,6 +165,141 @@ static void test_scheduling(void) {
     CHECK(r.status == 200);
     CHECK(body_contains(&r, "UID:sched-uid-1"));
     dav_response_free(&r);
+    /* Sec. 4: the same REQUEST was auto-created in the first calendar */
+    CHECK(do_req("GET", "/home-cal/sched-sched-uid-1.ics", NULL, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    CHECK(body_contains(&r, "UID:sched-uid-1"));
+    dav_response_free(&r);
+    /* --- RFC 6638 schedule-tag (Sec. 3.2.10) ---
+     * A scheduling object (ORGANIZER present) gets a persisted
+     * CALDAV:schedule-tag: PUT/GET/COPY/MOVE carry the Schedule-Tag
+     * header, PROPFIND surfaces the property, PROPPATCH cannot set
+     * it, and If-Schedule-Tag-Match gates PUT/DELETE/COPY/MOVE. */
+    {
+        CHECK(do_req("MKCALENDAR", "/work", NULL, &r) == DAV_OK);
+        CHECK(r.status == 201);
+        dav_response_free(&r);
+        const char *ev_org =
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
+            "BEGIN:VEVENT\r\nUID:tag-1@test\r\nDTSTAMP:20261215T120000Z\r\n"
+            "DTSTART:20261216T100000Z\r\nDTEND:20261216T110000Z\r\nSUMMARY:Tagged\r\n"
+            "ORGANIZER:mailto:alice@localhost\r\n"
+            "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:alice@localhost\r\n"
+            "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:bob@example.com\r\n"
+            "END:VEVENT\r\nEND:VCALENDAR\r\n";
+        CHECK(do_req("PUT", "/work/tag1.ics", ev_org, &r) == DAV_OK);
+        CHECK(r.status == 201);
+        const char *tag1 = dav_response_header(&r, "Schedule-Tag");
+        CHECK(tag1 != NULL && tag1[0] == '"');
+        char tag1_copy[256];
+        snprintf(tag1_copy, sizeof(tag1_copy), "%s", tag1);
+        dav_response_free(&r);
+        /* GET carries the same header; PROPFIND surfaces the property */
+        CHECK(do_req("GET", "/work/tag1.ics", NULL, &r) == DAV_OK);
+        CHECK(r.status == 200);
+        const char *gtag = dav_response_header(&r, "Schedule-Tag");
+        CHECK(gtag && strcmp(gtag, tag1_copy) == 0);
+        dav_response_free(&r);
+        const char *pf_tag = "<?xml version=\"1.0\"?><D:propfind xmlns:D=\"DAV:\" "
+                             "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop>"
+                             "<C:schedule-tag/></D:prop></D:propfind>";
+        CHECK(do_req("PROPFIND", "/work/tag1.ics", pf_tag, &r) == DAV_OK);
+        CHECK(r.status == 207);
+        CHECK(body_contains(&r, "schedule-tag"));
+        CHECK(body_contains(&r, tag1_copy));
+        dav_response_free(&r);
+        /* non-scheduling objects get no tag */
+        const char *ev_plain =
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
+            "BEGIN:VEVENT\r\nUID:plain-1@test\r\nDTSTAMP:20261215T120000Z\r\n"
+            "DTSTART:20261216T100000Z\r\nDTEND:20261216T110000Z\r\nSUMMARY:Plain\r\n"
+            "END:VEVENT\r\nEND:VCALENDAR\r\n";
+        CHECK(do_req("PUT", "/work/plain.ics", ev_plain, &r) == DAV_OK);
+        CHECK(r.status == 201);
+        CHECK(dav_response_header(&r, "Schedule-Tag") == NULL);
+        dav_response_free(&r);
+        /* PROPPATCH cannot set or remove schedule-tag (protected) */
+        const char *pp_set =
+            "<?xml version=\"1.0\"?><D:propertyupdate xmlns:D=\"DAV:\" "
+            "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:set><D:prop>"
+            "<C:schedule-tag>\"bogus\"</C:schedule-tag></D:prop></D:set></D:propertyupdate>";
+        CHECK(do_req("PROPPATCH", "/work/tag1.ics", pp_set, &r) == DAV_OK);
+        CHECK(r.status == 207);
+        CHECK(body_contains(&r, "403"));
+        dav_response_free(&r);
+        /* stale If-Schedule-Tag-Match -> 412 on PUT */
+        const char *ev_org2 =
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
+            "BEGIN:VEVENT\r\nUID:tag-1@test\r\nDTSTAMP:20261215T120000Z\r\n"
+            "DTSTART:20261216T120000Z\r\nDTEND:20261216T130000Z\r\nSUMMARY:Tagged v2\r\n"
+            "ORGANIZER:mailto:alice@localhost\r\n"
+            "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:alice@localhost\r\n"
+            "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:bob@example.com\r\n"
+            "END:VEVENT\r\nEND:VCALENDAR\r\n";
+        char hline[512];
+        snprintf(hline, sizeof(hline), "If-Schedule-Tag-Match: \"stale-tag\"");
+        const char *hdrs_stale[] = {hline};
+        CHECK(do_req_h("PUT", "/work/tag1.ics", ev_org2, hdrs_stale, 1, &r) == DAV_OK);
+        CHECK(r.status == 412);
+        dav_response_free(&r);
+        /* matching tag -> PUT succeeds, tag advances, and bob's stored
+         * PARTSTAT (simulated by a first PUT below) would merge; here
+         * bob is NEEDS-ACTION in both, so just check advancement. */
+        snprintf(hline, sizeof(hline), "If-Schedule-Tag-Match: %s", tag1_copy);
+        const char *hdrs_ok[] = {hline};
+        CHECK(do_req_h("PUT", "/work/tag1.ics", ev_org2, hdrs_ok, 1, &r) == DAV_OK);
+        CHECK(r.status == 204);
+        const char *tag2 = dav_response_header(&r, "Schedule-Tag");
+        CHECK(tag2 && strcmp(tag2, tag1_copy) != 0);
+        char tag2_copy[256];
+        snprintf(tag2_copy, sizeof(tag2_copy), "%s", tag2);
+        dav_response_free(&r);
+        /* stale tag on DELETE -> 412; current tag deletes */
+        snprintf(hline, sizeof(hline), "If-Schedule-Tag-Match: %s", tag1_copy);
+        CHECK(do_req_h("DELETE", "/work/tag1.ics", NULL, hdrs_ok, 1, &r) == DAV_OK);
+        CHECK(r.status == 412);
+        dav_response_free(&r);
+        /* COPY carries a fresh destination tag header */
+        snprintf(hline, sizeof(hline), "Destination: http://example.com/dav/work/tagcopy.ics");
+        /* do_req_h uses mount /dav; Destination path is normalised by the engine */
+        const char *hdrs_copy[] = {hline};
+        CHECK(do_req_h("COPY", "/work/tag1.ics", NULL, hdrs_copy, 1, &r) == DAV_OK);
+        CHECK(r.status == 201);
+        const char *ctag = dav_response_header(&r, "Schedule-Tag");
+        CHECK(ctag != NULL && ctag[0] == '"');
+        dav_response_free(&r);
+        /* MOVE with the current tag succeeds and keeps a tag */
+        snprintf(hline, sizeof(hline), "If-Schedule-Tag-Match: %s", tag2_copy);
+        char dline[512];
+        snprintf(dline, sizeof(dline), "Destination: http://example.com/dav/work/tagmoved.ics");
+        const char *hdrs_move[] = {hline, dline};
+        CHECK(do_req_h("MOVE", "/work/tag1.ics", NULL, hdrs_move, 2, &r) == DAV_OK);
+        CHECK(r.status == 201);
+        CHECK(dav_response_header(&r, "Schedule-Tag") != NULL);
+        dav_response_free(&r);
+        /* the MOVE minted a fresh destination tag; read it back and
+         * delete with that value */
+        CHECK(do_req("GET", "/work/tagmoved.ics", NULL, &r) == DAV_OK);
+        CHECK(r.status == 200);
+        const char *mtag = dav_response_header(&r, "Schedule-Tag");
+        CHECK(mtag != NULL);
+        char mtag_copy[256];
+        snprintf(mtag_copy, sizeof(mtag_copy), "%s", mtag);
+        dav_response_free(&r);
+        snprintf(hline, sizeof(hline), "If-Schedule-Tag-Match: %s", mtag_copy);
+        CHECK(do_req_h("DELETE", "/work/tagmoved.ics", NULL, hdrs_ok, 1, &r) == DAV_OK);
+        CHECK(r.status == 204);
+        dav_response_free(&r);
+        /* tagcopy.ics shared the UID and was removed as the local
+         * counterpart of the tagmoved DELETE (Sec. 3.2.1.3); it may
+         * already be gone. */
+        CHECK(do_req("DELETE", "/work/tagcopy.ics", NULL, &r) == DAV_OK);
+        CHECK(r.status == 204 || r.status == 404);
+        dav_response_free(&r);
+        CHECK(do_req("DELETE", "/work/plain.ics", NULL, &r) == DAV_OK);
+        CHECK(r.status == 204);
+        dav_response_free(&r);
+    }
     /* webcal feed: GET on a calendar collection merges members */
     CHECK(do_req("MKCALENDAR", "/feed", NULL, &r) == DAV_OK);
     dav_response_free(&r);
@@ -176,6 +315,301 @@ static void test_scheduling(void) {
     CHECK(body_contains(&r, "UID:feed-1"));
     CHECK(body_contains(&r, "BEGIN:VCALENDAR"));
     dav_response_free(&r);
+    /* --- RFC 6638 Sec. 5: VFREEBUSY via outbox ---
+     * Self recipient gets a schedule-response with busy periods from
+     * the owner's calendars; a foreign recipient gets 3.7; a bad
+     * organizer is 403 valid-organizer. */
+    {
+        CHECK(do_req("MKCALENDAR", "/busy", NULL, &r) == DAV_OK);
+        CHECK(r.status == 201);
+        dav_response_free(&r);
+        const char *busy_ev =
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
+            "BEGIN:VEVENT\r\nUID:busy-1@test\r\nDTSTAMP:20261215T120000Z\r\n"
+            "DTSTART:20261216T100000Z\r\nDTEND:20261216T110000Z\r\nSUMMARY:Busy\r\n"
+            "END:VEVENT\r\nEND:VCALENDAR\r\n";
+        CHECK(do_req("PUT", "/busy/b1.ics", busy_ev, &r) == DAV_OK);
+        CHECK(r.status == 201);
+        dav_response_free(&r);
+        const char *fb_req =
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nMETHOD:REQUEST\r\n"
+            "BEGIN:VFREEBUSY\r\nUID:fb-uid-1\r\nDTSTAMP:20261215T120000Z\r\n"
+            "DTSTART:20261216T000000Z\r\nDTEND:20261217T000000Z\r\n"
+            "ORGANIZER:mailto:alice@localhost\r\n"
+            "ATTENDEE:mailto:alice@localhost\r\n"
+            "ATTENDEE:mailto:nobody@example.com\r\n"
+            "END:VFREEBUSY\r\nEND:VCALENDAR\r\n";
+        CHECK(do_req("POST", "/outbox", fb_req, &r) == DAV_OK);
+        CHECK(r.status == 200);
+        CHECK(body_contains(&r, "schedule-response"));
+        CHECK(body_contains(&r, "2.0;Success"));
+        CHECK(body_contains(&r, "3.7;Invalid calendar user"));
+        CHECK(body_contains(&r, "FREEBUSY"));
+        CHECK(body_contains(&r, "20261216T100000Z/20261216T110000Z"));
+        CHECK(body_contains(&r, "mailto:alice@localhost"));
+        CHECK(body_contains(&r, "mailto:nobody@example.com"));
+        dav_response_free(&r);
+        /* foreign organizer -> 403 valid-organizer */
+        const char *fb_bad =
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nMETHOD:REQUEST\r\n"
+            "BEGIN:VFREEBUSY\r\nUID:fb-uid-2\r\nDTSTAMP:20261215T120000Z\r\n"
+            "DTSTART:20261216T000000Z\r\nDTEND:20261217T000000Z\r\n"
+            "ORGANIZER:mailto:mallory@example.com\r\n"
+            "ATTENDEE:mailto:alice@localhost\r\n"
+            "END:VFREEBUSY\r\nEND:VCALENDAR\r\n";
+        CHECK(do_req("POST", "/outbox", fb_bad, &r) == DAV_OK);
+        CHECK(r.status == 403);
+        CHECK(body_contains(&r, "valid-organizer"));
+        dav_response_free(&r);
+        CHECK(do_req("DELETE", "/busy/b1.ics", NULL, &r) == DAV_OK);
+        CHECK(r.status == 204);
+        dav_response_free(&r);
+    }
+    /* --- RFC 6638 Sec. 4: inbox processing ---
+     * REQUEST creates/updates the attendee copy; CANCEL deletes it;
+     * REPLY merges PARTSTAT/SCHEDULE-STATUS into the organizer copy
+     * without moving its schedule-tag. */
+    {
+        /* REQUEST -> auto-created above as /home-cal/sched-sched-uid-1.ics;
+         * re-delivery with a changed SUMMARY updates the same copy */
+        const char *req_upd =
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nMETHOD:REQUEST\r\n"
+            "BEGIN:VEVENT\r\nUID:sched-uid-1\r\nDTSTAMP:20261215T120000Z\r\n"
+            "DTSTART:20261216T100000Z\r\nDTEND:20261216T110000Z\r\nSUMMARY:Sync v2\r\n"
+            "ORGANIZER:mailto:bob@example.com\r\n"
+            "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:alice@localhost\r\n"
+            "END:VEVENT\r\nEND:VCALENDAR\r\n";
+        CHECK(do_req("POST", "/outbox", req_upd, &r) == DAV_OK);
+        CHECK(r.status == 200);
+        dav_response_free(&r);
+        CHECK(do_req("GET", "/home-cal/sched-sched-uid-1.ics", NULL, &r) == DAV_OK);
+        CHECK(r.status == 200);
+        CHECK(body_contains(&r, "SUMMARY:Sync v2"));
+        dav_response_free(&r);
+        /* CANCEL deletes the attendee copy */
+        const char *req_cxl =
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nMETHOD:CANCEL\r\n"
+            "BEGIN:VEVENT\r\nUID:sched-uid-1\r\nDTSTAMP:20261215T120000Z\r\n"
+            "DTSTART:20261216T100000Z\r\nDTEND:20261216T110000Z\r\nSUMMARY:Sync v2\r\n"
+            "STATUS:CANCELLED\r\n"
+            "ORGANIZER:mailto:bob@example.com\r\n"
+            "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:alice@localhost\r\n"
+            "END:VEVENT\r\nEND:VCALENDAR\r\n";
+        CHECK(do_req("POST", "/outbox", req_cxl, &r) == DAV_OK);
+        CHECK(r.status == 200);
+        dav_response_free(&r);
+        CHECK(do_req("GET", "/home-cal/sched-sched-uid-1.ics", NULL, &r) == DAV_OK);
+        CHECK(r.status == 404);
+        dav_response_free(&r);
+        /* REPLY merge: organizer copy in /work (created by schedtag
+         * tests above is gone; make a fresh one) */
+        CHECK(do_req("MKCALENDAR", "/org-cal", NULL, &r) == DAV_OK);
+        CHECK(r.status == 201);
+        dav_response_free(&r);
+        const char *org_ev =
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
+            "BEGIN:VEVENT\r\nUID:reply-1@test\r\nDTSTAMP:20261215T120000Z\r\n"
+            "DTSTART:20261216T100000Z\r\nDTEND:20261216T110000Z\r\nSUMMARY:Org event\r\n"
+            "ORGANIZER:mailto:alice@localhost\r\n"
+            "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:alice@localhost\r\n"
+            "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:bob@example.com\r\n"
+            "END:VEVENT\r\nEND:VCALENDAR\r\n";
+        CHECK(do_req("PUT", "/org-cal/ev.ics", org_ev, &r) == DAV_OK);
+        CHECK(r.status == 201);
+        const char *otag = dav_response_header(&r, "Schedule-Tag");
+        CHECK(otag != NULL);
+        char otag_copy[256];
+        snprintf(otag_copy, sizeof(otag_copy), "%s", otag);
+        dav_response_free(&r);
+        const char *reply_body =
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nMETHOD:REPLY\r\n"
+            "REQUEST-STATUS:2.0;Success\r\n"
+            "BEGIN:VEVENT\r\nUID:reply-1@test\r\nDTSTAMP:20261215T120000Z\r\n"
+            "DTSTART:20261216T100000Z\r\nDTEND:20261216T110000Z\r\nSUMMARY:Org event\r\n"
+            "ORGANIZER:mailto:alice@localhost\r\n"
+            "ATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@example.com\r\n"
+            "END:VEVENT\r\nEND:VCALENDAR\r\n";
+        CHECK(do_req("POST", "/outbox", reply_body, &r) == DAV_OK);
+        CHECK(r.status == 200);
+        dav_response_free(&r);
+        CHECK(do_req("GET", "/org-cal/ev.ics", NULL, &r) == DAV_OK);
+        CHECK(r.status == 200);
+        CHECK(body_contains(&r, "PARTSTAT=ACCEPTED"));
+        CHECK(body_contains(&r, "SCHEDULE-STATUS"));
+        const char *otag2 = dav_response_header(&r, "Schedule-Tag");
+        CHECK(otag2 && strcmp(otag2, otag_copy) == 0);
+        dav_response_free(&r);
+        CHECK(do_req("DELETE", "/org-cal/ev.ics", NULL, &r) == DAV_OK);
+        CHECK(r.status == 204);
+        dav_response_free(&r);
+    }
+    /* --- RFC 6638 Sec. 9.1: schedule-calendar-transp ---
+     * MKCALENDAR with <C:transparent/> stores it; PROPFIND reads it
+     * back; PROPPATCH flips it; transparent collections contribute
+     * no busy time to either the REPORT or the Sec. 5 outbox path. */
+    {
+        const char *mkc =
+            "<?xml version=\"1.0\"?><C:mkcalendar xmlns:D=\"DAV:\" "
+            "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:set><D:prop>"
+            "<C:schedule-calendar-transp><C:transparent/></C:schedule-calendar-transp>"
+            "</D:prop></D:set></C:mkcalendar>";
+        CHECK(do_req("MKCALENDAR", "/ghost", mkc, &r) == DAV_OK);
+        CHECK(r.status == 201);
+        dav_response_free(&r);
+        const char *pf_transp = "<?xml version=\"1.0\"?><D:propfind xmlns:D=\"DAV:\" "
+                                "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop>"
+                                "<C:schedule-calendar-transp/></D:prop></D:propfind>";
+        CHECK(do_req("PROPFIND", "/ghost", pf_transp, &r) == DAV_OK);
+        CHECK(r.status == 207);
+        CHECK(body_contains(&r, "transparent"));
+        dav_response_free(&r);
+        /* an event in the transparent calendar must not appear in
+         * the Sec. 5 reply (single-calendar store view: /ghost only
+         * contributes nothing; /busy test above already deleted its
+         * event, /home-cal holds sched-uid-1 at 10:00 on the 16th) --
+         * instead assert directly: put a distinct-time event in
+         * /ghost and re-run the Sec. 5 query for a window covering
+         * only that event. */
+        const char *ghost_ev =
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
+            "BEGIN:VEVENT\r\nUID:ghost-1@test\r\nDTSTAMP:20261215T120000Z\r\n"
+            "DTSTART:20261218T090000Z\r\nDTEND:20261218T100000Z\r\nSUMMARY:Ghost\r\n"
+            "END:VEVENT\r\nEND:VCALENDAR\r\n";
+        CHECK(do_req("PUT", "/ghost/g1.ics", ghost_ev, &r) == DAV_OK);
+        CHECK(r.status == 201);
+        dav_response_free(&r);
+        const char *fb_ghost =
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nMETHOD:REQUEST\r\n"
+            "BEGIN:VFREEBUSY\r\nUID:fb-ghost\r\nDTSTAMP:20261215T120000Z\r\n"
+            "DTSTART:20261218T000000Z\r\nDTEND:20261219T000000Z\r\n"
+            "ORGANIZER:mailto:alice@localhost\r\n"
+            "ATTENDEE:mailto:alice@localhost\r\n"
+            "END:VFREEBUSY\r\nEND:VCALENDAR\r\n";
+        CHECK(do_req("POST", "/outbox", fb_ghost, &r) == DAV_OK);
+        CHECK(r.status == 200);
+        CHECK(!body_contains(&r, "20261218T090000Z/20261218T100000Z"));
+        dav_response_free(&r);
+        /* REPORT free-busy-query on /ghost likewise empty */
+        const char *fbq = "<?xml version=\"1.0\"?><C:free-busy-query "
+                          "xmlns:D=\"DAV:\" xmlns:C=\"urn:ietf:params:xml:ns:caldav\">"
+                          "<C:time-range start=\"20261218T000000Z\" end=\"20261219T000000Z\"/>"
+                          "</C:free-busy-query>";
+        CHECK(do_req("REPORT", "/ghost", fbq, &r) == DAV_OK);
+        CHECK(r.status == 200);
+        CHECK(!body_contains(&r, "FREEBUSY;"));
+        dav_response_free(&r);
+        /* flip to opaque via PROPPATCH */
+        const char *pp_opaque =
+            "<?xml version=\"1.0\"?><D:propertyupdate xmlns:D=\"DAV:\" "
+            "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:set><D:prop>"
+            "<C:schedule-calendar-transp><C:opaque/></C:schedule-calendar-transp>"
+            "</D:prop></D:set></D:propertyupdate>";
+        CHECK(do_req("PROPPATCH", "/ghost", pp_opaque, &r) == DAV_OK);
+        CHECK(r.status == 207);
+        CHECK(!body_contains(&r, "403"));
+        dav_response_free(&r);
+        CHECK(do_req("PROPFIND", "/ghost", pf_transp, &r) == DAV_OK);
+        CHECK(r.status == 207);
+        CHECK(body_contains(&r, "opaque"));
+        CHECK(!body_contains(&r, "transparent"));
+        dav_response_free(&r);
+        /* now the REPORT sees the event */
+        CHECK(do_req("REPORT", "/ghost", fbq, &r) == DAV_OK);
+        CHECK(r.status == 200);
+        CHECK(body_contains(&r, "20261218T090000Z/20261218T100000Z"));
+        dav_response_free(&r);
+        CHECK(do_req("DELETE", "/ghost/g1.ics", NULL, &r) == DAV_OK);
+        CHECK(r.status == 204);
+        dav_response_free(&r);
+    }
+    /* --- RFC 6638 Sec. 3.2.1/3.2.2: implicit scheduling on PUT ---
+     * An organizer PUT stamps SCHEDULE-STATUS on attendee rows
+     * (remote -> 5.3 no transport); an attendee PUT stamps the
+     * ORGANIZER row (2.0). DELETE removes the local counterpart. */
+    {
+        CHECK(do_req("MKCALENDAR", "/impl", NULL, &r) == DAV_OK);
+        CHECK(r.status == 201);
+        dav_response_free(&r);
+        const char *org_put =
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
+            "BEGIN:VEVENT\r\nUID:impl-1@test\r\nDTSTAMP:20261215T120000Z\r\n"
+            "DTSTART:20261216T100000Z\r\nDTEND:20261216T110000Z\r\nSUMMARY:Impl\r\n"
+            "ORGANIZER:mailto:alice@localhost\r\n"
+            "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:alice@localhost\r\n"
+            "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:bob@example.com\r\n"
+            "END:VEVENT\r\nEND:VCALENDAR\r\n";
+        CHECK(do_req("PUT", "/impl/imp.ics", org_put, &r) == DAV_OK);
+        CHECK(r.status == 201);
+        dav_response_free(&r);
+        CHECK(do_req("GET", "/impl/imp.ics", NULL, &r) == DAV_OK);
+        CHECK(r.status == 200);
+        CHECK(body_contains(&r, "SCHEDULE-STATUS"));
+        CHECK(body_contains(&r, "5.3"));
+        dav_response_free(&r);
+        /* attendee PUT: organizer row gets SCHEDULE-STATUS 2.0 */
+        const char *att_put =
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
+            "BEGIN:VEVENT\r\nUID:impl-2@test\r\nDTSTAMP:20261215T120000Z\r\n"
+            "DTSTART:20261216T100000Z\r\nDTEND:20261216T110000Z\r\nSUMMARY:Att\r\n"
+            "ORGANIZER:mailto:bob@example.com\r\n"
+            "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:alice@localhost\r\n"
+            "END:VEVENT\r\nEND:VCALENDAR\r\n";
+        CHECK(do_req("PUT", "/impl/att.ics", att_put, &r) == DAV_OK);
+        CHECK(r.status == 201);
+        dav_response_free(&r);
+        CHECK(do_req("GET", "/impl/att.ics", NULL, &r) == DAV_OK);
+        CHECK(r.status == 200);
+        CHECK(body_contains(&r, "ORGANIZER;SCHEDULE-STATUS=2.0"));
+        dav_response_free(&r);
+        /* CLIENT agent on the organizer row: no stamping */
+        const char *cli_put =
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
+            "BEGIN:VEVENT\r\nUID:impl-3@test\r\nDTSTAMP:20261215T120000Z\r\n"
+            "DTSTART:20261216T100000Z\r\nDTEND:20261216T110000Z\r\nSUMMARY:Cli\r\n"
+            "ORGANIZER;SCHEDULE-AGENT=CLIENT:mailto:bob@example.com\r\n"
+            "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:alice@localhost\r\n"
+            "END:VEVENT\r\nEND:VCALENDAR\r\n";
+        CHECK(do_req("PUT", "/impl/cli.ics", cli_put, &r) == DAV_OK);
+        CHECK(r.status == 201);
+        dav_response_free(&r);
+        CHECK(do_req("GET", "/impl/cli.ics", NULL, &r) == DAV_OK);
+        CHECK(r.status == 200);
+        CHECK(!body_contains(&r, "SCHEDULE-STATUS"));
+        dav_response_free(&r);
+        /* DELETE counterpart: deleting the organizer copy removes
+         * the attendee copy with the same UID */
+        const char *dup_ev = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
+                             "BEGIN:VEVENT\r\nUID:impl-dup@test\r\nDTSTAMP:20261215T120000Z\r\n"
+                             "DTSTART:20261216T100000Z\r\nDTEND:20261216T110000Z\r\nSUMMARY:Dup\r\n"
+                             "ORGANIZER:mailto:alice@localhost\r\n"
+                             "END:VEVENT\r\nEND:VCALENDAR\r\n";
+        CHECK(do_req("PUT", "/impl/dupa.ics", dup_ev, &r) == DAV_OK);
+        CHECK(r.status == 201);
+        dav_response_free(&r);
+        /* second copy with same UID in another calendar (PUT allows
+         * same UID across collections; duplicate check is per-coll) */
+        CHECK(do_req("MKCALENDAR", "/impl2", NULL, &r) == DAV_OK);
+        CHECK(r.status == 201);
+        dav_response_free(&r);
+        CHECK(do_req("PUT", "/impl2/dupb.ics", dup_ev, &r) == DAV_OK);
+        CHECK(r.status == 201);
+        dav_response_free(&r);
+        CHECK(do_req("DELETE", "/impl/dupa.ics", NULL, &r) == DAV_OK);
+        CHECK(r.status == 204);
+        dav_response_free(&r);
+        CHECK(do_req("GET", "/impl2/dupb.ics", NULL, &r) == DAV_OK);
+        CHECK(r.status == 404);
+        dav_response_free(&r);
+        CHECK(do_req("DELETE", "/impl/imp.ics", NULL, &r) == DAV_OK);
+        CHECK(r.status == 204);
+        dav_response_free(&r);
+        CHECK(do_req("DELETE", "/impl/att.ics", NULL, &r) == DAV_OK);
+        CHECK(r.status == 204);
+        dav_response_free(&r);
+        CHECK(do_req("DELETE", "/impl/cli.ics", NULL, &r) == DAV_OK);
+        CHECK(r.status == 204);
+        dav_response_free(&r);
+    }
     /* POST somewhere else -> 405 */
     CHECK(do_req("POST", "/inbox", req_body, &r) == DAV_OK);
     CHECK(r.status == 405);

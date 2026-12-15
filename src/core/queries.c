@@ -476,6 +476,27 @@ static char *collection_tzid(dav_store_t *store, const char *path) {
     return tzid;
 }
 
+/* True when the collection is marked transparent via
+ * CALDAV:schedule-calendar-transp (RFC 6638 Sec. 9.1). Absent means
+ * opaque (the RFC default). */
+static bool collection_transparent(dav_store_t *store, const char *path) {
+    if (!store->ops->collection_info)
+        return false;
+    dav_collection_info_t info;
+    dav_collection_info_init(&info);
+    bool transparent = false;
+    if (store->ops->collection_info(store, path, &info) == DAV_OK) {
+        for (size_t i = 0; i < info.props.nprops; i++) {
+            const dav_prop_t *pr = &info.props.props[i];
+            if (strcmp(pr->local, "schedule-calendar-transp") == 0 && pr->value &&
+                strstr(pr->value, "transparent"))
+                transparent = true;
+        }
+    }
+    dav_collection_info_free(&info);
+    return transparent;
+}
+
 /* Depth: 1 lists members; 0/absent -> only the target itself.
  * Returns 0 ok. Members are stat'd by caller. */
 static int depth_of(const dav_request_t *req) {
@@ -510,7 +531,7 @@ static dav_err_t report_calendar_query(dav_store_t *store, const dav_request_t *
         return DAV_OK;
     }
     /* Floating times and DATE values take the collection timezone
-       (RFC 4791 Sec. 7.3); § expand below reads the same way. */
+       (RFC 4791 Sec. 7.3); Sec.  expand below reads the same way. */
     char *tzid = collection_tzid(store, req->path);
     ad_ical_set_default_zone(tzid);
     free(tzid);
@@ -753,6 +774,9 @@ static dav_err_t report_freebusy(dav_store_t *store, const dav_request_t *req, d
         resp->status = 403;
         return DAV_OK;
     }
+    /* RFC 6638 Sec. 9.1: a transparent collection contributes no
+     * busy time. */
+    bool transparent = collection_transparent(store, req->path);
 
     ad_buf_t periods;
     ad_buf_init(&periods);
@@ -775,7 +799,7 @@ static dav_err_t report_freebusy(dav_store_t *store, const dav_request_t *req, d
         }
     }
     for (size_t i = 0; i < ntargets; i++) {
-        if (targets[i].kind != DAV_RES_FILE)
+        if (transparent || targets[i].kind != DAV_RES_FILE)
             continue;
         ad_buf_t content;
         ad_buf_init(&content);

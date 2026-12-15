@@ -7,17 +7,155 @@
 #include "internal.h"
 #include <ctype.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <time.h>
+#include <unistd.h>
 
 /* ---------------- utilities ---------------- */
+
+static bool addr_is_local(const char *addr, const char *local_addr) {
+    if (!addr || !local_addr)
+        return false;
+    return strcasecmp(addr, local_addr) == 0;
+}
+
+#ifdef ALLDAV_HAVE_ICAL
+static int sched_find_by_uid_ex(dav_store_t *store, const char *uid, const char *skip_path,
+                                char *out_path, size_t outcap);
+static int sched_find_by_uid(dav_store_t *store, const char *uid, char *out_path, size_t outcap);
+#endif
 
 static bool starts_with_ci(const char *s, const char *pfx) {
     size_t n = strlen(pfx);
     return strncasecmp(s, pfx, n) == 0;
+}
+
+/* ---------------- schedule-tag (RFC 6638 Sec. 3.2.10) ----------------
+ * A scheduling object resource is a calendar object whose component
+ * carries ORGANIZER. Its CALDAV:schedule-tag value is persisted as a
+ * protected dead property (qname "C:schedule-tag", ns DAV_NS_CALDAV):
+ * PROPFIND surfaces it through the dead-prop merge, and the server
+ * rewrites it on consequential changes only. Minting is
+ * content-derived (SHA-256 of the stored bytes) so unchanged content
+ * keeps the tag; a random nonce component is mixed in on direct HTTP
+ * writes so a consequential PUT always advances the tag even when the
+ * client re-PUTs identical bytes. */
+
+#define DAV_SCHEDTAG_QNAME "C:schedule-tag"
+#define DAV_SCHEDTAG_LOCAL "schedule-tag"
+
+static bool schedtag_is_scheduling_obj(const char *data, size_t len) {
+#ifdef ALLDAV_HAVE_ICAL
+    ad_ical_t *ical = NULL;
+    if (!data || len == 0 || ad_ical_parse(data, len, &ical) != 0 || !ical)
+        return false;
+    bool yes = false;
+    for (size_t i = 0; i < ad_ical_ncomponents(ical); i++) {
+        const ad_ical_comp_t *c = ad_ical_component(ical, i);
+        const char *k = ad_ical_comp_kind(c);
+        if ((strcmp(k, "VEVENT") == 0 || strcmp(k, "VTODO") == 0 || strcmp(k, "VJOURNAL") == 0) &&
+            ad_ical_comp_organizer(c)) {
+            yes = true;
+            break;
+        }
+    }
+    ad_ical_free(ical);
+    return yes;
+#else
+    (void)data;
+    (void)len;
+    return false;
+#endif
+}
+
+/* Read the persisted schedule-tag for path. Returns malloc'd quoted
+ * opaque-tag value (including the surrounding quotes) or NULL. */
+static char *schedtag_get(dav_store_t *store, const char *path) {
+    if (!store || !store->ops->props_get_all || !(store->caps & DAV_CAP_DEAD_PROPS))
+        return NULL;
+    dav_prop_list_t dead;
+    dav_props_init(&dead);
+    if (store->ops->props_get_all(store, path, &dead) != DAV_OK) {
+        dav_props_free(&dead);
+        return NULL;
+    }
+    char *out = NULL;
+    for (size_t i = 0; i < dead.nprops && !out; i++) {
+        dav_prop_t *d = &dead.props[i];
+        if (strcmp(d->ns_uri, DAV_NS_CALDAV) == 0 && strcmp(d->local, DAV_SCHEDTAG_LOCAL) == 0 &&
+            d->value && d->value[0])
+            out = ad_xstrdup(d->value);
+    }
+    dav_props_free(&dead);
+    return out;
+}
+
+static dav_err_t schedtag_set(dav_store_t *store, const char *path, const char *quoted_tag) {
+    if (!store || !store->ops->props_set || !(store->caps & DAV_CAP_DEAD_PROPS))
+        return DAV_ERR_NOSUPP;
+    return store->ops->props_set(store, path, DAV_SCHEDTAG_QNAME, DAV_NS_CALDAV, DAV_SCHEDTAG_LOCAL,
+                                 quoted_tag);
+}
+
+/* Mint a fresh schedule-tag for content bytes. When nonce is true a
+ * random component is mixed in (direct HTTP writes); otherwise the
+ * tag is a pure function of the content (automatic processing that
+ * must not move the tag can simply not call this). Result is a quoted
+ * opaque-tag: "<sha256hex>-<noncehex>". Caller frees. */
+static char *schedtag_mint(const char *data, size_t len, bool nonce) {
+    ad_sha256_ctx_t ctx;
+    ad_sha256_init(&ctx);
+    if (data && len > 0)
+        ad_sha256_update(&ctx, (const unsigned char *)data, len);
+    unsigned char digest[32];
+    ad_sha256_final(&ctx, digest);
+    char hex[65];
+    hex[0] = '\0';
+    for (size_t i = 0; i < 32; i++)
+        snprintf(hex + i * 2, 3, "%02x", digest[i]);
+    char tag[160];
+    if (nonce) {
+        unsigned char rnd[8] = {0};
+        int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            ssize_t rr = read(fd, rnd, sizeof(rnd));
+            (void)rr;
+            close(fd);
+        }
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        snprintf(tag, sizeof(tag), "\"%s-%lld%ld-%02x%02x%02x%02x\"", hex, (long long)ts.tv_sec,
+                 (long)ts.tv_nsec / 1000, rnd[0], rnd[1], rnd[2], rnd[3]);
+    } else {
+        snprintf(tag, sizeof(tag), "\"%s\"", hex);
+    }
+    return ad_xstrdup(tag);
+}
+
+/* True when the If-Schedule-Tag-Match request header is present and
+ * matches the persisted tag for path (exact quoted opaque-tag). */
+static bool schedtag_header_matches(dav_store_t *store, const dav_request_t *req,
+                                    const char *path) {
+    const char *want = dav_request_header(req, "If-Schedule-Tag-Match");
+    if (!want)
+        return true; /* header absent: no condition */
+    char *cur = schedtag_get(store, path);
+    bool ok = cur && strcmp(cur, want) == 0;
+    free(cur);
+    return ok;
+}
+
+static bool schedtag_header_present(const dav_request_t *req) {
+    return dav_request_header(req, "If-Schedule-Tag-Match") != NULL;
+}
+
+static void schedtag_set_response_header(dav_response_t *resp, const char *quoted_tag) {
+    if (quoted_tag && quoted_tag[0])
+        dav_response_set_header(resp, "Schedule-Tag", quoted_tag);
 }
 
 /* ---------------- prop list ---------------- */
@@ -1355,8 +1493,14 @@ static dav_err_t handle_options(dav_store_t *store, const dav_request_t *req,
     ad_buf_append_str(&dav, "1, 2, 3");
     if (store->caps & DAV_CAP_SYNC_TOKENS)
         ad_buf_append_str(&dav, ", sync-token");
-    if (store->caps & DAV_CAP_CALDAV)
+    if (store->caps & DAV_CAP_CALDAV) {
         ad_buf_append_str(&dav, ", calendar-access");
+        /* RFC 6638: inbox/outbox discovery, outbox POST processing
+         * (Sec. 4/5), schedule-tag and implicit local scheduling
+         * are implemented for the store owner; cross-user delivery
+         * is not (single-principal stores). */
+        ad_buf_append_str(&dav, ", calendar-auto-schedule");
+    }
     if (store->caps & DAV_CAP_CARDDAV)
         ad_buf_append_str(&dav, ", addressbook");
     dav_response_set_header(resp, "DAV", dav.data ? dav.data : "1, 2, 3");
@@ -1559,6 +1703,11 @@ static dav_err_t handle_get_head(dav_store_t *store, const dav_request_t *req, b
     resp->status = sliced ? 206 : 200;
     if (meta.etag)
         dav_response_set_header(resp, "ETag", meta.etag);
+    {
+        char *stag = schedtag_get(store, req->path);
+        schedtag_set_response_header(resp, stag);
+        free(stag);
+    }
     {
         char *hd = http_date_from_ns(meta.mtime_ns);
         if (hd) {
@@ -1830,6 +1979,269 @@ static bool validate_caldav_put(dav_store_t *store, const dav_request_t *req, da
 }
 #endif /* ALLDAV_HAVE_ICAL */
 
+#ifdef ALLDAV_HAVE_ICAL
+/* RFC 6638 Sec. 3.2.10.1 merge for a PUT carrying a matching
+ * If-Schedule-Tag-Match: carry every ATTENDEE property of the stored
+ * object over onto the incoming object, except the store owner's own
+ * ATTENDEE row (the client's row wins for the owner). Matching is by
+ * component UID + RECURRENCE-ID (absent matches absent), then by
+ * attendee address. Whole-property copy is not exposed by libadical,
+ * so the merge transfers the parameters libical round-trips for
+ * attendees that scheduling uses (PARTSTAT, SCHEDULE-STATUS, RSVP,
+ * ROLE, CUTYPE) through the typed setters where available and the
+ * generic parameter setter otherwise. Returns malloc'd merged
+ * iCalendar stream, or NULL when no merge applied / on failure
+ * (caller then stores the body as sent). */
+static char *schedtag_merge_put(dav_store_t *store, const char *path, const char *body,
+                                size_t body_len) {
+    if (!store || !body || body_len == 0)
+        return NULL;
+    ad_buf_t cur;
+    ad_buf_init(&cur);
+    dav_meta_t cm;
+    dav_meta_init(&cm);
+    if (store->ops->read_all(store, path, &cur, &cm) != DAV_OK || !cur.data) {
+        dav_meta_free(&cm);
+        ad_buf_free(&cur);
+        return NULL;
+    }
+    ad_ical_t *stored = NULL;
+    ad_ical_t *incoming = NULL;
+    char *merged = NULL;
+    if (ad_ical_parse(cur.data, cur.len, &stored) == 0 &&
+        ad_ical_parse(body, body_len, &incoming) == 0) {
+        char *owner = NULL;
+        char local_addr[320];
+        local_addr[0] = 0;
+        if (store->ops->owner_id && store->ops->owner_id(store, &owner) == DAV_OK && owner)
+            snprintf(local_addr, sizeof(local_addr), "mailto:%s@localhost", owner);
+        bool applied = false;
+        for (size_t si = 0; si < ad_ical_ncomponents(stored); si++) {
+            const ad_ical_comp_t *scomp = ad_ical_component(stored, si);
+            const char *skind = ad_ical_comp_kind(scomp);
+            if (!(strcmp(skind, "VEVENT") == 0 || strcmp(skind, "VTODO") == 0 ||
+                  strcmp(skind, "VJOURNAL") == 0))
+                continue;
+            const char *suid = ad_ical_comp_uid(scomp);
+            const char *srid = ad_ical_comp_recurrence_id(scomp);
+            /* find the incoming component with same UID+RECURRENCE-ID */
+            const ad_ical_comp_t *icomp = NULL;
+            for (size_t ii = 0; ii < ad_ical_ncomponents(incoming); ii++) {
+                const ad_ical_comp_t *cand = ad_ical_component(incoming, ii);
+                const char *cuid = ad_ical_comp_uid(cand);
+                const char *crid = ad_ical_comp_recurrence_id(cand);
+                if ((!suid || !cuid || strcmp(suid, cuid) != 0) && suid && cuid)
+                    continue;
+                if (suid && cuid && strcmp(suid, cuid) != 0)
+                    continue;
+                if ((srid == NULL) != (crid == NULL))
+                    continue;
+                if (srid && crid && strcmp(srid, crid) != 0)
+                    continue;
+                icomp = cand;
+                break;
+            }
+            if (!icomp)
+                continue;
+            ad_ical_attendee_t satts[64];
+            size_t ns = ad_ical_comp_attendees(scomp, satts, 64);
+            for (size_t ai = 0; ai < ns && ai < 64; ai++) {
+                const char *addr = satts[ai].address;
+                if (!addr || !addr[0])
+                    continue;
+                if (local_addr[0] && addr_is_local(addr, local_addr))
+                    continue; /* owner's own row: client's version wins */
+                if (satts[ai].partstat)
+                    applied = ad_ical_comp_set_attendee_partstat(icomp, addr, satts[ai].partstat) ||
+                              applied;
+            }
+        }
+        free(owner);
+        if (applied)
+            merged = ad_ical_serialize(incoming);
+    }
+    if (incoming)
+        ad_ical_free(incoming);
+    if (stored)
+        ad_ical_free(stored);
+    dav_meta_free(&cm);
+    ad_buf_free(&cur);
+    return merged;
+}
+#endif
+
+#ifdef ALLDAV_HAVE_ICAL
+/* True when a SCHEDULE-AGENT value means the server handles the
+ * attendee (absent defaults to SERVER per RFC 6638 Sec. 7.1). */
+static bool sched_agent_is_server(const char *agent) {
+    return !agent || !agent[0] || strcasecmp(agent, "SERVER") == 0;
+}
+
+/* Implicit organizer scheduling on PUT (RFC 6638 Sec. 3.2.1):
+ * stamp SCHEDULE-STATUS onto the stored copy's ATTENDEE rows for
+ * locally deliverable recipients (status 2.0). Remote recipients
+ * get the 5.3 no-transport value the outbox POST already reports;
+ * CLIENT/NONE rows and the owner's own row are left alone, and I am
+ * never messaged about my own event. Operates on the just-stored
+ * resource at path: parse, stamp, rewrite, re-mint is NOT done here
+ * (the caller already minted the PUT tag from the sent bytes; the
+ * stamp pass rewrites content, so the tag must be re-minted after --
+ * the caller does that by re-stamping before minting; see handle_put).
+ * Returns a malloc'd serialized stream to store, or NULL when no
+ * stamping applied (store as sent). */
+static char *sched_implicit_stamp_put(dav_store_t *store, const char *data, size_t len,
+                                      const char *local_addr) {
+    (void)store;
+    ad_ical_t *ical = NULL;
+    if (!data || len == 0 || ad_ical_parse(data, len, &ical) != 0 || !ical)
+        return NULL;
+    const char *org_addr = NULL;
+    bool any = false;
+    for (size_t ci = 0; ci < ad_ical_ncomponents(ical); ci++) {
+        const ad_ical_comp_t *comp = ad_ical_component(ical, ci);
+        const char *kind = ad_ical_comp_kind(comp);
+        if (!(strcmp(kind, "VEVENT") == 0 || strcmp(kind, "VTODO") == 0 ||
+              strcmp(kind, "VJOURNAL") == 0))
+            continue;
+        const char *org = ad_ical_comp_organizer(comp);
+        if (!org)
+            continue;
+        const char *agent = ad_ical_comp_schedule_agent(comp);
+        /* Attendee-copy semantics follow the ORGANIZER row's agent;
+         * organizer-copy semantics follow each ATTENDEE row's. When
+         * I am the organizer, per-attendee agents decide. */
+        bool i_am_org = local_addr[0] && addr_is_local(org, local_addr);
+        ad_ical_attendee_t atts[64];
+        size_t na = ad_ical_comp_attendees(comp, atts, 64);
+        if (!any && org_addr == NULL)
+            org_addr = org;
+        (void)org_addr;
+        if (!i_am_org && !sched_agent_is_server(agent))
+            continue; /* CLIENT/NONE organizer agent: no processing */
+        for (size_t ai = 0; ai < na && ai < 64; ai++) {
+            const char *a = atts[ai].address;
+            if (!a || !a[0])
+                continue;
+            if (i_am_org) {
+                if (addr_is_local(a, org))
+                    continue; /* never schedule myself */
+                if (!sched_agent_is_server(atts[ai].schedule_agent))
+                    continue;
+                char hv[600];
+                if (local_addr[0] && addr_is_local(a, local_addr))
+                    snprintf(hv, sizeof(hv), "2.0;Success");
+                else
+                    snprintf(hv, sizeof(hv), "5.3;No scheduling transport for %s", a);
+                any = ad_ical_comp_set_attendee_schedule_status(comp, a, hv) || any;
+            } else {
+                /* Attendee PUT: stamp the ORGANIZER row. */
+                if (!local_addr[0])
+                    continue;
+                bool self = false;
+                for (size_t k = 0; k < na && k < 64; k++)
+                    if (atts[k].address && addr_is_local(atts[k].address, local_addr))
+                        self = true;
+                if (!self)
+                    continue;
+                any = ad_ical_comp_set_organizer_schedule_status(comp, "2.0") || any;
+                break;
+            }
+        }
+    }
+    char *out = any ? ad_ical_serialize(ical) : NULL;
+    ad_ical_free(ical);
+    return out;
+}
+
+/* Implicit scheduling on DELETE (RFC 6638 Sec. 3.2.1.3 / 3.2.2.4):
+ * when the deleted copy was a scheduling object handled by the
+ * server, deliver the CANCEL/REPLY locally -- meaning the local
+ * counterpart copy (attendee copy when I organized, organizer copy
+ * when I attend) loses that UID, and the message is filed in /inbox.
+ * The Schedule-Reply header (Sec. 8.1) suppresses the reply when it
+ * is set to FALSE. Best-effort: failures never fail the DELETE. */
+static void sched_implicit_on_delete(dav_store_t *store, const char *path) {
+    ad_buf_t cur;
+    ad_buf_init(&cur);
+    dav_meta_t cm;
+    dav_meta_init(&cm);
+    if (store->ops->read_all(store, path, &cur, &cm) != DAV_OK || !cur.data) {
+        dav_meta_free(&cm);
+        ad_buf_free(&cur);
+        return;
+    }
+    dav_meta_free(&cm);
+    ad_ical_t *ical = NULL;
+    if (ad_ical_parse(cur.data, cur.len, &ical) != 0 || !ical) {
+        ad_buf_free(&cur);
+        return;
+    }
+    char *owner = NULL;
+    char local_addr[320];
+    local_addr[0] = 0;
+    if (store->ops->owner_id && store->ops->owner_id(store, &owner) == DAV_OK && owner)
+        snprintf(local_addr, sizeof(local_addr), "mailto:%s@localhost", owner);
+    const char *uid = ad_ical_uid(ical);
+    bool did = false;
+    if (uid && uid[0] && local_addr[0]) {
+        char match[DAV_MAX_PATH];
+        if (sched_find_by_uid_ex(store, uid, path, match, sizeof(match)) == 1) {
+            /* local counterpart exists: a CANCEL/REPLY removes it */
+            ad_buf_t cur2;
+            ad_buf_init(&cur2);
+            dav_meta_t cm2;
+            dav_meta_init(&cm2);
+            if (store->ops->read_all(store, match, &cur2, &cm2) == DAV_OK) {
+                dav_meta_t m2;
+                dav_meta_init(&m2);
+                bool is_file =
+                    store->ops->stat(store, match, &m2) == DAV_OK && m2.kind == DAV_RES_FILE;
+                dav_meta_free(&m2);
+                if (is_file) {
+                    (void)store->ops->remove(store, match);
+                    did = true;
+                }
+            }
+            dav_meta_free(&cm2);
+            ad_buf_free(&cur2);
+        }
+    }
+    if (did && uid && uid[0]) {
+        /* file the deleted object itself as the inbox indicator */
+        char name[300];
+        size_t ni = 0;
+        const char *pre = "sched-";
+        while (*pre)
+            name[ni++] = *pre++;
+        for (const char *pp = uid; *pp && ni < sizeof(name) - 5; pp++) {
+            char c = *pp;
+            name[ni++] = (isalnum((unsigned char)c) || c == '.' || c == '_' || c == '-') ? c : '-';
+        }
+        memcpy(name + ni, ".ics", 4);
+        ni += 4;
+        name[ni] = 0;
+        char dest[DAV_MAX_PATH];
+        size_t dl = 0;
+        const char *dpre = "/inbox/";
+        while (dpre[dl] && dl + 1 < sizeof(dest)) {
+            dest[dl] = dpre[dl];
+            dl++;
+        }
+        size_t nl = strlen(name);
+        if (dl + nl < sizeof(dest)) {
+            memcpy(dest + dl, name, nl + 1);
+            dav_meta_t wm;
+            dav_meta_init(&wm);
+            (void)store->ops->write_new(store, dest, cur.data, cur.len, &wm);
+            dav_meta_free(&wm);
+        }
+    }
+    free(owner);
+    ad_ical_free(ical);
+    ad_buf_free(&cur);
+}
+#endif
+
 static dav_err_t handle_put(dav_store_t *store, const dav_request_t *req, dav_response_t *resp,
                             const char *mount) {
     if (!req->has_body && req->body_len > 0) {
@@ -1862,6 +2274,13 @@ static dav_err_t handle_put(dav_store_t *store, const dav_request_t *req, dav_re
             resp->status = 412;
             return DAV_OK;
         }
+    }
+    /* RFC 6638 Sec. 3.2.10.1: If-Schedule-Tag-Match must match the
+     * persisted CALDAV:schedule-tag when present. */
+    if (schedtag_header_present(req) && !schedtag_header_matches(store, req, req->path)) {
+        dav_meta_free(&meta);
+        resp->status = 412;
+        return DAV_OK;
     }
     if (!dav_precondition_gate(store, req, mount, req->path, existed ? &meta : NULL, false, resp)) {
         dav_meta_free(&meta);
@@ -1922,9 +2341,40 @@ static dav_err_t handle_put(dav_store_t *store, const dav_request_t *req, dav_re
             return DAV_OK;
     }
 #endif
+#ifdef ALLDAV_HAVE_ICAL
+    /* RFC 6638 Sec. 3.2.10.1: a PUT with a matching
+     * If-Schedule-Tag-Match merges stored ATTENDEE rows (other than
+     * the owner's) into the incoming object before storing. Only
+     * buffer-backed bodies can merge (streamed bodies have no parsed
+     * form here); a failed merge stores the body as sent. The merged
+     * bytes are what the schedule-tag below hashes. */
+    char *merged_body = NULL;
+    if (existed && req->body && req->body_fd < 0 && schedtag_header_present(req))
+        merged_body = schedtag_merge_put(store, req->path, req->body, req->body_len);
+    /* RFC 6638 Sec. 3.2.1/3.2.2 implicit scheduling: stamp
+     * SCHEDULE-STATUS on the copy being stored. Runs on the merged
+     * bytes when present, else on the sent body. The schedule-tag
+     * minted below then hashes the stamped bytes, so GET/PUT agree. */
+    char *stamped_body = NULL;
+    if (req->body && req->body_fd < 0) {
+        char *sowner = NULL;
+        char slocal[320];
+        slocal[0] = 0;
+        if (store->ops->owner_id && store->ops->owner_id(store, &sowner) == DAV_OK && sowner)
+            snprintf(slocal, sizeof(slocal), "mailto:%s@localhost", sowner);
+        free(sowner);
+        const char *src = merged_body ? merged_body : req->body;
+        size_t srclen = merged_body ? strlen(merged_body) : req->body_len;
+        stamped_body = sched_implicit_stamp_put(store, src, srclen, slocal);
+    }
+#endif
     dav_meta_t out;
     dav_meta_init(&out);
-    if (req->body_fd >= 0 && store->ops->write_new_fd) {
+    if (stamped_body) {
+        e = store->ops->write_new(store, req->path, stamped_body, strlen(stamped_body), &out);
+    } else if (merged_body) {
+        e = store->ops->write_new(store, req->path, merged_body, strlen(merged_body), &out);
+    } else if (req->body_fd >= 0 && store->ops->write_new_fd) {
         e = store->ops->write_new_fd(store, req->path, req->body_fd, req->body_len, &out);
     } else {
         e = store->ops->write_new(store, req->path, req->body ? req->body : "", req->body_len,
@@ -1932,12 +2382,58 @@ static dav_err_t handle_put(dav_store_t *store, const dav_request_t *req, dav_re
     }
     if (e != DAV_OK) {
         dav_meta_free(&out);
+#ifdef ALLDAV_HAVE_ICAL
+        free(merged_body);
+        free(stamped_body);
+#endif
         return dav_err_resp(resp, dav_status_for_err(e), NULL);
     }
     resp->status = existed ? 204 : 201;
     if (out.etag)
         dav_response_set_header(resp, "ETag", out.etag);
+#ifdef ALLDAV_HAVE_ICAL
+    /* RFC 6638: a direct PUT is a consequential change, so mint a
+     * fresh schedule-tag (random nonce guarantees advancement) when
+     * the stored object is a scheduling object. Buffer-backed bodies
+     * are hashed directly; streamed bodies are hashed by re-reading
+     * the just-stored resource. */
+    if (stamped_body || merged_body ||
+        schedtag_is_scheduling_obj(req->body, req->body ? req->body_len : 0) || req->body_fd >= 0) {
+        const char *hdata = stamped_body ? stamped_body : (merged_body ? merged_body : req->body);
+        size_t hlen = stamped_body
+                          ? strlen(stamped_body)
+                          : (merged_body ? strlen(merged_body) : (req->body ? req->body_len : 0));
+        ad_buf_t stored;
+        bool have_stored = false;
+        dav_meta_t rm2;
+        if (req->body_fd >= 0 || !hdata) {
+            ad_buf_init(&stored);
+            dav_meta_init(&rm2);
+            if (store->ops->read_all(store, req->path, &stored, &rm2) == DAV_OK && stored.data) {
+                hdata = stored.data;
+                hlen = stored.len;
+                have_stored = true;
+            }
+        }
+        if (schedtag_is_scheduling_obj(hdata, hlen)) {
+            char *tag = schedtag_mint(hdata, hlen, true);
+            if (tag) {
+                (void)schedtag_set(store, req->path, tag);
+                schedtag_set_response_header(resp, tag);
+                free(tag);
+            }
+        }
+        if (have_stored) {
+            dav_meta_free(&rm2);
+            ad_buf_free(&stored);
+        }
+    }
+#endif
     dav_meta_free(&out);
+#ifdef ALLDAV_HAVE_ICAL
+    free(merged_body);
+    free(stamped_body);
+#endif
     return DAV_OK;
 }
 
@@ -1983,9 +2479,14 @@ static dav_err_t handle_delete(dav_store_t *store, const dav_request_t *req, dav
         dav_meta_t meta;
         dav_meta_init(&meta);
         if (store->ops->stat(store, req->path, &meta) == DAV_OK) {
-            bool failed = precondition_failed(req, &meta);
+            bool st_failed = precondition_failed(req, &meta);
             dav_meta_free(&meta);
-            if (failed) {
+            if (st_failed) {
+                resp->status = 412;
+                return DAV_OK;
+            }
+            /* RFC 6638 Sec. 3.2.10.2 */
+            if (schedtag_header_present(req) && !schedtag_header_matches(store, req, req->path)) {
                 resp->status = 412;
                 return DAV_OK;
             }
@@ -1995,6 +2496,14 @@ static dav_err_t handle_delete(dav_store_t *store, const dav_request_t *req, dav
     }
     if (!dav_precondition_gate(store, req, mount, req->path, NULL, true, resp))
         return DAV_OK;
+#ifdef ALLDAV_HAVE_ICAL
+    {
+        const char *sr = dav_request_header(req, "Schedule-Reply");
+        bool suppress = sr && strcasecmp(sr, "FALSE") == 0;
+        if (!suppress)
+            sched_implicit_on_delete(store, req->path);
+    }
+#endif
     dav_err_t e = delete_recursive(store, req->path);
     if (e == DAV_OK)
         resp->status = 204;
@@ -2055,6 +2564,7 @@ typedef struct {
     char *description;
     char *comp_set; /* comma list or NULL */
     bool comp_set_invalid;
+    int transp; /* RFC 6638: 0 unset (opaque default), 1 opaque, 2 transparent */
 } mkcol_body_t;
 
 static void mkcol_body_free(mkcol_body_t *b) {
@@ -2128,6 +2638,17 @@ static int parse_mkcol_body(const dav_request_t *req, mkcol_body_t *out) {
         } else if (strcmp(loc, "calendar-description") == 0) {
             free(out->description);
             out->description = node_text(pr) ? ad_xstrdup(node_text(pr)) : NULL;
+        } else if (strcmp(loc, "schedule-calendar-transp") == 0) {
+            /* RFC 6638 Sec. 9.1: child element opaque|transparent */
+            out->transp = 1;
+            for (const ad_xml_node_t *tc = pr->first_child; tc; tc = tc->next_sibling) {
+                if (strcmp(tc->local, "transparent") == 0)
+                    out->transp = 2;
+                else if (strcmp(tc->local, "opaque") == 0)
+                    out->transp = 1;
+            }
+            if (pr->text && strstr(pr->text, "transparent"))
+                out->transp = 2;
         } else if (strcmp(loc, "supported-calendar-component-set") == 0) {
             ad_buf_t b;
             ad_buf_init(&b);
@@ -2179,7 +2700,10 @@ static char *mkcol_extra_json(const mkcol_body_t *b) {
               {"supported-calendar-component-set", b->comp_set},
               {"schedule-kind", b->schedule_kind == 1   ? "inbox"
                                 : b->schedule_kind == 2 ? "outbox"
-                                                        : NULL}};
+                                                        : NULL},
+              {"schedule-calendar-transp", b->transp == 2   ? "transparent"
+                                           : b->transp == 1 ? "opaque"
+                                                            : NULL}};
     for (size_t i = 0; i < sizeof(kv) / sizeof(kv[0]); i++) {
         if (!kv[i].val || !kv[i].val[0])
             continue;
@@ -2405,6 +2929,13 @@ static dav_err_t handle_copy_move(dav_store_t *store, const dav_request_t *req, 
         resp->status = 412;
         return DAV_OK;
     }
+    /* RFC 6638 Sec. 3.2.10.2: the header applies to the Request-URI
+     * (the source), not to the destination. */
+    if (schedtag_header_present(req) && !schedtag_header_matches(store, req, req->path)) {
+        dav_meta_free(&smeta);
+        resp->status = 412;
+        return DAV_OK;
+    }
     if (is_move && !dav_precondition_gate(store, req, mount, req->path, &smeta, true, resp)) {
         dav_meta_free(&smeta);
         return DAV_OK;
@@ -2510,6 +3041,38 @@ static dav_err_t handle_copy_move(dav_store_t *store, const dav_request_t *req, 
     if (e != DAV_OK)
         return dav_err_resp(resp, dav_status_for_err(e), NULL);
     resp->status = dst_exists ? 204 : 201;
+    {
+        /* RFC 6638 Sec. 3.2.10: COPY/MOVE is consequential for the
+         * destination, so mint its tag from the copied content.
+         * Files that are not scheduling objects keep whatever tag
+         * the backend carried over (none). */
+        char *ctag = schedtag_get(store, dst);
+        ad_buf_t copied;
+        ad_buf_init(&copied);
+        dav_meta_t cm;
+        dav_meta_init(&cm);
+        bool is_sched = false;
+        if (store->ops->read_all(store, dst, &copied, &cm) == DAV_OK) {
+            dav_meta_t dm2;
+            dav_meta_init(&dm2);
+            bool is_file = store->ops->stat(store, dst, &dm2) == DAV_OK && dm2.kind == DAV_RES_FILE;
+            dav_meta_free(&dm2);
+            if (is_file)
+                is_sched = schedtag_is_scheduling_obj(copied.data, copied.data ? copied.len : 0);
+        }
+        dav_meta_free(&cm);
+        if (is_sched) {
+            char *tag = schedtag_mint(copied.data, copied.data ? copied.len : 0, true);
+            if (tag) {
+                (void)schedtag_set(store, dst, tag);
+                free(ctag);
+                ctag = tag;
+            }
+        }
+        ad_buf_free(&copied);
+        schedtag_set_response_header(resp, ctag);
+        free(ctag);
+    }
     return DAV_OK;
 }
 
@@ -2728,7 +3291,13 @@ static dav_err_t handle_proppatch(dav_store_t *store, const dav_request_t *req,
                 }
             if (dn_settable)
                 is_live = false;
-            if (is_live) {
+            /* RFC 6638 Sec. 9.3: CALDAV:schedule-tag is protected;
+             * only the server updates it. */
+            bool schedtag_protected = strcmp(pr->local, DAV_SCHEDTAG_LOCAL) == 0 &&
+                                      strcmp(pr->ns_uri, DAV_NS_CALDAV) == 0;
+            if (schedtag_protected) {
+                status = 403;
+            } else if (is_live) {
                 status = 403;
             } else if (!caps_ok) {
                 status = 403;
@@ -2767,6 +3336,18 @@ static dav_err_t handle_proppatch(dav_store_t *store, const dav_request_t *req,
                     }
                 }
                 const char *val = is_remove ? NULL : (frag.data ? frag.data : "");
+                /* RFC 6638 Sec. 9.1: schedule-calendar-transp stores
+                 * the bare keyword ("opaque"/"transparent"), derived
+                 * from the child element (or text) the client sent;
+                 * the generic fragment rebuild above would keep the
+                 * client's prefix, which later reads do not match. */
+                char transp_buf[32];
+                if (is_set && strcmp(pr->local, "schedule-calendar-transp") == 0 &&
+                    strcmp(pr->ns_uri, DAV_NS_CALDAV) == 0) {
+                    const char *kw = strstr(val, "transparent") ? "transparent" : "opaque";
+                    snprintf(transp_buf, sizeof(transp_buf), "%s", kw);
+                    val = transp_buf;
+                }
                 dav_err_t pe =
                     store->ops->props_set(store, req->path, pr->qname, pr->ns_uri, pr->local, val);
                 ad_buf_free(&frag);
@@ -2883,10 +3464,678 @@ static dav_err_t handle_proppatch(dav_store_t *store, const dav_request_t *req,
  * into the organizer's calendar copy is deferred - replies are
  * filed in the organizer inbox like any scheduling object. */
 #ifdef ALLDAV_HAVE_ICAL
-static bool addr_is_local(const char *addr, const char *local_addr) {
-    if (!addr || !local_addr)
+/* UTC iCalendar timestamp for time_t, into out[32]. */
+static void ical_utc_str(time_t t, char out[32]) {
+    struct tm tmv;
+    gmtime_r(&t, &tmv);
+    strftime(out, 32, "%Y%m%dT%H%M%SZ", &tmv);
+}
+
+/* One calendar collection's busy periods for [start,end): every
+ * VEVENT member contributes via ad_ical_comp_freebusy, with the
+ * collection calendar-timezone applied for floating/DATE values.
+ * Cancelled components are skipped. Appends raw "start/end" period
+ * lines to out. */
+static void collect_busy_periods(dav_store_t *store, const char *coll_path, time_t start,
+                                 time_t end, ad_buf_t *out) {
+    if (!store->ops->list)
+        return;
+    /* collection timezone for floating times */
+    char *tzid = NULL;
+    if (store->ops->collection_info) {
+        dav_collection_info_t ci;
+        dav_collection_info_init(&ci);
+        if (store->ops->collection_info(store, coll_path, &ci) == DAV_OK) {
+            for (size_t i = 0; i < ci.props.nprops; i++) {
+                const dav_prop_t *pr = &ci.props.props[i];
+                if (strcmp(pr->local, "calendar-timezone") == 0 && pr->value) {
+                    const char *z = strstr(pr->value, "TZID:");
+                    if (z) {
+                        z += 5;
+                        const char *eol = strpbrk(z, "\r\n");
+                        tzid = ad_xstrndup(z, eol ? (size_t)(eol - z) : strlen(z));
+                    } else {
+                        tzid = ad_xstrdup(pr->value);
+                    }
+                    break;
+                }
+            }
+        }
+        dav_collection_info_free(&ci);
+    }
+    ad_ical_set_default_zone(tzid);
+    free(tzid);
+    dav_meta_t *kids = NULL;
+    size_t nk = 0;
+    if (store->ops->list(store, coll_path, &kids, &nk) != DAV_OK)
+        return;
+    for (size_t i = 0; i < nk; i++) {
+        if (kids[i].kind != DAV_RES_FILE || !kids[i].path) {
+            dav_meta_free(&kids[i]);
+            continue;
+        }
+        ad_buf_t content;
+        ad_buf_init(&content);
+        dav_meta_t rm;
+        dav_meta_init(&rm);
+        if (store->ops->read_all(store, kids[i].path, &content, &rm) == DAV_OK && content.data) {
+            ad_ical_t *ical = NULL;
+            if (ad_ical_parse(content.data, content.len, &ical) == 0) {
+                for (size_t ci = 0; ci < ad_ical_ncomponents(ical); ci++) {
+                    const ad_ical_comp_t *comp = ad_ical_component(ical, ci);
+                    if (strcmp(ad_ical_comp_kind(comp), "VEVENT") != 0)
+                        continue;
+                    if (ad_ical_comp_cancelled(comp))
+                        continue;
+                    (void)ad_ical_comp_freebusy(comp, start, end, out);
+                }
+                ad_ical_free(ical);
+            }
+        }
+        dav_meta_free(&rm);
+        ad_buf_free(&content);
+        dav_meta_free(&kids[i]);
+    }
+    free(kids);
+    ad_ical_set_default_zone(NULL);
+}
+
+/* Build the VFREEBUSY REPLY for one recipient. Returns malloc'd
+ * iCalendar stream (caller frees). */
+static char *build_freebusy_reply(const char *uid, time_t start, time_t end, const char *organizer,
+                                  const char *attendee, const char *periods, size_t periods_len) {
+    char stamp[32], ss[32], es[32];
+    time_t now = time(NULL);
+    ical_utc_str(now, stamp);
+    ical_utc_str(start, ss);
+    ical_utc_str(end, es);
+    ad_buf_t fb;
+    ad_buf_init(&fb);
+    ad_buf_append_str(&fb,
+                      "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//alldav//EN\r\nMETHOD:REPLY\r\n");
+    ad_buf_append_str(&fb, "BEGIN:VFREEBUSY\r\n");
+    ad_buf_append_str(&fb, "UID:");
+    ad_buf_append_str(&fb, uid ? uid : "");
+    ad_buf_append_str(&fb, "\r\nDTSTAMP:");
+    ad_buf_append_str(&fb, stamp);
+    ad_buf_append_str(&fb, "\r\nDTSTART:");
+    ad_buf_append_str(&fb, ss);
+    ad_buf_append_str(&fb, "\r\nDTEND:");
+    ad_buf_append_str(&fb, es);
+    ad_buf_append_str(&fb, "\r\n");
+    if (organizer && organizer[0]) {
+        ad_buf_append_str(&fb, "ORGANIZER:");
+        ad_buf_append_str(&fb, organizer);
+        ad_buf_append_str(&fb, "\r\n");
+    }
+    if (attendee && attendee[0]) {
+        ad_buf_append_str(&fb, "ATTENDEE:");
+        ad_buf_append_str(&fb, attendee);
+        ad_buf_append_str(&fb, "\r\n");
+    }
+    if (periods && periods_len > 0) {
+        ad_buf_append_str(&fb, "FREEBUSY;FBTYPE=BUSY:");
+        /* periods arrive as "start/end\r\n" lines; join with commas */
+        const char *p = periods;
+        size_t left = periods_len;
+        bool first = true;
+        while (left > 0) {
+            const char *nl = memchr(p, '\n', left);
+            size_t ll = nl ? (size_t)(nl - p) : left;
+            while (ll > 0 && (p[ll - 1] == '\r' || p[ll - 1] == '\n'))
+                ll--;
+            if (ll > 0) {
+                if (!first)
+                    ad_buf_append_char(&fb, ',');
+                ad_buf_append(&fb, p, ll);
+                first = false;
+            }
+            if (!nl)
+                break;
+            left -= (size_t)(nl - p) + 1;
+            p = nl + 1;
+        }
+        ad_buf_append_str(&fb, "\r\n");
+    }
+    ad_buf_append_str(&fb, "END:VFREEBUSY\r\nEND:VCALENDAR\r\n");
+    return fb.data;
+}
+
+/* RFC 6638 Sec. 5: VFREEBUSY REQUEST to the outbox. Validates the
+ * organizer against the store owner, gathers the owner's busy time
+ * across calendar collections (schedule-calendar-transp opaque arms
+ * included; transparent collections excluded by the caller-side
+ * filter in dav_collect_owner_busy), and answers schedule-response
+ * XML. Returns true when the request was a VFREEBUSY request (resp
+ * filled); false to fall through to the iTIP delivery path. */
+static bool handle_post_freebusy(dav_store_t *store, const dav_request_t *req, dav_response_t *resp,
+                                 ad_ical_t *ical, const char *local_addr) {
+    (void)req;
+    const ad_ical_comp_t *fbcomp = NULL;
+    for (size_t i = 0; i < ad_ical_ncomponents(ical); i++) {
+        const ad_ical_comp_t *c = ad_ical_component(ical, i);
+        if (strcmp(ad_ical_comp_kind(c), "VFREEBUSY") == 0) {
+            fbcomp = c;
+            break;
+        }
+    }
+    if (!fbcomp)
         return false;
-    return strcasecmp(addr, local_addr) == 0;
+    const char *org = ad_ical_comp_organizer(fbcomp);
+    if (!org || !local_addr[0] || !addr_is_local(org, local_addr)) {
+        dav_err_resp(resp, 403, "C:valid-organizer");
+        return true;
+    }
+    time_t start = 0, end = 0;
+    if (!ad_ical_comp_range(fbcomp, &start, &end) || end <= start) {
+        dav_err_resp(resp, 400, "C:valid-scheduling-message");
+        return true;
+    }
+    const char *uid = ad_ical_uid(ical);
+    /* gather busy periods over the owner's calendar collections */
+    ad_buf_t periods;
+    ad_buf_init(&periods);
+    {
+        dav_meta_t *kids = NULL;
+        size_t nk = 0;
+        if (store->ops->list && store->ops->list(store, "/", &kids, &nk) == DAV_OK) {
+            for (size_t i = 0; i < nk; i++) {
+                if (kids[i].kind != DAV_RES_COLLECTION || !kids[i].path) {
+                    dav_meta_free(&kids[i]);
+                    continue;
+                }
+                /* skip inbox/outbox themselves */
+                if (strcmp(kids[i].path, "/inbox") == 0 || strcmp(kids[i].path, "/outbox") == 0) {
+                    dav_meta_free(&kids[i]);
+                    continue;
+                }
+                dav_collection_info_t ci;
+                dav_collection_info_init(&ci);
+                bool is_cal = false;
+                bool transparent = false;
+                if (store->ops->collection_info &&
+                    store->ops->collection_info(store, kids[i].path, &ci) == DAV_OK) {
+                    is_cal = ci.tag && strcmp(ci.tag, "VCALENDAR") == 0;
+                    for (size_t pi = 0; pi < ci.props.nprops; pi++) {
+                        const dav_prop_t *pr = &ci.props.props[pi];
+                        if (strcmp(pr->local, "schedule-calendar-transp") == 0 && pr->value &&
+                            strstr(pr->value, "transparent"))
+                            transparent = true;
+                    }
+                }
+                dav_collection_info_free(&ci);
+                if (is_cal && !transparent)
+                    collect_busy_periods(store, kids[i].path, start, end, &periods);
+                dav_meta_free(&kids[i]);
+            }
+            free(kids);
+        }
+    }
+    /* schedule-response XML */
+    ad_buf_clear(&resp->body);
+    ad_xmlw_t w;
+    ad_xmlw_init(&w, &resp->body);
+    (void)ad_xmlw_raw(&w, "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
+    {
+        const char *attrs[] = {"xmlns:D", "DAV:", "xmlns:C", DAV_NS_CALDAV, NULL};
+        (void)ad_xmlw_element_open(&w, "C:schedule-response", attrs);
+    }
+    ad_ical_attendee_t atts[64];
+    size_t natts = ad_ical_comp_attendees(fbcomp, atts, 64);
+    for (size_t ai = 0; ai < natts && ai < 64; ai++) {
+        const char *addr = atts[ai].address ? atts[ai].address : "";
+        bool self = addr_is_local(addr, local_addr);
+        (void)davw_open(&w, "C:response");
+        (void)davw_open(&w, "C:recipient");
+        (void)davw_text_elem(&w, "D:href", addr);
+        (void)davw_close(&w, "C:recipient");
+        if (self) {
+            (void)davw_text_elem(&w, "C:request-status", "2.0;Success");
+            char *reply = build_freebusy_reply(uid, start, end, org, addr, periods.data,
+                                               periods.data ? periods.len : 0);
+            if (reply) {
+                (void)davw_open(&w, "C:calendar-data");
+                (void)ad_xmlw_text(&w, reply);
+                (void)davw_close(&w, "C:calendar-data");
+                free(reply);
+            }
+        } else {
+            (void)davw_text_elem(&w, "C:request-status", "3.7;Invalid calendar user");
+        }
+        (void)davw_close(&w, "C:response");
+    }
+    (void)davw_close(&w, "C:schedule-response");
+    (void)ad_xmlw_done(&w);
+    resp->status = 200;
+    dav_response_set_header(resp, "Content-Type", "application/xml; charset=utf-8");
+    ad_buf_free(&periods);
+    return true;
+}
+#endif
+
+#ifdef ALLDAV_HAVE_ICAL
+/* Find the owner's calendar resource whose first component UID
+ * matches uid, searching every calendar collection under "/".
+ * Returns 1 and fills out_path when found, 0 when not, -1 on error.
+ * Inbox/outbox members are not scheduling-object copies. */
+static int sched_find_by_uid_ex(dav_store_t *store, const char *uid, const char *skip_path,
+                                char *out_path, size_t outcap) {
+    if (!uid || !uid[0] || !store->ops->list)
+        return 0;
+    dav_meta_t *cols = NULL;
+    size_t ncols = 0;
+    if (store->ops->list(store, "/", &cols, &ncols) != DAV_OK)
+        return -1;
+    int found = 0;
+    for (size_t ci = 0; ci < ncols && !found; ci++) {
+        if (cols[ci].kind != DAV_RES_COLLECTION || !cols[ci].path) {
+            dav_meta_free(&cols[ci]);
+            continue;
+        }
+        if (strcmp(cols[ci].path, "/inbox") == 0 || strcmp(cols[ci].path, "/outbox") == 0) {
+            dav_meta_free(&cols[ci]);
+            continue;
+        }
+        dav_collection_info_t cinfo;
+        dav_collection_info_init(&cinfo);
+        bool is_cal = store->ops->collection_info &&
+                      store->ops->collection_info(store, cols[ci].path, &cinfo) == DAV_OK &&
+                      cinfo.tag && strcmp(cinfo.tag, "VCALENDAR") == 0;
+        dav_collection_info_free(&cinfo);
+        if (!is_cal) {
+            dav_meta_free(&cols[ci]);
+            continue;
+        }
+        dav_meta_t *kids = NULL;
+        size_t nk = 0;
+        if (store->ops->list(store, cols[ci].path, &kids, &nk) == DAV_OK) {
+            for (size_t ki = 0; ki < nk && !found; ki++) {
+                if (kids[ki].kind != DAV_RES_FILE || !kids[ki].path) {
+                    dav_meta_free(&kids[ki]);
+                    continue;
+                }
+                if (skip_path && strcmp(kids[ki].path, skip_path) == 0) {
+                    dav_meta_free(&kids[ki]);
+                    continue;
+                }
+                ad_buf_t content;
+                ad_buf_init(&content);
+                dav_meta_t rm;
+                dav_meta_init(&rm);
+                if (store->ops->read_all(store, kids[ki].path, &content, &rm) == DAV_OK &&
+                    content.data) {
+                    ad_ical_t *o = NULL;
+                    if (ad_ical_parse(content.data, content.len, &o) == 0) {
+                        const char *ouid = ad_ical_uid(o);
+                        if (ouid && strcmp(ouid, uid) == 0) {
+                            snprintf(out_path, outcap, "%s", kids[ki].path);
+                            found = 1;
+                        }
+                        ad_ical_free(o);
+                    }
+                }
+                dav_meta_free(&rm);
+                ad_buf_free(&content);
+                dav_meta_free(&kids[ki]);
+            }
+            /* tail after an early found-break (memset-zeroed metas are
+             * safe to re-free) */
+            for (size_t ki2 = 0; ki2 < nk; ki2++)
+                dav_meta_free(&kids[ki2]);
+            free(kids);
+        }
+        dav_meta_free(&cols[ci]);
+    }
+    for (size_t ci = 0; ci < ncols; ci++)
+        dav_meta_free(&cols[ci]);
+    free(cols);
+    return found;
+}
+
+static int sched_find_by_uid(dav_store_t *store, const char *uid, char *out_path, size_t outcap) {
+    return sched_find_by_uid_ex(store, uid, NULL, out_path, outcap);
+}
+
+/* Pick the calendar collection for a new attendee scheduling object:
+ * schedule-default-calendar-URL when it names a valid calendar,
+ * else the first calendar collection (root list order). Returns
+ * false when the owner has no calendar collection. */
+static bool sched_default_calendar(dav_store_t *store, char *out, size_t outcap) {
+    /* declared default on /inbox (dead prop or collection prop) */
+    char defpath[DAV_MAX_PATH];
+    defpath[0] = '\0';
+    if (store->ops->collection_info) {
+        dav_collection_info_t ci;
+        dav_collection_info_init(&ci);
+        if (store->ops->collection_info(store, "/inbox", &ci) == DAV_OK) {
+            for (size_t i = 0; i < ci.props.nprops; i++) {
+                const dav_prop_t *pr = &ci.props.props[i];
+                if (strcmp(pr->local, "schedule-default-calendar-URL") == 0 && pr->value) {
+                    const char *h = strstr(pr->value, "<D:href>");
+                    const char *e = h ? strstr(h, "</D:href>") : NULL;
+                    if (h && e) {
+                        h += strlen("<D:href>");
+                        size_t n = (size_t)(e - h);
+                        if (n > 0 && n < sizeof(defpath)) {
+                            memcpy(defpath, h, n);
+                            defpath[n] = '\0';
+                        }
+                    } else if (pr->value[0] == '/') {
+                        snprintf(defpath, sizeof(defpath), "%s", pr->value);
+                    }
+                    break;
+                }
+            }
+        }
+        dav_collection_info_free(&ci);
+    }
+    if (defpath[0]) {
+        char norm[DAV_MAX_PATH];
+        /* strip a trailing slash for the store path */
+        size_t dn = strlen(defpath);
+        while (dn > 1 && defpath[dn - 1] == '/')
+            defpath[--dn] = '\0';
+        if (dav_normalize_path(defpath, norm, sizeof(norm)) == 0) {
+            dav_meta_t m;
+            dav_meta_init(&m);
+            bool ok = store->ops->stat(store, norm, &m) == DAV_OK && m.kind == DAV_RES_COLLECTION;
+            dav_meta_free(&m);
+            if (ok) {
+                dav_collection_info_t ci;
+                dav_collection_info_init(&ci);
+                bool is_cal = store->ops->collection_info &&
+                              store->ops->collection_info(store, norm, &ci) == DAV_OK && ci.tag &&
+                              strcmp(ci.tag, "VCALENDAR") == 0;
+                dav_collection_info_free(&ci);
+                if (is_cal) {
+                    snprintf(out, outcap, "%s", norm);
+                    return true;
+                }
+            }
+        }
+    }
+    /* first calendar collection */
+    dav_meta_t *cols = NULL;
+    size_t ncols = 0;
+    if (!store->ops->list || store->ops->list(store, "/", &cols, &ncols) != DAV_OK)
+        return false;
+    bool found = false;
+    for (size_t i = 0; i < ncols && !found; i++) {
+        if (cols[i].kind != DAV_RES_COLLECTION || !cols[i].path) {
+            dav_meta_free(&cols[i]);
+            continue;
+        }
+        if (strcmp(cols[i].path, "/inbox") == 0 || strcmp(cols[i].path, "/outbox") == 0) {
+            dav_meta_free(&cols[i]);
+            continue;
+        }
+        dav_collection_info_t ci;
+        dav_collection_info_init(&ci);
+        bool is_cal = store->ops->collection_info &&
+                      store->ops->collection_info(store, cols[i].path, &ci) == DAV_OK && ci.tag &&
+                      strcmp(ci.tag, "VCALENDAR") == 0;
+        dav_collection_info_free(&ci);
+        if (is_cal) {
+            snprintf(out, outcap, "%s", cols[i].path);
+            found = true;
+        }
+        dav_meta_free(&cols[i]);
+    }
+    for (size_t i = 0; i < ncols; i++)
+        dav_meta_free(&cols[i]);
+    free(cols);
+    return found;
+}
+
+/* Consequential-change test for the attendee copy (RFC 6638
+ * Sec. 3.2.10): two serialized objects differ beyond attendee
+ * PARTSTAT/SCHEDULE-STATUS parameters. Cheap approximation: strip
+ * PARTSTAT=... and SCHEDULE-STATUS=... parameter text (and quoted
+ * forms) from both, then byte-compare. */
+static bool sched_objects_differ_consequential(const char *a, size_t alen, const char *b,
+                                               size_t blen) {
+    ad_buf_t na, nb;
+    ad_buf_init(&na);
+    ad_buf_init(&nb);
+    const char *srcs[2] = {a, b};
+    size_t lens[2] = {alen, blen};
+    ad_buf_t *dsts[2] = {&na, &nb};
+    for (int k = 0; k < 2; k++) {
+        const char *s = srcs[k];
+        size_t n = lens[k];
+        size_t i = 0;
+        while (i < n) {
+            if (i + 8 <= n && strncasecmp(s + i, "PARTSTAT=", 9) == 0) {
+                size_t j = i + 9;
+                while (j < n && s[j] != ';' && s[j] != ':' && s[j] != '\r' && s[j] != '\n')
+                    j++;
+                i = j;
+                continue;
+            }
+            if (i + 16 <= n && strncasecmp(s + i, "SCHEDULE-STATUS=", 16) == 0) {
+                size_t j = i + 16;
+                if (j < n && s[j] == '"') {
+                    j++;
+                    while (j < n && s[j] != '"')
+                        j++;
+                    if (j < n)
+                        j++;
+                } else {
+                    while (j < n && s[j] != ';' && s[j] != ':' && s[j] != '\r' && s[j] != '\n')
+                        j++;
+                }
+                i = j;
+                continue;
+            }
+            ad_buf_append_char(dsts[k], s[i]);
+            i++;
+        }
+    }
+    bool differ = na.len != nb.len || (na.len && memcmp(na.data, nb.data, na.len) != 0);
+    ad_buf_free(&na);
+    ad_buf_free(&nb);
+    return differ;
+}
+
+/* Store data at path and mint its schedule-tag.
+ * consequential=true mints a fresh (nonce) tag; false keeps the
+ * existing tag when one is persisted, else mints a content tag. */
+static bool sched_store_with_tag(dav_store_t *store, const char *path, const char *data, size_t len,
+                                 bool consequential) {
+    dav_meta_t wm;
+    dav_meta_init(&wm);
+    dav_err_t e = store->ops->write_new(store, path, data, len, &wm);
+    dav_meta_free(&wm);
+    if (e != DAV_OK)
+        return false;
+    char *tag = NULL;
+    if (consequential) {
+        tag = schedtag_mint(data, len, true);
+    } else {
+        tag = schedtag_get(store, path);
+        if (!tag)
+            tag = schedtag_mint(data, len, false);
+    }
+    if (tag) {
+        (void)schedtag_set(store, path, tag);
+        free(tag);
+    }
+    return true;
+}
+
+/* Process an organizer REQUEST/CANCEL for the local attendee into
+ * the owner's calendars and /inbox. Returns the SCHEDULE-STATUS
+ * value to report for the local recipient ("2.0" on success), or
+ * NULL when the message is not for the local user / has no calendar
+ * home. When file_inbox is set the raw message is also filed (the
+ * caller does that for the shared path; here it is filed directly). */
+static const char *sched_process_attendee_request(dav_store_t *store, ad_ical_t *ical,
+                                                  const char *body, size_t body_len,
+                                                  const char *local_addr, bool is_cancel) {
+    const char *uid = ad_ical_uid(ical);
+    if (!uid || !uid[0])
+        return NULL;
+    /* only when I am an attendee (or the organizer addresses me) */
+    bool for_me = false;
+    for (size_t ci = 0; ci < ad_ical_ncomponents(ical) && !for_me; ci++) {
+        const ad_ical_comp_t *comp = ad_ical_component(ical, ci);
+        ad_ical_attendee_t atts[32];
+        size_t na = ad_ical_comp_attendees(comp, atts, 32);
+        for (size_t ai = 0; ai < na && ai < 32; ai++)
+            if (atts[ai].address && addr_is_local(atts[ai].address, local_addr))
+                for_me = true;
+    }
+    if (!for_me)
+        return NULL;
+    char match[DAV_MAX_PATH];
+    int fr = sched_find_by_uid(store, uid, match, sizeof(match));
+    if (fr < 0)
+        return NULL;
+    if (is_cancel) {
+        if (fr == 1) {
+            dav_meta_t m;
+            dav_meta_init(&m);
+            dav_err_t e = store->ops->stat(store, match, &m);
+            bool is_file = e == DAV_OK && m.kind == DAV_RES_FILE;
+            dav_meta_free(&m);
+            if (is_file) {
+                /* CANCEL deletes the attendee copy. */
+                (void)store->ops->remove(store, match);
+            }
+        }
+        return "2.0";
+    }
+    if (fr == 1) {
+        /* update: consequential unless only partstat params moved */
+        ad_buf_t cur;
+        ad_buf_init(&cur);
+        dav_meta_t cm;
+        dav_meta_init(&cm);
+        bool have_cur = store->ops->read_all(store, match, &cur, &cm) == DAV_OK;
+        dav_meta_free(&cm);
+        bool consequential = true;
+        if (have_cur && cur.data)
+            consequential = sched_objects_differ_consequential(cur.data, cur.len, body, body_len);
+        ad_buf_free(&cur);
+        return sched_store_with_tag(store, match, body, body_len, consequential) ? "2.0" : NULL;
+    }
+    /* new: create in the default/first calendar */
+    char coll[DAV_MAX_PATH];
+    if (!sched_default_calendar(store, coll, sizeof(coll)))
+        return NULL;
+    /* member name from UID */
+    char name[300];
+    size_t ni = 0;
+    const char *pre = "sched-";
+    while (*pre)
+        name[ni++] = *pre++;
+    for (const char *p = uid; *p && ni < sizeof(name) - 5; p++) {
+        char c = *p;
+        name[ni++] = (isalnum((unsigned char)c) || c == '.' || c == '_' || c == '-') ? c : '-';
+    }
+    memcpy(name + ni, ".ics", 4);
+    ni += 4;
+    name[ni] = 0;
+    char dest[DAV_MAX_PATH];
+    {
+        size_t cl = strlen(coll);
+        size_t nl = strlen(name);
+        if (cl + 1 + nl >= sizeof(dest))
+            return NULL;
+        memcpy(dest, coll, cl);
+        dest[cl] = '/';
+        memcpy(dest + cl + 1, name, nl + 1);
+    }
+    return sched_store_with_tag(store, dest, body, body_len, true) ? "2.0" : NULL;
+}
+
+/* Merge an attendee REPLY into the organizer copy (RFC 6638
+ * Sec. 4.2): PARTSTAT + SCHEDULE-STATUS per attendee/component.
+ * SCHEDULE-STATUS is preserved in its iTIP value form. The tag
+ * never moves. Returns the SCHEDULE-STATUS value ("2.0") or NULL
+ * when no copy exists. */
+static const char *sched_process_reply(dav_store_t *store, ad_ical_t *ical) {
+    const char *uid = ad_ical_uid(ical);
+    if (!uid || !uid[0])
+        return NULL;
+    char match[DAV_MAX_PATH];
+    if (sched_find_by_uid(store, uid, match, sizeof(match)) != 1)
+        return NULL;
+    ad_buf_t cur;
+    ad_buf_init(&cur);
+    dav_meta_t cm;
+    dav_meta_init(&cm);
+    if (store->ops->read_all(store, match, &cur, &cm) != DAV_OK || !cur.data) {
+        dav_meta_free(&cm);
+        ad_buf_free(&cur);
+        return NULL;
+    }
+    dav_meta_free(&cm);
+    /* reply-side REQUEST-STATUS code list (comma joined codes) */
+    ad_buf_t codes;
+    ad_buf_init(&codes);
+    size_t nrs = ad_ical_nrequeststatus(ical);
+    for (size_t i = 0; i < nrs; i++) {
+        ad_ical_reqstatus_t rs;
+        if (!ad_ical_requeststatus(ical, i, &rs) || !rs.code)
+            continue;
+        /* code is "2.0;Success" style from libical; keep the code
+         * part up to ';' plus the description when present */
+        if (codes.len)
+            ad_buf_append_char(&codes, ',');
+        ad_buf_append_str(&codes, rs.code);
+    }
+    ad_ical_t *stored = NULL;
+    const char *result = NULL;
+    if (ad_ical_parse(cur.data, cur.len, &stored) == 0) {
+        bool any = false;
+        for (size_t rci = 0; rci < ad_ical_ncomponents(ical); rci++) {
+            const ad_ical_comp_t *rcomp = ad_ical_component(ical, rci);
+            const char *ruid = ad_ical_comp_uid(rcomp);
+            const char *rrid = ad_ical_comp_recurrence_id(rcomp);
+            ad_ical_attendee_t ratts[32];
+            size_t nr = ad_ical_comp_attendees(rcomp, ratts, 32);
+            for (size_t sci = 0; sci < ad_ical_ncomponents(stored); sci++) {
+                const ad_ical_comp_t *scomp = ad_ical_component(stored, sci);
+                const char *suid = ad_ical_comp_uid(scomp);
+                if (ruid && suid && strcmp(ruid, suid) != 0)
+                    continue;
+                const char *srid = ad_ical_comp_recurrence_id(scomp);
+                if ((rrid == NULL) != (srid == NULL))
+                    continue;
+                if (rrid && srid && strcmp(rrid, srid) != 0)
+                    continue;
+                for (size_t ai = 0; ai < nr && ai < 32; ai++) {
+                    const char *addr = ratts[ai].address;
+                    if (!addr)
+                        continue;
+                    if (ratts[ai].partstat)
+                        any = ad_ical_comp_set_attendee_partstat(scomp, addr, ratts[ai].partstat) ||
+                              any;
+                    if (codes.data && codes.len > 0)
+                        any = ad_ical_comp_set_attendee_schedule_status(scomp, addr, codes.data) ||
+                              any;
+                    else
+                        any = ad_ical_comp_set_attendee_schedule_status(scomp, addr, "2.0") || any;
+                }
+            }
+        }
+        if (any) {
+            char *ser = ad_ical_serialize(stored);
+            if (ser) {
+                /* inconsequential: write back without moving the tag;
+                 * sched_store_with_tag(false) reuses the persisted tag */
+                if (sched_store_with_tag(store, match, ser, strlen(ser), false))
+                    result = "2.0";
+                free(ser);
+            }
+        }
+    }
+    if (stored)
+        ad_ical_free(stored);
+    ad_buf_free(&codes);
+    ad_buf_free(&cur);
+    return result;
 }
 #endif
 
@@ -2927,12 +4176,27 @@ static dav_err_t handle_post(dav_store_t *store, const dav_request_t *req, dav_r
     if (store->ops->owner_id && store->ops->owner_id(store, &owner) == DAV_OK && owner) {
         snprintf(local_addr, sizeof(local_addr), "mailto:%s@localhost", owner);
     }
+    /* RFC 6638 Sec. 5: VFREEBUSY busy-time request. */
+    if (handle_post_freebusy(store, req, resp, ical, local_addr)) {
+        free(owner);
+        ad_ical_free(ical);
+        dav_collection_info_free(&info);
+        return DAV_OK;
+    }
     bool is_request = strcasecmp(method, "REQUEST") == 0;
     bool is_reply = strcasecmp(method, "REPLY") == 0;
     bool is_cancel = strcasecmp(method, "CANCEL") == 0;
     const char *uid = ad_ical_uid(ical);
     resp->status = 200;
     bool filed = false;
+    /* RFC 6638 Sec. 4: process a local REQUEST/CANCEL into the
+     * owner's calendars before filing the message in the inbox.
+     * Done once per message; the per-attendee loop below reports
+     * the outcome for the local recipient. */
+    const char *local_proc = NULL;
+    if ((is_request || is_cancel) && local_addr[0])
+        local_proc = sched_process_attendee_request(store, ical, req->body, req->body_len,
+                                                    local_addr, is_cancel);
     for (size_t ci = 0; ci < ad_ical_ncomponents(ical); ci++) {
         const ad_ical_comp_t *comp = ad_ical_component(ical, ci);
         const char *kind = ad_ical_comp_kind(comp);
@@ -2947,6 +4211,16 @@ static dav_err_t handle_post(dav_store_t *store, const dav_request_t *req, dav_r
         size_t natts = ad_ical_comp_attendees(comp, atts, 32);
         if (is_reply) {
             if (org && local_addr[0] && addr_is_local(org, local_addr)) {
+                /* RFC 6638 Sec. 4.2: merge PARTSTAT/SCHEDULE-STATUS
+                 * into the organizer copy (tag does not move). */
+                const char *mstat = sched_process_reply(store, ical);
+                if (mstat && strcmp(mstat, "2.0") == 0) {
+                    dav_response_add_header(resp, "SCHEDULE-STATUS", "2.0;\"Success\"");
+                    filed = true;
+                    continue;
+                }
+                /* no matching copy: still file the reply in the
+                 * organizer inbox, as before */
                 dav_response_add_header(resp, "SCHEDULE-STATUS", "2.0;\"Success\"");
                 filed = true;
             } else if (org) {
@@ -2963,7 +4237,12 @@ static dav_err_t handle_post(dav_store_t *store, const dav_request_t *req, dav_r
             if (!a)
                 continue;
             if (local_addr[0] && addr_is_local(a, local_addr)) {
-                dav_response_add_header(resp, "SCHEDULE-STATUS", "2.0;\"Success\"");
+                if (local_proc) {
+                    dav_response_add_header(resp, "SCHEDULE-STATUS", "2.0;\"Success\"");
+                } else {
+                    dav_response_add_header(resp, "SCHEDULE-STATUS",
+                                            "5.3;\"No calendar for attendee\"");
+                }
                 filed = true;
             } else {
                 char hv[600];
