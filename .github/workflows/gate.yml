@@ -31,7 +31,7 @@ jobs:
           sudo apt-get install -y \
             gcc clang cmake pkg-config \
             libical-dev libldap2-dev libssl-dev zlib1g-dev \
-            libneon27-dev \
+            libneon27-dev autoconf automake \
             clang-format cppcheck clang-tidy \
             python3 python3-venv
 
@@ -39,7 +39,7 @@ jobs:
         run: |
           git clone --recurse-submodules https://github.com/h2o/h2o deps/h2o
           git clone --recurse-submodules https://github.com/notroj/litmus deps/litmus
-          (cd deps/litmus && ./configure --with-neon=/usr && make -j"$(nproc)")
+          (cd deps/litmus && autoreconf -fi && ./configure --with-neon=/usr && make -j"$(nproc)")
 
       - name: Create python venvs (tester + radicale)
         run: |
