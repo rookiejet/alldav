@@ -7,7 +7,8 @@
  * Env: ALLDAV_UID=<uid> selects the vdir store for that principal;
  *      ALLDAV_BASIC_USER/ALLDAV_BASIC_PASS enable the Basic stub;
  *      ALLDAV_NEXTCLOUD=1 enables /remote.php/dav (ALLDAV_NC_USER
- *      optionally restricts the user segment).
+ *      optionally restricts the user segment); ALLDAV_HTTP3=1 with
+ *      ALLDAV_TLS_CERT/ALLDAV_TLS_KEY serves HTTP/3 on the same port.
  * Plain HTTP on loopback; see davh2o.c and DESIGN Sec. 12.
  */
 #include "alldav/dav.h"
@@ -67,6 +68,18 @@ int main(int argc, char **argv) {
     const char *nqc = getenv("ALLDAV_JOB_QUEUE_CAPACITY");
     if (nqc && nqc[0])
         opts.job_queue_capacity = atol(nqc);
+    const char *h3 = getenv("ALLDAV_HTTP3");
+    if (h3 && strcmp(h3, "1") == 0) {
+        opts.http3_enabled = true;
+        opts.tls_cert_file = getenv("ALLDAV_TLS_CERT");
+        opts.tls_key_file = getenv("ALLDAV_TLS_KEY");
+        if (!opts.tls_cert_file || !opts.tls_key_file) {
+            fprintf(stderr,
+                    "alldavd-h2o: ALLDAV_HTTP3=1 needs ALLDAV_TLS_CERT and ALLDAV_TLS_KEY\n");
+            dav_store_close(store);
+            return 2;
+        }
+    }
     signal(SIGPIPE, SIG_IGN);
     int rc = davh2o_serve(&opts);
     dav_store_close(store);

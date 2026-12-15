@@ -25,8 +25,15 @@
 #include "alldav/nextcloud.h"
 #endif
 #include "h2o.h"
+#include "h2o/http3_common.h"
+#include "h2o/http3_server.h"
 #include "h2o/multithread.h"
 #include "h2o/socket/evloop.h"
+#include "picotls.h"
+#include "picotls/openssl.h"
+#include "quicly.h"
+#include "quicly/cid.h"
+#include "quicly/defaults.h"
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
@@ -86,6 +93,20 @@ typedef struct {
     h2o_timer_t drain_timer;
     bool drain_armed;
     time_t drain_deadline;
+    /* HTTP/3 (quicly): UDP socket + h2o http3 server context.
+     * http3_enabled mirrors the global flag; udp_fd < 0 when
+     * HTTP/3 is off. next_cid is per-loop (thread_id = worker
+     * index, node_id shared via h2o_context.http3.next_cid). */
+    int udp_fd;
+    bool http3_enabled;
+    h2o_http3_server_ctx_t http3_ctx;
+    quicly_cid_plaintext_t next_cid;
+    /* Per-loop address-token AEADs: ptls AEAD contexts carry
+     * mutable per-call IV state (ptls_aead_set_iv), so a pair
+     * shared across loop threads races. Each loop derives its
+     * own pair from the same master secret at thread start. */
+    ptls_aead_context_t *addr_token_enc;
+    ptls_aead_context_t *addr_token_dec;
 } davh2o_worker_t;
 
 /* One unit of handed-off work. Owned by the job worker that
@@ -254,6 +275,22 @@ typedef struct {
     _Atomic uint64_t n_req, n_2xx, n_3xx, n_4xx, n_5xx, n_other, n_bytes;
     _Atomic uint64_t n_auth_ok, n_auth_fail, n_auth_none, n_rate_limited;
     SSL_CTX *ssl_ctx;
+    bool http3_enabled;
+    /* HTTP/3 (quicly) process-wide state, built once in
+     * setup_quic_ctx() before any worker thread starts and
+     * read-only afterwards: the picotls context plus the
+     * QUIC key material (CID encryptor + address-token AEADs,
+     * single static keyset; see quic_keyset below). */
+    ptls_context_t *ptls_ctx;        /* owned via ptls_fat_ctx */
+    void *ptls_fat_ctx;              /* picotls context + signer storage */
+    quicly_context_t *quic_ctx;      /* owned; shared by all workers */
+    quicly_cid_encryptor_t *cid_enc; /* wrapped by quic_cid_encryptor_cb */
+    /* Derived address-token key (HKDF output of the master
+     * secret); each loop thread turns it into its own AEAD pair
+     * at start (see davh2o_worker_t). Zeroed after derivation. */
+    uint8_t addr_token_key[PTLS_SHA256_DIGEST_SIZE];
+    bool addr_token_key_set;
+    uint8_t quic_key_name; /* keyset prefix byte for CIDs/tokens */
     h2o_globalconf_t config;
 } davh2o_ctx_t;
 
@@ -1070,7 +1107,7 @@ static dav_job_t *job_alloc(void) {
     dav_job_t *job = calloc(1, sizeof(*job));
     if (!job)
         return NULL;
-    job->msg.link = (h2o_linklist_t){NULL};
+    job->msg.link = (h2o_linklist_t){.next = NULL, .prev = NULL};
     dav_request_init(&job->req);
     dav_response_init(&job->resp);
     job->core_clen = -1;
@@ -2090,6 +2127,411 @@ static int bind_listener_fd(void) {
     return fd;
 }
 
+/* ---------- HTTP/3 (quicly) ---------- */
+
+/* Bind one UDP socket on the same host:port as the TCP listener
+ * (SO_REUSEPORT so per-worker sockets share the port). The fd is
+ * bound here but registered with an evloop only inside its
+ * owning thread, mirroring bind_listener_fd. */
+static int bind_udp_fd(void) {
+    int fd, reuseaddr_flag = 1, reuseport_flag = 1, v6only = 1;
+    char portbuf[16];
+    snprintf(portbuf, sizeof(portbuf), "%ld", g_h2o->port);
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_DGRAM;
+    hints.ai_flags = AI_PASSIVE;
+    struct addrinfo *res = NULL;
+    if (getaddrinfo(g_h2o->host, portbuf, &hints, &res) != 0 || !res) {
+        fprintf(stderr, "davh2o: cannot resolve bind host '%s'\n", g_h2o->host);
+        return -1;
+    }
+    fd = socket(res->ai_family, SOCK_DGRAM, 0);
+    if (fd < 0) {
+        freeaddrinfo(res);
+        return -1;
+    }
+    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuseaddr_flag, sizeof(reuseaddr_flag));
+#if defined(SO_REUSEPORT)
+    (void)setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &reuseport_flag, sizeof(reuseport_flag));
+#endif
+    if (res->ai_family == AF_INET6)
+        (void)setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
+    if (bind(fd, res->ai_addr, res->ai_addrlen) != 0) {
+        fprintf(stderr, "davh2o: UDP bind failed: %s\n", strerror(errno));
+        close(fd);
+        freeaddrinfo(res);
+        return -1;
+    }
+    freeaddrinfo(res);
+    return fd;
+}
+
+/* Single static QUIC keyset: one CID encryptor plus the
+ * address-token AEAD pair, derived from one random master secret
+ * at startup. Served connections live and die with the process,
+ * so no key rotation is needed; the prefix byte is constant. */
+static void quic_encrypt_cid_cb(quicly_cid_encryptor_t *self, quicly_cid_t *encrypted,
+                                void *stateless_reset_token,
+                                const quicly_cid_plaintext_t *plaintext) {
+    (void)self;
+    quicly_cid_t tmp_cid;
+    g_h2o->cid_enc->encrypt_cid(g_h2o->cid_enc, &tmp_cid, stateless_reset_token, plaintext);
+    encrypted->cid[0] = g_h2o->quic_key_name;
+    memcpy(encrypted->cid + 1, tmp_cid.cid, tmp_cid.len);
+    encrypted->len = tmp_cid.len + 1;
+}
+
+static size_t quic_decrypt_cid_cb(quicly_cid_encryptor_t *self, quicly_cid_plaintext_t *plaintext,
+                                  const void *_encrypted, size_t len) {
+    (void)self;
+    const uint8_t *encrypted = _encrypted;
+    if (len == 1)
+        return SIZE_MAX;
+    if (encrypted[0] != g_h2o->quic_key_name)
+        return SIZE_MAX;
+    if ((len = g_h2o->cid_enc->decrypt_cid(g_h2o->cid_enc, plaintext, encrypted + 1,
+                                           len != 0 ? len - 1 : 0)) == SIZE_MAX)
+        return SIZE_MAX;
+    return 1 + len;
+}
+
+static int quic_gen_reset_token_cb(quicly_cid_encryptor_t *self, void *token,
+                                   const void *_encrypted) {
+    (void)self;
+    const uint8_t *encrypted = _encrypted;
+    if (encrypted[0] != g_h2o->quic_key_name)
+        return 0;
+    return g_h2o->cid_enc->generate_stateless_reset_token(g_h2o->cid_enc, token, encrypted + 1);
+}
+
+static uint64_t quic_cid_get_generation_cb(quicly_cid_encryptor_t *self) {
+    (void)self;
+    return 0;
+}
+
+static quicly_cid_encryptor_t quic_cid_encryptor_cb = {
+    quic_encrypt_cid_cb, quic_decrypt_cid_cb, quic_gen_reset_token_cb, quic_cid_get_generation_cb};
+
+static quicly_error_t quic_gen_resumption_token_cb(quicly_generate_resumption_token_t *self,
+                                                   quicly_conn_t *conn, ptls_buffer_t *buf,
+                                                   quicly_address_token_plaintext_t *token) {
+    (void)self;
+    (void)conn;
+    davh2o_worker_t *w = tls_worker;
+    if (!w || !w->addr_token_enc)
+        return PTLS_ERROR_CLASS_INTERNAL;
+    int ret;
+    if ((ret = ptls_buffer_reserve(buf, 1)) != 0)
+        return ret;
+    buf->base[buf->off++] = g_h2o->quic_key_name;
+    return quicly_encrypt_address_token(ptls_openssl_random_bytes, w->addr_token_enc, buf,
+                                        buf->off - 1, token);
+}
+
+static quicly_generate_resumption_token_t quic_resumption_token_cb = {quic_gen_resumption_token_cb};
+
+/* ALPN for QUIC: accept only the negotiated "h3" family, like
+ * h2o's main.c on_client_hello. The picotls context serves QUIC
+ * only, so any other ALPN list is a protocol violation. */
+static int quic_on_client_hello(ptls_on_client_hello_t *self, ptls_t *tls,
+                                ptls_on_client_hello_parameters_t *params) {
+    (void)self;
+    if (params->incompatible_version)
+        return 0;
+    for (size_t i = 0; i < sizeof(h2o_http3_alpn) / sizeof(h2o_http3_alpn[0]); i++) {
+        for (size_t j = 0; j < params->negotiated_protocols.count; j++) {
+            if (h2o_memis(h2o_http3_alpn[i].base, h2o_http3_alpn[i].len,
+                          params->negotiated_protocols.list[j].base,
+                          params->negotiated_protocols.list[j].len)) {
+                int ret = ptls_set_negotiated_protocol(tls, (char *)h2o_http3_alpn[i].base,
+                                                       h2o_http3_alpn[i].len);
+                return ret;
+            }
+        }
+    }
+    return PTLS_ALERT_NO_APPLICATION_PROTOCOL;
+}
+
+typedef struct {
+    ptls_context_t ctx;
+    ptls_on_client_hello_t och;
+    ptls_openssl_sign_certificate_t sc;
+} davh2o_ptls_ctx_t;
+
+/* Validate a decrypted address token (retry/resumption) per
+ * main.c validate_token: age caps and address binding. The
+ * now callback lives on the shared quic context. */
+static int quic_validate_token(h2o_http3_server_ctx_t *ctx, struct sockaddr *remote,
+                               ptls_iovec_t client_cid, ptls_iovec_t server_cid,
+                               quicly_address_token_plaintext_t *token) {
+    double now, age;
+    ctx->super.quic->now->cb(ctx->super.quic->now, &now);
+    if ((age = now - (double)token->issued_at) < 0)
+        age = 0;
+    int check_port = token->type == QUICLY_ADDRESS_TOKEN_TYPE_RETRY;
+    token->address_mismatch =
+        h2o_socket_compare_address(remote, &token->remote.sa, check_port) != 0;
+    switch (token->type) {
+    case QUICLY_ADDRESS_TOKEN_TYPE_RETRY:
+        if (token->address_mismatch)
+            return 0;
+        if (age > 30 * 1000)
+            return 0;
+        if (!quicly_cid_is_equal(&token->retry.client_cid, client_cid))
+            return 0;
+        if (!quicly_cid_is_equal(&token->retry.server_cid, server_cid))
+            return 0;
+        break;
+    case QUICLY_ADDRESS_TOKEN_TYPE_RESUMPTION:
+        if (age > 10 * 60 * 1000)
+            token->address_mismatch = 1;
+        break;
+    default:
+        return 0;
+    }
+    return 1;
+}
+
+/* Acceptor for new QUIC connections, modeled on h2o main.c
+ * on_http3_accept without the process-wide connection counters
+ * (the TCP side has none either). Retry is always sent first
+ * (send_retry): address validation before the handshake crypto.
+ * Returns &conn->super, or NULL / the decryption-failed /
+ * accept-closed sentinels per the h2o contract. */
+static h2o_quic_conn_t *quic_on_accept(h2o_quic_ctx_t *_ctx, quicly_address_t *destaddr,
+                                       quicly_address_t *srcaddr, quicly_decoded_packet_t *packet) {
+    h2o_http3_server_ctx_t *ctx = (void *)_ctx;
+    davh2o_worker_t *w = tls_worker; /* per-loop token AEADs */
+    quicly_address_token_plaintext_t *token = NULL, token_buf;
+    h2o_http3_conn_t *conn = NULL;
+
+    if (packet->token.len != 0) {
+        const char *err_desc = NULL;
+        quicly_error_t ret;
+        if (packet->token.base[0] != g_h2o->quic_key_name || !w || !w->addr_token_dec) {
+            goto Exit;
+        }
+        ret = quicly_decrypt_address_token(w->addr_token_dec, &token_buf, packet->token.base,
+                                           packet->token.len, 1, &err_desc);
+        if (ret == 0) {
+            if (quic_validate_token(ctx, &srcaddr->sa, packet->cid.src, packet->cid.dest.encrypted,
+                                    &token_buf))
+                token = &token_buf;
+        } else if (ret == QUICLY_TRANSPORT_ERROR_INVALID_TOKEN) {
+            uint8_t payload[QUICLY_MIN_CLIENT_INITIAL_SIZE];
+            size_t payload_size =
+                quicly_send_close_invalid_token(ctx->super.quic, packet->version, packet->cid.src,
+                                                packet->cid.dest.encrypted, err_desc, payload);
+            if (payload_size != SIZE_MAX) {
+                struct iovec vec = {.iov_base = payload, .iov_len = payload_size};
+                h2o_quic_send_datagrams(&ctx->super, srcaddr, destaddr, &vec, 1, 0);
+            }
+            goto Exit;
+        }
+    }
+
+    /* Send Retry unless the client already presented a valid
+     * retry token (mirrors main.c send_retry handling). */
+    if (token == NULL || token->type != QUICLY_ADDRESS_TOKEN_TYPE_RETRY) {
+        uint8_t scid[16], payload[QUICLY_MIN_CLIENT_INITIAL_SIZE];
+        if (!w || !w->addr_token_enc)
+            goto Exit;
+        ptls_openssl_random_bytes(scid, sizeof(scid));
+        size_t payload_size = quicly_send_retry(
+            ctx->super.quic, w->addr_token_enc, packet->version, &srcaddr->sa, packet->cid.src,
+            &destaddr->sa, ptls_iovec_init(scid, sizeof(scid)), packet->cid.dest.encrypted,
+            ptls_iovec_init(&g_h2o->quic_key_name, 1), ptls_iovec_init(NULL, 0), NULL, payload);
+        if (ctx->super.quic_stats)
+            ++ctx->super.quic_stats->packet_processed;
+        if (payload_size != SIZE_MAX) {
+            struct iovec vec = {.iov_base = payload, .iov_len = payload_size};
+            h2o_quic_send_datagrams(&ctx->super, srcaddr, destaddr, &vec, 1, 0);
+        }
+        goto Exit;
+    }
+
+    conn =
+        h2o_http3_server_accept(ctx, destaddr, srcaddr, packet, token, &H2O_HTTP3_CONN_CALLBACKS);
+    if (conn == NULL || &conn->super == &h2o_quic_accept_conn_decryption_failed)
+        goto Exit;
+    if (conn == &h2o_http3_accept_conn_closed)
+        return NULL;
+    return &conn->super;
+
+Exit:
+    return NULL;
+}
+
+/* Build the shared picotls + quicly contexts for HTTP/3 from the
+ * already-loaded OpenSSL identity (setup_ssl_ctx must have run).
+ * All state is process-wide and read-only once loop threads
+ * start. Returns 0 on success, -1 on failure (logged). */
+static int setup_quic_ctx(h2o_globalconf_t *conf) {
+    davh2o_ctx_t *g = g_h2o;
+    if (!g->ssl_ctx) {
+        fprintf(stderr, "davh2o: HTTP/3 requires a TLS certificate and key\n");
+        return -1;
+    }
+    davh2o_ptls_ctx_t *fat = calloc(1, sizeof(*fat));
+    if (!fat)
+        return -1;
+    static ptls_key_exchange_algorithm_t *key_exchanges[] = {
+#if PTLS_OPENSSL_HAVE_X25519
+        &ptls_openssl_x25519,
+#else
+        &ptls_minicrypto_x25519,
+#endif
+        &ptls_openssl_secp256r1, &ptls_openssl_secp384r1, NULL};
+    fat->och.cb = quic_on_client_hello;
+    fat->ctx = (ptls_context_t){
+        .random_bytes = ptls_openssl_random_bytes,
+        .get_time = &ptls_get_time,
+        .key_exchanges = key_exchanges,
+        .cipher_suites = ptls_openssl_cipher_suites,
+        .tls12_cipher_suites = ptls_openssl_tls12_cipher_suites,
+        .on_client_hello = &fat->och,
+        .ticket_lifetime = 0, /* no session tickets in v1 */
+        .max_early_data_size = 8192,
+        .require_dhe_on_psk = 1,
+        .server_cipher_preference = 1,
+        .send_change_cipher_spec = 0,
+    };
+    /* Pull cert + key out of the OpenSSL identity via a fake
+     * connection (the main.c approach); picotls copies what it
+     * needs, so the refs are dropped right after. */
+    SSL *fake = SSL_new(g->ssl_ctx);
+    if (!fake) {
+        free(fat);
+        return -1;
+    }
+    X509 *cert = SSL_get_certificate(fake);
+    EVP_PKEY *key = SSL_get_privatekey(fake);
+    if (cert)
+        X509_up_ref(cert);
+    if (key)
+        EVP_PKEY_up_ref(key);
+    SSL_free(fake);
+    if (!cert || !key) {
+        fprintf(stderr, "davh2o: cannot read identity for HTTP/3\n");
+        if (cert)
+            X509_free(cert);
+        if (key)
+            EVP_PKEY_free(key);
+        free(fat);
+        return -1;
+    }
+    if (ptls_openssl_init_sign_certificate(&fat->sc, key) != 0) {
+        fprintf(stderr, "davh2o: HTTP/3 signer setup failed\n");
+        X509_free(cert);
+        EVP_PKEY_free(key);
+        free(fat);
+        return -1;
+    }
+    EVP_PKEY_free(key);
+    fat->ctx.sign_certificate = &fat->sc.super;
+    STACK_OF(X509) *chain = NULL;
+    SSL_CTX_get_extra_chain_certs(g->ssl_ctx, &chain);
+    int ret = ptls_openssl_load_certificates(&fat->ctx, cert, chain);
+    X509_free(cert);
+    if (ret != 0 || fat->ctx.certificates.count == 0) {
+        fprintf(stderr, "davh2o: HTTP/3 certificate load failed (%d)\n", ret);
+        ptls_openssl_dispose_sign_certificate(&fat->sc);
+        free(fat);
+        return -1;
+    }
+    /* Ticket context ties resumption to this certificate (same
+     * as main.c); ticket_lifetime stays 0 so no tickets issue. */
+    ptls_calc_hash(&ptls_openssl_sha256, fat->ctx.ticket_context.bytes,
+                   fat->ctx.certificates.list[0].base, fat->ctx.certificates.list[0].len);
+    fat->ctx.ticket_context.is_set = 1;
+    quicly_amend_ptls_context(&fat->ctx);
+
+    /* QUIC key material: one random master secret feeds the CID
+     * encryptor and the address-token key via HKDF, matching the
+     * h2o ssl.c derivation. The token key itself is kept (zeroed
+     * at teardown); each loop thread derives its own AEAD pair
+     * from it at start, because ptls AEAD contexts carry mutable
+     * per-call IV state and must not be shared across threads. */
+    uint8_t master[PTLS_SHA256_DIGEST_SIZE];
+    ptls_openssl_random_bytes(master, sizeof(master));
+    g->quic_key_name = 1;
+    g->cid_enc = quicly_new_default_cid_encryptor(&ptls_openssl_quiclb, &ptls_openssl_aes128ecb,
+                                                  &ptls_openssl_sha256,
+                                                  ptls_iovec_init(master, sizeof(master)));
+    ret = ptls_hkdf_expand_label(&ptls_openssl_sha256, g->addr_token_key, sizeof(g->addr_token_key),
+                                 ptls_iovec_init(master, sizeof(master)), "address-token",
+                                 ptls_iovec_init(NULL, 0), "");
+    ptls_clear_memory(master, sizeof(master));
+    if (!g->cid_enc || ret != 0) {
+        fprintf(stderr, "davh2o: HTTP/3 key setup failed\n");
+        if (g->cid_enc) {
+            quicly_free_default_cid_encryptor(g->cid_enc);
+            g->cid_enc = NULL;
+        }
+        ptls_clear_memory(g->addr_token_key, sizeof(g->addr_token_key));
+        ptls_openssl_dispose_sign_certificate(&fat->sc);
+        free(fat);
+        return -1;
+    }
+    g->addr_token_key_set = true;
+
+    quicly_context_t *quic = calloc(1, sizeof(*quic));
+    if (!quic) {
+        quicly_free_default_cid_encryptor(g->cid_enc);
+        g->cid_enc = NULL;
+        ptls_clear_memory(g->addr_token_key, sizeof(g->addr_token_key));
+        g->addr_token_key_set = false;
+        ptls_openssl_dispose_sign_certificate(&fat->sc);
+        free(fat);
+        return -1;
+    }
+    *quic = quicly_spec_context;
+    quic->tls = &fat->ctx;
+    quic->cid_encryptor = &quic_cid_encryptor_cb;
+    quic->generate_resumption_token = &quic_resumption_token_cb;
+    h2o_http3_server_amend_quicly_context(conf, quic);
+
+    g->ptls_fat_ctx = fat;
+    g->ptls_ctx = &fat->ctx;
+    g->quic_ctx = quic;
+    return 0;
+}
+
+/* Free a setup_quic_ctx() result. Called at serve teardown,
+ * after every worker thread has joined. */
+static void teardown_quic_ctx(void) {
+    davh2o_ctx_t *g = g_h2o;
+    if (!g)
+        return;
+    if (g->quic_ctx) {
+        free(g->quic_ctx);
+        g->quic_ctx = NULL;
+    }
+    if (g->ptls_fat_ctx) {
+        davh2o_ptls_ctx_t *fat = g->ptls_fat_ctx;
+        if (fat->ctx.certificates.list) {
+            for (size_t i = 0; i < fat->ctx.certificates.count; i++)
+                free(fat->ctx.certificates.list[i].base);
+            free(fat->ctx.certificates.list);
+        }
+        ptls_openssl_dispose_sign_certificate(&fat->sc);
+        free(fat);
+        g->ptls_fat_ctx = NULL;
+        g->ptls_ctx = NULL;
+    }
+    /* Per-loop AEAD pairs are freed by their owning threads. */
+    if (g->addr_token_key_set) {
+        ptls_clear_memory(g->addr_token_key, sizeof(g->addr_token_key));
+        g->addr_token_key_set = false;
+    }
+    if (g->cid_enc) {
+        quicly_free_default_cid_encryptor(g->cid_enc);
+        g->cid_enc = NULL;
+    }
+}
+
 /* ---------- signal self-pipes (SIGHUP reload, SIGTERM drain) ---------- */
 
 static volatile sig_atomic_t g_hup_wfd = -1;
@@ -2378,6 +2820,11 @@ static void on_term_read(h2o_socket_t *sock, const char *err) {
      * epoll returns with no work and the flag is set). */
     if (w->lsock)
         h2o_socket_read_stop(w->lsock);
+    /* HTTP/3 accepts no new connections either; in-flight QUIC
+     * connections drain under h2o_context_request_shutdown and
+     * the deadline below. */
+    if (w->http3_enabled)
+        w->http3_ctx.super.acceptor = NULL;
     h2o_context_request_shutdown(&w->ctx);
     long budget = g_h2o->shutdown_timeout > 0 ? g_h2o->shutdown_timeout : 10;
     w->drain_deadline = time(NULL) + budget;
@@ -2428,6 +2875,36 @@ static void *worker_main(void *arg) {
     w->lsock = lsock;
     w->drain_timer.cb = on_drain_timeout;
     h2o_socket_read_start(lsock, on_accept);
+    /* HTTP/3: own UDP socket + h2o http3 server context on this
+     * loop. The wrapper socket is created with DONT_READ and
+     * the field assignments happen before
+     * h2o_http3_server_init_context, whose setup_quic_socket
+     * calls h2o_socket_read_start itself - any earlier packet
+     * (impossible before the read starts) would find the
+     * acceptor and accept context already in place. */
+    if (w->http3_enabled && w->udp_fd >= 0) {
+        /* This loop's own address-token AEAD pair (see the
+         * worker struct): derived here so no AEAD state is ever
+         * shared between threads. */
+        w->addr_token_enc = ptls_aead_new(&ptls_openssl_aes128gcm, &ptls_openssl_sha256, 1,
+                                          g_h2o->addr_token_key, "");
+        w->addr_token_dec = ptls_aead_new(&ptls_openssl_aes128gcm, &ptls_openssl_sha256, 0,
+                                          g_h2o->addr_token_key, "");
+        h2o_socket_t *usock =
+            h2o_evloop_socket_create(w->loop, w->udp_fd, H2O_SOCKET_FLAG_DONT_READ);
+        w->http3_ctx.accept_ctx = &w->accept;
+        w->http3_ctx.send_retry = 1;
+        w->http3_ctx.qpack = (h2o_http3_qpack_context_t){16384, 16384};
+        /* calloc zeroed the plaintext; this process is a single
+         * node (node_id 0), thread_id distinguishes the loops. */
+        w->next_cid.thread_id = (unsigned)(w - g_h2o->workers) & 0xFFFFFFu;
+        h2o_http3_server_init_context(&w->ctx, &w->http3_ctx.super, w->loop, usock, NULL,
+                                      g_h2o->quic_ctx, &w->next_cid, quic_on_accept, NULL,
+                                      g_h2o->config.http3.use_gso);
+        /* h2o_evloop_socket_create adopted the fd; the raw fd is
+         * owned by the quic socket now (closed by dispose). */
+        w->udp_fd = -1;
+    }
     /* Every loop thread reads the shared SIGTERM pipe byte so
      * shutdown begins on all loops promptly (the byte is
      * consumed by whoever wakes first; the flag is atomic). */
@@ -2493,6 +2970,35 @@ static void *worker_main(void *arg) {
         h2o_socket_read_stop(w->tsock);
         h2o_socket_close(w->tsock);
         w->tsock = NULL;
+    }
+    if (w->http3_enabled) {
+        /* Stop QUIC accepting, then dispose the per-loop context
+         * (closes the UDP socket and frees the connection maps).
+         * h2o_quic_dispose_context asserts the maps are empty;
+         * with graceful_shutdown_timeout set (see serve), live
+         * QUIC connections are hard-closed well before the drain
+         * deadline, so this holds on the normal path - a conn
+         * still lingering at deadline expiry would trip the
+         * assert, but the process exits immediately after the
+         * joins either way. */
+        w->http3_ctx.super.acceptor = NULL;
+        h2o_quic_ctx_t *qc = &w->http3_ctx.super;
+        if (qc->sock.sock) {
+            h2o_quic_dispose_context(qc);
+            qc->sock.sock = NULL;
+        }
+        if (w->udp_fd >= 0) {
+            close(w->udp_fd);
+            w->udp_fd = -1;
+        }
+        if (w->addr_token_enc) {
+            ptls_aead_free(w->addr_token_enc);
+            w->addr_token_enc = NULL;
+        }
+        if (w->addr_token_dec) {
+            ptls_aead_free(w->addr_token_dec);
+            w->addr_token_dec = NULL;
+        }
     }
 #ifdef ALLDAV_HAVE_LDAP
     if (w->ldap) {
@@ -2720,6 +3226,12 @@ int davh2o_serve(const davh2o_options_t *options) {
     /* h2o protocol-layer entity cap: adapter cap + 1 (see above). */
     ctx.config.max_request_entity_size =
         (size_t)atomic_load_explicit(&ctx.max_body_bytes, memory_order_relaxed) + 1;
+    /* HTTP/3 graceful shutdown: h2o sends GOAWAY at
+     * request_shutdown and hard-closes stragglers after this
+     * timeout. Half the drain budget (default 10s) leaves room
+     * for the loop deadline to fire afterwards. */
+    ctx.config.http3.graceful_shutdown_timeout =
+        (uint64_t)(ctx.shutdown_timeout > 0 ? ctx.shutdown_timeout : 10) * 500;
     h2o_hostconf_t *hostconf =
         h2o_config_register_host(&ctx.config, h2o_iovec_init(H2O_STRLIT("default")), 65535);
     h2o_pathconf_t *pathconf = h2o_config_register_path(hostconf, "/", 0);
@@ -2728,6 +3240,28 @@ int davh2o_serve(const davh2o_options_t *options) {
     /* PUT bodies stream to a spool file (see spool_write_req);
      * every other method keeps the buffered path. */
     handler->supports_request_streaming = 1;
+    ctx.http3_enabled = options->http3_enabled;
+    if (ctx.http3_enabled && !(ctx.tls_cert_file && ctx.tls_key_file)) {
+        fprintf(stderr, "davh2o: HTTP/3 requires a TLS certificate and key\n");
+        g_h2o = NULL;
+        free(ctx.basic_user);
+        free(ctx.basic_pass);
+        free(ctx.apppw_store_dir);
+        free(ctx.host);
+        free(ctx.tls_cert_file);
+        free(ctx.tls_key_file);
+        free(ctx.log_file);
+        free(ctx.drop_user);
+        free(ctx.drop_group);
+        rights_grants_free(ctx.grants, ctx.ngrants);
+        free(ctx.rights_file);
+        free(ctx.storage_uid);
+        ldap_ctx_close(&ctx);
+        free(ctx.workers);
+        if (ctx.log_fp_owned)
+            fclose(ctx.log_fp);
+        return -1;
+    }
     if (ctx.tls_cert_file && ctx.tls_key_file &&
         setup_ssl_ctx(ctx.tls_cert_file, ctx.tls_key_file) != 0) {
         g_h2o = NULL;
@@ -2749,16 +3283,51 @@ int davh2o_serve(const davh2o_options_t *options) {
             fclose(ctx.log_fp);
         return -1;
     }
+    if (ctx.http3_enabled && setup_quic_ctx(&ctx.config) != 0) {
+        g_h2o = NULL;
+        free(ctx.basic_user);
+        free(ctx.basic_pass);
+        free(ctx.apppw_store_dir);
+        free(ctx.host);
+        free(ctx.tls_cert_file);
+        free(ctx.tls_key_file);
+        free(ctx.log_file);
+        free(ctx.drop_user);
+        free(ctx.drop_group);
+        rights_grants_free(ctx.grants, ctx.ngrants);
+        free(ctx.rights_file);
+        free(ctx.storage_uid);
+        ldap_ctx_close(&ctx);
+        free(ctx.workers);
+        if (ctx.log_fp_owned)
+            fclose(ctx.log_fp);
+        if (ctx.ssl_ctx)
+            SSL_CTX_free(ctx.ssl_ctx);
+        return -1;
+    }
     int rc = 0;
     for (int i = 0; i < ctx.nworkers && rc == 0; i++) {
         ctx.workers[i].listen_fd = bind_listener_fd();
         if (ctx.workers[i].listen_fd < 0)
             rc = -1;
     }
+    if (rc == 0 && ctx.http3_enabled) {
+        for (int i = 0; i < ctx.nworkers && rc == 0; i++) {
+            ctx.workers[i].udp_fd = bind_udp_fd();
+            ctx.workers[i].http3_enabled = true;
+            if (ctx.workers[i].udp_fd < 0)
+                rc = -1;
+        }
+    }
     if (rc != 0) {
-        for (int i = 0; i < ctx.nworkers; i++)
+        for (int i = 0; i < ctx.nworkers; i++) {
             if (ctx.workers[i].listen_fd > 0)
                 close(ctx.workers[i].listen_fd);
+            if (ctx.workers[i].udp_fd > 0)
+                close(ctx.workers[i].udp_fd);
+        }
+        if (ctx.http3_enabled)
+            teardown_quic_ctx();
         g_h2o = NULL;
         free(ctx.basic_user);
         free(ctx.basic_pass);
@@ -2783,6 +3352,14 @@ int davh2o_serve(const davh2o_options_t *options) {
     /* Privilege drop now that bind + TLS load + log open are done
      * (DESIGN Sec. 12). Refusal to serve with the wrong ids. */
     if (drop_privileges(&ctx) != 0) {
+        for (int i = 0; i < ctx.nworkers; i++) {
+            if (ctx.workers[i].listen_fd > 0)
+                close(ctx.workers[i].listen_fd);
+            if (ctx.workers[i].udp_fd > 0)
+                close(ctx.workers[i].udp_fd);
+        }
+        if (ctx.http3_enabled)
+            teardown_quic_ctx();
         g_h2o = NULL;
         free(ctx.basic_user);
         free(ctx.basic_pass);
@@ -2849,11 +3426,11 @@ int davh2o_serve(const davh2o_options_t *options) {
     {
         pthread_mutex_lock(&ctx.log_mu);
         fprintf(ctx.log_fp,
-                "davh2o root=%s %s:%ld mount=%s%s%s workers=%d job_workers=%d job_queue=%ld\n",
+                "davh2o root=%s %s:%ld mount=%s%s%s%s workers=%d job_workers=%d job_queue=%ld\n",
                 options->root_label ? options->root_label : "?", ctx.host, options->port,
                 ctx.mount[0] ? ctx.mount : "/", ctx.ssl_ctx ? " tls" : "",
-                ctx.proxy_protocol ? " proxy" : "", ctx.nworkers, ctx.njob_workers,
-                ctx.job_queue_capacity);
+                ctx.proxy_protocol ? " proxy" : "", ctx.http3_enabled ? " http3" : "", ctx.nworkers,
+                ctx.njob_workers, ctx.job_queue_capacity);
         fflush(ctx.log_fp);
         pthread_mutex_unlock(&ctx.log_mu);
     }
@@ -2895,10 +3472,15 @@ int davh2o_serve(const davh2o_options_t *options) {
         spawned++;
     }
     if (spawned == 0) {
-        g_h2o = NULL;
-        for (int i = 0; i < ctx.nworkers; i++)
+        for (int i = 0; i < ctx.nworkers; i++) {
             if (ctx.workers[i].listen_fd > 0)
                 close(ctx.workers[i].listen_fd);
+            if (ctx.workers[i].udp_fd > 0)
+                close(ctx.workers[i].udp_fd);
+        }
+        if (ctx.http3_enabled)
+            teardown_quic_ctx();
+        g_h2o = NULL;
         free(ctx.basic_user);
         free(ctx.basic_pass);
         free(ctx.apppw_store_dir);
@@ -2942,6 +3524,10 @@ int davh2o_serve(const davh2o_options_t *options) {
     for (int i = 0; i < ctx.nworkers; i++)
         if (ctx.workers[i].listen_fd > 0)
             close(ctx.workers[i].listen_fd);
+    /* QUIC state is process-wide and read-only on the loops;
+     * safe to release now that every worker thread joined. */
+    if (ctx.http3_enabled)
+        teardown_quic_ctx();
     g_h2o = NULL;
     g_hup_wfd = -1;
     g_nterm_wfds = 0;

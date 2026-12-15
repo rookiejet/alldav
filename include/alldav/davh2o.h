@@ -44,6 +44,9 @@ typedef struct {
     const char *tls_cert_file; /* both set (with tls_key_file) = HTTPS */
     const char *tls_key_file;
     bool proxy_protocol; /* accept PROXY v1/v2 headers first */
+    bool http3_enabled;  /* HTTP/3 (QUIC) on the same port; requires
+                            tls_cert_file + tls_key_file. UDP only;
+                            never carries PROXY headers */
     bool nextcloud_enabled;
     dav_nextcloud_options_t nc_options; /* used when nextcloud_enabled */
     const char *basic_user;             /* copied; test stub, NULL = disabled */
