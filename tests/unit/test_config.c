@@ -231,6 +231,7 @@ int main(void) {
                        &cfg) == AD_CFG_OK);
         ad_config_view(cfg, &lv);
         CHECK(lv.auth_max_failures == 10 && lv.auth_refill_seconds == 6);
+        CHECK(lv.workers == 0);
         ad_config_free(cfg);
         cfg = NULL;
 
@@ -251,6 +252,27 @@ int main(void) {
                        "root = /x\n"
                        "[limits]\n"
                        "auth_max_failures = 0\n",
+                       &cfg) == AD_CFG_ERR_VALUE);
+    }
+
+    /* --- workers: default auto (0), explicit, out of range --- */
+    {
+        ad_config_view_t lv;
+        CHECK(try_load("wk.ini",
+                       "[server]\n"
+                       "workers = 8\n"
+                       "[storage]\n"
+                       "root = /x\n",
+                       &cfg) == AD_CFG_OK);
+        ad_config_view(cfg, &lv);
+        CHECK(lv.workers == 8);
+        ad_config_free(cfg);
+        cfg = NULL;
+        CHECK(try_load("wkbig.ini",
+                       "[server]\n"
+                       "workers = 257\n"
+                       "[storage]\n"
+                       "root = /x\n",
                        &cfg) == AD_CFG_ERR_VALUE);
     }
 

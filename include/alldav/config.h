@@ -51,6 +51,7 @@ typedef struct {
     const char *host;               /* bind address, default "127.0.0.1" */
     long port;                      /* 1-65535, default 8080 */
     bool proxy_protocol;            /* [server] proxy_protocol (v1+v2) */
+    long workers;                   /* [server] workers; 0 = auto (online CPUs) */
     const char *drop_user;          /* [server] user; NULL = no privilege drop */
     const char *drop_group;         /* [server] group; NULL = user's primary group */
     bool tls_enabled;               /* [tls] enabled */
