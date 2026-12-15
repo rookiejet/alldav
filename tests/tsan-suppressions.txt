@@ -9,3 +9,9 @@
 # fix those instead.
 race:ptls_log__recalc_point
 race:h2o_http1_accept
+# OpenSSL 3 lazy provider/keymgmt parameter initialise-on-first-use,
+# triggered from picoTLS handshake setup (proceed_handshake). The
+# setup_ssl_ctx warm-up normally serialises this before workers
+# spawn; if a future OpenSSL adds another lazy path, this covers
+# the known benign memcmp-vs-memcpy on the params copy.
+race:EVP_SKEYMGMT_get0_imp_settable_params

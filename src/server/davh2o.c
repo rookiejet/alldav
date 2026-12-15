@@ -133,11 +133,15 @@ typedef struct {
     uint64_t off;     /* remaining offset into file */
     uint64_t left;    /* remaining bytes */
     int sent_headers; /* response headers already installed */
+    char *pending;    /* chunk buffer handed to h2o_send; freed at the
+                         next proceed/stop (the ostream may reference it
+                         until then - notably under HTTP/2 flow control) */
 } adapter_gen_t;
 
 static void gen_stop(h2o_generator_t *gen, h2o_req_t *req) {
     (void)req;
     adapter_gen_t *ag = (adapter_gen_t *)gen;
+    free(ag->pending);
     dav_response_free(&ag->resp);
     free(ag);
 }
@@ -145,6 +149,10 @@ static void gen_stop(h2o_generator_t *gen, h2o_req_t *req) {
 static void gen_proceed(h2o_generator_t *gen, h2o_req_t *req) {
     adapter_gen_t *ag = (adapter_gen_t *)gen;
     if (ag->fd >= 0) {
+        /* Previous chunk was consumed by the ostream (proceed is
+         * only re-entered when it wants more); safe to release. */
+        free(ag->pending);
+        ag->pending = NULL;
         if (ag->left == 0) {
             h2o_send(req, NULL, 0, H2O_SEND_STATE_FINAL);
             return;
@@ -161,18 +169,12 @@ static void gen_proceed(h2o_generator_t *gen, h2o_req_t *req) {
         ag->left -= (uint64_t)r;
         h2o_iovec_t iov = {buf, (size_t)r};
         h2o_send(req, &iov, 1, ag->left == 0 ? H2O_SEND_STATE_FINAL : H2O_SEND_STATE_IN_PROGRESS);
-        /* h2o holds the buffer until proceed is called again (send is
-           synchronous-copy into the ostream in evloop flavour); to be
-           safe against async ostream semantics, keep a simple contract:
-           the buffer is freed in the *next* proceed/stop via a one-slot
-           stash. Simplest correct approach for this phase: free here only
-           when FINAL was just sent has an async-use risk, so instead leak
-           one buffer per chunk into the request pool? No: h2o_send in the
-           evloop build copies into socket buffers before returning for
-           in-order sends, and proceed is only re-entered after the
-           previous chunk was flushed. Freeing now matches simple.c-style
-           generators used with h2o_send_inline buffers. */
-        free(buf);
+        /* Keep the buffer alive until the next proceed/stop: ostreams
+           may reference the iovec past this call (HTTP/2 queues data
+           under flow control instead of copying it synchronously).
+           Freeing here corrupted response bodies under HTTP/2. */
+        free(ag->pending);
+        ag->pending = buf;
         return;
     }
     /* in-memory body: send once (whole buffer), then FINAL on next call
@@ -1263,11 +1265,21 @@ static int setup_ssl_ctx(const char *cert_file, const char *key_file) {
         SSL_CTX_free(ssl_ctx);
         return -1;
     }
-    /* HTTP/1.1 only in this slice: registering h2 ALPN would make
-     * h2o drive HTTP/2 streams through a handler written for the
-     * HTTP/1.1 request shape. HTTP/2 support is a later phase. */
-    static const h2o_iovec_t http1_alpn[] = {{(char *)"http/1.1", 8}, {NULL, 0}};
-    h2o_ssl_register_alpn_protocols(ssl_ctx, http1_alpn);
+    /* HTTP/2 + HTTP/1.1 via ALPN. The handler is protocol-shaped
+     * (full entity buffered before on_req, generators for
+     * responses) which h2o drives identically for both; the
+     * generator chunk-lifetime contract (pending stash) is what
+     * makes file bodies correct under HTTP/2 flow control. */
+    static const h2o_iovec_t alpn_protocols[] = {
+        {(char *)"h2", 2}, {(char *)"http/1.1", 8}, {NULL, 0}};
+    h2o_ssl_register_alpn_protocols(ssl_ctx, alpn_protocols);
+    /* Warm up OpenSSL lazy initialisation (provider/keymgmt param
+     * setup) on this thread: with worker threads spawning next,
+     * concurrent first handshakes otherwise race inside libcrypto
+     * (TSan-verified; benign but noisy and worth avoiding). */
+    SSL *warm = SSL_new(ssl_ctx);
+    if (warm)
+        SSL_free(warm);
     /* Per-thread accept contexts pick this up at thread start. */
     g_h2o->ssl_ctx = ssl_ctx;
     return 0;
