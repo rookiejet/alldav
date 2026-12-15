@@ -758,7 +758,109 @@ static void free_journal(jent_t *a, size_t n) {
 
 static uint64_t journal_head(jent_t *a, size_t n) { return n ? a[n - 1].seq : 0; }
 
+/* Rewrite each member journal file keeping only entries with
+ * seq > floor (via temp file + rename, like member writes).
+ * Files that become empty are unlinked. Best effort: a failed
+ * rewrite leaves the old file in place (the floor in props
+ * still gates old tokens, and the next prune retries). */
+static void prune_journal_files(ad_vdir_t *v, const char *uid, const char *col, const jent_t *j,
+                                size_t nj, uint64_t floor) {
+    char *cdir = NULL;
+    if (collection_dir(v, uid, col, &cdir) != AD_VDIR_OK)
+        return;
+    char *c1 = path_join2(cdir, ".Radicale.cache");
+    char *hdir = c1 ? path_join2(c1, "history") : NULL;
+    free(c1);
+    free(cdir);
+    if (!hdir)
+        return;
+    for (size_t i = 0; i < nj; i++) {
+        /* each href once: skip if an earlier entry has it */
+        bool seen = false;
+        for (size_t k = 0; k < i; k++)
+            if (strcmp(j[k].href, j[i].href) == 0) {
+                seen = true;
+                break;
+            }
+        if (seen)
+            continue;
+        ad_buf_t b;
+        ad_buf_init(&b);
+        for (size_t k = 0; k < nj; k++) {
+            if (strcmp(j[k].href, j[i].href) != 0 || j[k].seq <= floor)
+                continue;
+            char line[4096];
+            int n;
+            if (j[k].deleted)
+                n = snprintf(line, sizeof(line), "%llu\t%s\t-\n", (unsigned long long)j[k].seq,
+                             j[k].href);
+            else
+                n = snprintf(line, sizeof(line), "%llu\t%s\t%s\n", (unsigned long long)j[k].seq,
+                             j[k].href, j[k].etag ? j[k].etag : "");
+            ad_buf_append(&b, line, (size_t)n);
+        }
+        char *fp = path_join2(hdir, j[i].href);
+        if (!fp) {
+            ad_buf_free(&b);
+            continue;
+        }
+        if (b.len == 0) {
+            unlink(fp);
+        } else {
+            char *tmp = NULL;
+            size_t tl = strlen(fp) + 16;
+            tmp = malloc(tl);
+            if (tmp) {
+                snprintf(tmp, tl, "%s.prune-tmp", fp);
+                int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+                if (fd >= 0) {
+                    ssize_t w = write(fd, b.data, b.len);
+                    (void)w;
+                    fsync(fd);
+                    close(fd);
+                    rename(tmp, fp);
+                }
+                free(tmp);
+            }
+        }
+        free(fp);
+        ad_buf_free(&b);
+    }
+    free(hdir);
+}
+
+/* Amortized journal pruning: when the loaded journal holds more
+ * than twice the retention budget, drop entries at or below the
+ * (n - keep)th newest seq on disk and record the new floor in
+ * props. `props`/`cdir` belong to the caller and are updated. */
+static void maybe_prune_journal(ad_vdir_t *v, const char *uid, const char *collection,
+                                props_t *props, const char *cdir, const jent_t *j, size_t nj) {
+    uint64_t keep = v->journal_keep;
+    if (keep == 0 || nj <= keep * 2)
+        return;
+    uint64_t floor = j[nj - keep - 1].seq;
+    prop_t *fe = props_find(props, AD_VDIR_PROP_JOURNAL_FLOOR);
+    uint64_t cur = fe ? strtoull(fe->raw, NULL, 10) : 0;
+    if (floor <= cur)
+        return;
+    prune_journal_files(v, uid, collection, j, nj, floor);
+    char buf[32];
+    snprintf(buf, sizeof(buf), "%llu", (unsigned long long)floor);
+    props_set(props, AD_VDIR_PROP_JOURNAL_FLOOR, buf, true);
+    save_props_file(cdir, props);
+}
+
+static uint64_t journal_floor_of(const props_t *props) {
+    prop_t *fe = props_find((props_t *)props, AD_VDIR_PROP_JOURNAL_FLOOR);
+    return fe ? strtoull(fe->raw, NULL, 10) : 0;
+}
+
 /* --- public API --- */
+void ad_vdir_set_journal_keep(ad_vdir_t *v, uint64_t keep_entries) {
+    if (v)
+        v->journal_keep = keep_entries;
+}
+
 int ad_vdir_open(const char *root, ad_vdir_t *v) {
     if (!root || !v)
         return AD_VDIR_ERR_INVALID;
@@ -1277,6 +1379,7 @@ int ad_vdir_current_token(ad_vdir_t *v, const char *uid, const char *collection,
         uint64_t h = journal_head(j, nj);
         if (h > seq)
             seq = h;
+        maybe_prune_journal(v, uid, collection, &props, cdir, j, nj);
         free_journal(j, nj);
     }
     *token_out = format_token(inc, seq);
@@ -1310,6 +1413,7 @@ int ad_vdir_sync_since(ad_vdir_t *v, const char *uid, const char *collection, co
     uint64_t jh = journal_head(j, nj);
     if (jh > head)
         head = jh;
+    maybe_prune_journal(v, uid, collection, &props, cdir, j, nj);
 
     bool full = (!token || token[0] == '\0');
     uint64_t from_seq = 0;
@@ -1327,6 +1431,17 @@ int ad_vdir_sync_since(ad_vdir_t *v, const char *uid, const char *collection, co
             return AD_VDIR_ERR_BAD_TOKEN;
         }
         paged = list_off > 0;
+        /* pruned history: a token at or below the floor can no
+           longer be served incrementally - reject so the client
+           falls back to a full sync (initial token). Paged
+           resume tokens carry no from_seq dependence. */
+        if (!paged && from_seq < journal_floor_of(&props)) {
+            free(tok_inc);
+            free_journal(j, nj);
+            props_free(&props);
+            free(cdir);
+            return AD_VDIR_ERR_BAD_TOKEN;
+        }
         if (!paged && from_seq > head) {
             free(tok_inc);
             free_journal(j, nj);

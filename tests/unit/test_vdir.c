@@ -2,6 +2,7 @@
 #define _DEFAULT_SOURCE 1
 #include "alldav/vdir.h"
 #include <assert.h>
+#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -142,6 +143,59 @@ int main(void) {
     CHECK(ch.count == 0);
     ad_vdir_changes_free(&ch);
     free(cur);
+
+    /* journal pruning: keep=2, push past 2*keep entries, then a
+     * pre-prune token must fail BAD_TOKEN while a fresh one works */
+    {
+        char *old_tok = NULL;
+        CHECK(ad_vdir_current_token(&v, "alice", "personal", &old_tok) == AD_VDIR_OK);
+        ad_vdir_set_journal_keep(&v, 2);
+        for (int i = 0; i < 8; i++) {
+            char name[32];
+            snprintf(name, sizeof(name), "p%d.ics", i);
+            CHECK(ad_vdir_write(&v, "alice", "personal", name, ics1, strlen(ics1), NULL) ==
+                  AD_VDIR_OK);
+        }
+        /* this sync call loads the journal (>2*keep entries) and prunes */
+        CHECK(ad_vdir_sync_since(&v, "alice", "personal", NULL, 0, &ch) == AD_VDIR_OK);
+        ad_vdir_changes_free(&ch);
+        /* disk check: history dir files hold at most the kept tail */
+        {
+            char hdir[512];
+            snprintf(hdir, sizeof(hdir),
+                     "%s/collection-root/alice/personal/.Radicale.cache/history", dir);
+            DIR *hd = opendir(hdir);
+            CHECK(hd != NULL);
+            size_t total_lines = 0;
+            struct dirent *de;
+            while ((de = readdir(hd)) != NULL) {
+                if (de->d_name[0] == '.')
+                    continue;
+                char fp[640];
+                snprintf(fp, sizeof(fp), "%s/%s", hdir, de->d_name);
+                FILE *f = fopen(fp, "r");
+                CHECK(f != NULL);
+                int c;
+                while ((c = fgetc(f)) != EOF)
+                    if (c == '\n')
+                        total_lines++;
+                fclose(f);
+            }
+            closedir(hd);
+            CHECK(total_lines <= 2);
+        }
+        CHECK(ad_vdir_sync_since(&v, "alice", "personal", old_tok, 0, &ch) ==
+              AD_VDIR_ERR_BAD_TOKEN);
+        ad_vdir_changes_free(&ch);
+        char *fresh = NULL;
+        CHECK(ad_vdir_current_token(&v, "alice", "personal", &fresh) == AD_VDIR_OK);
+        CHECK(ad_vdir_sync_since(&v, "alice", "personal", fresh, 0, &ch) == AD_VDIR_OK);
+        CHECK(ch.count == 0);
+        ad_vdir_changes_free(&ch);
+        free(fresh);
+        free(old_tok);
+        ad_vdir_set_journal_keep(&v, 0);
+    }
 
     /* cross-user isolation smoke */
     CHECK(ad_vdir_create_collection(&v, "bob", "work", "VADDRESSBOOK", NULL) == AD_VDIR_OK);

@@ -2033,6 +2033,16 @@ void dav_store_close(dav_store_t *s) {
         s->ops->close(s);
 }
 
+void dav_store_set_journal_keep(dav_store_t *s, uint64_t keep_entries) {
+    if (!s || !s->ops)
+        return;
+    /* vdir stores only: the impl carries the ad_vdir_t. fs_impl_t
+     * is shared; vdir mode sets `vdir` non-NULL (see open_vdir). */
+    fs_impl_t *im = (fs_impl_t *)s->impl;
+    if (im && im->vdir)
+        ad_vdir_set_journal_keep(im->vdir, keep_entries);
+}
+
 void dav_store_set_quota(dav_store_t *s, uint64_t quota_bytes) {
     if (!s)
         return;

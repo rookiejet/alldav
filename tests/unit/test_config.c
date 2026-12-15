@@ -202,6 +202,29 @@ int main(void) {
                        &cfg) == AD_CFG_ERR_VALUE);
     }
 
+    /* --- storage journal retention lands in the view --- */
+    {
+        ad_config_view_t lv;
+        CHECK(try_load("journaldef.ini",
+                       "[storage]\n"
+                       "root = /x\n",
+                       &cfg) == AD_CFG_OK);
+        ad_config_view(cfg, &lv);
+        CHECK(lv.journal_keep_entries == 0);
+        ad_config_free(cfg);
+        cfg = NULL;
+        CHECK(try_load("journalfull.ini",
+                       "[storage]\n"
+                       "root = /x\n"
+                       "uid = alice\n"
+                       "journal_keep_entries = 5000\n",
+                       &cfg) == AD_CFG_OK);
+        ad_config_view(cfg, &lv);
+        CHECK(lv.journal_keep_entries == 5000);
+        ad_config_free(cfg);
+        cfg = NULL;
+    }
+
     /* --- privilege drop keys land in the view --- */
     {
         ad_config_view_t lv;

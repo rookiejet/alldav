@@ -63,6 +63,8 @@ typedef struct {
     bool tls_http3;                 /* [tls] http3 (requires enabled) */
     const char *storage_root;       /* [storage] root (required) */
     const char *storage_uid;        /* [storage] uid (vdir mode; may be NULL) */
+    long journal_keep_entries;      /* [storage] journal_keep_entries;
+                                       0 = keep all (default) */
     const char *rights_type;        /* [rights] type, default "owner_only" */
     const char *rights_file;        /* [rights] file (type=file); may be NULL */
     const char *ldap_uri;           /* [auth_ldap] uri; NULL = LDAP off */

@@ -229,6 +229,8 @@ int main(int argc, char **argv) {
     dav_err_t derr = DAV_OK;
     dav_store_t *store = v.storage_uid ? dav_store_open_vdir(v.storage_root, v.storage_uid, &derr)
                                        : dav_store_open_fs(v.storage_root, &derr);
+    if (store && v.journal_keep_entries > 0)
+        dav_store_set_journal_keep(store, (uint64_t)v.journal_keep_entries);
     if (!store) {
         fprintf(stderr, "alldavd: cannot open store %s (err %d)\n", v.storage_root, (int)derr);
         ad_config_free(cfg);

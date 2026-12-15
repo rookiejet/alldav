@@ -242,6 +242,9 @@ void dav_store_close(dav_store_t *s);
 /* Set the per-owner quota in bytes (0 = unlimited). Thread-safe;
  * may be called while requests are in flight (SIGHUP reload). */
 void dav_store_set_quota(dav_store_t *s, uint64_t quota_bytes);
+/* Set vdir journal retention in entries per collection (0 = keep
+ * all; no-op on fs stores). */
+void dav_store_set_journal_keep(dav_store_t *s, uint64_t keep_entries);
 /* Current quota in bytes (0 = unlimited). */
 uint64_t dav_store_quota(const dav_store_t *s);
 bool dav_store_is_managed_name(const char *name);

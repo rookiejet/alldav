@@ -37,6 +37,12 @@ typedef enum {
 typedef struct {
     char *root;  /* storage root (no trailing slash) */
     char *croot; /* {root}/collection-root */
+    /* Journal retention: keep at most this many newest entries
+     * per collection (0 = keep all). Pruning rewrites member
+     * journal files and records a seq floor; tokens older than
+     * the floor fail with AD_VDIR_ERR_BAD_TOKEN (clients fall
+     * back to full sync). Set via ad_vdir_set_journal_keep. */
+    uint64_t journal_keep;
 } ad_vdir_t;
 
 typedef struct {
@@ -71,10 +77,12 @@ typedef struct {
  * ignored by Radicale; Radicale keys are preserved verbatim). */
 #define AD_VDIR_PROP_INCARNATION "alldav-incarnation"
 #define AD_VDIR_PROP_SEQ "alldav-seq"
+#define AD_VDIR_PROP_JOURNAL_FLOOR "alldav-journal-floor"
 
 /* Open/create the storage root layout. Returns 0 ok. */
 int ad_vdir_open(const char *root, ad_vdir_t *v);
 void ad_vdir_close(ad_vdir_t *v);
+void ad_vdir_set_journal_keep(ad_vdir_t *v, uint64_t keep_entries);
 
 /*
  * Create a principal dir + .Radicale.props if missing.

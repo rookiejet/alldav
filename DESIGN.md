@@ -225,8 +225,11 @@ by either implementation are readable by the other:
   token. `CS:getctag` ≡ `D:sync-token`. Unknown/expired token → `403` with
   `DAV:valid-sync-token` (client must full-resync). Deleting the cache/
   journal mints a new incarnation, invalidating old tokens - the same
-  contract Radicale documents. Pruning is age/size-based via `alldav-admin`
-  with a minimum retention far beyond any sane client offline window.
+  contract Radicale documents. Retention is entry-count-based
+  (`[storage] journal_keep_entries`, 0 = keep all): past twice the
+  budget the journal rewrites to the newest entries and a seq floor
+  is recorded; tokens below the floor take the same 403 path.
+  Choose a budget far beyond any sane client offline window.
 - **Index/cache.** In-memory per-collection index (href, etag, size, mtime,
   parsed summary: UID, component types, DTSTART/DTEND/DURATION,
   RECURRENCE-ID) built at startup and maintained incrementally. REPORTs scan
@@ -532,11 +535,11 @@ cmake/ deps/ (vendored h2o + litmus)
   litmus failure point - scheduled early (phase 3 gate) with `lockbomb`.
 - **Nextcloud protocol drift** - contract tests pinned to client versions;
   Tier 1 re-verified on each client release; nothing beyond Tier 1 promised.
-- **Sync-history retention** vs disk growth - journal pruning policy +
-  incarnation invalidation (Sec. 5.1) needs operational defaults from phase-2
-  soak data.
-- **Licence choice** (proposed MIT) and **name/namespace** (`alldav`/`ad_`)
-  to confirm before public headers freeze (ABI v1).
+- **Sync-history retention**: implemented as entry-count pruning with a
+  seq floor (Sec. 5.1); the operational default (how many entries to
+  keep) awaits soak data from real deployments.
+- **Licence**: MIT adopted (see LICENSE); **name/namespace**
+  (`alldav`/`ad_`) to confirm before public headers freeze (ABI v1).
 
 ## References
 
