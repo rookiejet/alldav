@@ -165,15 +165,21 @@ int main(int argc, char **argv) {
         ad_config_free(cfg);
         return 1;
     }
-    /* LDAP sends user passwords to the directory over its own TLS
+    /* LDAP sends user passwords to the directory over its own
      * channel, but Basic credentials also cross *this* listener:
      * refuse LDAP on a listener that is neither TLS nor behind a
-     * PROXY-speaking terminator (DESIGN Sec. 11.1). */
+     * PROXY-speaking terminator (DESIGN Sec. 11.1). The one
+     * exception is the container/single-host shape the operator
+     * explicitly opted into: a plaintext directory
+     * (allow_plaintext) behind a plain loopback listener, where
+     * neither hop leaves the host. */
     bool ldap_on = v.ldap_uri && v.ldap_uri[0];
-    if (ldap_on && !test_only && !v.tls_enabled && !v.proxy_protocol) {
+    if (ldap_on && !test_only && !v.tls_enabled && !v.proxy_protocol &&
+        !(v.ldap_allow_plaintext && is_loopback)) {
         fprintf(stderr, "alldavd: [auth_ldap] with a plaintext listener refused: credentials\n"
                         "would cross the wire unencrypted. Enable [tls] or PROXY protocol\n"
-                        "behind a TLS terminator.\n");
+                        "behind a TLS terminator (a loopback listener with a plaintext\n"
+                        "directory needs [auth_ldap] allow_plaintext = yes).\n");
         ad_config_free(cfg);
         return 1;
     }
@@ -207,10 +213,10 @@ int main(int argc, char **argv) {
                v.max_body_bytes, v.auth_max_failures, v.auth_refill_seconds);
         printf("  log:     level=%s file=%s metrics=%s\n", v.log_level ? v.log_level : "info",
                v.log_file ? v.log_file : "(stderr)", v.log_metrics ? "yes" : "no");
-        printf("  ldap:    uri=%s base=%s bind=%s start_tls=%s\n",
+        printf("  ldap:    uri=%s base=%s bind=%s start_tls=%s allow_plaintext=%s\n",
                v.ldap_uri ? v.ldap_uri : "(off)", v.ldap_base_dn ? v.ldap_base_dn : "(none)",
-               v.ldap_bind_dn ? v.ldap_bind_dn : "(anonymous)",
-               v.ldap_use_start_tls ? "yes" : "no");
+               v.ldap_bind_dn ? v.ldap_bind_dn : "(anonymous)", v.ldap_use_start_tls ? "yes" : "no",
+               v.ldap_allow_plaintext ? "yes" : "no");
         ad_config_free(cfg);
         return 0;
     }
@@ -274,6 +280,7 @@ int main(int argc, char **argv) {
         ldapcfg.base_dn = v.ldap_base_dn;
         ldapcfg.user_filter = v.ldap_user_filter;
         ldapcfg.use_start_tls = v.ldap_use_start_tls;
+        ldapcfg.allow_plaintext = v.ldap_allow_plaintext;
         ldapcfg.tls_cacert_file = getenv("ALLDAV_LDAP_CACERT");
         opts.ldap = &ldapcfg;
     }

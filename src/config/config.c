@@ -68,6 +68,7 @@ static const cfg_key_spec_t SCHEMA[] = {
     {S_AUTH_LDAP, "base_dn", CT_STRING, 0, 0, NULL, false},
     {S_AUTH_LDAP, "user_filter", CT_STRING, 0, 0, NULL, false},
     {S_AUTH_LDAP, "use_start_tls", CT_BOOL, 0, 0, "yes", false},
+    {S_AUTH_LDAP, "allow_plaintext", CT_BOOL, 0, 0, "no", false},
     /* [auth_app_password] */
     {S_AUTH_APP, "enabled", CT_BOOL, 0, 0, "no", false},
     {S_AUTH_APP, "store_dir", CT_STRING, 0, 0, NULL, false},
@@ -222,6 +223,7 @@ void ad_config_view(const ad_config_t *cfg, ad_config_view_t *view) {
     view->ldap_base_dn = ad_config_get(cfg, S_AUTH_LDAP, "base_dn");
     view->ldap_user_filter = ad_config_get(cfg, S_AUTH_LDAP, "user_filter");
     view->ldap_use_start_tls = ad_config_get_bool(cfg, S_AUTH_LDAP, "use_start_tls", true);
+    view->ldap_allow_plaintext = ad_config_get_bool(cfg, S_AUTH_LDAP, "allow_plaintext", false);
     view->nextcloud_enabled = ad_config_get_bool(cfg, S_NEXTCLOUD, "enabled", false);
     view->nextcloud_user = ad_config_get(cfg, S_NEXTCLOUD, "user");
     view->dav_mount = ad_config_get(cfg, S_DAV, "mount");
@@ -502,9 +504,7 @@ ad_cfg_err_t ad_config_load(const char *path, ad_config_t **out, char *errbuf, s
             }
         }
     }
-    /* cross-validation: tls enabled requires cert+key; ldap uri with
-     * plaintext ldap:// requires explicit use_start_tls=no is refused
-     * here later (needs TLS stack) - slice 1 only checks key pairing. */
+    /* cross-validation: tls enabled requires cert+key and friends. */
     {
         ad_config_view_t v;
         ad_config_view(cfg, &v);
@@ -550,9 +550,10 @@ ad_cfg_err_t ad_config_load(const char *path, ad_config_t **out, char *errbuf, s
             return AD_CFG_ERR_VALUE;
         }
         /* LDAP: uri requires base_dn; ldap:// without StartTLS is a
-         * plaintext credential bind and refused outright; a bind DN
-         * requires its secret file (contents loaded by the secret
-         * mechanism - NULL here means the key was absent). */
+         * plaintext credential bind and refused unless the operator
+         * explicitly opted in with allow_plaintext (loopback/container
+         * directories); a bind DN requires its secret file (contents
+         * loaded by the secret mechanism - NULL here means absent). */
         if (v.ldap_uri && v.ldap_uri[0]) {
             if (!v.ldap_base_dn || !v.ldap_base_dn[0]) {
                 set_err(errbuf, errbufsz, path, 0, "[auth_ldap] uri requires base_dn");
@@ -567,9 +568,10 @@ ad_cfg_err_t ad_config_load(const char *path, ad_config_t **out, char *errbuf, s
                 ad_config_free(cfg);
                 return AD_CFG_ERR_VALUE;
             }
-            if (is_ldap && !v.ldap_use_start_tls) {
+            if (is_ldap && !v.ldap_use_start_tls && !v.ldap_allow_plaintext) {
                 set_err(errbuf, errbufsz, path, 0,
-                        "[auth_ldap] plaintext ldap:// without StartTLS is refused");
+                        "[auth_ldap] plaintext ldap:// without StartTLS is refused "
+                        "(set allow_plaintext = yes only for a loopback/container directory)");
                 ad_config_free(cfg);
                 return AD_CFG_ERR_VALUE;
             }

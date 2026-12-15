@@ -70,6 +70,8 @@ typedef struct {
     const char *ldap_base_dn;       /* [auth_ldap] base_dn */
     const char *ldap_user_filter;   /* [auth_ldap] user_filter */
     bool ldap_use_start_tls;        /* [auth_ldap] use_start_tls (default yes) */
+    bool ldap_allow_plaintext;      /* [auth_ldap] allow_plaintext (default no):
+                                       permits ldap:// without StartTLS */
     bool nextcloud_enabled;         /* [nextcloud] enabled */
     const char *nextcloud_user;
     const char *dav_mount;    /* [dav] mount, default "" */
