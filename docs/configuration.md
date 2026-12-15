@@ -73,11 +73,45 @@ anyone else gets the normal dispatch result - with PROXY
 protocol, a remote client address correctly fails the gate.
 
 SIGHUP reloads the `[log]` settings (level, file, metrics
-toggle) and `[limits] max_body_bytes` live on the serving
-thread; a config that fails validation or a log file that will
-not open keeps the running settings. `[rights] type` joins the
-reload set when its consumer lands (it is parsed and reported
-by `-t` today but not yet applied in the serve path).
+toggle), `[limits] max_body_bytes`, and `[rights]` (including
+re-reading the rights file) live on the serving thread; a
+config that fails validation, a rights file that will not
+parse, or a log file that will not open keeps the running
+settings.
+
+## Rights (authorisation)
+
+`[rights] type` enforces per-principal access after successful
+authentication (DESIGN Sec. 11.2, Radicale-compatible):
+
+- `owner_only` (default): a principal can read and write only
+  their own tree. The owning principal is the `[storage] uid`
+  in vdir mode, else the first path segment (`/{uid}/...` in fs
+  mode; Nextcloud `files/{user}` routes likewise). Root `/` and
+  the `principals`/`.well-known` collections stay readable by
+  any authenticated principal for discovery.
+- `owner_write`: any authenticated principal may read anything;
+  writes stay owner-only.
+- `authenticated`: any authenticated principal may read and
+  write everything.
+- `file`: explicit grants from `[rights] file`, one per line as
+  `user:collection:perms` (`#` comments allowed). `collection`
+  is a store-path prefix; `perms` carries `r` and/or `w`; user
+  `*` matches any authenticated principal. The first matching
+  line decides; no match denies. (Radicale's INI rights format
+  is not accepted - this line format is the DESIGN Sec. 11.2
+  subset.)
+
+Write methods (PUT, DELETE, MKCOL, MKCALENDAR, PROPPATCH,
+POST, LOCK, MOVE/COPY destinations) require write rights;
+MOVE checks source and destination, COPY checks destination
+for write and source for read. Denials are 403.
+
+Enforcement needs a principal, so it only bites when an auth
+backend is configured (app passwords today; LDAP later). With
+no auth backend the daemon serves open, rights included - that
+mode is for loopback testing, and the plaintext non-loopback
+refusal still applies.
 
 ## Request body limit
 
