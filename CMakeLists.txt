@@ -187,6 +187,21 @@ else()
   message(STATUS "libcrypto not found or ALLDAV_USE_NEXTCLOUD=OFF: libnextcloud disabled")
 endif()
 
+# ---- libdavconfig (strict INI config, DESIGN Sec. 12) ----
+add_library(davconfig STATIC
+  src/config/config.c
+)
+target_include_directories(davconfig PUBLIC include)
+target_link_libraries(davconfig PUBLIC alldav-util)
+alldav_harden(davconfig)
+
+if(ALLDAV_BUILD_TESTS)
+  add_executable(test-config tests/unit/test_config.c)
+  target_link_libraries(test-config PRIVATE davconfig)
+alldav_harden(test-config)
+  add_test(NAME config COMMAND test-config)
+endif()
+
 add_executable(alldavd-standalone src/server/standalone.c)
 target_link_libraries(alldavd-standalone PRIVATE davcore)
 if(ALLDAV_HAVE_NEXTCLOUD)
@@ -233,12 +248,35 @@ if(ALLDAV_USE_H2O)
   set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
   add_subdirectory(deps/h2o EXCLUDE_FROM_ALL)
   # h2o's CMake creates targets h2o, libh2o, libh2o-evloop; link the evloop one.
-  add_executable(alldavd-h2o src/server/h2o_adapter.c)
-  target_link_libraries(alldavd-h2o PRIVATE davcore libh2o-evloop)
+  # libdavh2o: the h2o adapter as a library (DESIGN Sec. 4), shared
+  # by the test adapter binary and the alldavd daemon.
+  add_library(davh2o STATIC
+    src/server/davh2o.c
+  )
+  target_include_directories(davh2o PUBLIC include)
+  target_link_libraries(davh2o PUBLIC davcore libh2o-evloop)
   if(ALLDAV_HAVE_NEXTCLOUD)
-    target_link_libraries(alldavd-h2o PRIVATE nextcloud)
-    target_compile_definitions(alldavd-h2o PRIVATE ALLDAV_HAVE_LIBCRYPTO=1)
+    target_link_libraries(davh2o PUBLIC nextcloud)
+    target_compile_definitions(davh2o PRIVATE ALLDAV_HAVE_LIBCRYPTO=1)
   endif()
+  target_compile_definitions(davh2o PRIVATE H2O_USE_LIBUV=0)
+  target_include_directories(davh2o SYSTEM PRIVATE deps/h2o/include deps/h2o/deps/picotls/include deps/h2o/deps/quicly/include)
+  alldav_harden(davh2o)
+
+  add_executable(alldavd-h2o src/server/h2o_adapter.c)
+  target_link_libraries(alldavd-h2o PRIVATE davh2o)
+  target_compile_definitions(alldavd-h2o PRIVATE H2O_USE_LIBUV=0)
+  target_include_directories(alldavd-h2o SYSTEM PRIVATE deps/h2o/include deps/h2o/deps/picotls/include deps/h2o/deps/quicly/include)
+  alldav_harden(alldavd-h2o)
+
+  # alldavd: production daemon entry point (slice 1: strict config +
+  # plain-HTTP loopback serving via libdavh2o; TLS/pools/auth later).
+  add_executable(alldavd src/server/main.c)
+  target_link_libraries(alldavd PRIVATE davh2o davconfig)
+  if(ALLDAV_HAVE_NEXTCLOUD)
+    target_compile_definitions(alldavd PRIVATE ALLDAV_HAVE_LIBCRYPTO=1)
+  endif()
+  alldav_harden(alldavd)
   target_compile_definitions(alldavd-h2o PRIVATE H2O_USE_LIBUV=0)
   target_include_directories(alldavd-h2o SYSTEM PRIVATE deps/h2o/include deps/h2o/deps/picotls/include deps/h2o/deps/quicly/include)
 alldav_harden(alldavd-h2o)
@@ -253,7 +291,7 @@ if(ALLDAV_BUILD_MAN)
   find_program(LOWDOWN lowdown)
   find_program(AWKPROG awk)
   if(LOWDOWN AND AWKPROG)
-    foreach(page alldavd-standalone alldavd-h2o)
+    foreach(page alldavd-standalone alldavd-h2o alldavd)
       string(TOUPPER ${page} page_upper)
       add_custom_command(
         OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/man/${page}.1

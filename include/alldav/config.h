@@ -1,0 +1,67 @@
+#ifndef ALLDAV_CONFIG_H
+#define ALLDAV_CONFIG_H
+
+/*
+ * Strict INI configuration for alldavd (DESIGN Sec. 12).
+ *
+ * Radicale-style sections. Validation is strict by design: an unknown
+ * section or key is a fatal error, because a typo must never silently
+ * weaken security (for example `enabeld = no` in [tls]).
+ *
+ * Secrets are never taken from inline values where a *_file key
+ * exists: *_file paths must name a regular file with mode 0600 (or
+ * stricter) and the contents are trimmed of trailing newlines. Inline
+ * fallback keys (environment-backed in later phases) are refused for
+ * password material in this slice.
+ */
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+typedef enum {
+    AD_CFG_OK = 0,
+    AD_CFG_ERR_IO,      /* cannot open/read file */
+    AD_CFG_ERR_PARSE,   /* syntax error (line reported) */
+    AD_CFG_ERR_UNKNOWN, /* unknown section or key */
+    AD_CFG_ERR_VALUE,   /* typed value out of range / malformed */
+    AD_CFG_ERR_SECRET,  /* *_file missing, wrong type, or loose mode */
+    AD_CFG_ERR_NOMEM,
+} ad_cfg_err_t;
+
+typedef struct ad_config ad_config_t;
+
+/* Load and strictly validate a config file against the schema.
+ * On success *out owns the config (free with ad_config_free).
+ * On failure *err_out (if non-NULL) receives the error code and
+ * errbuf (if non-NULL) a human-readable message with file:line. */
+ad_cfg_err_t ad_config_load(const char *path, ad_config_t **out, char *errbuf, size_t errbufsz);
+void ad_config_free(ad_config_t *cfg);
+
+/* Typed accessors. Missing keys return the supplied default (or NULL
+ * for strings). Values were range-checked at load time, so getters
+ * never fail. */
+const char *ad_config_get(const ad_config_t *cfg, const char *section, const char *key);
+bool ad_config_get_bool(const ad_config_t *cfg, const char *section, const char *key, bool dflt);
+long ad_config_get_long(const ad_config_t *cfg, const char *section, const char *key, long dflt);
+
+/* Convenience views matching DESIGN Sec. 12 sections. All strings are
+ * owned by the config. */
+typedef struct {
+    const char *host;         /* bind address, default "127.0.0.1" */
+    long port;                /* 1-65535, default 8080 */
+    bool tls_enabled;         /* [tls] enabled */
+    const char *tls_cert;     /* [tls] certificate_file */
+    const char *tls_key;      /* [tls] private_key_file */
+    const char *storage_root; /* [storage] root (required) */
+    const char *storage_uid;  /* [storage] uid (vdir mode; may be NULL) */
+    const char *rights_type;  /* [rights] type, default "owner_only" */
+    bool nextcloud_enabled;   /* [nextcloud] enabled */
+    const char *nextcloud_user;
+    const char *dav_mount; /* [dav] mount, default "" */
+    long max_body_bytes;   /* [limits] max_body_bytes, default 16 MiB */
+} ad_config_view_t;
+
+void ad_config_view(const ad_config_t *cfg, ad_config_view_t *view);
+
+#endif /* ALLDAV_CONFIG_H */

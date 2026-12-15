@@ -1,0 +1,500 @@
+#define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE 1
+
+/*
+ * Strict INI parser + schema validator for alldavd (DESIGN Sec. 12).
+ *
+ * Grammar: blank lines, comments (# or ;), [section] headers, and
+ * key = value pairs. Values are trimmed; inline comments are not
+ * supported (a # inside a value is data). Duplicate keys are fatal.
+ * The schema table below is the single source of truth for sections,
+ * keys, types, ranges, and defaults; unknown input is rejected.
+ */
+
+#include "alldav/config.h"
+#include "alldav/util.h"
+
+#include <ctype.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+typedef enum { CT_STRING, CT_BOOL, CT_LONG, CT_PORT, CT_SECRET_FILE } cfg_type_t;
+
+typedef struct {
+    const char *section;
+    const char *key;
+    cfg_type_t type;
+    long minv, maxv;  /* CT_LONG/CT_PORT range */
+    const char *dflt; /* default text, NULL = no default (required if also !optional) */
+    bool required;
+} cfg_key_spec_t;
+
+#define S_SERVER "server"
+#define S_TLS "tls"
+#define S_AUTH_LDAP "auth_ldap"
+#define S_AUTH_APP "auth_app_password"
+#define S_RIGHTS "rights"
+#define S_STORAGE "storage"
+#define S_DAV "dav"
+#define S_NEXTCLOUD "nextcloud"
+#define S_LIMITS "limits"
+#define S_LOG "log"
+
+static const cfg_key_spec_t SCHEMA[] = {
+    /* [server] */
+    {S_SERVER, "host", CT_STRING, 0, 0, "127.0.0.1", false},
+    {S_SERVER, "port", CT_PORT, 1, 65535, "8080", false},
+    /* [tls] */
+    {S_TLS, "enabled", CT_BOOL, 0, 0, "no", false},
+    {S_TLS, "certificate_file", CT_STRING, 0, 0, NULL, false},
+    {S_TLS, "private_key_file", CT_SECRET_FILE, 0, 0, NULL, false},
+    /* [auth_ldap] */
+    {S_AUTH_LDAP, "uri", CT_STRING, 0, 0, NULL, false},
+    {S_AUTH_LDAP, "bind_dn", CT_STRING, 0, 0, NULL, false},
+    {S_AUTH_LDAP, "bind_password_file", CT_SECRET_FILE, 0, 0, NULL, false},
+    {S_AUTH_LDAP, "base_dn", CT_STRING, 0, 0, NULL, false},
+    {S_AUTH_LDAP, "user_filter", CT_STRING, 0, 0, NULL, false},
+    {S_AUTH_LDAP, "use_start_tls", CT_BOOL, 0, 0, "yes", false},
+    /* [auth_app_password] */
+    {S_AUTH_APP, "enabled", CT_BOOL, 0, 0, "no", false},
+    {S_AUTH_APP, "store_dir", CT_STRING, 0, 0, NULL, false},
+    /* [rights] */
+    {S_RIGHTS, "type", CT_STRING, 0, 0, "owner_only", false},
+    {S_RIGHTS, "file", CT_STRING, 0, 0, NULL, false},
+    /* [storage] */
+    {S_STORAGE, "root", CT_STRING, 0, 0, NULL, true},
+    {S_STORAGE, "uid", CT_STRING, 0, 0, NULL, false},
+    /* [dav] */
+    {S_DAV, "mount", CT_STRING, 0, 0, "", false},
+    /* [nextcloud] */
+    {S_NEXTCLOUD, "enabled", CT_BOOL, 0, 0, "no", false},
+    {S_NEXTCLOUD, "user", CT_STRING, 0, 0, NULL, false},
+    /* [limits] */
+    {S_LIMITS, "max_body_bytes", CT_LONG, 1024, 1L << 30, "16777216", false},
+    /* [log] */
+    {S_LOG, "level", CT_STRING, 0, 0, "info", false},
+    {S_LOG, "file", CT_STRING, 0, 0, NULL, false},
+    {NULL, NULL, CT_STRING, 0, 0, NULL, false}};
+
+typedef struct {
+    char *section;
+    char *key;
+    char *value; /* owned; for secrets, the file contents */
+    bool from_secret_file;
+} cfg_entry_t;
+
+struct ad_config {
+    cfg_entry_t *entries;
+    size_t n, cap;
+};
+
+static void set_err(char *buf, size_t sz, const char *path, long line, const char *fmt, ...) {
+    if (!buf || sz == 0)
+        return;
+    char msg[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+    if (line > 0)
+        snprintf(buf, sz, "%s:%ld: %s", path, line, msg);
+    else
+        snprintf(buf, sz, "%s: %s", path, msg);
+}
+
+static const cfg_key_spec_t *schema_find(const char *section, const char *key) {
+    for (const cfg_key_spec_t *sp = SCHEMA; sp->section; sp++)
+        if (strcmp(sp->section, section) == 0 && strcmp(sp->key, key) == 0)
+            return sp;
+    return NULL;
+}
+
+static bool schema_has_section(const char *section) {
+    for (const cfg_key_spec_t *sp = SCHEMA; sp->section; sp++)
+        if (strcmp(sp->section, section) == 0)
+            return true;
+    return false;
+}
+
+static cfg_entry_t *cfg_find(ad_config_t *cfg, const char *section, const char *key) {
+    for (size_t i = 0; i < cfg->n; i++)
+        if (strcmp(cfg->entries[i].section, section) == 0 && strcmp(cfg->entries[i].key, key) == 0)
+            return &cfg->entries[i];
+    return NULL;
+}
+
+static int cfg_add(ad_config_t *cfg, const char *section, const char *key, char *value,
+                   bool from_secret) {
+    if (cfg->n == cfg->cap) {
+        size_t nc = cfg->cap ? cfg->cap * 2 : 32;
+        cfg_entry_t *na = realloc(cfg->entries, nc * sizeof(*na));
+        if (!na)
+            return -1;
+        cfg->entries = na;
+        cfg->cap = nc;
+    }
+    cfg_entry_t *e = &cfg->entries[cfg->n];
+    e->section = ad_xstrdup(section);
+    e->key = ad_xstrdup(key);
+    e->value = value;
+    e->from_secret_file = from_secret;
+    if (!e->section || !e->key) {
+        free(e->section);
+        free(e->key);
+        free(value);
+        return -1;
+    }
+    cfg->n++;
+    return 0;
+}
+
+void ad_config_free(ad_config_t *cfg) {
+    if (!cfg)
+        return;
+    for (size_t i = 0; i < cfg->n; i++) {
+        free(cfg->entries[i].section);
+        free(cfg->entries[i].key);
+        free(cfg->entries[i].value);
+    }
+    free(cfg->entries);
+    free(cfg);
+}
+
+const char *ad_config_get(const ad_config_t *cfg, const char *section, const char *key) {
+    if (!cfg || !section || !key)
+        return NULL;
+    for (size_t i = 0; i < cfg->n; i++)
+        if (strcmp(cfg->entries[i].section, section) == 0 && strcmp(cfg->entries[i].key, key) == 0)
+            return cfg->entries[i].value;
+    return NULL;
+}
+
+bool ad_config_get_bool(const ad_config_t *cfg, const char *section, const char *key, bool dflt) {
+    const char *v = ad_config_get(cfg, section, key);
+    if (!v)
+        return dflt;
+    return strcmp(v, "yes") == 0 || strcmp(v, "true") == 0 || strcmp(v, "1") == 0;
+}
+
+long ad_config_get_long(const ad_config_t *cfg, const char *section, const char *key, long dflt) {
+    const char *v = ad_config_get(cfg, section, key);
+    if (!v)
+        return dflt;
+    return strtol(v, NULL, 10);
+}
+
+void ad_config_view(const ad_config_t *cfg, ad_config_view_t *view) {
+    memset(view, 0, sizeof(*view));
+    view->host = ad_config_get(cfg, S_SERVER, "host");
+    view->port = ad_config_get_long(cfg, S_SERVER, "port", 8080);
+    view->tls_enabled = ad_config_get_bool(cfg, S_TLS, "enabled", false);
+    view->tls_cert = ad_config_get(cfg, S_TLS, "certificate_file");
+    view->tls_key = ad_config_get(cfg, S_TLS, "private_key_file");
+    view->storage_root = ad_config_get(cfg, S_STORAGE, "root");
+    view->storage_uid = ad_config_get(cfg, S_STORAGE, "uid");
+    view->rights_type = ad_config_get(cfg, S_RIGHTS, "type");
+    view->nextcloud_enabled = ad_config_get_bool(cfg, S_NEXTCLOUD, "enabled", false);
+    view->nextcloud_user = ad_config_get(cfg, S_NEXTCLOUD, "user");
+    view->dav_mount = ad_config_get(cfg, S_DAV, "mount");
+    view->max_body_bytes = ad_config_get_long(cfg, S_LIMITS, "max_body_bytes", 16L << 20);
+}
+
+/* Strict 0600 secret file load. Contents trimmed of one trailing
+ * newline sequence. Returns malloc'd string or NULL with err set. */
+static char *load_secret_file(const char *path, const char *cfgpath, long line, char *errbuf,
+                              size_t errbufsz, ad_cfg_err_t *err_out) {
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        set_err(errbuf, errbufsz, cfgpath, line, "cannot open secret file '%s': %s", path,
+                strerror(errno));
+        *err_out = AD_CFG_ERR_SECRET;
+        return NULL;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        set_err(errbuf, errbufsz, cfgpath, line, "secret file '%s' is not a regular file", path);
+        close(fd);
+        *err_out = AD_CFG_ERR_SECRET;
+        return NULL;
+    }
+    if ((st.st_mode & 0777) != 0600 && (st.st_mode & 0777) != 0400) {
+        set_err(errbuf, errbufsz, cfgpath, line,
+                "secret file '%s' has mode %03o, must be 0600 or 0400", path,
+                (unsigned)(st.st_mode & 0777));
+        close(fd);
+        *err_out = AD_CFG_ERR_SECRET;
+        return NULL;
+    }
+    if (st.st_size <= 0 || st.st_size > 65536) {
+        set_err(errbuf, errbufsz, cfgpath, line, "secret file '%s' has invalid size", path);
+        close(fd);
+        *err_out = AD_CFG_ERR_SECRET;
+        return NULL;
+    }
+    char *buf = malloc((size_t)st.st_size + 1);
+    if (!buf) {
+        close(fd);
+        *err_out = AD_CFG_ERR_NOMEM;
+        return NULL;
+    }
+    size_t off = 0;
+    while (off < (size_t)st.st_size) {
+        ssize_t r = read(fd, buf + off, (size_t)st.st_size - off);
+        if (r < 0) {
+            if (errno == EINTR)
+                continue;
+            free(buf);
+            close(fd);
+            set_err(errbuf, errbufsz, cfgpath, line, "cannot read secret file '%s'", path);
+            *err_out = AD_CFG_ERR_IO;
+            return NULL;
+        }
+        off += (size_t)r;
+    }
+    close(fd);
+    buf[off] = '\0';
+    while (off > 0 && (buf[off - 1] == '\n' || buf[off - 1] == '\r'))
+        buf[--off] = '\0';
+    return buf;
+}
+
+static char *trim_dup(const char *s, size_t len) {
+    while (len > 0 && (s[0] == ' ' || s[0] == '\t')) {
+        s++;
+        len--;
+    }
+    while (len > 0 &&
+           (s[len - 1] == ' ' || s[len - 1] == '\t' || s[len - 1] == '\r' || s[len - 1] == '\n'))
+        len--;
+    return ad_xstrndup(s, len);
+}
+
+ad_cfg_err_t ad_config_load(const char *path, ad_config_t **out, char *errbuf, size_t errbufsz) {
+    if (errbuf && errbufsz > 0)
+        errbuf[0] = '\0';
+    if (!path || !out) {
+        set_err(errbuf, errbufsz, path ? path : "?", 0, "invalid argument");
+        return AD_CFG_ERR_PARSE;
+    }
+    *out = NULL;
+    FILE *f = fopen(path, "r");
+    if (!f) {
+        set_err(errbuf, errbufsz, path, 0, "cannot open: %s", strerror(errno));
+        return AD_CFG_ERR_IO;
+    }
+    ad_config_t *cfg = calloc(1, sizeof(*cfg));
+    if (!cfg) {
+        fclose(f);
+        return AD_CFG_ERR_NOMEM;
+    }
+    char section[128];
+    section[0] = '\0';
+    bool have_section = false;
+    char *line = NULL;
+    size_t lcap = 0;
+    ssize_t llen;
+    long lineno = 0;
+    ad_cfg_err_t err = AD_CFG_OK;
+    while ((llen = getline(&line, &lcap, f)) >= 0) {
+        lineno++;
+        /* strip trailing newline for parsing */
+        while (llen > 0 && (line[llen - 1] == '\n' || line[llen - 1] == '\r'))
+            line[--llen] = '\0';
+        char *p = line;
+        while (*p == ' ' || *p == '\t')
+            p++;
+        if (*p == '\0' || *p == '#' || *p == ';')
+            continue;
+        if (*p == '[') {
+            char *close = strchr(p, ']');
+            if (!close) {
+                set_err(errbuf, errbufsz, path, lineno, "unterminated section header");
+                err = AD_CFG_ERR_PARSE;
+                break;
+            }
+            /* only whitespace/comments may follow ] */
+            char *rest = close + 1;
+            while (*rest == ' ' || *rest == '\t')
+                rest++;
+            if (*rest != '\0' && *rest != '#' && *rest != ';') {
+                set_err(errbuf, errbufsz, path, lineno, "trailing data after section header");
+                err = AD_CFG_ERR_PARSE;
+                break;
+            }
+            size_t sl = (size_t)(close - (p + 1));
+            if (sl == 0 || sl >= sizeof(section)) {
+                set_err(errbuf, errbufsz, path, lineno, "invalid section name");
+                err = AD_CFG_ERR_PARSE;
+                break;
+            }
+            memcpy(section, p + 1, sl);
+            section[sl] = '\0';
+            /* trim spaces inside brackets */
+            char *s2 = section;
+            while (*s2 == ' ' || *s2 == '\t')
+                s2++;
+            char *e2 = s2 + strlen(s2);
+            while (e2 > s2 && (e2[-1] == ' ' || e2[-1] == '\t'))
+                *--e2 = '\0';
+            if (s2 != section)
+                memmove(section, s2, strlen(s2) + 1);
+            if (!schema_has_section(section)) {
+                set_err(errbuf, errbufsz, path, lineno, "unknown section [%s]", section);
+                err = AD_CFG_ERR_UNKNOWN;
+                break;
+            }
+            have_section = true;
+            continue;
+        }
+        /* key = value */
+        char *eq = strchr(p, '=');
+        if (!eq) {
+            set_err(errbuf, errbufsz, path, lineno, "expected key = value");
+            err = AD_CFG_ERR_PARSE;
+            break;
+        }
+        if (!have_section) {
+            set_err(errbuf, errbufsz, path, lineno, "key outside any section");
+            err = AD_CFG_ERR_PARSE;
+            break;
+        }
+        char *key = trim_dup(p, (size_t)(eq - p));
+        char *val = trim_dup(eq + 1, strlen(eq + 1));
+        if (!key || !val) {
+            free(key);
+            free(val);
+            err = AD_CFG_ERR_NOMEM;
+            break;
+        }
+        if (key[0] == '\0') {
+            free(key);
+            free(val);
+            set_err(errbuf, errbufsz, path, lineno, "empty key");
+            err = AD_CFG_ERR_PARSE;
+            break;
+        }
+        const cfg_key_spec_t *spec = schema_find(section, key);
+        if (!spec) {
+            set_err(errbuf, errbufsz, path, lineno, "unknown key '%s' in [%s]", key, section);
+            free(key);
+            free(val);
+            err = AD_CFG_ERR_UNKNOWN;
+            break;
+        }
+        if (cfg_find(cfg, section, key)) {
+            set_err(errbuf, errbufsz, path, lineno, "duplicate key '%s' in [%s]", key, section);
+            free(key);
+            free(val);
+            err = AD_CFG_ERR_PARSE;
+            break;
+        }
+        /* typed validation */
+        char *stored = NULL;
+        bool from_secret = false;
+        if (spec->type == CT_BOOL) {
+            if (!(strcmp(val, "yes") == 0 || strcmp(val, "no") == 0 || strcmp(val, "true") == 0 ||
+                  strcmp(val, "false") == 0 || strcmp(val, "1") == 0 || strcmp(val, "0") == 0)) {
+                set_err(errbuf, errbufsz, path, lineno, "key '%s' expects yes/no, got '%s'", key,
+                        val);
+                free(key);
+                free(val);
+                err = AD_CFG_ERR_VALUE;
+                break;
+            }
+        } else if (spec->type == CT_LONG || spec->type == CT_PORT) {
+            char *end = NULL;
+            errno = 0;
+            long v = strtol(val, &end, 10);
+            if (errno != 0 || end == val || *end != '\0' || v < spec->minv || v > spec->maxv) {
+                set_err(errbuf, errbufsz, path, lineno,
+                        "key '%s' expects integer %ld-%ld, got '%s'", key, spec->minv, spec->maxv,
+                        val);
+                free(key);
+                free(val);
+                err = AD_CFG_ERR_VALUE;
+                break;
+            }
+        } else if (spec->type == CT_SECRET_FILE) {
+            if (val[0] == '\0') {
+                set_err(errbuf, errbufsz, path, lineno, "key '%s' needs a file path", key);
+                free(key);
+                free(val);
+                err = AD_CFG_ERR_VALUE;
+                break;
+            }
+            stored = load_secret_file(val, path, lineno, errbuf, errbufsz, &err);
+            if (!stored) {
+                free(key);
+                free(val);
+                break;
+            }
+            from_secret = true;
+        }
+        if (!stored) {
+            stored = val;
+            val = NULL;
+        } else {
+            free(val);
+        }
+        if (cfg_add(cfg, section, key, stored, from_secret) != 0) {
+            free(key);
+            err = AD_CFG_ERR_NOMEM;
+            break;
+        }
+        free(key);
+    }
+    free(line);
+    fclose(f);
+    if (err != AD_CFG_OK) {
+        ad_config_free(cfg);
+        return err;
+    }
+    /* defaults + required check */
+    for (const cfg_key_spec_t *sp = SCHEMA; sp->section; sp++) {
+        if (cfg_find(cfg, sp->section, sp->key))
+            continue;
+        if (sp->required) {
+            set_err(errbuf, errbufsz, path, 0, "missing required key '%s' in [%s]", sp->key,
+                    sp->section);
+            ad_config_free(cfg);
+            return AD_CFG_ERR_VALUE;
+        }
+        if (sp->dflt) {
+            char *dv = ad_xstrdup(sp->dflt);
+            if (!dv || cfg_add(cfg, sp->section, sp->key, dv, false) != 0) {
+                free(dv);
+                ad_config_free(cfg);
+                return AD_CFG_ERR_NOMEM;
+            }
+        }
+    }
+    /* cross-validation: tls enabled requires cert+key; ldap uri with
+     * plaintext ldap:// requires explicit use_start_tls=no is refused
+     * here later (needs TLS stack) - slice 1 only checks key pairing. */
+    {
+        ad_config_view_t v;
+        ad_config_view(cfg, &v);
+        if (v.tls_enabled && (!v.tls_cert || !v.tls_key)) {
+            set_err(errbuf, errbufsz, path, 0,
+                    "[tls] enabled = yes requires certificate_file and private_key_file");
+            ad_config_free(cfg);
+            return AD_CFG_ERR_VALUE;
+        }
+        const char *rights = v.rights_type ? v.rights_type : "";
+        if (!(strcmp(rights, "owner_only") == 0 || strcmp(rights, "owner_write") == 0 ||
+              strcmp(rights, "authenticated") == 0 || strcmp(rights, "file") == 0)) {
+            set_err(errbuf, errbufsz, path, 0, "[rights] type '%s' is not recognised", rights);
+            ad_config_free(cfg);
+            return AD_CFG_ERR_VALUE;
+        }
+    }
+    *out = cfg;
+    return AD_CFG_OK;
+}
