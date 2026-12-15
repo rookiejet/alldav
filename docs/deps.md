@@ -18,7 +18,7 @@ git clone --recurse-submodules https://github.com/notroj/litmus deps/litmus
 gcc 14.2.1, clang 23.1.4, cmake 4.5.1, pkg-config 0.29.2, autoconf/aclocal 1.16.5,
 OpenSSL 3.5.10, zlib 1.4 (pkg-config), libuv 1.52.1 (present; evloop chosen instead),
 libical 3.0.20 (+ headers), expat 2.11.0 (present; own strict XML parser used, see DESIGN s13),
-OpenLDAP headers + libldap.so.2 + ldapsearch (no slapd server package - fixture TBD),
+OpenLDAP headers + libldap.so.2 + ldapsearch (no slapd server package; the LDAP auth backend is tested against a minimal BER fixture (`tests/fuzz/ldap_fixture.py`) via ctest `ldap`),
 neon 0.37.1 (system package, `/usr/bin/neon-config`).
 
 ## litmus runbook

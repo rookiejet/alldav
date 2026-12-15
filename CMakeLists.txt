@@ -306,6 +306,17 @@ alldav_harden(test-apppw)
   add_test(NAME apppw COMMAND test-apppw)
 endif()
 
+if(ALLDAV_BUILD_TESTS AND ALLDAV_HAVE_LDAP)
+  add_executable(test-ldap tests/unit/test_ldap.c)
+  target_link_libraries(test-ldap PRIVATE davappauth)
+alldav_harden(test-ldap)
+  # The fixture script path is handed through the environment by
+  # the gate/CI working directory (repo root); ctest alone falls
+  # back to the source-relative path resolved at configure time.
+  add_test(NAME ldap COMMAND test-ldap
+           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+endif()
+
 if(ALLDAV_BUILD_TESTS)
   add_executable(test-config tests/unit/test_config.c)
   target_link_libraries(test-config PRIVATE davconfig)

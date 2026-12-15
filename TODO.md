@@ -35,12 +35,12 @@ list (gate exclusions included, since they are also targets).
   session mtime as a sliding-expiry anchor
   (`src/nextcloud/nextcloud.c`) but no sweep exists; abandoned
   sessions under `.alldav.d/uploads` accumulate forever.
-- **LDAP integration fixture in the gate.** The default auth backend
-  has config-validation tests only (`tests/unit/test_config.c`); the
-  Phase 0 slapd/LLDAP fixture is still TBD (`docs/deps.md`). Needs an
-  end-to-end loopback fixture: service-bind + user rebind,
-  indistinguishable 401 for unknown user vs bad password, 503 on
-  directory outage.
+- ~~**LDAP integration fixture in the gate.**~~ **done 2026-12-15**:
+  `tests/unit/test_ldap.c` drives the real backend against a minimal
+  BER directory fixture (`tests/fuzz/ldap_fixture.py`): service-bind
+  search + user rebind, indistinguishable DENIED for unknown user vs
+  bad password, UNAVAILABLE on a dead directory. Runs in ctest
+  wherever libldap+python3 are present.
 
 ## Gate and CI debt (docs/gates.md exclusions, as targets)
 
