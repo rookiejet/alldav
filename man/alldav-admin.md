@@ -1,0 +1,62 @@
+% ALLDAV-ADMIN(1) alldav | User Commands
+
+# NAME
+
+alldav-admin - alldav administration tool (app passwords)
+
+# SYNOPSIS
+
+**alldav-admin** **--store-dir** *dir* **app-password** **add** *user* *label*
+
+**alldav-admin** **--store-dir** *dir* **app-password** **revoke** *user* *id*
+
+**alldav-admin** **--store-dir** *dir* **app-password** **list** *user*
+
+# DESCRIPTION
+
+**alldav-admin** manages per-device app passwords for alldav
+clients (Nextcloud desktop/Android, DAVx5, and similar) that
+authenticate with HTTP Basic. App passwords are separate from
+account passwords: each device gets its own credential that an
+administrator can revoke without touching the account password.
+
+`add` generates a fresh 43-character password, prints it exactly
+once to stdout, and stores only its Argon2id hash. The plaintext
+cannot be recovered later; revoke and re-add to rotate. `list`
+shows credential ids, labels, creation times, and last-used
+times (hashes are never displayed).
+
+# COMMANDS
+
+**app-password add** *user* *label*
+: Create a credential for *user* with device *label* (for
+  example `nextcloud-desktop` or `android-phone`). Prints the
+  credential id and the plaintext password, once.
+
+**app-password revoke** *user* *id*
+: Delete the credential with this id. Takes effect immediately:
+  the daemon fails closed for that credential from the next
+  request.
+
+**app-password list** *user*
+: List credentials for *user* (id, label, created, last used).
+
+The store directory must match `[auth_app_password] store_dir`
+in the daemon config. Files are created mode 0600; the directory
+is created mode 0700 on first use.
+
+# EXIT STATUS
+
+0
+: Success.
+
+1
+: Operation failed (credential not found, store error).
+
+2
+: Usage error.
+
+# SEE ALSO
+
+**alldavd**(1), DESIGN.md Sec. 11 (authentication) in the alldav
+source tree.
