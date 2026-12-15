@@ -46,9 +46,9 @@ or HTTP/1.1 by ALPN (`h2` preferred). Plaintext listeners also
 accept HTTP/2 cleartext (prior-knowledge and upgrade) via h2o's
 auto-detection. One handler serves all three shapes: request
 entities are fully buffered before dispatch (which caps the
-benefit for multi-stream uploads), and with `workers = 1` a slow
-stream still serialises its loop thread - the Sec. 4 worker
-handoff is the remaining piece for full HTTP/2 fairness.
+benefit for multi-stream uploads), and dispatch itself runs on
+the job-worker pool (see "Worker threads" below), so a slow
+stream no longer serialises its loop thread.
 
 A plaintext bind to a non-loopback `[server] host` is refused
 at startup unless TLS is enabled or `proxy_protocol` is on -
@@ -83,23 +83,43 @@ toggle), `[limits] max_body_bytes`, and `[rights]` (including
 re-reading the rights file) live on the serving thread; a
 config that fails validation, a rights file that will not
 parse, or a log file that will not open keeps the running
-settings. (`[server] workers` and `[auth_ldap]` need a restart.)
+settings. (`[server] workers`, `[server] job_workers`,
+`[server] job_queue_capacity`, and `[auth_ldap]` need a
+restart.)
 
 ## Worker threads
 
 `[server] workers = N` runs N loop threads (default 0 = number
 of online CPUs, clamped 1-64), each with its own h2o context and
 `SO_REUSEPORT` listener on the same bind (DESIGN Sec. 4
-threading). Requests dispatch synchronously on the owning loop
-thread: a slow REPORT stalls only its own connection's thread,
-not siblings on other threads. Shared state (access log,
-rate-limit buckets, rights grants, counters) is mutex/atomic
-guarded; LDAP keeps a per-thread connection and cache. The
-bounded worker-pool handoff from Sec. 4 (loop thread never
-blocks, workers return response plans) is a later phase - until
-then, with workers=1 a slow request still serialises the
-daemon, so prefer workers > 1 in production. The body-limit
-reload caveat applies with multiple workers too: see below.
+threading). Loop threads only do protocol work and cheap
+classification: they never block on credential verification or
+dispatch.
+
+Instead, each request is deep-copied (method, path, headers,
+body) into an owned job on a bounded hand-off queue, and a pool
+of job workers runs authentication, rights checks, and
+dispatch, then posts the finished response plan back to the
+owning loop thread, which installs and streams it. A client
+that disconnects mid-dispatch has its result discarded by a
+pool-clear cancellation latch; the loop thread never touches a
+dead request.
+
+- `[server] job_workers = N` sizes the job pool (default 0 =
+  same as `workers`; `-1` disables the hand-off and executes
+  inline on the loop thread, the pre-handoff behaviour). Each
+  job worker keeps its own LDAP connection and cache.
+- `[server] job_queue_capacity = N` bounds queued-plus-
+  executing jobs (default 256). When the bound is reached, new
+  requests get an immediate `503` with `Retry-After: 1` instead
+  of blocking a loop thread or growing memory without bound;
+  no rate-limit token is spent (verification never ran).
+
+Shared state (access log, rate-limit buckets, rights grants,
+counters) is mutex/atomic guarded. `/metrics` exposes
+`alldav_jobs_total{result="done"|"rejected"}` and the
+`alldav_jobs_pending` gauge. The body-limit reload caveat
+applies with multiple workers too: see below.
 
 ## Rights (authorisation)
 
