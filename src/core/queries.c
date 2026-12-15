@@ -691,6 +691,7 @@ static dav_err_t report_addressbook_query(dav_store_t *store, const dav_request_
 
 static dav_err_t report_freebusy(dav_store_t *store, const dav_request_t *req, dav_response_t *resp,
                                  const char *mount, const ad_xml_node_t *root) {
+    (void)mount; /* the VFREEBUSY body carries no hrefs */
     if (!(store->caps & DAV_CAP_CALDAV)) {
         resp->status = 501;
         return DAV_OK;
@@ -710,29 +711,26 @@ static dav_err_t report_freebusy(dav_store_t *store, const dav_request_t *req, d
     }
     bool is_coll = meta.kind == DAV_RES_COLLECTION;
     dav_meta_free(&meta);
+    /* RFC 4791 Sec. 7.10: the report runs against a collection;
+     * on a calendar object resource it MUST fail 403. */
+    if (!is_coll) {
+        resp->status = 403;
+        return DAV_OK;
+    }
 
     ad_buf_t periods;
     ad_buf_init(&periods);
-    /* gather busy periods from members (or the single resource) */
+    /* gather busy periods from the collection members */
     dav_meta_t *targets = NULL;
     size_t ntargets = 0;
     bool multi = false;
-    if (is_coll && depth_of(req) == 1) {
+    if (depth_of(req) == 1) {
         dav_meta_t *kids = NULL;
         size_t nk = 0;
         if (store->ops->list(store, req->path, &kids, &nk) == DAV_OK) {
             targets = kids;
             ntargets = nk;
             multi = true;
-        }
-    }
-    /* single-target path via a one-element pseudo list */
-    dav_meta_t single;
-    dav_meta_init(&single);
-    if (!multi) {
-        if (store->ops->stat(store, req->path, &single) == DAV_OK && single.kind == DAV_RES_FILE) {
-            targets = &single;
-            ntargets = 1;
         }
     }
     for (size_t i = 0; i < ntargets; i++) {
@@ -761,7 +759,6 @@ static dav_err_t report_freebusy(dav_store_t *store, const dav_request_t *req, d
             dav_meta_free(&targets[i]);
         free(targets);
     }
-    dav_meta_free(&single);
 
     /* build VFREEBUSY */
     ad_buf_t fb;
@@ -812,37 +809,14 @@ static dav_err_t report_freebusy(dav_store_t *store, const dav_request_t *req, d
     ad_buf_append_str(&fb, "END:VFREEBUSY\r\nEND:VCALENDAR\r\n");
     ad_buf_free(&periods);
 
-    /* respond: collection href + calendar-data prop (hand-emitted) */
-    char *href = dav_href_for(mount, req->path, is_coll);
-    resp->status = 207;
-    dav_response_set_header(resp, "Content-Type", "application/xml; charset=utf-8");
-    ad_xmlw_t w;
-    ad_xmlw_init(&w, &resp->body);
-    (void)ad_xmlw_raw(&w, "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
-    {
-        const char *attrs[] = {"xmlns:D", "DAV:", "xmlns:C", DAV_NS_CALDAV, NULL};
-        (void)ad_xmlw_element_open(&w, "D:multistatus", attrs);
-    }
-    if (davw_open(&w, "D:response") == 0) {
-        (void)davw_text_elem(&w, "D:href", href ? href : req->path);
-        if (davw_open(&w, "D:propstat") == 0 && davw_open(&w, "D:prop") == 0) {
-            if (davw_open(&w, "C:calendar-data") == 0) {
-                (void)ad_xmlw_text(&w, fb.data ? fb.data : "");
-                (void)davw_close(&w, "C:calendar-data");
-            }
-            (void)davw_close(&w, "D:prop");
-            (void)davw_text_elem(&w, "D:status", "HTTP/1.1 200 OK");
-            (void)davw_close(&w, "D:propstat");
-        }
-        (void)davw_close(&w, "D:response");
-    }
-    free(href);
-    (void)davw_close(&w, "D:multistatus");
+    /* RFC 4791 Sec. 7.10 marshalling: a successful free-busy-query
+     * returns 200 with the iCalendar object itself (exactly one
+     * VFREEBUSY component) as the body - not a DAV multistatus. */
+    resp->status = 200;
+    dav_response_set_header(resp, "Content-Type", "text/calendar; charset=utf-8");
+    if (fb.data)
+        (void)ad_buf_append(&resp->body, fb.data, fb.len);
     ad_buf_free(&fb);
-    if (ad_xmlw_done(&w) != 0) {
-        resp->status = 500;
-        ad_buf_clear(&resp->body);
-    }
     return DAV_OK;
 }
 
