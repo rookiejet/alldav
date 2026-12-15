@@ -24,8 +24,8 @@ unknown sections or keys are fatal, because a typo must never
 silently weaken security. Run with **-t** to validate a config
 file and print a summary without serving.
 
-Listeners support plain HTTP, TLS via `[tls]` (TLS 1.2+,
-HTTP/1.1), and PROXY protocol v1/v2 via `[server]
+Listeners support plain HTTP, TLS via `[tls]` (TLS 1.2+), and
+PROXY protocol v1/v2 via `[server]
 proxy_protocol`. A plaintext bind to a non-loopback host is
 refused unless TLS or PROXY protocol is enabled. `[server]
 user`/`group` drop privileges after bind (any failure refuses
@@ -33,9 +33,11 @@ startup). SIGHUP reloads the `[log]` settings (level, file,
 `/metrics` toggle), `[limits]` (body cap and auth rate limit),
 and `[rights]` (including the rights file's grants) live; an
 invalid reloaded config is refused and the running settings
-stay. `[server] workers` (0 = online CPUs) runs that many loop
-threads, each with its own h2o context on a SO_REUSEPORT
-listener; dispatch remains synchronous per connection (the
+stay. HTTP/2 is negotiated by ALPN on TLS listeners (and
+auto-detected cleartext otherwise). `[server] workers` (0 =
+online CPUs) runs that many loop threads, each with its own
+h2o context on a SO_REUSEPORT listener; dispatch remains
+synchronous per connection (the
 bounded copy-to-worker handoff of DESIGN Sec. 4 is a later
 phase).
 `[auth_ldap]` verifies against a directory over ldaps:// or

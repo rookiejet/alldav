@@ -40,9 +40,15 @@ header are closed. Use it when a load balancer or TLS
 terminator in front of alldavd forwards the original client
 address this way.
 
-`[tls] enabled = yes` serves HTTPS (TLS 1.2+, HTTP/1.1) using
-`certificate_file` and `private_key_file`. HTTP/2 is not yet
-negotiated (ALPN offers `http/1.1` only).
+`[tls] enabled = yes` serves HTTPS (TLS 1.2+) using
+`certificate_file` and `private_key_file`, negotiating HTTP/2
+or HTTP/1.1 by ALPN (`h2` preferred). Plaintext listeners also
+accept HTTP/2 cleartext (prior-knowledge and upgrade) via h2o's
+auto-detection. One handler serves all three shapes: request
+entities are fully buffered before dispatch (which caps the
+benefit for multi-stream uploads), and with `workers = 1` a slow
+stream still serialises its loop thread - the Sec. 4 worker
+handoff is the remaining piece for full HTTP/2 fairness.
 
 A plaintext bind to a non-loopback `[server] host` is refused
 at startup unless TLS is enabled or `proxy_protocol` is on -
