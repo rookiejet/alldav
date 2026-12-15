@@ -23,8 +23,12 @@
  * allow_plaintext is set - for loopback/container directories
  * where the directory hop never leaves the host).
  */
+/* FreeBSD: _POSIX_C_SOURCE hides __BSD_VISIBLE (explicit_bzero);
+ * leave feature macros unset there (see src/lock/lock.c). */
+#ifndef __FreeBSD__
 #define _POSIX_C_SOURCE 200809L
 #define _DEFAULT_SOURCE 1
+#endif
 
 #include "alldav/auth.h"
 
@@ -34,6 +38,7 @@
 #include <openssl/rand.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/time.h>
 #include <time.h>
 
 #define AD_LDAP_POS_CACHE_TTL 60
