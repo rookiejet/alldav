@@ -59,7 +59,7 @@ list (gate exclusions included, since they are also targets).
   them in agreement).
 - **Coverage goal (DESIGN Sec. 14 ratchet).** Targets: >=90% lines
   on parsers, path handling, auth, and sync logic. Measured
-  2026-12-16: 89.1% overall (13424/15066) clang source-based. Step (1) done: REPORT
+  2026-12-16: 89.8% overall (13541/15079) clang source-based. Step (1) done: REPORT
   dispatch tests (`test_report_queries`) lifted queries.c
   25.1% -> 49.8% and report.c 17.3% -> 51.1% (davcore 57.4% ->
   64.2%). Step (2) largely done 2026-12-15: REPORT surface tests
@@ -163,7 +163,14 @@ list (gate exclusions included, since they are also targets).
   flock EINTR retry, RLIMIT_AS allocation-failure sweeps over
   the replay/acquire/unlock/refresh/discover NOMEM paths)
   lifted lock.c 85.1% -> 90.5%; lockdav joined BLOCKING_FLOORS
-  at 90.5. Next test targets: davcore-fs 84.0%, nextcloud 85.4%.
+  at 90.5. Nextcloud tranche done 2026-12-16: PROPFIND
+  body/depth, header-parse, chunk-MOVE, uploads-method,
+  routing, and sweep edge fixtures lifted nextcloud.c 85.4%
+  -> 92.7%; nextcloud joined BLOCKING_FLOORS at 92.7. The
+  tranche also fixed collection DELETE failing on members
+  with dead props (fs_remove now drops the resource sidecar
+  and purges the .alldav.d internals tree before rmdir).
+  Next test target: davcore-fs 84.3%.
 - ~~**clang-tidy widening.**~~ **done 2026-12-16 (steps 1-3)**:
   the gate now runs bugprone-branch-clone,
   bugprone-assignment-in-if-condition,
