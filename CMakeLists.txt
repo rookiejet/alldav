@@ -628,7 +628,7 @@ if(ALLDAV_PACKAGING)
   set(CPACK_PACKAGE_VENDOR "alldav project")
   set(CPACK_PACKAGE_CONTACT "Mazen <mazen@illumed.net>")
   set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "CalDAV/CardDAV/WebDAV server")
-  set(CPACK_PACKAGE_DESCRIPTION "alldav (alldavd) is a CalDAV, CardDAV and WebDAV server in C, built on libh2o, with an LDAP/app-password auth backends and optional Nextcloud-compatible DAV extensions. This package installs the production daemon (alldavd) and the alldav-admin credential tool; it is disabled by default and binds loopback until configured.")
+  set(CPACK_PACKAGE_DESCRIPTION "alldav (alldavd) is a CalDAV, CardDAV and WebDAV server in C, built on libh2o, with LDAP and app-password auth backends and optional Nextcloud-compatible DAV extensions. This package installs the production daemon (alldavd) and the alldav-admin credential tool; it is disabled by default and binds loopback until configured.")
   set(CPACK_PACKAGE_VERSION ${PROJECT_VERSION})
   set(CPACK_PACKAGE_FILE_NAME "alldavd-${PROJECT_VERSION}-${CMAKE_SYSTEM_PROCESSOR}")
   set(CPACK_DEBIAN_PACKAGE_SECTION "web")
@@ -648,7 +648,17 @@ if(ALLDAV_PACKAGING)
     string(APPEND _alldav_rpm_requires ", libical")
   endif()
   if(ALLDAV_HAVE_LDAP)
-    string(APPEND _alldav_deb_depends ", libldap-2.5-0")
+    # Debian trixie renamed libldap-2.5-0 to libldap2 (the library
+    # is now libldap.so.2, no longer libldap-2.5.so.0); pick by the
+    # library the build host actually has.
+    find_file(_alldav_libldap_trixie NAMES libldap.so.2
+              PATHS /usr/lib/x86_64-linux-gnu /usr/lib/aarch64-linux-gnu
+              NO_DEFAULT_PATH)
+    if(_alldav_libldap_trixie)
+      string(APPEND _alldav_deb_depends ", libldap2")
+    else()
+      string(APPEND _alldav_deb_depends ", libldap-2.5-0")
+    endif()
     string(APPEND _alldav_rpm_requires ", openldap-libs")
   endif()
   if(ALLDAV_HAVE_ARGON2)
