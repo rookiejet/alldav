@@ -242,18 +242,38 @@ list (gate exclusions included, since they are also targets).
 
 ## Deployment and Phase 6 (individually gated)
 
-- **Production soak.** Persistent installed service on comet/redstar
-  (source install is fine until then); the soak also settles the
-  sync-history retention default left open in DESIGN Sec. 17.
+- **Production soak.** Comet leg **done 2026-12-16**: persistent
+  rootful Podman container `alldavd` on comet (source build at
+  `9ec51db`, `--restart=always`, TLS on loopback port 18443,
+  app-password auth, metrics on, `journal_keep_entries=100000`).
+  Verified end to end: auth rejects (401 unauthenticated/wrong
+  password), PROPFIND 207, MKCALENDAR + event PUT 201,
+  calendar-query hits, 403 on duplicate UID and typed-collection
+  validation, untyped WebDAV CRUD, 60 PUT/DELETE churn cycles,
+  sync-token sequence increments with working incremental
+  REPORT, metrics loopback gating, structured access log with
+  principal, restart survival with data intact. The canonical
+  quadlet unit ("alldavd.container" under /containers/quadlet on
+  comet) matches this shape but is not bootstrapped; the manual
+  container must be removed before the unit can take the name.
+  Redstar leg **pending operator action**: the jail host lacks
+  cmake/ninja/libical/argon2 and mazen has no passwordless sudo;
+  run `sudo pkg install cmake ninja libical argon2` on redstar,
+  then create the jail under /usr/local/jails/containers/alldavd
+  (mkjail, following the radicale/acme pattern) with the source
+  tree already staged at `~/alldav-soak/src` on the host. The
+  soak settled the sync-history retention default (DESIGN Sec.
+  17): 100000 entries, now the packaged default.
 - ~~**Packaging.**~~ **recipes shipped 2026-12-16**: CPack DEB/RPM
   (`-DALLDAV_PACKAGING=ON`, runtime component: daemon, config,
   systemd/sysusers/tmpfiles/preset/logrotate payloads, conditional
   deps from the feature probes) plus a FreeBSD port skeleton in
   `packaging/freebsd-port/`. DEB generation validated end to end;
   RPM awaits a host with rpmbuild; publication (and the port
-  submission) still waits on the production soak above, which
-  also settles the sync-journal retention default (currently
-  keep-all when unset).
+  submission) still waits on the redstar soak leg above (the
+  comet leg is done). The DEB depends list follows the build
+  host: Debian trixie's libldap2 (found on the comet soak host)
+  instead of the older libldap-2.5-0.
 - **Nextcloud Tier 2** (DESIGN Sec. 10): bulk upload, comments,
   public-link mounts, trashbin/versions. Each individually gated
   with client-contract tests. `oc:favorite` + `filter-files` and

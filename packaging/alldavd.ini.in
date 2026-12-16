@@ -22,6 +22,13 @@ type = owner_only
 
 [storage]
 root = @ALLDAV_STATE_DIR@
+# Sync-history retention: keep the newest N journal entries per
+# collection (0 = keep all). Past 2N entries the journal rewrites
+# to the newest N and tokens below the seq floor take the 403
+# full-resync path. 100000 entries is roughly 10 MB of journal
+# per collection worst case and far beyond any sane client
+# offline window; raise it for high-churn shared calendars.
+journal_keep_entries = 100000
 
 [dav]
 mount = /dav

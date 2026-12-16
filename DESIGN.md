@@ -234,6 +234,13 @@ by either implementation are readable by the other:
   budget the journal rewrites to the newest entries and a seq floor
   is recorded; tokens below the floor take the same 403 path.
   Choose a budget far beyond any sane client offline window.
+  The production soak (2026-12-16, comet) ran with 100000 entries:
+  a 60-cycle PUT/DELETE churn run never approached the
+  prune threshold, sync-token increments and incremental REPORT
+  behaved across the window, and the journal stayed in the low
+  hundreds of KB. 100000 is the packaged default; raise it only
+  for high-churn shared calendars whose clients stay offline
+  for weeks.
 - **Index/cache.** In-memory per-collection index (href, etag, size, mtime,
   parsed summary: UID, component types, DTSTART/DTEND/DURATION,
   RECURRENCE-ID) built at startup and maintained incrementally. REPORTs scan
@@ -581,8 +588,10 @@ cmake/ deps/ (vendored h2o + litmus)
 - **Nextcloud protocol drift** - contract tests pinned to client versions;
   Tier 1 re-verified on each client release; nothing beyond Tier 1 promised.
 - **Sync-history retention**: implemented as entry-count pruning with a
-  seq floor (Sec. 5.1); the operational default (how many entries to
-  keep) awaits soak data from real deployments.
+  seq floor (Sec. 5.1). Settled by the 2026-12-16 comet soak at a
+  100000-entry budget (the packaged default); revisit only if a
+  deployment shows clients hitting the floor inside their normal
+  offline window.
 - **Licence**: MIT adopted (see LICENSE); **name/namespace**
   (`alldav`/`ad_`) to confirm before public headers freeze (ABI v1).
 

@@ -53,6 +53,11 @@ adapters (`alldavd-h2o`, `alldavd-standalone`) are dev payload too.
 Package dependencies follow the feature probes at configure time
 (libical, libldap, libargon2, OpenSSL only when those backends
 were built in), so a reduced build produces a reduced package.
+Distribution renames are probed too: Debian trixie calls the
+LDAP runtime package `libldap2` (library libldap.so.2) where
+older releases ship `libldap-2.5-0`, and the DEB Depends entry
+follows the build host (confirmed on the comet soak host,
+Debian trixie).
 
 Status (2026-12-16): the DEB generator path is validated end to
 end (payload listing, control metadata, postinst presence). The

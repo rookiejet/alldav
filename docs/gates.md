@@ -94,7 +94,15 @@ visible in gate output, never silent):
   percentage dipped on the larger denominator, and the remaining
   arms are NOMEM-only allocation-failure paths). A library joins the blocking
   set when it crosses 90% on the replay metric; floors are
-  never ratcheted down to make a drop pass. The coverage stage
+  never ratcheted down to make a drop pass. The replay verifies
+  one profile file per registered test binary and replays once
+  before believing a dip: a binary killed mid-run leaves no
+  profile and the merge would otherwise under-report exactly one
+  library (CI run #18, lockdav 448/814 on a tree measuring
+  766/814; fixed 2026-12-16, commit 490f404). The stage also
+  emits `::error::` annotations on failed stages under GitHub
+  Actions so the failing stage is named in the public
+  annotations API even when run logs are inaccessible. The coverage stage
   emits per-library line percentages (ctest replay over the
   clang coverage build) into the stage log and
   `$WORK/logs/coverage.txt`, which CI uploads with the gate
