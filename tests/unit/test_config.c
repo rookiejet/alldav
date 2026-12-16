@@ -593,6 +593,137 @@ int main(void) {
         cfg = NULL;
     }
 
+    /* --- lexical/structural parse errors --- */
+    /* unterminated section header */
+    CHECK(try_load("untermsec.ini",
+                   "[storage\n"
+                   "root = /x\n",
+                   &cfg) == AD_CFG_ERR_PARSE);
+    /* trailing data after section header */
+    CHECK(try_load("trailsec.ini",
+                   "[storage] junk\n"
+                   "root = /x\n",
+                   &cfg) == AD_CFG_ERR_PARSE);
+    /* empty section name */
+    CHECK(try_load("emptysec.ini",
+                   "[]\n"
+                   "root = /x\n",
+                   &cfg) == AD_CFG_ERR_PARSE);
+    /* oversized section name (>= 128 bytes) */
+    {
+        char body[512];
+        int n = snprintf(body, sizeof(body), "[");
+        for (int i = 0; i < 200; i++)
+            body[n++] = 'a';
+        snprintf(body + n, sizeof(body) - (size_t)n, "]\nroot = /x\n");
+        CHECK(try_load("longsec.ini", body, &cfg) == AD_CFG_ERR_PARSE);
+    }
+    /* whitespace inside brackets is trimmed and accepted */
+    {
+        ad_config_view_t lv;
+        CHECK(try_load("spacedsec.ini",
+                       "[ storage ]\n"
+                       "root = /x\n",
+                       &cfg) == AD_CFG_OK);
+        ad_config_view(cfg, &lv);
+        CHECK(lv.storage_root && strcmp(lv.storage_root, "/x") == 0);
+        ad_config_free(cfg);
+        cfg = NULL;
+    }
+    /* section header with trailing comment is fine */
+    CHECK(try_load("seccomment.ini",
+                   "[storage] ; the store\n"
+                   "root = /x\n",
+                   &cfg) == AD_CFG_OK);
+    ad_config_free(cfg);
+    cfg = NULL;
+    /* line without '=' is a parse error */
+    CHECK(try_load("noeq.ini",
+                   "[storage]\n"
+                   "root /x\n",
+                   &cfg) == AD_CFG_ERR_PARSE);
+    /* empty key */
+    CHECK(try_load("emptykey.ini",
+                   "[storage]\n"
+                   "= /x\n",
+                   &cfg) == AD_CFG_ERR_PARSE);
+    /* comments and blank lines anywhere; CRLF line endings */
+    {
+        ad_config_view_t lv;
+        CHECK(try_load("comments.ini",
+                       "# leading comment\r\n"
+                       "\r\n"
+                       "; another\r\n"
+                       "[storage]\r\n"
+                       "# inside\r\n"
+                       "root = /x\r\n",
+                       &cfg) == AD_CFG_OK);
+        ad_config_view(cfg, &lv);
+        CHECK(lv.storage_root && strcmp(lv.storage_root, "/x") == 0);
+        ad_config_free(cfg);
+        cfg = NULL;
+    }
+
+    /* --- load-level errors: NULL args, missing file --- */
+    {
+        char err[256];
+        ad_config_t *lc = NULL;
+        CHECK(ad_config_load(NULL, &lc, err, sizeof(err)) == AD_CFG_ERR_PARSE);
+        CHECK(ad_config_load("/x.ini", NULL, err, sizeof(err)) == AD_CFG_ERR_PARSE);
+        CHECK(ad_config_load("/definitely/not/here.ini", &lc, err, sizeof(err)) == AD_CFG_ERR_IO);
+        CHECK(lc == NULL);
+        /* errbuf may be NULL */
+        CHECK(ad_config_load(NULL, &lc, NULL, 0) == AD_CFG_ERR_PARSE);
+    }
+
+    /* --- secret-file error shapes: directory as secret, empty path value --- */
+    {
+        char body[1024];
+        snprintf(body, sizeof(body),
+                 "[storage]\n"
+                 "root = /x\n"
+                 "[auth_ldap]\n"
+                 "bind_password_file = %s\n",
+                 g_dir); /* a directory, not a regular file */
+        CHECK(try_load("secretdir.ini", body, &cfg) == AD_CFG_ERR_SECRET);
+
+        CHECK(try_load("secret-empty.ini",
+                       "[storage]\n"
+                       "root = /x\n"
+                       "[auth_ldap]\n"
+                       "bind_password_file =\n",
+                       &cfg) == AD_CFG_ERR_VALUE);
+    }
+
+    /* --- rights: unrecognised type; numeric/bool getter defaults --- */
+    CHECK(try_load("rights-bad.ini",
+                   "[storage]\n"
+                   "root = /x\n"
+                   "[rights]\n"
+                   "type = everybody\n",
+                   &cfg) == AD_CFG_ERR_VALUE);
+    {
+        CHECK(try_load("getters.ini",
+                       "[storage]\n"
+                       "root = /x\n",
+                       &cfg) == AD_CFG_OK);
+        CHECK(ad_config_get(NULL, "storage", "root") == NULL);
+        CHECK(ad_config_get(cfg, NULL, "root") == NULL);
+        CHECK(ad_config_get(cfg, "storage", NULL) == NULL);
+        CHECK(ad_config_get(cfg, "storage", "nosuchkey") == NULL);
+        CHECK(ad_config_get_bool(NULL, "server", "http3", true) == true);
+        /* schema defaults are materialised as entries: tls.enabled
+           defaults to "no", so the dflt argument does not apply */
+        CHECK(ad_config_get_bool(cfg, "tls", "enabled", true) == false);
+        CHECK(ad_config_get_bool(cfg, "nosuchsec", "nosuchkey", true) == true);
+        CHECK(ad_config_get_long(cfg, "server", "port", 4242) == 8080); /* schema default */
+        CHECK(ad_config_get_long(cfg, "nosuchsec", "nosuchkey", 4242) == 4242);
+        CHECK(ad_config_get_long(NULL, "server", "port", 4242) == 4242);
+        ad_config_free(NULL); /* NULL-safe */
+        ad_config_free(cfg);
+        cfg = NULL;
+    }
+
     fprintf(stderr, "test_config: ok\n");
     return 0;
 }

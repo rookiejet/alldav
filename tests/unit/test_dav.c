@@ -6,6 +6,9 @@
 #include <string.h>
 #include <unistd.h>
 
+/* If-header parser fuzz/test surface (src/core/internal.h). */
+int dav_if_header_wellformed(const char *v);
+
 #define CHECK(x)                                                                                   \
     do {                                                                                           \
         if (!(x)) {                                                                                \
@@ -1576,6 +1579,293 @@ static void test_locks(void) {
     printf("locks ok\n");
 }
 
+static void test_if_header_parser(void) {
+    /* well-formed shapes */
+    CHECK(dav_if_header_wellformed("") == 1);
+    CHECK(dav_if_header_wellformed("   ") == 1);
+    CHECK(dav_if_header_wellformed("(<opaquelocktoken:abc>)") == 1);
+    CHECK(dav_if_header_wellformed("(Not <opaquelocktoken:abc>)") == 1);
+    CHECK(dav_if_header_wellformed("(Not<opaquelocktoken:abc>)") == 1);
+    CHECK(dav_if_header_wellformed("([\"abc123\"])") == 1);
+    CHECK(dav_if_header_wellformed("(Not [\"abc123\"])") == 1);
+    CHECK(dav_if_header_wellformed("(<t1> [\"e1\"]) (<t2>)") == 1);
+    CHECK(dav_if_header_wellformed("<http://127.0.0.1:8080/dav/x> (<t>)") == 1);
+    CHECK(dav_if_header_wellformed("<http://127.0.0.1:8080/dav/x> (<t>) (Not <u>)") == 1);
+    CHECK(dav_if_header_wellformed("()") == 1); /* empty list: vacuously true */
+    CHECK(dav_if_header_wellformed("(<t>   [\"e\" ]	)") == 1);
+    /* malformed shapes */
+    CHECK(dav_if_header_wellformed("(<opaquelocktoken:abc>") == 0); /* no ) */
+    CHECK(dav_if_header_wellformed("(<opaquelocktoken:abc)") == 0); /* no > */
+    CHECK(dav_if_header_wellformed("<http://x/y>") == 0);           /* tag, no list */
+    CHECK(dav_if_header_wellformed("<http://x/y") == 0);            /* no > at all */
+    CHECK(dav_if_header_wellformed("(plainword)") == 0);            /* bare word cond */
+    CHECK(dav_if_header_wellformed("<t>") == 0);                    /* token w/o list */
+    CHECK(dav_if_header_wellformed("(<t>) garbage") == 0);          /* trailing junk */
+    CHECK(dav_if_header_wellformed("(Not)") == 0);                  /* Not then ) */
+    CHECK(dav_if_header_wellformed("(<t> [])") == 1);               /* empty etag cond */
+    printf("if-header parser ok\n");
+}
+
+static void test_locking_surface(void) {
+    /* locking.c branches beyond test_locks: Timeout parsing/clamping,
+       Depth handling, shared scope + owner serialisation, lock-null
+       lifecycle, refresh errors, UNLOCK header shapes, If gate
+       etag/tagged/negated semantics. Runs on the fs store (locks on). */
+    dav_response_t r;
+    put("/litmus/lock2.txt", "data", 201);
+    const char *lockinfo =
+        "<?xml version=\"1.0\"?>"
+        "<D:lockinfo xmlns:D=\"DAV:\"><D:lockscope><D:exclusive/></D:lockscope>"
+        "<D:locktype><D:write/></D:locktype><D:owner><D:href>tester</D:href></D:owner>"
+        "</D:lockinfo>";
+    const char *dh0[] = {"Depth: 0"};
+
+    /* Timeout: Second-60 honored; response Timeout echoes ~60 */
+    const char *to60[] = {"Depth: 0", "Timeout: Second-60"};
+    CHECK(do_req_h("LOCK", "/litmus/lock2.txt", lockinfo, to60, 2, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    const char *to = dav_response_header(&r, "Timeout");
+    CHECK(to && (strstr(to, "Second-6") == to || strstr(to, "Second-59") == to ||
+                 strstr(to, "Second-60") == to));
+    char token[128];
+    snprintf(token, sizeof(token), "%s", dav_response_header(&r, "Lock-Token"));
+    dav_response_free(&r);
+
+    /* refresh with an unknown token -> 400; without If -> 400;
+       with malformed If -> 400 */
+    const char *bad_tok[] = {"If: (<opaquelocktoken:bogus>)"};
+    CHECK(do_req_h("LOCK", "/litmus/lock2.txt", NULL, bad_tok, 1, &r) == DAV_OK);
+    CHECK(r.status == 400);
+    dav_response_free(&r);
+    CHECK(do_req_h("LOCK", "/litmus/lock2.txt", NULL, NULL, 0, &r) == DAV_OK);
+    CHECK(r.status == 400);
+    dav_response_free(&r);
+    const char *bad_if[] = {"If: (<opaquelocktoken:x>"};
+    CHECK(do_req_h("LOCK", "/litmus/lock2.txt", NULL, bad_if, 1, &r) == DAV_OK);
+    CHECK(r.status == 400);
+    dav_response_free(&r);
+
+    /* If gate: negated wrong-token list passes 412 but lock gate
+       still blocks (423) */
+    const char *neg[] = {"If: (Not <opaquelocktoken:bogus>)"};
+    CHECK(do_req_h("PUT", "/litmus/lock2.txt", "no", neg, 1, &r) == DAV_OK);
+    CHECK(r.status == 423);
+    dav_response_free(&r);
+    /* If gate: tagged list for another path does not satisfy 412 for
+       this path, but a valid token under any tag pools for the lock
+       gate -- here the tag names this file, token valid -> allowed */
+    char tagged[512];
+    snprintf(tagged, sizeof(tagged), "If: </dav/litmus/lock2.txt> (%s)", token);
+    const char *th[] = {tagged};
+    CHECK(do_req_h("PUT", "/litmus/lock2.txt", "tagged", th, 1, &r) == DAV_OK);
+    CHECK(r.status == 204);
+    dav_response_free(&r);
+    /* tagged for a different existing resource, token valid for this
+       lock: applicable(412) is vacuous for this path, token pools */
+    snprintf(tagged, sizeof(tagged), "If: </litmus/other.txt> (%s)", token);
+    char ifother[256];
+    snprintf(ifother, sizeof(ifother), "If: (<opaquelocktoken:other>) (%s)", token);
+    const char *oh[] = {ifother};
+    CHECK(do_req_h("PUT", "/litmus/lock2.txt", "pooled", oh, 1, &r) == DAV_OK);
+    CHECK(r.status == 204);
+    dav_response_free(&r);
+    /* malformed If on PUT -> 400 (before any lock check) */
+    const char *mif[] = {"If: (<x>"};
+    CHECK(do_req_h("PUT", "/litmus/lock2.txt", "no", mif, 1, &r) == DAV_OK);
+    CHECK(r.status == 400);
+    dav_response_free(&r);
+    /* etag condition: need current etag via PROPFIND */
+    {
+        const char *pf = "<?xml version=\"1.0\"?><D:propfind xmlns:D=\"DAV:\">"
+                         "<D:prop><D:getetag/></D:prop></D:propfind>";
+        CHECK(do_req("PROPFIND", "/litmus/lock2.txt", pf, &r) == DAV_OK);
+        CHECK(r.status == 207);
+        /* crude scrape of the etag value from the multistatus */
+        const char *b = r.body.data;
+        const char *s = strstr(b, "<D:getetag>");
+        CHECK(s != NULL);
+        s += strlen("<D:getetag>");
+        const char *e = strstr(s, "</D:getetag>");
+        CHECK(e != NULL);
+        char etag[128];
+        size_t el = (size_t)(e - s);
+        CHECK(el < sizeof(etag));
+        memcpy(etag, s, el);
+        etag[el] = '\0';
+        dav_response_free(&r);
+        /* etag matches -> 412 gate passes (lock gate still 423s) */
+        char eif[256];
+        snprintf(eif, sizeof(eif), "If: ([%s])", etag);
+        const char *eh[] = {eif};
+        CHECK(do_req_h("PUT", "/litmus/lock2.txt", "no", eh, 1, &r) == DAV_OK);
+        CHECK(r.status == 423);
+        dav_response_free(&r);
+        /* weak form W/<etag> also matches */
+        snprintf(eif, sizeof(eif), "If: ([W/%s])", etag);
+        CHECK(do_req_h("PUT", "/litmus/lock2.txt", "no", eh, 1, &r) == DAV_OK);
+        CHECK(r.status == 423);
+        dav_response_free(&r);
+        /* etag mismatch -> 412 */
+        const char *em[] = {"If: ([\"no-such-etag\"])"};
+        CHECK(do_req_h("PUT", "/litmus/lock2.txt", "no", em, 1, &r) == DAV_OK);
+        CHECK(r.status == 412);
+        dav_response_free(&r);
+        /* negated etag mismatch holds -> passes 412, lock gate 423 */
+        const char *en[] = {"If: (Not [\"no-such-etag\"])"};
+        CHECK(do_req_h("PUT", "/litmus/lock2.txt", "no", en, 1, &r) == DAV_OK);
+        CHECK(r.status == 423);
+        dav_response_free(&r);
+    }
+
+    /* UNLOCK header shapes: missing, no brackets, unterminated */
+    CHECK(do_req_h("UNLOCK", "/litmus/lock2.txt", NULL, NULL, 0, &r) == DAV_OK);
+    CHECK(r.status == 400);
+    dav_response_free(&r);
+    const char *lt_plain[] = {"Lock-Token: opaquelocktoken:xyz"};
+    CHECK(do_req_h("UNLOCK", "/litmus/lock2.txt", NULL, lt_plain, 1, &r) == DAV_OK);
+    CHECK(r.status == 400);
+    dav_response_free(&r);
+    const char *lt_unterm[] = {"Lock-Token: <opaquelocktoken:xyz"};
+    CHECK(do_req_h("UNLOCK", "/litmus/lock2.txt", NULL, lt_unterm, 1, &r) == DAV_OK);
+    CHECK(r.status == 400);
+    dav_response_free(&r);
+    char lth[256];
+    snprintf(lth, sizeof(lth), "Lock-Token: %s", token);
+    const char *lth_h[] = {lth};
+    CHECK(do_req_h("UNLOCK", "/litmus/lock2.txt", NULL, lth_h, 1, &r) == DAV_OK);
+    CHECK(r.status == 204);
+    dav_response_free(&r);
+
+    /* Timeout clamping: Infinite -> Second-3600 (LOCK_MAX_TIMEOUT);
+       huge Second- -> 86400 cap; list picks first recognized value */
+    put("/litmus/lock3.txt", "data", 201);
+    const char *to_inf[] = {"Depth: 0", "Timeout: Infinite"};
+    CHECK(do_req_h("LOCK", "/litmus/lock3.txt", lockinfo, to_inf, 2, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    const char *h_inf = dav_response_header(&r, "Timeout");
+    CHECK(h_inf && strstr(h_inf, "Second-36") == h_inf);
+    snprintf(token, sizeof(token), "%s", dav_response_header(&r, "Lock-Token"));
+    dav_response_free(&r);
+    snprintf(lth, sizeof(lth), "Lock-Token: %s", token);
+    CHECK(do_req_h("UNLOCK", "/litmus/lock3.txt", NULL, lth_h, 1, &r) == DAV_OK);
+    CHECK(r.status == 204);
+    dav_response_free(&r);
+
+    const char *to_huge[] = {"Depth: 0", "Timeout: Second-999999999"};
+    CHECK(do_req_h("LOCK", "/litmus/lock3.txt", lockinfo, to_huge, 2, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    const char *h_huge = dav_response_header(&r, "Timeout");
+    CHECK(h_huge && strstr(h_huge, "Second-86400") == h_huge);
+    dav_response_free(&r);
+    /* unlock lock3 (token from body scrape not needed: reuse lock
+       token header of this response is gone; LOCK again conflicts,
+       so expire via UNLOCK with the header we saved) -- simpler:
+       refresh-unlock dance is covered above; delete the file under
+       a fresh lock is not needed here. */
+    put("/litmus/lock3.txt", "x", 423);
+
+    /* Depth: bogus -> 400; Depth: infinity on a collection locks subtree */
+    const char *dh_bad[] = {"Depth: sideways"};
+    CHECK(do_req_h("LOCK", "/litmus/lock3.txt", lockinfo, dh_bad, 1, &r) == DAV_OK);
+    CHECK(r.status == 400);
+    dav_response_free(&r);
+
+    /* shared scope + owner fragment with entity escapes */
+    const char *shared_info =
+        "<?xml version=\"1.0\"?>"
+        "<D:lockinfo xmlns:D=\"DAV:\"><D:lockscope><D:shared/></D:lockscope>"
+        "<D:locktype><D:write/></D:locktype>"
+        "<D:owner><D:href url=\"x&amp;y\">A &amp; B &lt;tag&gt;</D:href></D:owner>"
+        "</D:lockinfo>";
+    put("/litmus/shared.txt", "s", 201);
+    CHECK(do_req_h("LOCK", "/litmus/shared.txt", shared_info, dh0, 1, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    CHECK(body_contains(&r, "<D:shared/>"));
+    CHECK(body_contains(&r, "A &amp; B &lt;tag&gt;"));
+    snprintf(token, sizeof(token), "%s", dav_response_header(&r, "Lock-Token"));
+    dav_response_free(&r);
+    /* lockdiscovery serialises the same escapes */
+    const char *pf = "<?xml version=\"1.0\"?><D:propfind xmlns:D=\"DAV:\">"
+                     "<D:prop><D:lockdiscovery/></D:prop></D:propfind>";
+    CHECK(do_req("PROPFIND", "/litmus/shared.txt", pf, &r) == DAV_OK);
+    CHECK(body_contains(&r, "url=\"x&amp;y\""));
+    CHECK(body_contains(&r, "A &amp; B &lt;tag&gt;"));
+    dav_response_free(&r);
+    snprintf(lth, sizeof(lth), "Lock-Token: %s", token);
+    CHECK(do_req_h("UNLOCK", "/litmus/shared.txt", NULL, lth_h, 1, &r) == DAV_OK);
+    CHECK(r.status == 204);
+    dav_response_free(&r);
+
+    /* invalid locktype and malformed bodies */
+    const char *bad_type = "<?xml version=\"1.0\"?>"
+                           "<D:lockinfo xmlns:D=\"DAV:\"><D:lockscope><D:exclusive/></D:lockscope>"
+                           "<D:locktype><D:read/></D:locktype></D:lockinfo>";
+    CHECK(do_req_h("LOCK", "/litmus/lock3.txt", bad_type, dh0, 1, &r) == DAV_OK);
+    CHECK(r.status == 400);
+    dav_response_free(&r);
+    CHECK(do_req_h("LOCK", "/litmus/lock3.txt", "<not-xml", dh0, 1, &r) == DAV_OK);
+    CHECK(r.status == 400);
+    dav_response_free(&r);
+    CHECK(do_req_h("LOCK", "/litmus/lock3.txt", "<D:other xmlns:D=\"DAV:\"/>", dh0, 1, &r) ==
+          DAV_OK);
+    CHECK(r.status == 400);
+    dav_response_free(&r);
+
+    /* lock-null lifecycle: LOCK under missing parent -> 409;
+       LOCK new file -> 201 lock-null; second LOCK -> 423 and the
+       lock-null is rolled back (file gone); UNLOCK of a lock-null
+       removes the empty file */
+    CHECK(do_req_h("LOCK", "/litmus/noparent/x.txt", lockinfo, dh0, 1, &r) == DAV_OK);
+    CHECK(r.status == 409);
+    dav_response_free(&r);
+    CHECK(do_req_h("LOCK", "/litmus/null1.txt", lockinfo, dh0, 1, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    snprintf(token, sizeof(token), "%s", dav_response_header(&r, "Lock-Token"));
+    dav_response_free(&r);
+    CHECK(do_req_h("LOCK", "/litmus/null1.txt", lockinfo, dh0, 1, &r) == DAV_OK);
+    CHECK(r.status == 423);
+    dav_response_free(&r);
+    /* lock-null still exists (first lock holds it) */
+    CHECK(do_req("PROPFIND", "/litmus/null1.txt", pf, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    dav_response_free(&r);
+    snprintf(lth, sizeof(lth), "Lock-Token: %s", token);
+    CHECK(do_req_h("UNLOCK", "/litmus/null1.txt", NULL, lth_h, 1, &r) == DAV_OK);
+    CHECK(r.status == 204);
+    dav_response_free(&r);
+    /* empty lock-null file removed by UNLOCK */
+    CHECK(do_req("PROPFIND", "/litmus/null1.txt", pf, &r) == DAV_OK);
+    CHECK(r.status == 404);
+    dav_response_free(&r);
+
+    /* locking a collection with Depth: infinity: member writes
+       outside the token are blocked, inside allowed. Use a fresh
+       collection: lock3.txt above is still locked, and a parent
+       infinity LOCK would conflict with the child lock. */
+    const char *dh_inf[] = {"Depth: infinity"};
+    CHECK(do_req("MKCOL", "/lockcol", NULL, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    put("/lockcol/inner.txt", "i", 201);
+    CHECK(do_req_h("LOCK", "/lockcol", lockinfo, dh_inf, 1, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    snprintf(token, sizeof(token), "%s", dav_response_header(&r, "Lock-Token"));
+    dav_response_free(&r);
+    put("/lockcol/inner.txt", "blocked", 423);
+    char ifh[256];
+    snprintf(ifh, sizeof(ifh), "If: (%s)", token);
+    const char *ih[] = {ifh};
+    CHECK(do_req_h("PUT", "/lockcol/inner.txt", "ok", ih, 1, &r) == DAV_OK);
+    CHECK(r.status == 204);
+    dav_response_free(&r);
+    snprintf(lth, sizeof(lth), "Lock-Token: %s", token);
+    CHECK(do_req_h("UNLOCK", "/lockcol", NULL, lth_h, 1, &r) == DAV_OK);
+    CHECK(r.status == 204);
+    dav_response_free(&r);
+
+    printf("locking surface ok\n");
+}
+
 int main(void) {
     char tmpl[] = "/tmp/alldav-davtest-XXXXXX";
     char *dir = mkdtemp(tmpl);
@@ -1598,6 +1888,8 @@ int main(void) {
     test_copy_move();
     test_security();
     test_locks();
+    test_if_header_parser();
+    test_locking_surface();
 
     dav_store_close(g_store);
     char cmd[512];
