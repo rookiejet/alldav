@@ -3,9 +3,12 @@
 #include "alldav/vdir.h"
 #include <assert.h>
 #include <dirent.h>
+#include <errno.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -29,6 +32,29 @@ static void rm_rf(const char *path) {
     int rc = system(cmd);
     (void)rc;
 }
+
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#include <malloc.h>
+/* Cap RLIMIT_AS at current VmSize + slack (arena trimmed first). */
+static void sfx_cap_as(size_t slack, struct rlimit *save) {
+    malloc_trim(0);
+    FILE *sf = fopen("/proc/self/status", "r");
+    CHECK(sf != NULL);
+    unsigned long vm = 0;
+    char sline[256];
+    while (fgets(sline, sizeof(sline), sf))
+        if (sscanf(sline, "VmSize: %lu kB", &vm) == 1)
+            break;
+    fclose(sf);
+    CHECK(vm > 0);
+    CHECK(getrlimit(RLIMIT_AS, save) == 0);
+    struct rlimit rl = *save;
+    rl.rlim_cur = (rlim_t)(vm * 1024UL + slack);
+    CHECK(setrlimit(RLIMIT_AS, &rl) == 0);
+}
+
+static void sfx_restore_as(struct rlimit *save) { CHECK(setrlimit(RLIMIT_AS, save) == 0); }
+#endif
 
 int main(void) {
     char tmpl[] = "/tmp/alldav-test-XXXXXX";
@@ -1024,6 +1050,759 @@ int main(void) {
     free(tok2);
     ad_vdir_close(&v);
     rm_rf(dir);
+
+    /* ---- vdir edge tranche: corrupt props JSON, journal/token
+       edges, purge/prune paths, fault injection ---- */
+    {
+        char tmpl2[] = "/tmp/alldav-vfx-XXXXXX";
+        char *dir2 = mkdtemp(tmpl2);
+        CHECK(dir2 != NULL);
+        ad_vdir_t v2;
+        CHECK(ad_vdir_open(dir2, &v2) == AD_VDIR_OK);
+        CHECK(ad_vdir_create_collection(&v2, "alice", "jp", "VCALENDAR", NULL) == AD_VDIR_OK);
+        char pp2[1024];
+        int wn = snprintf(pp2, sizeof(pp2), "%s/collection-root/alice/jp/.Radicale.props", dir2);
+        CHECK(wn >= 0 && wn < (int)sizeof(pp2));
+
+        /* uppercase hex digits in a \u escape decode to UTF-8 */
+        {
+            FILE *f = fopen(pp2, "w");
+            CHECK(f != NULL);
+            fputs("{\"k\":\"\\u00ABx\"}", f);
+            fclose(f);
+            ad_vdir_prop_entry_t *ents = NULL;
+            size_t nents = 0;
+            CHECK(ad_vdir_collection_props(&v2, "alice", "jp", &ents, &nents) == AD_VDIR_OK);
+            CHECK(nents == 1);
+            CHECK((unsigned char)ents[0].value[0] == 0xC2 &&
+                  (unsigned char)ents[0].value[1] == 0xAB && ents[0].value[2] == 'x');
+            ad_vdir_prop_entries_free(ents, nents);
+        }
+        /* unterminated string value is an IO error */
+        {
+            FILE *f = fopen(pp2, "w");
+            CHECK(f != NULL);
+            fputs("{\"k\":\"abc", f);
+            fclose(f);
+            ad_vdir_prop_entry_t *ents = NULL;
+            size_t nents = 0;
+            CHECK(ad_vdir_collection_props(&v2, "alice", "jp", &ents, &nents) == AD_VDIR_ERR_IO);
+            CHECK(ents == NULL);
+        }
+        /* raw value running to EOF inside nested braces */
+        {
+            FILE *f = fopen(pp2, "w");
+            CHECK(f != NULL);
+            fputs("{\"k\":{\"a\":1", f);
+            fclose(f);
+            ad_vdir_prop_entry_t *ents = NULL;
+            size_t nents = 0;
+            CHECK(ad_vdir_collection_props(&v2, "alice", "jp", &ents, &nents) == AD_VDIR_ERR_IO);
+        }
+        /* raw value with trailing whitespace before the comma: the
+           capture trims it, then the loop-top key parse trips on the
+           space before the next key */
+        {
+            FILE *f = fopen(pp2, "w");
+            CHECK(f != NULL);
+            fputs("{\"k\":123 , \"j\":2}", f);
+            fclose(f);
+            ad_vdir_prop_entry_t *ents = NULL;
+            size_t nents = 0;
+            CHECK(ad_vdir_collection_props(&v2, "alice", "jp", &ents, &nents) == AD_VDIR_ERR_IO);
+        }
+        /* empty props file loads as zero props */
+        {
+            FILE *f = fopen(pp2, "w");
+            CHECK(f != NULL);
+            fclose(f);
+            ad_vdir_prop_entry_t *ents = NULL;
+            size_t nents = 0;
+            CHECK(ad_vdir_collection_props(&v2, "alice", "jp", &ents, &nents) == AD_VDIR_OK);
+            CHECK(nents == 0);
+            ad_vdir_prop_entries_free(ents, nents);
+        }
+        /* props path replaced by a directory: every load fails IO */
+        {
+            char cmd[2200];
+            snprintf(cmd, sizeof(cmd), "rm '%s' && mkdir '%s'", pp2, pp2);
+            CHECK(system(cmd) == 0);
+            ad_vdir_prop_entry_t *ents = NULL;
+            size_t nents = 0;
+            CHECK(ad_vdir_collection_props(&v2, "alice", "jp", &ents, &nents) == AD_VDIR_ERR_IO);
+            char *tag2 = NULL;
+            CHECK(ad_vdir_collection_tag(&v2, "alice", "jp", &tag2) == AD_VDIR_ERR_IO);
+            CHECK(tag2 == NULL);
+            char *tok = NULL;
+            CHECK(ad_vdir_current_token(&v2, "alice", "jp", &tok) == AD_VDIR_ERR_IO);
+            CHECK(tok == NULL);
+            CHECK(ad_vdir_create_collection(&v2, "alice", "jp", "VCALENDAR", NULL) ==
+                  AD_VDIR_ERR_IO);
+            snprintf(cmd, sizeof(cmd), "rmdir '%s'", pp2);
+            CHECK(system(cmd) == 0);
+        }
+        /* collection dir without a props file: tag2 reads as "" */
+        {
+            char cmd[1200];
+            snprintf(cmd, sizeof(cmd), "mkdir -p '%s/collection-root/alice/noprops'", dir2);
+            CHECK(system(cmd) == 0);
+            char *tag2 = NULL;
+            CHECK(ad_vdir_collection_tag(&v2, "alice", "noprops", &tag2) == AD_VDIR_OK);
+            CHECK(tag2 != NULL && tag2[0] == '\0');
+            free(tag2);
+        }
+        /* invalid uid passes through read/write/delete/props */
+        {
+            ad_buf_t bb;
+            ad_buf_init(&bb);
+            CHECK(ad_vdir_read(&v2, "..", "jp", "a.ics", &bb, NULL, NULL) == AD_VDIR_ERR_INVALID);
+            ad_buf_free(&bb);
+            CHECK(ad_vdir_write(&v2, "..", "jp", "a.ics", "A", 1, NULL) == AD_VDIR_ERR_INVALID);
+            CHECK(ad_vdir_delete(&v2, "..", "jp", "a.ics") == AD_VDIR_ERR_INVALID);
+            ad_vdir_prop_entry_t *ents = NULL;
+            size_t nents = 0;
+            CHECK(ad_vdir_collection_props(&v2, "..", "jp", &ents, &nents) == AD_VDIR_ERR_INVALID);
+        }
+        /* full sync of a nonexistent collection: NOTFOUND */
+        {
+            ad_vdir_changes_t ch2;
+            memset(&ch2, 0, sizeof(ch2));
+            CHECK(ad_vdir_sync_since(&v2, "alice", "ghost", "", 0, &ch2) == AD_VDIR_ERR_NOTFOUND);
+            ad_vdir_changes_free(&ch2);
+        }
+        /* current_token mints (and persists) an incarnation for a
+           legacy props file that lacks one */
+        {
+            FILE *f = fopen(pp2, "w");
+            CHECK(f != NULL);
+            fputs("{\"tag2\":\"VCALENDAR\"}", f);
+            fclose(f);
+            char *tok = NULL;
+            CHECK(ad_vdir_current_token(&v2, "alice", "jp", &tok) == AD_VDIR_OK);
+            CHECK(tok != NULL && strncmp(tok, "urn:alldav:sync:", 16) == 0);
+            free(tok);
+            /* incarnation persisted to disk */
+            FILE *g = fopen(pp2, "r");
+            CHECK(g != NULL);
+            char buf[512];
+            size_t nr = fread(buf, 1, sizeof(buf) - 1, g);
+            fclose(g);
+            buf[nr] = '\0';
+            CHECK(strstr(buf, "alldav-incarnation") != NULL);
+        }
+        /* dedup coalescing: PUT a, PUT b, DELETE a -- the incremental
+           result sorts by seq, so the deletion of a (newest) sorts
+           after b (insertion-sort shift) */
+        {
+            CHECK(ad_vdir_create_collection(&v2, "alice", "dd", "VCALENDAR", NULL) == AD_VDIR_OK);
+            char dpp[1024];
+            wn = snprintf(dpp, sizeof(dpp), "%s/collection-root/alice/dd/.Radicale.props", dir2);
+            CHECK(wn >= 0 && wn < (int)sizeof(dpp));
+            FILE *f = fopen(dpp, "w");
+            CHECK(f != NULL);
+            fputs("{\"tag2\":\"VCALENDAR\",\"alldav-incarnation\":\"INC\","
+                  "\"alldav-seq\":\"0\"}",
+                  f);
+            fclose(f);
+            CHECK(ad_vdir_write(&v2, "alice", "dd", "a.ics", "A", 1, NULL) == AD_VDIR_OK);
+            CHECK(ad_vdir_write(&v2, "alice", "dd", "b.ics", "B", 1, NULL) == AD_VDIR_OK);
+            CHECK(ad_vdir_delete(&v2, "alice", "dd", "a.ics") == AD_VDIR_OK);
+            ad_vdir_changes_t ch2;
+            memset(&ch2, 0, sizeof(ch2));
+            CHECK(ad_vdir_sync_since(&v2, "alice", "dd", "urn:alldav:sync:INC:0", 0, &ch2) ==
+                  AD_VDIR_OK);
+            CHECK(ch2.count == 2);
+            CHECK(strcmp(ch2.items[0].href, "b.ics") == 0 && !ch2.items[0].deleted &&
+                  ch2.items[0].seq == 2);
+            CHECK(strcmp(ch2.items[1].href, "a.ics") == 0 && ch2.items[1].deleted &&
+                  ch2.items[1].etag == NULL && ch2.items[1].seq == 3);
+            ad_vdir_changes_free(&ch2);
+
+            /* garbage journal lines are skipped by the loader */
+            char hp[1024];
+            wn = snprintf(hp, sizeof(hp),
+                          "%s/collection-root/alice/dd/.Radicale.cache/history/b.ics", dir2);
+            CHECK(wn >= 0 && wn < (int)sizeof(hp));
+            FILE *hf = fopen(hp, "a");
+            CHECK(hf != NULL);
+            fputs("garbage-no-tabs\n9\tonlyhref\n", hf);
+            fclose(hf);
+            char *tok = NULL;
+            CHECK(ad_vdir_current_token(&v2, "alice", "dd", &tok) == AD_VDIR_OK);
+            free(tok);
+        }
+        /* prune keeps the newest entry even when it is a deletion:
+           the rewritten journal line carries the "-" etag form */
+        {
+            CHECK(ad_vdir_create_collection(&v2, "alice", "pr", "VCALENDAR", NULL) == AD_VDIR_OK);
+            CHECK(ad_vdir_write(&v2, "alice", "pr", "a.ics", "A", 1, NULL) == AD_VDIR_OK);
+            CHECK(ad_vdir_write(&v2, "alice", "pr", "b.ics", "B", 1, NULL) == AD_VDIR_OK);
+            CHECK(ad_vdir_write(&v2, "alice", "pr", "c.ics", "C", 1, NULL) == AD_VDIR_OK);
+            CHECK(ad_vdir_delete(&v2, "alice", "pr", "a.ics") == AD_VDIR_OK);
+            ad_vdir_set_journal_keep(&v2, 1);
+            char *tok = NULL;
+            CHECK(ad_vdir_current_token(&v2, "alice", "pr", &tok) == AD_VDIR_OK);
+            free(tok);
+            char hp[1024];
+            wn = snprintf(hp, sizeof(hp),
+                          "%s/collection-root/alice/pr/.Radicale.cache/history/a.ics", dir2);
+            CHECK(wn >= 0 && wn < (int)sizeof(hp));
+            FILE *hf = fopen(hp, "r");
+            CHECK(hf != NULL);
+            char buf[256];
+            size_t nr = fread(buf, 1, sizeof(buf) - 1, hf);
+            fclose(hf);
+            buf[nr] = '\0';
+            CHECK(strstr(buf, "\t-\n") != NULL);
+            /* a floor already at/above the computed one skips pruning */
+            CHECK(ad_vdir_set_collection_prop(&v2, "alice", "pr", "alldav-journal-floor",
+                                              "999999") == AD_VDIR_OK);
+            CHECK(ad_vdir_write(&v2, "alice", "pr", "d.ics", "D", 1, NULL) == AD_VDIR_OK);
+            CHECK(ad_vdir_write(&v2, "alice", "pr", "e.ics", "E", 1, NULL) == AD_VDIR_OK);
+            CHECK(ad_vdir_write(&v2, "alice", "pr", "f.ics", "F", 1, NULL) == AD_VDIR_OK);
+            tok = NULL;
+            CHECK(ad_vdir_current_token(&v2, "alice", "pr", &tok) == AD_VDIR_OK);
+            free(tok);
+            ad_vdir_set_journal_keep(&v2, 0);
+        }
+        /* journal dir replaced by a plain file: member write still
+           succeeds (the journal append failure is swallowed) */
+        {
+            CHECK(ad_vdir_create_collection(&v2, "alice", "jfail", "VCALENDAR", NULL) ==
+                  AD_VDIR_OK);
+            char cmd[1200];
+            snprintf(cmd, sizeof(cmd), "touch '%s/collection-root/alice/jfail/.Radicale.cache'",
+                     dir2);
+            CHECK(system(cmd) == 0);
+            CHECK(ad_vdir_write(&v2, "alice", "jfail", "x.ics", "X", 1, NULL) == AD_VDIR_OK);
+        }
+        /* sync-token parser rejects malformed shapes */
+        {
+            const char *bad[] = {"x",
+                                 "urn:alldav:sync:nocolon",
+                                 "urn:alldav:sync:inc:",
+                                 "urn:alldav:sync:inc:12x",
+                                 "urn:alldav:sync:inc:12~",
+                                 "urn:alldav:sync:inc:12~x",
+                                 "urn:alldav:sync::5"};
+            for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+                char *inc = NULL;
+                uint64_t sq = 0, off = 0;
+                CHECK(dav_vdir_sync_token_parse(bad[i], &inc, &sq, &off) == -1);
+                CHECK(inc == NULL);
+            }
+            char *inc = NULL;
+            uint64_t sq = 0, off = 0;
+            CHECK(dav_vdir_sync_token_parse(NULL, &inc, &sq, &off) == -1);
+        }
+
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+        /* RLIMIT_FSIZE during the atomic props save */
+        {
+            struct rlimit rl, save_rl;
+            CHECK(getrlimit(RLIMIT_FSIZE, &rl) == 0);
+            save_rl = rl;
+            void (*old_sig)(int) = signal(SIGXFSZ, SIG_IGN);
+            rl.rlim_cur = 64;
+            CHECK(setrlimit(RLIMIT_FSIZE, &rl) == 0);
+            char *big = malloc(100000);
+            CHECK(big != NULL);
+            memset(big, 'v', 99999);
+            big[99999] = '\0';
+            int r = ad_vdir_set_collection_prop(&v2, "alice", "jp", "big", big);
+            free(big);
+            CHECK(setrlimit(RLIMIT_FSIZE, &save_rl) == 0);
+            signal(SIGXFSZ, old_sig);
+            CHECK(r == AD_VDIR_ERR_IO);
+        }
+        /* RLIMIT_AS allocation-failure sweeps */
+        {
+            struct rlimit save_as;
+            /* many-member collection for list/sync allocation sites */
+            CHECK(ad_vdir_create_collection(&v2, "alice", "many", "VCALENDAR", NULL) == AD_VDIR_OK);
+            for (int i = 0; i < 300; i++) {
+                char hn[32];
+                snprintf(hn, sizeof(hn), "m%03d.ics", i);
+                CHECK(ad_vdir_write(&v2, "alice", "many", hn, "x", 1, NULL) == AD_VDIR_OK);
+            }
+            {
+                ad_vdir_listing_t lst2;
+                sfx_cap_as(32 * 1024, &save_as);
+                int r = ad_vdir_list(&v2, "alice", "many", &lst2);
+                sfx_restore_as(&save_as);
+                CHECK(r == AD_VDIR_ERR_NOMEM || r == AD_VDIR_OK || r == AD_VDIR_ERR_IO ||
+                      r == AD_VDIR_ERR_NOTFOUND);
+                if (r == AD_VDIR_OK)
+                    ad_vdir_listing_free(&lst2);
+            }
+            {
+                ad_vdir_changes_t ch2;
+                memset(&ch2, 0, sizeof(ch2));
+                sfx_cap_as(8 * 1024, &save_as);
+                int r = ad_vdir_sync_since(&v2, "alice", "many", "", 0, &ch2);
+                sfx_restore_as(&save_as);
+                CHECK(r == AD_VDIR_ERR_NOMEM || r == AD_VDIR_OK || r == AD_VDIR_ERR_IO ||
+                      r == AD_VDIR_ERR_NOTFOUND);
+                ad_vdir_changes_free(&ch2);
+            }
+            {
+                /* incremental coalescing array growth */
+                char *tok = NULL;
+                CHECK(ad_vdir_current_token(&v2, "alice", "many", &tok) == AD_VDIR_OK);
+                ad_vdir_changes_t ch2;
+                memset(&ch2, 0, sizeof(ch2));
+                sfx_cap_as(8 * 1024, &save_as);
+                int r = ad_vdir_sync_since(&v2, "alice", "many", tok, 0, &ch2);
+                sfx_restore_as(&save_as);
+                CHECK(r == AD_VDIR_ERR_NOMEM || r == AD_VDIR_OK || r == AD_VDIR_ERR_BAD_TOKEN ||
+                      r == AD_VDIR_ERR_IO);
+                ad_vdir_changes_free(&ch2);
+                free(tok);
+            }
+            {
+                /* journal load array growth via current_token (the
+                   loader failure is tolerated there) */
+                char *tok = NULL;
+                sfx_cap_as(8 * 1024, &save_as);
+                int r = ad_vdir_current_token(&v2, "alice", "many", &tok);
+                sfx_restore_as(&save_as);
+                CHECK(r == AD_VDIR_OK || r == AD_VDIR_ERR_NOMEM);
+                free(tok);
+            }
+            {
+                /* legacy props (no incarnation): minting under
+                   pressure fails the sync rather than minting */
+                CHECK(ad_vdir_create_collection(&v2, "alice", "legacy", "VCALENDAR", NULL) ==
+                      AD_VDIR_OK);
+                char lpp[1024];
+                wn = snprintf(lpp, sizeof(lpp), "%s/collection-root/alice/legacy/.Radicale.props",
+                              dir2);
+                CHECK(wn >= 0 && wn < (int)sizeof(lpp));
+                FILE *f = fopen(lpp, "w");
+                CHECK(f != NULL);
+                fputs("{\"tag2\":\"VCALENDAR\"}", f);
+                fclose(f);
+                ad_vdir_changes_t ch2;
+                memset(&ch2, 0, sizeof(ch2));
+                sfx_cap_as(0, &save_as);
+                int r = ad_vdir_sync_since(&v2, "alice", "legacy", "", 0, &ch2);
+                sfx_restore_as(&save_as);
+                CHECK(r == AD_VDIR_ERR_NOMEM || r == AD_VDIR_OK || r == AD_VDIR_ERR_BAD_TOKEN ||
+                      r == AD_VDIR_ERR_IO);
+                ad_vdir_changes_free(&ch2);
+            }
+            {
+                /* fat props file: parse/entries allocation failures */
+                char mpp[1024];
+                wn =
+                    snprintf(mpp, sizeof(mpp), "%s/collection-root/alice/jp/.Radicale.props", dir2);
+                CHECK(wn >= 0 && wn < (int)sizeof(mpp));
+                FILE *f = fopen(mpp, "w");
+                CHECK(f != NULL);
+                fputs("{", f);
+                for (int i = 0; i < 20000; i++)
+                    fprintf(f, "%s\"k%d\":\"v\"", i ? "," : "", i);
+                fputs("}", f);
+                fclose(f);
+                ad_vdir_prop_entry_t *ents = NULL;
+                size_t nents = 0;
+                sfx_cap_as(64 * 1024, &save_as);
+                int r = ad_vdir_collection_props(&v2, "alice", "jp", &ents, &nents);
+                sfx_restore_as(&save_as);
+                CHECK(r == AD_VDIR_ERR_NOMEM || r == AD_VDIR_ERR_IO);
+                if (ents)
+                    ad_vdir_prop_entries_free(ents, nents);
+            }
+            {
+                /* create_collection allocation failures */
+                sfx_cap_as(0, &save_as);
+                int r =
+                    ad_vdir_create_collection(&v2, "alice", "nomem1", "VCALENDAR", "\"a\":\"b\"");
+                sfx_restore_as(&save_as);
+                CHECK(r == AD_VDIR_ERR_NOMEM || r == AD_VDIR_OK || r == AD_VDIR_ERR_IO ||
+                      r == AD_VDIR_ERR_NOTFOUND);
+            }
+            {
+                /* read of a large member: buffer growth failure */
+                {
+                    char *big = malloc(4 * 1024 * 1024);
+                    CHECK(big != NULL);
+                    memset(big, 'R', 4 * 1024 * 1024);
+                    CHECK(ad_vdir_write(&v2, "alice", "many", "big.ics", big, 4 * 1024 * 1024,
+                                        NULL) == AD_VDIR_OK);
+                    free(big);
+                }
+                ad_buf_t bb;
+                ad_buf_init(&bb);
+                sfx_cap_as(256 * 1024, &save_as);
+                int r = ad_vdir_read(&v2, "alice", "many", "big.ics", &bb, NULL, NULL);
+                sfx_restore_as(&save_as);
+                CHECK(r == AD_VDIR_ERR_NOMEM || r == AD_VDIR_OK || r == AD_VDIR_ERR_IO ||
+                      r == AD_VDIR_ERR_NOTFOUND);
+                ad_buf_free(&bb);
+            }
+            {
+                /* open allocation failures on a long root path */
+                char longroot[4400];
+                wn = snprintf(longroot, sizeof(longroot), "%s/long", dir2);
+                CHECK(wn >= 0 && wn < (int)sizeof(longroot));
+                for (int i = 0; i < 1400; i++)
+                    strcat(longroot, "/aa");
+                ad_vdir_t v3;
+                sfx_cap_as(0, &save_as);
+                int r = ad_vdir_open(longroot, &v3);
+                sfx_restore_as(&save_as);
+                CHECK(r == AD_VDIR_ERR_NOMEM || r == AD_VDIR_OK || r == AD_VDIR_ERR_IO);
+                if (r == AD_VDIR_OK)
+                    ad_vdir_close(&v3);
+            }
+        }
+#endif
+
+        /* mkdir_p length guard: a >=4096-char collection path fails IO */
+        {
+            char longroot[4400];
+            wn = snprintf(longroot, sizeof(longroot), "%s/long2", dir2);
+            CHECK(wn >= 0 && wn < (int)sizeof(longroot));
+            for (int i = 0; i < 1350; i++)
+                strcat(longroot, "/aa");
+            char cmd[4600];
+            snprintf(cmd, sizeof(cmd), "mkdir -p '%s'", longroot);
+            CHECK(system(cmd) == 0);
+            ad_vdir_t v3;
+            CHECK(ad_vdir_open(longroot, &v3) == AD_VDIR_OK);
+            /* 20-char uid puts the user dir path over the 4096 cap */
+            int r = ad_vdir_create_collection(&v3, "uid-uid-uid-uid-1234", "c1", "VCALENDAR", NULL);
+            CHECK(r == AD_VDIR_ERR_IO);
+            ad_vdir_close(&v3);
+        }
+
+        /* journal_append open failure: history dir read-only */
+        {
+            CHECK(ad_vdir_create_collection(&v2, "alice", "jro", "VCALENDAR", NULL) == AD_VDIR_OK);
+            CHECK(ad_vdir_write(&v2, "alice", "jro", "a.ics", "A", 1, NULL) == AD_VDIR_OK);
+            char cmd[1200];
+            snprintf(cmd, sizeof(cmd),
+                     "chmod 0500 '%s/collection-root/alice/jro/.Radicale.cache/history'", dir2);
+            CHECK(system(cmd) == 0);
+            /* member write succeeds; the journal append fails silently */
+            CHECK(ad_vdir_write(&v2, "alice", "jro", "b.ics", "B", 1, NULL) == AD_VDIR_OK);
+            snprintf(cmd, sizeof(cmd),
+                     "chmod 0700 '%s/collection-root/alice/jro/.Radicale.cache/history'", dir2);
+            CHECK(system(cmd) == 0);
+        }
+        /* mkdir_p mid-path failure: collection-root replaced by a file
+           after open makes the user-dir mkdir fail ENOTDIR */
+        {
+            char tmpl3[] = "/tmp/alldav-vfx-mid-XXXXXX";
+            char *dir3 = mkdtemp(tmpl3);
+            CHECK(dir3 != NULL);
+            ad_vdir_t v4;
+            CHECK(ad_vdir_open(dir3, &v4) == AD_VDIR_OK);
+            char cmd[800];
+            snprintf(cmd, sizeof(cmd), "rm -rf '%s/collection-root' && touch '%s/collection-root'",
+                     dir3, dir3);
+            CHECK(system(cmd) == 0);
+            CHECK(ad_vdir_create_collection(&v4, "alice", "c1", "VCALENDAR", NULL) ==
+                  AD_VDIR_ERR_IO);
+            ad_vdir_close(&v4);
+            rm_rf(dir3);
+        }
+        /* write_atomic_file truncation guard: collection dir just
+           under the cap, tmp path over it */
+        {
+            char longroot2[4400];
+            wn = snprintf(longroot2, sizeof(longroot2), "%s/long3", dir2);
+            CHECK(wn >= 0 && wn < (int)sizeof(longroot2));
+            for (int i = 0; i < 1341; i++)
+                strcat(longroot2, "/aa");
+            char cmd[4600];
+            snprintf(cmd, sizeof(cmd), "mkdir -p '%s'", longroot2);
+            CHECK(system(cmd) == 0);
+            ad_vdir_t v5;
+            CHECK(ad_vdir_open(longroot2, &v5) == AD_VDIR_OK);
+            CHECK(ad_vdir_create_collection(&v5, "alice", "c1", "VCALENDAR", NULL) ==
+                  AD_VDIR_ERR_IO);
+            ad_vdir_close(&v5);
+        }
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+        /* Slack-ladder sweeps with mmap-threshold lowering: every
+           allocation >= 1 KiB goes through mmap, so the RLIMIT_AS cap
+           starves each call site in turn as the slack grows. */
+        {
+            struct rlimit save_as;
+            const size_t slacks[] = {0, 1024, 4096, 16384, 65536, 262144};
+            char longroot3[4400];
+            wn = snprintf(longroot3, sizeof(longroot3), "%s/sweep", dir2);
+            CHECK(wn >= 0 && wn < (int)sizeof(longroot3));
+            for (int i = 0; i < 1324; i++)
+                strcat(longroot3, "/aa");
+            char cmd[4600];
+            snprintf(cmd, sizeof(cmd), "mkdir -p '%s'", longroot3);
+            CHECK(system(cmd) == 0);
+            ad_vdir_t v6;
+            CHECK(ad_vdir_open(longroot3, &v6) == AD_VDIR_OK);
+            CHECK(ad_vdir_create_collection(&v6, "alice", "sw", "VCALENDAR", NULL) == AD_VDIR_OK);
+            for (int i = 0; i < 200; i++) {
+                char hn[32];
+                snprintf(hn, sizeof(hn), "s%03d.ics", i);
+                CHECK(ad_vdir_write(&v6, "alice", "sw", hn, "x", 1, NULL) == AD_VDIR_OK);
+            }
+            for (size_t si = 0; si < sizeof(slacks) / sizeof(slacks[0]); si++) {
+                /* create: walks the udir/colldir/propspath/props_set/
+                   save allocation ladder */
+                mallopt(M_MMAP_THRESHOLD, 1024);
+                mallopt(M_TRIM_THRESHOLD, 1024);
+                sfx_cap_as(slacks[si], &save_as);
+                int r = ad_vdir_create_collection(&v6, "alice", "sw2", "VCALENDAR",
+                                                  "\"displayname\":\"Sweep\"");
+                sfx_restore_as(&save_as);
+                CHECK(r >= AD_VDIR_OK && r <= AD_VDIR_ERR_NOMEM);
+                /* write: ladder reaches the journal_append joins at
+                   larger slacks */
+                char hn[32];
+                snprintf(hn, sizeof(hn), "w%03d.ics", (int)si);
+                mallopt(M_MMAP_THRESHOLD, 1024);
+                sfx_cap_as(slacks[si], &save_as);
+                r = ad_vdir_write(&v6, "alice", "sw", hn, "x", 1, NULL);
+                sfx_restore_as(&save_as);
+                CHECK(r >= AD_VDIR_OK && r <= AD_VDIR_ERR_NOMEM);
+                /* delete: fp join + journal joins */
+                mallopt(M_MMAP_THRESHOLD, 1024);
+                sfx_cap_as(slacks[si], &save_as);
+                r = ad_vdir_delete(&v6, "alice", "sw", hn);
+                sfx_restore_as(&save_as);
+                CHECK(r >= AD_VDIR_OK && r <= AD_VDIR_ERR_NOMEM);
+                /* read: fp join failure */
+                mallopt(M_MMAP_THRESHOLD, 1024);
+                sfx_cap_as(slacks[si], &save_as);
+                ad_buf_t bb;
+                ad_buf_init(&bb);
+                r = ad_vdir_read(&v6, "alice", "sw", "s000.ics", &bb, NULL, NULL);
+                sfx_restore_as(&save_as);
+                ad_buf_free(&bb);
+                CHECK(r >= AD_VDIR_OK && r <= AD_VDIR_ERR_NOMEM);
+                /* collection_tag: props path join failure */
+                mallopt(M_MMAP_THRESHOLD, 1024);
+                sfx_cap_as(slacks[si], &save_as);
+                char *tag2 = NULL;
+                r = ad_vdir_collection_tag(&v6, "alice", "sw", &tag2);
+                sfx_restore_as(&save_as);
+                free(tag2);
+                CHECK(r >= AD_VDIR_OK && r <= AD_VDIR_ERR_NOMEM);
+                /* list: member array growth */
+                mallopt(M_MMAP_THRESHOLD, 1024);
+                sfx_cap_as(slacks[si], &save_as);
+                ad_vdir_listing_t lst2;
+                r = ad_vdir_list(&v6, "alice", "sw", &lst2);
+                sfx_restore_as(&save_as);
+                if (r == AD_VDIR_OK)
+                    ad_vdir_listing_free(&lst2);
+                CHECK(r >= AD_VDIR_OK && r <= AD_VDIR_ERR_NOMEM);
+                /* sync_since full: changes array calloc */
+                mallopt(M_MMAP_THRESHOLD, 1024);
+                sfx_cap_as(slacks[si], &save_as);
+                ad_vdir_changes_t ch2;
+                memset(&ch2, 0, sizeof(ch2));
+                r = ad_vdir_sync_since(&v6, "alice", "sw", "", 0, &ch2);
+                sfx_restore_as(&save_as);
+                ad_vdir_changes_free(&ch2);
+                CHECK(r >= AD_VDIR_OK && r <= AD_VDIR_ERR_NOMEM);
+                /* sync_since incremental: coalescing realloc */
+                mallopt(M_MMAP_THRESHOLD, 1024);
+                sfx_cap_as(slacks[si], &save_as);
+                memset(&ch2, 0, sizeof(ch2));
+                r = ad_vdir_sync_since(&v6, "alice", "sw", "urn:alldav:sync:INC:0", 0, &ch2);
+                sfx_restore_as(&save_as);
+                ad_vdir_changes_free(&ch2);
+                CHECK(r >= AD_VDIR_OK && r <= AD_VDIR_ERR_NOMEM);
+                /* current_token on legacy props: incarnation minting
+                   under pressure */
+                mallopt(M_MMAP_THRESHOLD, 1024);
+                sfx_cap_as(slacks[si], &save_as);
+                char *tok3 = NULL;
+                r = ad_vdir_current_token(&v6, "alice", "sw", &tok3);
+                sfx_restore_as(&save_as);
+                free(tok3);
+                CHECK(r >= AD_VDIR_OK && r <= AD_VDIR_ERR_NOMEM);
+                /* set_collection_prop: load + save ladder */
+                mallopt(M_MMAP_THRESHOLD, 1024);
+                sfx_cap_as(slacks[si], &save_as);
+                r = ad_vdir_set_collection_prop(&v6, "alice", "sw", "displayname", "Sweep");
+                sfx_restore_as(&save_as);
+                CHECK(r >= AD_VDIR_OK && r <= AD_VDIR_ERR_NOMEM);
+                /* open: strndup / croot join failures */
+                mallopt(M_MMAP_THRESHOLD, 1024);
+                sfx_cap_as(slacks[si], &save_as);
+                ad_vdir_t v7;
+                r = ad_vdir_open(longroot3, &v7);
+                sfx_restore_as(&save_as);
+                if (r == AD_VDIR_OK)
+                    ad_vdir_close(&v7);
+                CHECK(r >= AD_VDIR_OK && r <= AD_VDIR_ERR_NOMEM);
+            }
+            mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+            mallopt(M_TRIM_THRESHOLD, 128 * 1024);
+            ad_vdir_close(&v6);
+        }
+#endif
+        /* mkdir_p mid-path component failure: a non-searchable
+           intermediate directory makes the component mkdir fail EACCES
+           before the final component is reached */
+        {
+            char deeproot[512];
+            wn = snprintf(deeproot, sizeof(deeproot), "%s/deep/aa/aa/aa/aa", dir2);
+            CHECK(wn >= 0 && wn < (int)sizeof(deeproot));
+            char cmd[700];
+            snprintf(cmd, sizeof(cmd), "mkdir -p '%s'", deeproot);
+            CHECK(system(cmd) == 0);
+            char mid[512];
+            wn = snprintf(mid, sizeof(mid), "%s/deep/aa", dir2);
+            CHECK(wn >= 0 && wn < (int)sizeof(mid));
+            CHECK(chmod(mid, 0400) == 0);
+            ad_vdir_t v8;
+            int r = ad_vdir_open(deeproot, &v8);
+            CHECK(chmod(mid, 0700) == 0);
+            CHECK(r == AD_VDIR_ERR_IO);
+        }
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+        /* fp-join allocation failures: a 100000-char href makes the
+           path_join2 malloc mmap-sized, starved by a zero-slack cap */
+        {
+            char *href = malloc(100001);
+            CHECK(href != NULL);
+            href[0] = 'h';
+            memset(href + 1, 'x', 99998);
+            href[99999] = '\0';
+            struct rlimit save_as;
+            ad_buf_t bb;
+            ad_buf_init(&bb);
+            /* Pin a large brk-heap block so the heap top has no room:
+               under the cap both the mmap path and glibc's heap
+               fallback for the join malloc then fail. The filler is
+               allocated before capping (so it is inside VmSize) and
+               held across both calls. mallopt is re-applied after
+               sfx_cap_as because its trim can raise the dynamic mmap
+               threshold. */
+            mallopt(M_MMAP_THRESHOLD, 32 * 1024 * 1024);
+            char *filler = malloc(2 * 1024 * 1024);
+            CHECK(filler != NULL);
+            sfx_cap_as(0, &save_as);
+            mallopt(M_MMAP_THRESHOLD, 4096);
+            int r = ad_vdir_read(&v2, "alice", "jp", href, &bb, NULL, NULL);
+            sfx_restore_as(&save_as);
+            ad_buf_free(&bb);
+            CHECK(r == AD_VDIR_ERR_NOMEM);
+            sfx_cap_as(0, &save_as);
+            mallopt(M_MMAP_THRESHOLD, 4096);
+            r = ad_vdir_delete(&v2, "alice", "jp", href);
+            sfx_restore_as(&save_as);
+            CHECK(r == AD_VDIR_ERR_NOMEM);
+            free(filler);
+            mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+            free(href);
+        }
+        /* open: croot join fails after the root strndup succeeded */
+        {
+            char root79[4400];
+            wn = snprintf(root79, sizeof(root79), "%s/opencroot", dir2);
+            CHECK(wn >= 0 && wn < (int)sizeof(root79));
+            for (int i = 0; i < 1349; i++)
+                strcat(root79, "/aa");
+            char cmd[4600];
+            snprintf(cmd, sizeof(cmd), "mkdir -p '%s'", root79);
+            CHECK(system(cmd) == 0);
+            struct rlimit save_as;
+            ad_vdir_t v9;
+            sfx_cap_as(8192, &save_as);
+            mallopt(M_MMAP_THRESHOLD, 4096);
+            int r = ad_vdir_open(root79, &v9);
+            sfx_restore_as(&save_as);
+            mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+            CHECK(r == AD_VDIR_ERR_NOMEM || r == AD_VDIR_ERR_IO || r == AD_VDIR_OK);
+            if (r == AD_VDIR_OK)
+                ad_vdir_close(&v9);
+        }
+#endif
+        /* open with a trailing slash exercises the strip loop */
+        {
+            char *slashed = NULL;
+            {
+                char tmp[1024];
+                int sn = snprintf(tmp, sizeof(tmp), "%s/", dir2);
+                CHECK(sn >= 0 && sn < (int)sizeof(tmp));
+                slashed = strdup(tmp);
+            }
+            CHECK(slashed != NULL);
+            ad_vdir_t v10;
+            CHECK(ad_vdir_open(slashed, &v10) == AD_VDIR_OK);
+            ad_vdir_close(&v10);
+            free(slashed);
+        }
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+        /* Bin-drained allocation failures: holding many same-class
+           blocks plus a brk filler leaves neither bin chunks nor heap
+           top for the capped calls, so even sub-4096 joins fail. */
+        {
+            struct rlimit save_as;
+            enum { NBLK = 1500 };
+            void **blks = malloc(NBLK * sizeof(*blks));
+            CHECK(blks != NULL);
+            mallopt(M_MMAP_THRESHOLD, 32 * 1024 * 1024);
+            for (int i = 0; i < NBLK; i++) {
+                blks[i] = malloc(4096);
+                CHECK(blks[i] != NULL);
+            }
+            char *filler = malloc(2 * 1024 * 1024);
+            CHECK(filler != NULL);
+
+            /* collection_dir path_join3 failure on the long-root store */
+            {
+                char longroot3[4400];
+                wn = snprintf(longroot3, sizeof(longroot3), "%s/sweep", dir2);
+                CHECK(wn >= 0 && wn < (int)sizeof(longroot3));
+                for (int i = 0; i < 1324; i++)
+                    strcat(longroot3, "/aa");
+                ad_vdir_t v11;
+                mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+                int r = ad_vdir_open(longroot3, &v11);
+                CHECK(r == AD_VDIR_OK);
+                ad_buf_t bb;
+                ad_buf_init(&bb);
+                sfx_cap_as(0, &save_as);
+                mallopt(M_MMAP_THRESHOLD, 4096);
+                r = ad_vdir_read(&v11, "alice", "sw", "s000.ics", &bb, NULL, NULL);
+                sfx_restore_as(&save_as);
+                ad_buf_free(&bb);
+                CHECK(r == AD_VDIR_ERR_NOMEM);
+                ad_vdir_close(&v11);
+            }
+            /* open croot join failure: root strndup fits the slack,
+               the collection-root join does not */
+            {
+                char root79[4400];
+                wn = snprintf(root79, sizeof(root79), "%s/opencroot", dir2);
+                CHECK(wn >= 0 && wn < (int)sizeof(root79));
+                for (int i = 0; i < 1349; i++)
+                    strcat(root79, "/aa");
+                ad_vdir_t v12;
+                sfx_cap_as(12288, &save_as);
+                mallopt(M_MMAP_THRESHOLD, 4096);
+                int r = ad_vdir_open(root79, &v12);
+                sfx_restore_as(&save_as);
+                CHECK(r == AD_VDIR_ERR_NOMEM);
+            }
+            for (int i = 0; i < NBLK; i++)
+                free(blks[i]);
+            free(blks);
+            free(filler);
+            mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+        }
+#endif
+        ad_vdir_close(&v2);
+        rm_rf(dir2);
+    }
+    printf("vdir edges ok\n");
     printf("test_vdir: all ok\n");
     return 0;
 }
