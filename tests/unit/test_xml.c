@@ -297,6 +297,138 @@ static void test_writer_edges(void) {
     printf("xml writer edges ok\n");
 }
 
+static void test_errpos_table(void) {
+    /* every parse-error site reports *err_pos when non-NULL */
+    ad_xml_tree_t t;
+    size_t pos = 9999;
+    struct {
+        const char *doc;
+        long want_pos; /* exact offset, or -1 for >0 */
+    } bad[] = {
+        {"<a><b></a></b>", -1},            /* mismatched end tag */
+        {"<a><b>", -1},                    /* EOF with open elements */
+        {"<a/><b/>", -1},                  /* second root */
+        {"junk<a/>", 0},                   /* text before root */
+        {"<?xml version=\"1.0\"<r/>", -1}, /* unterminated declaration */
+        {"<a h=no/>", -1},                 /* unquoted attr value */
+        {"<a h\"v\"/>", -1},               /* missing = */
+        {"<a 9h=\"v\"/>", -1},             /* attr name starts with digit */
+        {"<a h=\"v/>", -1},                /* unterminated quote */
+        {"</a>", -1},                      /* end tag at depth 0 */
+        {"<a></b>", -1},                   /* wrong end tag */
+        {"<a / >", -1},                    /* '/' not followed by '>' */
+        {"<a", -1},                        /* EOF inside tag */
+        {"<", -1},                         /* lone '<' */
+        {"<a>&bad;</a>", -1},              /* unknown entity */
+        {"</>", -1},                       /* empty end-tag name */
+        {"<a>x</a> mess", -1},             /* junk text after root */
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+        pos = 9999;
+        int rc = ad_xml_parse(bad[i].doc, strlen(bad[i].doc), NULL, &t, &pos);
+        if (rc == 0 || pos == 9999 || (bad[i].want_pos >= 0 && pos != (size_t)bad[i].want_pos))
+            fprintf(stderr, "case %zu doc=%s rc=%d pos=%zu\n", i, bad[i].doc, rc, pos);
+        CHECK(rc != 0);
+        CHECK(pos != 9999);
+        if (bad[i].want_pos >= 0)
+            CHECK(pos == (size_t)bad[i].want_pos);
+        ad_xml_free(&t);
+    }
+    /* exact offsets for two canonical sites */
+    CHECK(ad_xml_parse("<a><b></a>", 10, NULL, &t, &pos) != 0 && pos == 6);
+    CHECK(ad_xml_parse("junk<a/>", 8, NULL, &t, &pos) != 0 && pos == 0);
+    /* NULL out-tree */
+    CHECK(ad_xml_parse("<a/>", 4, NULL, NULL, NULL) == -1);
+    /* NULL data / empty / oversized input */
+    pos = 9999;
+    CHECK(ad_xml_parse(NULL, 0, NULL, &t, &pos) != 0 && pos == 0);
+    CHECK(ad_xml_parse("", 0, NULL, &t, &pos) != 0 && pos == 0);
+    {
+        ad_xml_limits_t lim = ad_xml_limits_default;
+        lim.max_input = 4;
+        CHECK(ad_xml_parse("<abcde/>", 8, &lim, &t, &pos) != 0 && pos == 0);
+    }
+    /* invalid UTF-8 input reports offset 0 */
+    {
+        const char *bad8 = "<a>\xc0\xaf</a>";
+        CHECK(ad_xml_parse(bad8, strlen(bad8), NULL, &t, &pos) != 0 && pos == 0);
+    }
+    /* limits: depth and nodes report the failure-site offset (>0) */
+    {
+        char deep[256];
+        int n = 0;
+        for (int i = 0; i < 40; i++)
+            n += sprintf(deep + n, "<a>");
+        pos = 9999;
+        CHECK(ad_xml_parse(deep, (size_t)n, NULL, &t, &pos) != 0 && pos > 0 && pos != 9999);
+    }
+    ad_xml_free(NULL); /* NULL-safe */
+    printf("xml errpos table ok\n");
+}
+
+static void test_long_prefix(void) {
+    /* namespace prefix longer than the 64-byte resolve buffer:
+     * truncated lookup must not crash; the element parses, its
+     * declared (full) prefix binding is found by the xmlns: scan
+     * only if the truncated form still matches -- here it cannot,
+     * so ns_uri resolves empty, which is the documented fallback */
+    char doc[512];
+    char pfx[80];
+    memset(pfx, 'a', 70);
+    pfx[70] = '\0';
+    int n = snprintf(doc, sizeof(doc), "<%s:r xmlns:%s=\"urn:long\">x</%s:r>", pfx, pfx, pfx);
+    CHECK(n > 0 && (size_t)n < sizeof(doc));
+    ad_xml_tree_t t;
+    CHECK(ad_xml_parse(doc, strlen(doc), NULL, &t, NULL) == 0);
+    CHECK(t.root && strcmp(t.root->local, "r") == 0);
+    ad_xml_free(&t);
+    printf("xml long prefix ok\n");
+}
+
+static void test_writer_sticky(void) {
+    /* preset sticky error: every writer entry point fails at its
+     * first write and reports -1; done() stays -1 */
+    ad_buf_t b;
+    ad_buf_init(&b);
+    ad_xmlw_t w;
+    ad_xmlw_init(&w, &b);
+    w.err = 1;
+    CHECK(ad_xmlw_raw(&w, "x") == -1);
+    CHECK(ad_xmlw_text(&w, "&") == -1);
+    CHECK(ad_xmlw_text(&w, "<") == -1);
+    CHECK(ad_xmlw_text(&w, ">") == -1);
+    CHECK(ad_xmlw_attr(&w, "&") == -1);
+    CHECK(ad_xmlw_attr(&w, "<") == -1);
+    CHECK(ad_xmlw_attr(&w, ">") == -1);
+    CHECK(ad_xmlw_attr(&w, "\"") == -1);
+    CHECK(ad_xmlw_attr(&w, "'") == -1);
+    CHECK(ad_xmlw_attr(&w, "\t") == -1);
+    CHECK(ad_xmlw_attr(&w, "\n") == -1);
+    CHECK(ad_xmlw_attr(&w, "\r") == -1);
+    CHECK(ad_xmlw_element_open(&w, "e", NULL) == -1);
+    CHECK(ad_xmlw_element_close(&w, "e") == -1);
+    CHECK(ad_xmlw_element_empty(&w, "e", NULL) == -1);
+    CHECK(ad_xmlw_done(&w) == -1);
+    ad_buf_free(&b);
+
+    /* reserve-overflow buffer: every append fails, exercising the
+       default-case append_char failure paths too */
+    ad_buf_init(&b);
+    b.len = (size_t)-2; /* reserve() overflow guard fires for any append */
+    b.cap = (size_t)-1;
+    ad_xmlw_init(&w, &b);
+    CHECK(ad_xmlw_text(&w, "z") == -1); /* default-case append_char fails */
+    CHECK(w.err == 1);
+    CHECK(ad_xmlw_attr(&w, "z") == -1);
+    CHECK(ad_xmlw_element_open(&w, "e", NULL) == -1);
+    /* do not ad_buf_free: data is NULL but cap/len are forged */
+    b.data = NULL;
+    b.len = 0;
+    b.cap = 0;
+    ad_buf_free(&b);
+    printf("xml writer sticky ok\n");
+}
+
 int main(void) {
     test_basic();
     test_text_and_refs();
@@ -308,6 +440,9 @@ int main(void) {
     test_markup_edges();
     test_prolog_and_ns();
     test_writer_edges();
+    test_errpos_table();
+    test_long_prefix();
+    test_writer_sticky();
     printf("test_xml: all ok\n");
     return 0;
 }
