@@ -466,7 +466,7 @@ cov_fail = False
 # below its floor. Floors are the measured values in docs/gates.md
 # (source-based metric, measured 2026-12-16); never ratchet a
 # floor down to make a drop pass.
-BLOCKING_FLOORS = {"alldav-util": 100.0, "davxml": 100.0, "davconfig": 97.2, "adical": 91.8, "davcore": 90.5, "lockdav": 94.1, "nextcloud": 95.5, "davcore-fs": 90.7, "vdir": 90.7, "davappauth": 92.2}
+BLOCKING_FLOORS = {"alldav-util": 100.0, "davxml": 100.0, "davconfig": 97.2, "adical": 91.8, "davcore": 90.6, "lockdav": 94.1, "nextcloud": 95.5, "davcore-fs": 90.7, "vdir": 90.7, "davappauth": 92.2}
 for name in order:
     ran, tot, files = agg[name]
     p = 100.0 * ran / tot if tot else 0.0

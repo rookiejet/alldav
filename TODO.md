@@ -59,7 +59,7 @@ list (gate exclusions included, since they are also targets).
   them in agreement).
 - ~~**Coverage goal (DESIGN Sec. 14 ratchet).**~~ **done 2026-12-16**: targets >=90% lines
   on parsers, path handling, auth, and sync logic. Measured
-  2026-12-16: 92.3% overall (13985/15157) clang source-based. Step (1) done: REPORT
+  2026-12-16: 92.3% overall (13992/15157) clang source-based. Step (1) done: REPORT
   dispatch tests (`test_report_queries`) lifted queries.c
   25.1% -> 49.8% and report.c 17.3% -> 51.1% (davcore 57.4% ->
   64.2%). Step (2) largely done 2026-12-15: REPORT surface tests
@@ -199,8 +199,15 @@ list (gate exclusions included, since they are also targets).
   begun 2026-12-16: alldav-util reached 100.0% (403/403) first
   (fault fixtures for buf.c plus removal of three provably dead
   overflow guards in ad_path_normalize) and its floor rose to
-  100.0. Remaining TODO items (Deployment, Nextcloud Tier 2)
-  are separately gated.
+  100.0. Coverage work closed 2026-12-16: every library sits
+  at or above its blocking floor (davxml also 100.0%; davcore
+  90.6% after OPTIONS fixtures covering the capability arms of
+  handle_options on plain and vdir stores). The remaining
+  uncovered lines are OOM/NOMEM cleanup arms, EINTR retries,
+  and one EXDEV-only fallback (fs_delete_recursive) that is
+  unreachable on this host; the floors guard against
+  regression without chasing those arms. Remaining TODO
+  items (Deployment, Nextcloud Tier 2) are separately gated.
 - ~~**clang-tidy widening.**~~ **done 2026-12-16 (steps 1-3)**:
   the gate now runs bugprone-branch-clone,
   bugprone-assignment-in-if-condition,
