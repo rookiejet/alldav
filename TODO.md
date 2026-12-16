@@ -59,7 +59,7 @@ list (gate exclusions included, since they are also targets).
   them in agreement).
 - **Coverage goal (DESIGN Sec. 14 ratchet).** Targets: >=90% lines
   on parsers, path handling, auth, and sync logic. Measured
-  2026-12-15: 78.0% overall (11761/15076) clang source-based. Step (1) done: REPORT
+  2026-12-15: 78.4% overall (11822/15076) clang source-based. Step (1) done: REPORT
   dispatch tests (`test_report_queries`) lifted queries.c
   25.1% -> 49.8% and report.c 17.3% -> 51.1% (davcore 57.4% ->
   64.2%). Step (2) largely done 2026-12-15: REPORT surface tests
@@ -82,7 +82,7 @@ list (gate exclusions included, since they are also targets).
   assembly edges lifted davcore-fs 62.4% -> 70.8%, vdir
   68.9% -> 78.6%, nextcloud 78.3% -> 85.4% (overall 77.6%).
   Remaining gaps (source-based): davcore-fs 70.8%, adical
-  72.6%, lockdav 72.5%, davcore 76.9%, davappauth 77.0%,
+  72.6%, lockdav 80.0%, davcore 76.9%, davappauth 77.0%,
   vdir 78.6%, davxml 92.5%, nextcloud 85.4%. Steps (3) and
   (4) done 2026-12-15: libraries crossing 90% join
   `BLOCKING_FLOORS` in `stage_coverage` (alldav-util 96.1%,
@@ -91,7 +91,10 @@ list (gate exclusions included, since they are also targets).
   90% on 2026-12-15 via err_pos/error-shape tests
   (82.8% -> 92.5%). Next test targets: lock.c error paths,
   ical.c remaining branches, dav.c error shapes, then
-  davcore-fs lift toward 90%.
+  davcore-fs lift toward 90%. Lock.c edge tranche done
+  2026-12-15 (open failures, NULL guards, close/reopen
+  persistence, corrupt/torn journal tolerance, compaction,
+  descendant gate): lockdav 72.5% -> 80.0%.
 - ~~**clang-tidy widening.**~~ **done 2026-12-16 (steps 1-3)**:
   the gate now runs bugprone-branch-clone,
   bugprone-assignment-in-if-condition,
