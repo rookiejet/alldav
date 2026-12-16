@@ -98,6 +98,7 @@ $1	$2	$3"
         PASS|SKIP) ;;
         *)
             FAILED=1
+            [ -z "${GITHUB_ACTIONS:-}" ] || echo "::error::gate stage $1 failed (see gate-logs artifact)" 
             if [ "$KEEP_GOING" = 0 ]; then
                 print_summary
                 exit 1
@@ -426,7 +427,28 @@ stage_coverage() {
     cmake --build "$dir" -j"$JOBS" >/dev/null 2>&1 || return 1
     # One profraw per test binary (%m = mapping hash; %p can collide
     # on PID reuse in short runs and silently drop a binary's counts).
-    LLVM_PROFILE_FILE="$profdir/%m.profraw" ctest --test-dir "$dir" >/dev/null 2>&1 || true
+    # A binary killed mid-run (or losing its exit flush under load)
+    # leaves no profraw and the merge silently under-reports exactly
+    # one library - verify the count against the test list and
+    # replay once before believing a dip (CI run #18, 2026-12-16).
+    ntests=$(ctest --test-dir "$dir" -N 2>/dev/null | grep -c 'Test #' || true)
+    cov_ctest_ok=0
+    for attempt in 1 2; do
+        rm -f "$profdir"/*.profraw
+        LLVM_PROFILE_FILE="$profdir/%m.profraw" ctest --test-dir "$dir" \
+            > "$WORK/logs/coverage-ctest.log" 2>&1 || true
+        nprof=$(ls "$profdir"/*.profraw 2>/dev/null | wc -l)
+        if [ "$nprof" -ge "$ntests" ]; then
+            cov_ctest_ok=1
+            break
+        fi
+        echo "coverage: only $nprof/$ntests profile files after replay attempt $attempt (see coverage-ctest.log)"
+    done
+    if [ "$cov_ctest_ok" != 1 ]; then
+        echo "coverage: profile replay incomplete ($nprof/$ntests binaries reported); refusing to merge a partial profile" >&2
+        [ -z "${GITHUB_ACTIONS:-}" ] || echo "::error::coverage profile replay incomplete: $nprof/$ntests binaries reported (see coverage-ctest.log artifact)"
+        return 1
+    fi
     "$profbin" merge --sparse "$profdir"/*.profraw -o "$profdir/merged.profdata" || return 1
     cov_rc=0
     python3 - "$covbin" "$profdir/merged.profdata" "$dir" "$report" <<'PYEOF' || cov_rc=$?
