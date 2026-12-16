@@ -31,6 +31,29 @@ Generation note: the script above is illustrative; when running it
 from a shell heredoc, use the escapes as written so this file stays
 clean.
 
+## Docs sync gate
+
+`TODO.md`, `docs/`, `README.md`, and `DESIGN.md` carry status claims
+that drift (a shipped feature still listed as missing, coverage
+numbers disagreeing between files, a stage added to `gate.sh` but not
+to the docs). The `docs-sync` gate stage (`scripts/check_docs.py`)
+fails on drift:
+
+- banned characters (see Writing rules above) in tracked text files;
+- gate stage lists agreeing across `scripts/gate.sh` (header list and
+  `run_stage` calls), `docs/gates.md`, and DESIGN.md Sec. 14;
+- the overall-coverage measurement agreeing between `TODO.md` and
+  `docs/gates.md`;
+- no open (unstruck) TODO.md bullet claiming a feature is missing
+  when its implementing symbol exists (`STALE_RULES` in the script -
+  add a row when a TODO item names a not-yet-written feature);
+- no numeric tester-deviation count or shipped-work-as-remaining
+  claims in `README.md`.
+
+When you finish a TODO item or re-measure coverage, update every file
+that carries the claim in the same commit. Run
+`python3 scripts/check_docs.py` before committing docs changes.
+
 ## Build and gates
 
 - gcc build: `cmake -S . -B build -DCMAKE_C_COMPILER=gcc -DALLDAV_USE_H2O=ON && cmake --build build -j4`
@@ -38,6 +61,7 @@ clean.
 - ASan/LSan gate: `build-asan` with `-DALLDAV_SANITIZE=ON`, run `ctest` with `ASAN_OPTIONS=detect_leaks=1`; must be leak-free.
 - Format: clang-format (see `.clang-format`; LLVM style, indent 4, column limit 100) must be clean on touched C files.
 - cppcheck: `--enable=warning,performance,portability` on touched files must be clean.
+- docs-sync: `python3 scripts/check_docs.py` must pass (TODO/docs/README agreement).
 
 ## Tests
 

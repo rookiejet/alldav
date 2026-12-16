@@ -524,8 +524,10 @@ auth, and sync logic are aspirational).
 **CI pipeline:** there is no nightly/scheduled tier - every suite
 is a gate by default. `scripts/gate.sh` runs: format → cppcheck →
 tidy → gcc/clang `-Werror` builds → ctest → ASan/TSan ctest →
-litmus (both adapters) → caldav-server-tester → interop → fuzz seed
-replay + short bursts → coverage. `.github/workflows/gate.yml`
+litmus (both adapters) → caldav-server-tester → interop →
+docs-sync (TODO/docs/README agreement, `scripts/check_docs.py`) →
+nc-matrix (Nextcloud Tier-1 contract) → fuzz seed replay + short
+bursts → coverage. `.github/workflows/gate.yml`
 runs it on every push/pull request. Measured locally the full gate
 is about 12 min (fuzz bursts dominate). Two suites are special:
 `lockbomb` (277 s) and `largefile` (2 GiB streamed upload) run

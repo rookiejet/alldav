@@ -15,6 +15,7 @@
 #   litmus        basic/http/copymove/props/locks on both adapters
 #   tester        caldav-server-tester (profile in docs/gates.md)
 #   interop       Radicale vdir round-trip
+#   docs-sync     TODO/docs/README agreement (scripts/check_docs.py)
 #   nc-matrix     Nextcloud Tier-1 client contract over HTTP (both adapters)
 #   fuzz-seed     replay the seed corpus on every harness
 #   fuzz-short    60s fuzz per harness (7 harnesses, about 7 min)
@@ -324,6 +325,15 @@ stage_interop() {
     python3 tests/interop/radicale_roundtrip.py
 }
 
+stage_docs_sync() {
+    # TODO.md / docs / README agreement (AGENTS.md "Docs sync gate").
+    # Cheap static checks: banned characters, gate stage-list
+    # agreement, coverage-number agreement, stale open TODO items,
+    # README claims. Fails loudly on drift instead of silently
+    # eroding - see docs/gates.md.
+    python3 scripts/check_docs.py
+}
+
 stage_nc_matrix() {
     python3 tests/interop/nextcloud_matrix.py
 }
@@ -443,6 +453,7 @@ run_stage tsan        stage_tsan
 run_stage litmus      stage_litmus
 run_stage tester      stage_tester
 run_stage interop     stage_interop
+run_stage docs-sync   stage_docs_sync
 run_stage nc-matrix   stage_nc_matrix
 run_stage fuzz-seed   stage_fuzz_seed
 run_stage fuzz-short  stage_fuzz_short

@@ -6,8 +6,9 @@ tier. Stages: clang-format check, cppcheck, clang-tidy, gcc and
 clang `-Werror` builds, ctest, ASan/UBSan ctest (leak detection),
 TSan ctest (suppressions in `tests/tsan-suppressions.txt`), litmus
 (`basic http copymove props locks`) on both adapters, the CalDAV
-server tester, the Radicale interop round-trip, the Nextcloud
-Tier-1 client-contract matrix over HTTP on both adapters
+server tester, the Radicale interop round-trip, the docs-sync check
+(`scripts/check_docs.py`: TODO.md/docs/README agreement), the Nextcloud
+Tier-1 client-contract matrix (`nc-matrix`) over HTTP on both adapters
 (`tests/interop/nextcloud_matrix.py`: oc: props/headers, checksums,
 chunking v2, MOVE/COPY oc:id semantics), fuzz seed-corpus replay,
 a 60 s fuzz burst per harness, and an informational gcov report.
@@ -79,11 +80,11 @@ visible in gate output, never silent):
   not fail the gate. The coverage stage emits per-library line
   percentages (ctest replay over the gcc Debug build) into the
   stage log and `$WORK/logs/coverage.txt`, which CI uploads with
-  the gate logs. Measured 2026-12-16: 68.1% overall (8281/12159
-  lines) - davcore 64.2% (queries.c 49.8%, report.c 51.1% after
-  the REPORT dispatch tests), davcore-fs 63.5%, adical 65.4%,
-  vdir 67.5%, lockdav 72.6%, davxml 70.5%, nextcloud 77.5%,
-  davappauth 77.5%, alldav-util 81.1%, davconfig 79.9%. The
+  the gate logs. Measured 2026-12-15: 73.0% overall (8879/12161
+  lines) - davcore 72.1% (queries.c 85.3%, report.c 82.5% after the
+  REPORT surface tests), davcore-fs 63.7%, adical 72.3%,
+  vdir 68.9%, lockdav 72.6%, davxml 82.7%, nextcloud 77.5%,
+  davappauth 78.4%, alldav-util 96.3%, davconfig 79.9%. The
   ratchet plan toward the Sec. 14 targets is in `TODO.md`
   (lift replay coverage first; make a library blocking only
   once it crosses 90% on the replay metric).
