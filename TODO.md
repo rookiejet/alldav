@@ -59,7 +59,7 @@ list (gate exclusions included, since they are also targets).
   them in agreement).
 - **Coverage goal (DESIGN Sec. 14 ratchet).** Targets: >=90% lines
   on parsers, path handling, auth, and sync logic. Measured
-  2026-12-15: 86.6% overall (13070/15094) clang source-based. Step (1) done: REPORT
+  2026-12-15: 87.3% overall (13182/15094) clang source-based. Step (1) done: REPORT
   dispatch tests (`test_report_queries`) lifted queries.c
   25.1% -> 49.8% and report.c 17.3% -> 51.1% (davcore 57.4% ->
   64.2%). Step (2) largely done 2026-12-15: REPORT surface tests
@@ -82,7 +82,7 @@ list (gate exclusions included, since they are also targets).
   assembly edges lifted davcore-fs 62.4% -> 70.8%, vdir
   68.9% -> 78.6%, nextcloud 78.3% -> 85.4% (overall 77.6%).
   Remaining gaps (source-based): davcore-fs 83.8%, lockdav 85.1%, davcore 86.8%, davappauth 86.5%,
-  vdir 79.7%, davxml 92.5%, nextcloud 85.4%. Steps (3) and
+  vdir 87.4%, davxml 92.5%, nextcloud 85.4%. Steps (3) and
   (4) done 2026-12-15: libraries crossing 90% join
   `BLOCKING_FLOORS` in `stage_coverage` (alldav-util 96.1%,
   davxml 92.5%, davconfig 90.4%, adical 91.6% source-based;
@@ -142,8 +142,14 @@ list (gate exclusions included, since they are also targets).
   escaping/multi-hit, DN principal fallback, bind-code
   mapping, stale-conn retry, TLS failures) lifted
   davappauth 77.0% -> 86.5% (apppw.c 83.3%, ldap.c
-  90.7%; overall 86.1% -> 86.6%). Next test targets:
-  vdir.c, then davcore subfiles (report/queries/locking).
+  90.7%; overall 86.1% -> 86.6%). Vdir tranche done
+  2026-12-15: JSON props parse edges, IO-failure fixtures
+  (read-only dirs, unreadable props/members, journal
+  append/prune tolerance), hand-written journal replay,
+  incarnation/token edges lifted vdir 79.7% -> 87.4%
+  (overall 86.6% -> 87.3%). Next test targets: davcore
+  subfiles (report.c 82.1%, queries.c/locking.c 85.1%);
+  davcore crossing 90% makes the whole bucket blocking.
 - ~~**clang-tidy widening.**~~ **done 2026-12-16 (steps 1-3)**:
   the gate now runs bugprone-branch-clone,
   bugprone-assignment-in-if-condition,
