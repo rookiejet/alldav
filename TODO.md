@@ -59,7 +59,7 @@ list (gate exclusions included, since they are also targets).
   them in agreement).
 - **Coverage goal (DESIGN Sec. 14 ratchet).** Targets: >=90% lines
   on parsers, path handling, auth, and sync logic. Measured
-  2026-12-16: 89.8% overall (13541/15079) clang source-based. Step (1) done: REPORT
+  2026-12-16: 90.6% overall (13662/15079) clang source-based. Step (1) done: REPORT
   dispatch tests (`test_report_queries`) lifted queries.c
   25.1% -> 49.8% and report.c 17.3% -> 51.1% (davcore 57.4% ->
   64.2%). Step (2) largely done 2026-12-15: REPORT surface tests
@@ -170,7 +170,13 @@ list (gate exclusions included, since they are also targets).
   tranche also fixed collection DELETE failing on members
   with dead props (fs_remove now drops the resource sidecar
   and purges the .alldav.d internals tree before rmdir).
-  Next test target: davcore-fs 84.3%.
+  Davcore-fs tranche done 2026-12-16: open_read NULL-meta
+  branches, sidecar-copy read/write failures, RLIMIT_FSIZE
+  copy/fd-put write failures, rm-tree purge failure, and
+  RLIMIT_AS allocation-failure sweeps (split growth, read_all,
+  list, props lines/escape, store open, vdir spool/sync)
+  lifted fs.c 84.3% -> 90.7%; davcore-fs joined BLOCKING_FLOORS
+  at 90.7. Next test target: vdir 87.4%.
 - ~~**clang-tidy widening.**~~ **done 2026-12-16 (steps 1-3)**:
   the gate now runs bugprone-branch-clone,
   bugprone-assignment-in-if-condition,
