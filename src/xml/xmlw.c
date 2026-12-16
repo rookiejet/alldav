@@ -105,6 +105,10 @@ static int write_attrs(ad_xmlw_t *w, const char *const *attrs) {
             return -1;
         if (wput(w, "\"", 1))
             return -1;
+        /* A lone trailing key ({"k", NULL}) consumed the terminator
+           as its missing value; stepping by 2 would read past it. */
+        if (!attrs[i + 1])
+            break;
     }
     return 0;
 }
