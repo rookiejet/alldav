@@ -70,15 +70,15 @@ list (gate exclusions included, since they are also targets).
   davxml to 82.7%, alldav-util to 96.3% (sha256 100%; overall
   68.1% -> 73.0%). Remaining gaps: davcore-fs 63.7%, vdir 68.9%,
   adical 72.3%, davcore 72.1% (locking.c 57.2%), lockdav 72.6%,
-  nextcloud 77.5%, davappauth 78.4%, davconfig 79.9%. Ratchet
-  plan, remaining steps: (3) once a library crosses 90% on the
-  replay metric, make that library blocking in
-  `stage_coverage` (fail below threshold, never below the
-  measured floor) - alldav-util is there now (96.3%); (4) track
-  floors in `docs/gates.md` so a regression fails loudly instead
-  of silently eroding. Next test targets: locking.c If-header
-  parsing, fs.c/vdir.c error paths, nextcloud route/checksum
-  edges, config parse errors.
+  nextcloud 77.5%, davappauth 78.4%, davconfig 79.9%. Steps (3)
+  and (4) done 2026-12-15 for alldav-util: it crossed 90%
+  (96.3%), so `stage_coverage` now fails the gate below its
+  floor (`BLOCKING_FLOORS = {"alldav-util": 96.3}`, mirrored in
+  `docs/gates.md`); a library joins the blocking set as it
+  crosses 90%, floors never ratchet down. Next test targets:
+  locking.c If-header parsing, fs.c/vdir.c error paths,
+  nextcloud route/checksum edges, config parse errors, then
+  davcore-fs (63.7%) and vdir (68.9%) lifts toward 90%.
 - ~~**clang-tidy widening.**~~ **done 2026-12-16 (steps 1-3)**:
   the gate now runs bugprone-branch-clone,
   bugprone-assignment-in-if-condition,

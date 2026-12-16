@@ -75,9 +75,13 @@ visible in gate output, never silent):
   since the Sec. 7.10 marshalling fix returned the VFREEBUSY
   object directly instead of a multistatus). The tester profile
   otherwise matches the runbook baselines in `docs/deps.md`.
-- **coverage** is informational only; DESIGN Sec. 14 targets
-  (>=90% lines on parsers/path/auth/sync) are aspirational and do
-  not fail the gate. The coverage stage emits per-library line
+- **coverage** is informational except for libraries that have
+  crossed the DESIGN Sec. 14 target (>=90% lines on parsers/path/
+  auth/sync): those are blocking below their floor in
+  `stage_coverage` (`BLOCKING_FLOORS`). Current floors (measured
+  2026-12-15): alldav-util 96.3% (blocking). A library joins the
+  blocking set when it crosses 90% on the replay metric; floors
+  are never ratcheted down to make a drop pass. The coverage stage emits per-library line
   percentages (ctest replay over the gcc Debug build) into the
   stage log and `$WORK/logs/coverage.txt`, which CI uploads with
   the gate logs. Measured 2026-12-15: 73.0% overall (8879/12161

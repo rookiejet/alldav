@@ -19,7 +19,7 @@
 #   nc-matrix     Nextcloud Tier-1 client contract over HTTP (both adapters)
 #   fuzz-seed     replay the seed corpus on every harness
 #   fuzz-short    60s fuzz per harness (7 harnesses, about 7 min)
-#   coverage      gcov report, informational only (never fails)
+#   coverage      gcov report; blocking below per-library floors (see stage)
 #
 # Measured on this WSL host (2026-12-15): the full default gate is
 # about 12 min, dominated by fuzz-short. Two suites are treated
@@ -372,11 +372,14 @@ stage_fuzz_short() {
 }
 
 stage_coverage() {
-    # Informational: gcov line coverage per library over the gcc
-    # Debug build via a replay ctest run. Never fails the gate;
-    # DESIGN Sec. 14 targets are aspirational. The per-file table
-    # is written to $WORK/logs/coverage.txt (uploaded as a CI
-    # artifact) and printed to the gate log.
+    # Gcov line coverage per library over the gcc Debug build via a
+    # replay ctest run. Informational overall, except libraries that
+    # have crossed the DESIGN Sec. 14 target (>=90% on parsers, path
+    # handling, auth, sync logic): those are BLOCKING below their
+    # floor (BLOCKING_FLOORS below, mirrored in docs/gates.md)
+    # so a regression fails loudly instead of silently eroding.
+    # The per-file table is written to $WORK/logs/coverage.txt
+    # (uploaded as a CI artifact) and printed to the gate log.
     dir="$WORK/coverage-build"
     report="$WORK/logs/coverage.txt"
     configure gcc "$dir" >/dev/null 2>&1 || return 0
@@ -384,7 +387,8 @@ stage_coverage() {
         -DCMAKE_C_FLAGS=--coverage -DCMAKE_EXE_LINKER_FLAGS=--coverage >/dev/null 2>&1 || return 0
     cmake --build "$dir" -j"$JOBS" >/dev/null 2>&1 || return 0
     ctest --test-dir "$dir" >/dev/null 2>&1 || true
-    python3 - "$dir" "$report" <<'PYEOF' || true
+    cov_rc=0
+    python3 - "$dir" "$report" <<'PYEOF' || cov_rc=$?
 import glob, os, re, subprocess, sys
 build, report = sys.argv[1], sys.argv[2]
 libs = [("alldav-util", "src/util"), ("davxml", "src/xml"),
@@ -402,6 +406,7 @@ def cov(gcno):
     return float(m.group(1)), int(m.group(2))
 lines = ["line coverage by library (ctest replay, informational only)", ""]
 gtot = gran = 0
+cov_fail = False
 for name, src in libs:
     if name == "davcore-fs":
         gcnos = sorted(glob.glob(os.path.join(build, "CMakeFiles/davcore.dir/src/store/*.gcno")))
@@ -424,7 +429,16 @@ for name, src in libs:
     p = 100.0 * ran / tot if tot else 0.0
     gtot += tot
     gran += ran
-    lines.append(f"{name:14s} {p:5.1f}%  ({int(ran)}/{int(tot)} lines)")
+    # Ratchet (DESIGN Sec. 14): a library at/above 90% becomes
+    # blocking below its floor. Floors are the measured values in
+    # docs/gates.md; never ratchet a floor down to make a drop pass.
+    BLOCKING_FLOORS = {"alldav-util": 96.3}
+    if name in BLOCKING_FLOORS and p < BLOCKING_FLOORS[name]:
+        lines.append(f"{name:14s} {p:5.1f}%  ({int(ran)}/{int(tot)} lines)  "
+                     f"BELOW FLOOR {BLOCKING_FLOORS[name]:.1f}% (blocking)")
+        cov_fail = True
+    else:
+        lines.append(f"{name:14s} {p:5.1f}%  ({int(ran)}/{int(tot)} lines)")
     lines.extend(files)
 gp = 100.0 * gran / gtot if gtot else 0.0
 lines.append("")
@@ -436,9 +450,11 @@ try:
         fh.write(out)
 except OSError:
     pass
+sys.exit(1 if cov_fail else 0)
 PYEOF
-    echo "coverage artifacts (informational): $dir"
-    return 0
+    echo "coverage artifacts: $dir"
+    [ "$cov_rc" = 0 ] || echo "coverage: a blocking-floor library is below its floor (see table above)"
+    return "$cov_rc"
 }
 
 # ---------------- run ----------------
