@@ -99,6 +99,172 @@ static void test_path(void) {
     printf("path ok\n");
 }
 
+static void test_utf8_edges(void) {
+    /* 2-byte sequence: valid U+00E9, overlong lead, truncated, bad continuation */
+    CHECK(ad_utf8_valid("\xc3\xa9", 2));
+    CHECK(!ad_utf8_valid("\xc0\xaf", 2));
+    CHECK(!ad_utf8_valid("\xc1\xbf", 2));
+    CHECK(!ad_utf8_valid("\xc3", 1));
+    CHECK(!ad_utf8_valid("\xc3\x28", 2));
+    /* 3-byte: valid U+20AC, overlong (U+07FF in 3 bytes), surrogate, truncated */
+    CHECK(ad_utf8_valid("\xe2\x82\xac", 3));
+    CHECK(!ad_utf8_valid("\xe0\x9f\xbf", 3));
+    CHECK(!ad_utf8_valid("\xed\xa0\x80", 3));
+    CHECK(!ad_utf8_valid("\xe2\x82", 2));
+    /* 4-byte: valid U+1F600, overlong, beyond U+10FFFF, bad lead bytes */
+    CHECK(ad_utf8_valid("\xf0\x9f\x98\x80", 4));
+    CHECK(!ad_utf8_valid("\xf0\x8f\xbf\xbf", 4));
+    CHECK(!ad_utf8_valid("\xf4\x90\x80\x80", 4));
+    CHECK(!ad_utf8_valid("\xf5\x80\x80\x80", 4));
+    CHECK(!ad_utf8_valid("\x80", 1));
+    CHECK(!ad_utf8_valid("\xfe", 1));
+    CHECK(ad_utf8_valid("", 0));
+    CHECK(ad_utf8_valid("plain ascii", 11));
+    /* embedded NUL and control bytes are still valid UTF-8 codepoints here */
+    CHECK(ad_utf8_valid("a\0b", 3));
+    printf("utf8 edges ok\n");
+}
+
+static void test_uri_edges(void) {
+    char out[64];
+    size_t olen = 0;
+    /* dstcap 0 -> -2; empty src -> empty out */
+    CHECK(ad_uri_decode("", 0, out, 0, &olen) == -2);
+    CHECK(ad_uri_decode("", 0, out, sizeof(out), &olen) == 0 && olen == 0 && out[0] == '\0');
+    /* outlen may be NULL */
+    CHECK(ad_uri_decode("/plain", 6, out, sizeof(out), NULL) == 0);
+    /* control characters via escape and literal are rejected */
+    CHECK(ad_uri_decode("/%1f", 4, out, sizeof(out), &olen) == -1);
+    CHECK(ad_uri_decode("/a\x7f b", 6, out, sizeof(out), &olen) == -1);
+    /* incomplete escape at end and bad hex in second digit */
+    CHECK(ad_uri_decode("/a%2", 4, out, sizeof(out), &olen) == -1);
+    CHECK(ad_uri_decode("/a%2g", 5, out, sizeof(out), &olen) == -1);
+    /* exact-fit buffer succeeds, one byte short fails with -2 */
+    CHECK(ad_uri_decode("/abcd", 5, out, 6, &olen) == 0 && olen == 5);
+    CHECK(ad_uri_decode("/abcd", 5, out, 5, &olen) == -2);
+    /* decoded bytes must be valid UTF-8 (lone continuation byte) */
+    CHECK(ad_uri_decode("/%80", 4, out, sizeof(out), &olen) == -1);
+    printf("uri edges ok\n");
+}
+
+static void test_path_edges(void) {
+    char out[64];
+    /* NULL / undersized destination */
+    CHECK(ad_path_normalize(NULL, out, sizeof(out), true) == -1);
+    CHECK(ad_path_normalize("/a", NULL, sizeof(out), true) == -1);
+    CHECK(ad_path_normalize("/a", out, 1, true) == -1);
+    /* control byte and invalid UTF-8 rejected */
+    CHECK(ad_path_normalize("/a\x01"
+                            "b",
+                            out, sizeof(out), true) == -1);
+    CHECK(ad_path_normalize("/\xc0\xaf", out, sizeof(out), true) == -1);
+    /* relative path must not start with '/' */
+    check_norm("/a/b", false, -1, NULL);
+    /* tiny output buffers hit each -2 site: leading '/', separator+'/segment, trailing '/' */
+    char tiny[4];
+    CHECK(ad_path_normalize("/abcdef", tiny, sizeof(tiny), true) == -2);
+    CHECK(ad_path_normalize("/ab/cdef", tiny, sizeof(tiny), true) == -2);
+    char tiny2[8];
+    /* "/abcde/" is 7 chars + NUL = 8: fits exactly, so use a shorter buffer */
+    CHECK(ad_path_normalize("/abcde/", tiny2, 7, true) == -2);
+    /* relative empty result is "."; relative ".." clamps to "." */
+    check_norm(".", false, 0, ".");
+    check_norm("..", false, 0, ".");
+    check_norm("a/..", false, 0, ".");
+    check_norm("./a", false, 0, "a");
+    /* mixed separators and trailing slash handling */
+    check_norm("//a///b//", true, 0, "/a/b/");
+    check_norm("/a/b/.", true, 0, "/a/b");
+    /* segment validation: separator, backslash, control, DEL, bad UTF-8 */
+    CHECK(!ad_segment_valid("a/b", 3));
+    CHECK(!ad_segment_valid("a\\b", 3));
+    CHECK(!ad_segment_valid("a\x01"
+                            "b",
+                            3));
+    CHECK(!ad_segment_valid("a\x7f"
+                            "b",
+                            3));
+    CHECK(!ad_segment_valid("\xc3", 1));
+    CHECK(ad_segment_valid("\xc3\xa9", 2));
+    /* basename of root and of a path ending in slashes */
+    size_t ln = 99;
+    const char *bn = ad_path_basename("/", &ln);
+    CHECK(ln == 0);
+    bn = ad_path_basename("/a/b/c///", &ln);
+    CHECK(ln == 1 && bn[0] == 'c');
+    /* basename with NULL len out-param */
+    (void)ad_path_basename("/a/b", NULL);
+    CHECK(ad_path_is_root(NULL));
+    printf("path edges ok\n");
+}
+
+static void test_hex(void) {
+    const unsigned char bytes[4] = {0x00, 0x1a, 0xFF, 0x7f};
+    char enc[16];
+    CHECK(ad_hex_encode(bytes, 4, enc, sizeof(enc)) == 0);
+    CHECK(strcmp(enc, "001aff7f") == 0);
+    CHECK(ad_hex_encode(bytes, 4, enc, 8) == -1); /* needs 9 incl NUL */
+    CHECK(ad_hex_encode(bytes, 0, enc, 1) == 0 && enc[0] == '\0');
+    unsigned char dec[8];
+    size_t dlen = 0;
+    CHECK(ad_hex_decode("001AFF7f", 8, dec, sizeof(dec), &dlen) == 0);
+    CHECK(dlen == 4 && memcmp(dec, bytes, 4) == 0);
+    CHECK(ad_hex_decode("00", 2, dec, sizeof(dec), NULL) == 0);
+    CHECK(ad_hex_decode("", 0, dec, sizeof(dec), &dlen) == 0 && dlen == 0);
+    CHECK(ad_hex_decode("0", 1, dec, sizeof(dec), &dlen) == -1);  /* odd length */
+    CHECK(ad_hex_decode("0g", 2, dec, sizeof(dec), &dlen) == -1); /* bad digit */
+    CHECK(ad_hex_decode("00ff", 4, dec, 1, &dlen) == -2);         /* short out */
+    /* streaming SHA-256 matches one-shot over awkward chunk splits */
+    ad_sha256_ctx_t ctx;
+    ad_sha256_init(&ctx);
+    ad_sha256_update(&ctx, (const unsigned char *)"a", 1);
+    ad_sha256_update(&ctx, (const unsigned char *)"bc", 2);
+    unsigned char hash[32];
+    ad_sha256_final(&ctx, hash);
+    char hex[65];
+    ad_sha256_hex("abc", 3, hex);
+    char hex2[65];
+    for (int i = 0; i < 32; i++)
+        sprintf(hex2 + i * 2, "%02x", hash[i]);
+    CHECK(strcmp(hex, hex2) == 0);
+    printf("hex ok\n");
+}
+
+static void test_buf_edges(void) {
+    ad_buf_t b;
+    ad_buf_init(&b);
+    /* reserve overflow is rejected without touching the buffer */
+    CHECK(ad_buf_reserve(&b, SIZE_MAX) == -1);
+    CHECK(b.data == NULL && b.len == 0);
+    /* cstr on a fresh buffer gives an empty string */
+    CHECK(strcmp(ad_buf_cstr(&b), "") == 0);
+    /* append with explicit length keeps embedded NUL bytes */
+    CHECK(ad_buf_append(&b, "a\0b", 3) == 0);
+    CHECK(b.len == 3 && memcmp(b.data, "a\0b", 3) == 0);
+    CHECK(ad_buf_append_char(&b, 'c') == 0);
+    CHECK(b.len == 4 && b.data[3] == 'c');
+    /* printf with no conversion and negative values */
+    ad_buf_clear(&b);
+    CHECK(ad_buf_append_printf(&b, "plain") == 0);
+    CHECK(strcmp(ad_buf_cstr(&b), "plain") == 0);
+    CHECK(ad_buf_append_printf(&b, "/%d", -7) == 0);
+    CHECK(strcmp(ad_buf_cstr(&b), "plain/-7") == 0);
+    /* large append forces several doublings past the initial 64 */
+    ad_buf_clear(&b);
+    char big[5000];
+    memset(big, 'x', sizeof(big));
+    CHECK(ad_buf_append(&b, big, sizeof(big)) == 0);
+    CHECK(b.len == sizeof(big));
+    /* xstrdup / xstrndup NULL handling */
+    CHECK(ad_xstrdup(NULL) == NULL);
+    CHECK(ad_xstrndup(NULL, 3) == NULL);
+    char *nd = ad_xstrndup("abcdef", 3);
+    CHECK(nd && strcmp(nd, "abc") == 0);
+    free(nd);
+    ad_buf_free(&b);
+    printf("buf edges ok\n");
+}
+
 static void test_segments(void) {
     CHECK(ad_segment_valid("file.txt", 8));
     CHECK(ad_segment_valid("my cal", 6));
@@ -123,6 +289,11 @@ int main(void) {
     test_uri();
     test_path();
     test_segments();
+    test_utf8_edges();
+    test_uri_edges();
+    test_path_edges();
+    test_hex();
+    test_buf_edges();
     printf("test_util: all ok\n");
     return 0;
 }

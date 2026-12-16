@@ -69,15 +69,15 @@ int ad_xmlw_attr(ad_xmlw_t *w, const char *s) {
                 return -1;
             break;
         case '\t':
-            if (wput(w, "&#9;", 5))
+            if (wput(w, "&#9;", 4))
                 return -1;
             break;
         case '\n':
-            if (wput(w, "&#10;", 6))
+            if (wput(w, "&#10;", 5))
                 return -1;
             break;
         case '\r':
-            if (wput(w, "&#13;", 6))
+            if (wput(w, "&#13;", 5))
                 return -1;
             break;
         default:
