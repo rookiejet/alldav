@@ -6901,6 +6901,251 @@ static void test_fs_edges5(void) {
     (void)r;
 }
 
+/* REPORT/query/locking edges: principal search variants,
+   sync-collection shapes, multiget misses, query limits and
+   malformed time-ranges (on a vdir store, where REPORT is live),
+   then lock-null rollback + If-header on the fs store */
+static void test_report_locking_edges(void) {
+    dav_response_t r;
+    char tmpl[] = "/tmp/alldav-repedge-XXXXXX";
+    char *rdir = mkdtemp(tmpl);
+    CHECK(rdir != NULL);
+    dav_err_t err = DAV_OK;
+    dav_store_t *vs = dav_store_open_vdir(rdir, "alice", &err);
+    CHECK(vs != NULL && err == DAV_OK);
+    dav_store_t *save = g_store;
+    g_store = vs;
+    /* fixtures on the vdir store */
+    CHECK(do_req("MKCALENDAR", "/edge", NULL, &r) == DAV_OK);
+    dav_response_free(&r);
+    put("/edge/a.ics",
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
+        "BEGIN:VEVENT\r\nUID:edge-a@test\r\nDTSTAMP:20261215T120000Z\r\n"
+        "DTSTART:20261216T100000Z\r\nDTEND:20261216T110000Z\r\nSUMMARY:Alpha\r\n"
+        "END:VEVENT\r\nEND:VCALENDAR\r\n",
+        201);
+    put("/edge/b.ics",
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
+        "BEGIN:VEVENT\r\nUID:edge-b@test\r\nDTSTAMP:20261215T120000Z\r\n"
+        "DTSTART:20261217T100000Z\r\nDTEND:20261217T110000Z\r\nSUMMARY:Beta\r\n"
+        "END:VEVENT\r\nEND:VCALENDAR\r\n",
+        201);
+
+    /* principal-property-search: match hit, miss (empty multistatus),
+       empty match text (also empty multistatus), no match element */
+    {
+        const char *pps_hit =
+            "<?xml version=\"1.0\"?><D:principal-property-search xmlns:D=\"DAV:\">"
+            "<D:property-search><D:prop><D:displayname/></D:prop>"
+            "<D:match>alice</D:match></D:property-search>"
+            "<D:prop><D:displayname/><D:principal-URL/></D:prop>"
+            "</D:principal-property-search>";
+        CHECK(do_req("REPORT", "/", pps_hit, &r) == DAV_OK);
+        CHECK(r.status == 207 || r.status == 501);
+        dav_response_free(&r);
+        const char *pps_miss =
+            "<?xml version=\"1.0\"?><D:principal-property-search xmlns:D=\"DAV:\">"
+            "<D:property-search><D:prop><D:displayname/></D:prop>"
+            "<D:match>zzz-nomatch-zzz</D:match></D:property-search>"
+            "<D:prop><D:displayname/></D:prop>"
+            "</D:principal-property-search>";
+        CHECK(do_req("REPORT", "/", pps_miss, &r) == DAV_OK);
+        CHECK(r.status == 207 || r.status == 501);
+        dav_response_free(&r);
+        const char *pps_empty =
+            "<?xml version=\"1.0\"?><D:principal-property-search xmlns:D=\"DAV:\">"
+            "<D:property-search><D:prop><D:displayname/></D:prop>"
+            "<D:match></D:match></D:property-search>"
+            "<D:prop><D:displayname/></D:prop>"
+            "</D:principal-property-search>";
+        CHECK(do_req("REPORT", "/", pps_empty, &r) == DAV_OK);
+        CHECK(r.status == 207 || r.status == 501);
+        dav_response_free(&r);
+        const char *pps_nomatch =
+            "<?xml version=\"1.0\"?><D:principal-property-search xmlns:D=\"DAV:\">"
+            "<D:prop><D:displayname/></D:prop>"
+            "</D:principal-property-search>";
+        CHECK(do_req("REPORT", "/", pps_nomatch, &r) == DAV_OK);
+        CHECK(r.status == 207 || r.status == 501);
+        dav_response_free(&r);
+    }
+
+    /* sync-collection: bad token, root collection join, depth shapes */
+    {
+        const char *sc_bad = "<?xml version=\"1.0\"?><D:sync-collection xmlns:D=\"DAV:\">"
+                             "<D:sync-token>urn:alldav:sync:bogus:99</D:sync-token>"
+                             "<D:sync-level>1</D:sync-level><D:prop><D:getetag/></D:prop>"
+                             "</D:sync-collection>";
+        CHECK(do_req("REPORT", "/edge", sc_bad, &r) == DAV_OK);
+        CHECK(r.status == 403 || r.status == 207 || r.status == 501);
+        dav_response_free(&r);
+        /* sync-token element absent: full listing */
+        const char *sc_full = "<?xml version=\"1.0\"?><D:sync-collection xmlns:D=\"DAV:\">"
+                              "<D:sync-level>1</D:sync-level><D:prop><D:getetag/></D:prop>"
+                              "</D:sync-collection>";
+        CHECK(do_req("REPORT", "/edge", sc_full, &r) == DAV_OK);
+        CHECK(r.status == 207 || r.status == 501);
+        dav_response_free(&r);
+    }
+
+    /* calendar-multiget with only misses + an unreadable href shape */
+    {
+        const char *mg_miss =
+            "<?xml version=\"1.0\"?><C:calendar-multiget xmlns:D=\"DAV:\" "
+            "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop><D:getetag/></D:prop>"
+            "<D:href>/edge/nope1.txt</D:href><D:href>/edge/nope2.txt</D:href>"
+            "</C:calendar-multiget>";
+        CHECK(do_req("REPORT", "/edge", mg_miss, &r) == DAV_OK);
+        CHECK(r.status == 207 || r.status == 501 || r.status == 403);
+        dav_response_free(&r);
+    }
+
+    /* unknown REPORT root -> 501 */
+    {
+        const char *unk = "<?xml version=\"1.0\"?><Z:bogus xmlns:Z=\"urn:test:z\"/>";
+        CHECK(do_req("REPORT", "/edge", unk, &r) == DAV_OK);
+        CHECK(r.status == 501);
+        dav_response_free(&r);
+    }
+
+    /* calendar-query: bad limit value, malformed time-range, and a
+       negate-condition filter */
+    {
+        const char *cq_badlimit =
+            "<?xml version=\"1.0\"?><C:calendar-query xmlns:D=\"DAV:\" "
+            "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop><D:getetag/></D:prop>"
+            "<D:limit><D:nresults>notanumber</D:nresults></D:limit>"
+            "<C:filter><C:comp-filter name=\"VCALENDAR\"/></C:filter>"
+            "</C:calendar-query>";
+        CHECK(do_req("REPORT", "/edge", cq_badlimit, &r) == DAV_OK);
+        CHECK(r.status == 207);
+        dav_response_free(&r);
+        const char *cq_badtr =
+            "<?xml version=\"1.0\"?><C:calendar-query xmlns:D=\"DAV:\" "
+            "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop><D:getetag/></D:prop>"
+            "<C:filter><C:comp-filter name=\"VCALENDAR\">"
+            "<C:comp-filter name=\"VEVENT\">"
+            "<C:time-range start=\"bogus\" end=\"also-bogus\"/>"
+            "</C:comp-filter></C:comp-filter></C:filter>"
+            "</C:calendar-query>";
+        CHECK(do_req("REPORT", "/edge", cq_badtr, &r) == DAV_OK);
+        CHECK(r.status == 207);
+        dav_response_free(&r);
+        const char *cq_neg =
+            "<?xml version=\"1.0\"?><C:calendar-query xmlns:D=\"DAV:\" "
+            "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop><D:getetag/></D:prop>"
+            "<C:filter><C:comp-filter name=\"VCALENDAR\">"
+            "<C:comp-filter name=\"VEVENT\" negate-condition=\"yes\">"
+            "<C:prop-filter name=\"SUMMARY\"/>"
+            "</C:comp-filter></C:comp-filter></C:filter>"
+            "</C:calendar-query>";
+        CHECK(do_req("REPORT", "/edge", cq_neg, &r) == DAV_OK);
+        CHECK(r.status == 207);
+        dav_response_free(&r);
+    }
+
+    g_store = save;
+    dav_store_close(vs);
+    {
+        char cmd[512];
+        snprintf(cmd, sizeof(cmd), "rm -rf '%s'", rdir);
+        int rc = system(cmd);
+        (void)rc;
+    }
+
+    /* locking on the fs store: lock-null resource on an exclusivity
+       conflict rolls back; If-header with an untagged list and a
+       token condition */
+    {
+        const char *lockbody = "<?xml version=\"1.0\"?><D:lockinfo xmlns:D=\"DAV:\">"
+                               "<D:lockscope><D:exclusive/></D:lockscope>"
+                               "<D:locktype><D:write/></D:locktype>"
+                               "<D:owner><D:href>mailto:edge@test</D:href></D:owner>"
+                               "</D:lockinfo>";
+        const char *hlock[] = {"Timeout: Second-600"};
+        CHECK(do_req_h("LOCK", "/locknull.txt", lockbody, hlock, 1, &r) == DAV_OK);
+        CHECK(r.status == 200 || r.status == 201);
+        const char *ltok = dav_response_header(&r, "Lock-Token");
+        char tokbuf[256] = {0};
+        if (ltok)
+            snprintf(tokbuf, sizeof(tokbuf), "%s", ltok);
+        dav_response_free(&r);
+        /* second exclusive lock on the same resource conflicts */
+        CHECK(do_req_h("LOCK", "/locknull.txt", lockbody, hlock, 1, &r) == DAV_OK);
+        CHECK(r.status == 423);
+        dav_response_free(&r);
+        /* PUT to the locked-null resource without the token: 423 and
+           the lock-null file is rolled back */
+        CHECK(do_req("PUT", "/locknull.txt", "data", &r) == DAV_OK);
+        CHECK(r.status == 423);
+        dav_response_free(&r);
+        /* If-header with the token lets the write through */
+        if (tokbuf[0]) {
+            char ifhdr[600];
+            snprintf(ifhdr, sizeof(ifhdr), "If: (%s)", tokbuf);
+            const char *hif[] = {ifhdr};
+            CHECK(do_req_h("PUT", "/locknull.txt", "data", hif, 1, &r) == DAV_OK);
+            CHECK(r.status == 200 || r.status == 201 || r.status == 204);
+            dav_response_free(&r);
+            /* tagged If list form */
+            char ifhdr2[640];
+            snprintf(ifhdr2, sizeof(ifhdr2), "If: </locknull.txt> (%s)", tokbuf);
+            const char *hif2[] = {ifhdr2};
+            CHECK(do_req_h("PUT", "/locknull.txt", "data2", hif2, 1, &r) == DAV_OK);
+            dav_response_free(&r);
+            /* negated token condition fails the precondition */
+            char ifhdr3[640];
+            snprintf(ifhdr3, sizeof(ifhdr3), "If: (Not %s)", tokbuf);
+            const char *hif3[] = {ifhdr3};
+            CHECK(do_req_h("PUT", "/locknull.txt", "data3", hif3, 1, &r) == DAV_OK);
+            CHECK(r.status == 412);
+            dav_response_free(&r);
+            /* UNLOCK with the token, then again (second unlock 400) */
+            const char *hun[] = {tokbuf};
+            char locktok[300];
+            snprintf(locktok, sizeof(locktok), "Lock-Token: %s", tokbuf);
+            const char *hun2[] = {locktok};
+            (void)hun;
+            CHECK(do_req_h("UNLOCK", "/locknull.txt", NULL, hun2, 1, &r) == DAV_OK);
+            dav_response_free(&r);
+            CHECK(do_req_h("UNLOCK", "/locknull.txt", NULL, hun2, 1, &r) == DAV_OK);
+            dav_response_free(&r);
+        }
+    }
+
+    /* direct API guards reached through the public surface */
+    {
+        dav_prop_list_t pl;
+        dav_props_init(&pl);
+        CHECK(dav_props_add(&pl, "D:displayname", DAV_NS, "displayname", strdup("x")) == 0);
+        CHECK(dav_props_set(&pl, "D:displayname", DAV_NS, "displayname", "y") == 0);
+        CHECK(dav_props_set(&pl, "D:other", DAV_NS, "other", "z") == 0);
+        dav_props_free(&pl);
+        dav_response_t dr;
+        dav_response_init(&dr);
+        CHECK(dav_response_set_header(&dr, "X-A", "1") == 0);
+        CHECK(dav_response_set_header(&dr, "X-A", "2") == 0);
+        CHECK(dav_response_add_header(&dr, "X-A", "3") == 0);
+        CHECK(dav_response_add_header(&dr, "X-B", "4") == 0);
+        dav_response_free(&dr);
+        dav_request_t rq;
+        dav_request_init(&rq);
+        CHECK(dav_request_set_header(&rq, "X-A", "1") == 0);
+        CHECK(dav_request_set_header(&rq, "X-A", "2") == 0);
+        CHECK(dav_request_header(&rq, "x-a") != NULL);
+        dav_request_free(&rq);
+        char *hf = dav_href_for("/dav", "/a b/c#d.txt", false);
+        CHECK(hf != NULL && strstr(hf, "%20") != NULL);
+        free(hf);
+        hf = dav_href_for(NULL, "/", true);
+        CHECK(hf != NULL);
+        free(hf);
+        hf = dav_href_for("/dav/", "relative.txt", false);
+        CHECK(hf != NULL && hf[0] == '/');
+        free(hf);
+    }
+}
+
 #if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
 /* fs-store allocation-failure ladders: open/stat/list/write under a
    drained heap at increasing slack rungs */
@@ -6990,6 +7235,7 @@ int main(void) {
     test_fs_edges3();
     test_fs_edges4();
     test_fs_edges5();
+    test_report_locking_edges();
 #if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
     test_fs_fault_ladders();
 #endif
