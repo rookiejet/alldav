@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #define _DEFAULT_SOURCE 1
 #include "alldav/dav.h"
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1866,6 +1867,191 @@ static void test_locking_surface(void) {
     printf("locking surface ok\n");
 }
 
+/* PUT with a streamed fd body (req.body_fd) instead of memory body. */
+static dav_err_t do_req_fd(const char *method, const char *path, const char *payload,
+                           dav_response_t *resp) {
+    char tmpl[] = "/tmp/alldav-fdbody-XXXXXX";
+    int fd = mkstemp(tmpl);
+    CHECK(fd >= 0);
+    size_t len = strlen(payload);
+    CHECK(write(fd, payload, len) == (ssize_t)len);
+    dav_request_t req;
+    dav_request_init(&req);
+    req.method = method;
+    char norm[DAV_MAX_PATH];
+    CHECK(dav_normalize_path(path, norm, sizeof(norm)) == 0);
+    req.path = strdup(norm);
+    CHECK(req.path != NULL);
+    req.body_fd = fd;
+    req.body_len = len;
+    req.has_body = true;
+    dav_response_init(resp);
+    dav_err_t e = dav_dispatch(g_store, &req, NULL, resp);
+    dav_request_free(&req);
+    close(fd);
+    unlink(tmpl);
+    return e;
+}
+
+static void test_fs_surface(void) {
+    /* fs.c branches ctest replay missed: fd-streamed PUT, recursive
+       collection delete, extension content types, dead-prop sidecar
+       escaping + corrupt sidecar tolerance, COPY depth/overwrite
+       shapes, store-open errors, journal-keep guard. */
+    dav_response_t r;
+
+    /* streamed fd PUT round-trips */
+    CHECK(do_req_fd("PUT", "/fsstream.txt", "streamed-bytes", &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    CHECK(do_req("GET", "/fsstream.txt", NULL, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    CHECK(body_contains(&r, "streamed-bytes"));
+    dav_response_free(&r);
+    /* fd PUT under a missing parent fails (409) */
+    CHECK(do_req_fd("PUT", "/no-such-dir/x.txt", "x", &r) == DAV_OK);
+    CHECK(r.status == 409);
+    dav_response_free(&r);
+    /* fd PUT overwrite of an existing file */
+    CHECK(do_req_fd("PUT", "/fsstream.txt", "v2", &r) == DAV_OK);
+    CHECK(r.status == 204);
+    dav_response_free(&r);
+
+    /* recursive collection delete */
+    CHECK(do_req("MKCOL", "/tree", NULL, &r) == DAV_OK);
+    dav_response_free(&r);
+    CHECK(do_req("MKCOL", "/tree/sub", NULL, &r) == DAV_OK);
+    dav_response_free(&r);
+    put("/tree/a.txt", "a", 201);
+    put("/tree/sub/b.txt", "b", 201);
+    const char *d1[] = {"Depth: 1"};
+    CHECK(do_req_h("DELETE", "/tree", NULL, d1, 1, &r) == DAV_OK);
+    CHECK(r.status == 204);
+    dav_response_free(&r);
+    CHECK(do_req("GET", "/tree/sub/b.txt", NULL, &r) == DAV_OK);
+    CHECK(r.status == 404);
+    dav_response_free(&r);
+
+    /* MOVE collection onto an existing collection with Overwrite: T
+       (fs_move overwrite-recursion path) */
+    CHECK(do_req("MKCOL", "/mvsrc", NULL, &r) == DAV_OK);
+    dav_response_free(&r);
+    put("/mvsrc/f.txt", "f", 201);
+    CHECK(do_req("MKCOL", "/mvdst", NULL, &r) == DAV_OK);
+    dav_response_free(&r);
+    put("/mvdst/old.txt", "old", 201);
+    const char *mv_h[] = {"Destination: /mvdst", "Overwrite: T"};
+    CHECK(do_req_h("MOVE", "/mvsrc", NULL, mv_h, 2, &r) == DAV_OK);
+    CHECK(r.status == 204); /* replaced an existing resource */
+    dav_response_free(&r);
+    CHECK(do_req("GET", "/mvdst/f.txt", NULL, &r) == DAV_OK);
+    CHECK(body_contains(&r, "f"));
+    dav_response_free(&r);
+    CHECK(do_req("GET", "/mvdst/old.txt", NULL, &r) == DAV_OK);
+    CHECK(r.status == 404);
+    dav_response_free(&r);
+
+    /* COPY a collection with Depth: 0 creates an empty collection */
+    const char *cp0[] = {"Destination: /cp0dst", "Depth: 0"};
+    CHECK(do_req_h("COPY", "/mvdst", NULL, cp0, 2, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    const char *pf0[] = {"Depth: 0"};
+    const char *pfb = "<?xml version=\"1.0\"?><D:propfind xmlns:D=\"DAV:\">"
+                      "<D:prop><D:resourcetype/></D:prop></D:propfind>";
+    CHECK(do_req_h("PROPFIND", "/cp0dst", pfb, pf0, 1, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(body_contains(&r, "collection"));
+    dav_response_free(&r);
+    /* COPY file onto existing with Overwrite: F -> 412 */
+    const char *cpf[] = {"Destination: /mvdst/f.txt", "Overwrite: F"};
+    CHECK(do_req_h("COPY", "/fsstream.txt", NULL, cpf, 2, &r) == DAV_OK);
+    CHECK(r.status == 412);
+    dav_response_free(&r);
+
+    /* extension content types on GET */
+    static const struct {
+        const char *name;
+        const char *ct;
+    } cts[] = {
+        {"ct.html", "text/html"},
+        {"ct.xml", "application/xml"},
+        {"ct.json", "application/json"},
+        {"ct.png", "image/png"},
+        {"ct.jpg", "image/jpeg"},
+        {"ct.jpeg", "image/jpeg"},
+        {"ct.gif", "image/gif"},
+        {"ct.pdf", "application/pdf"},
+        {"ct.zip", "application/zip"},
+        {"ct.md", "text/markdown"},
+        {"ct.css", "text/css"},
+        {"ct.js", "application/javascript"},
+        {"ct.bin", "application/octet-stream"},
+        {"ctnoext", "application/octet-stream"},
+    };
+    for (size_t i = 0; i < sizeof(cts) / sizeof(cts[0]); i++) {
+        char path[64];
+        snprintf(path, sizeof(path), "/%s", cts[i].name);
+        put(path, "x", 201);
+        CHECK(do_req("GET", path, NULL, &r) == DAV_OK);
+        CHECK(r.status == 200);
+        const char *h = dav_response_header(&r, "Content-Type");
+        if (!h || strcmp(h, cts[i].ct) != 0)
+            fprintf(stderr, "%s Content-Type=%s want %s\n", path, h ? h : "(null)", cts[i].ct);
+        CHECK(h && strcmp(h, cts[i].ct) == 0);
+        dav_response_free(&r);
+    }
+
+    /* dead-prop sidecar escaping: value with backslash, tab, newline
+       round-trips through PROPPATCH -> sidecar -> PROPFIND */
+    put("/esc.txt", "e", 201);
+    const char *pp = "<?xml version=\"1.0\"?><D:propertyupdate xmlns:D=\"DAV:\" "
+                     "xmlns:Z=\"urn:test:z\"><D:set><D:prop><Z:note>a&#92;b&#9;c&#10;d</Z:note>"
+                     "</D:prop></D:set></D:propertyupdate>";
+    CHECK(do_req("PROPPATCH", "/esc.txt", pp, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    dav_response_free(&r);
+    const char *pfn = "<?xml version=\"1.0\"?><D:propfind xmlns:D=\"DAV:\">"
+                      "<D:prop><Z:note xmlns:Z=\"urn:test:z\"/></D:prop></D:propfind>";
+    CHECK(do_req("PROPFIND", "/esc.txt", pfn, &r) == DAV_OK);
+    CHECK(body_contains(&r, "a\\b\tc\nd"));
+    dav_response_free(&r);
+    /* corrupt sidecar: garbage lines skipped, valid line still served */
+    {
+        char sp[512];
+        snprintf(sp, sizeof(sp), "%s/.alldav.d/esc.txt.props", g_dir);
+        FILE *f = fopen(sp, "w");
+        CHECK(f != NULL);
+        fputs("no-tabs-at-all\n", f);
+        fputs("urn:test:z\tZ:note\tplain-value\n", f);
+        fputs("one\ttab-only-no-value-field\n", f);
+        fclose(f);
+        CHECK(do_req("PROPFIND", "/esc.txt", pfn, &r) == DAV_OK);
+        CHECK(r.status == 207);
+        CHECK(body_contains(&r, "plain-value"));
+        dav_response_free(&r);
+    }
+
+    /* store-open errors + journal-keep guards (direct API) */
+    {
+        dav_err_t e = DAV_OK;
+        CHECK(dav_store_open_fs(NULL, &e) == NULL && e != DAV_OK);
+        CHECK(dav_store_open_fs("/definitely/not/a/real/dir", &e) == NULL);
+        CHECK(dav_store_open_vdir(NULL, "alice", &e) == NULL);
+        CHECK(dav_store_open_vdir(g_dir, NULL, &e) == NULL);
+        CHECK(dav_store_open_vdir(g_dir, "bad/name", &e) == NULL);
+        dav_store_set_journal_keep(NULL, 5); /* NULL-safe */
+        dav_store_set_journal_keep(g_store, 5);
+        dav_store_set_journal_keep(g_store, 0);
+        /* fs store opened on a regular file path fails */
+        char fp[512];
+        snprintf(fp, sizeof(fp), "%s/esc.txt", g_dir);
+        CHECK(dav_store_open_fs(fp, &e) == NULL);
+    }
+
+    printf("fs surface ok\n");
+}
+
 int main(void) {
     char tmpl[] = "/tmp/alldav-davtest-XXXXXX";
     char *dir = mkdtemp(tmpl);
@@ -1890,6 +2076,7 @@ int main(void) {
     test_locks();
     test_if_header_parser();
     test_locking_surface();
+    test_fs_surface();
 
     dav_store_close(g_store);
     char cmd[512];

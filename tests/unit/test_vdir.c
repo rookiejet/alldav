@@ -11,6 +11,10 @@
 
 /* Always-on check: assert() vanishes under NDEBUG (RelWithDebInfo), and
    these tests call the API inside the predicate, so CHECK must evaluate. */
+/* sync-token parser surface (src/store/internal.h) for direct tests */
+extern int dav_vdir_sync_token_parse(const char *token, char **inc_out, uint64_t *seq_out,
+                                     uint64_t *off_out);
+
 #define CHECK(x)                                                                                   \
     do {                                                                                           \
         if (!(x)) {                                                                                \
@@ -250,6 +254,174 @@ int main(void) {
         ad_vdir_changes_free(&wc);
         free(wild);
         free(page_tok);
+    }
+
+    /* --- JSON props file: hand-written escapes + raw values --- */
+    {
+        /* write a props file with every JSON escape form plus raw
+           (non-string) values, then read back through the API */
+        char pp[1024];
+        snprintf(pp, sizeof(pp), "%s/collection-root/alice/personal/.Radicale.props", dir);
+        FILE *pf = fopen(pp, "w");
+        CHECK(pf != NULL);
+        fputs("{\"tag\":\"VCALENDAR\","
+              "\"esc\":\"A\\u0042\\\"C\\\\D\\nE\\tF\","
+              "\"uni\":\"caf\\u00e9 \\u20ac\","
+              "\"nested\":{\"a\":[1,2,{\"b\":\"x,y\"}]},"
+              "\"num\":42,\"flag\":true,\"nothing\":null}",
+              pf);
+        fclose(pf);
+        ad_vdir_prop_entry_t *ents = NULL;
+        size_t nents = 0;
+        CHECK(ad_vdir_collection_props(&v, "alice", "personal", &ents, &nents) == AD_VDIR_OK);
+        CHECK(nents == 7);
+        const char *esc = NULL, *uni = NULL, *nested = NULL, *num = NULL;
+        for (size_t i = 0; i < nents; i++) {
+            if (strcmp(ents[i].key, "esc") == 0)
+                esc = ents[i].value;
+            else if (strcmp(ents[i].key, "uni") == 0)
+                uni = ents[i].value;
+            else if (strcmp(ents[i].key, "nested") == 0)
+                nested = ents[i].value;
+            else if (strcmp(ents[i].key, "num") == 0)
+                num = ents[i].value;
+        }
+        CHECK(esc && strcmp(esc, "AB\"C\\D\nE\tF") == 0);
+        CHECK(uni && strcmp(uni, "caf\xc3\xa9 \xe2\x82\xac") == 0);
+        CHECK(nested && strcmp(nested, "{\"a\":[1,2,{\"b\":\"x,y\"}]}") == 0);
+        CHECK(num && strcmp(num, "42") == 0);
+        ad_vdir_prop_entries_free(ents, nents);
+        ents = NULL;
+        /* malformed JSON props -> error, not a crash */
+        pf = fopen(pp, "w");
+        CHECK(pf != NULL);
+        fputs("{\"tag\":\"VCALENDAR\",\"bad\":\"unterminated", pf);
+        fclose(pf);
+        CHECK(ad_vdir_collection_props(&v, "alice", "personal", &ents, &nents) != AD_VDIR_OK);
+        pf = fopen(pp, "w");
+        CHECK(pf != NULL);
+        fputs("{\"tag\":\"VCALENDAR\",\"bad\":\"\\u00zz\"}", pf);
+        fclose(pf);
+        CHECK(ad_vdir_collection_props(&v, "alice", "personal", &ents, &nents) != AD_VDIR_OK);
+        pf = fopen(pp, "w");
+        CHECK(pf != NULL);
+        fputs("{\"tag\":\"VCALENDAR\"} trailing-junk", pf);
+        fclose(pf);
+        /* trailing junk after } is tolerated by the flat parser loop end */
+        int trc = ad_vdir_collection_props(&v, "alice", "personal", &ents, &nents);
+        if (trc == AD_VDIR_OK) {
+            CHECK(nents == 1);
+            ad_vdir_prop_entries_free(ents, nents);
+            ents = NULL;
+        }
+        /* restore a clean props file for later steps */
+        pf = fopen(pp, "w");
+        CHECK(pf != NULL);
+        fputs("{\"tag\":\"VCALENDAR\"}", pf);
+        fclose(pf);
+
+        /* set + remove a collection prop via the API */
+        CHECK(ad_vdir_set_collection_prop(&v, "alice", "personal", "displayname", "My Cal\tTab") ==
+              AD_VDIR_OK);
+        CHECK(ad_vdir_collection_props(&v, "alice", "personal", &ents, &nents) == AD_VDIR_OK);
+        bool saw = false;
+        for (size_t i = 0; i < nents; i++)
+            if (strcmp(ents[i].key, "displayname") == 0 &&
+                strcmp(ents[i].value, "My Cal\tTab") == 0)
+                saw = true;
+        CHECK(saw);
+        ad_vdir_prop_entries_free(ents, nents);
+        ents = NULL;
+        CHECK(ad_vdir_set_collection_prop(&v, "alice", "personal", "displayname", NULL) ==
+              AD_VDIR_OK);
+        CHECK(ad_vdir_collection_props(&v, "alice", "personal", &ents, &nents) == AD_VDIR_OK);
+        saw = false;
+        for (size_t i = 0; i < nents; i++)
+            if (strcmp(ents[i].key, "displayname") == 0)
+                saw = true;
+        CHECK(!saw);
+        ad_vdir_prop_entries_free(ents, nents);
+        ents = NULL;
+        CHECK(ad_vdir_set_collection_prop(&v, "alice", "personal", NULL, "x") ==
+              AD_VDIR_ERR_INVALID);
+        CHECK(ad_vdir_collection_props(&v, "alice", "nosuchcol", &ents, &nents) != AD_VDIR_OK);
+    }
+
+    /* --- sync token parser edges (direct) --- */
+    {
+        char *inc = NULL;
+        uint64_t seq = 0, off = 0;
+        CHECK(dav_vdir_sync_token_parse("urn:alldav:sync:abc123:42", &inc, &seq, &off) == 0);
+        CHECK(inc && strcmp(inc, "abc123") == 0 && seq == 42 && off == 0);
+        free(inc);
+        inc = NULL;
+        CHECK(dav_vdir_sync_token_parse("urn:alldav:sync:abc123:42~7", &inc, &seq, &off) == 0);
+        CHECK(seq == 42 && off == 7);
+        free(inc);
+        inc = NULL;
+        CHECK(dav_vdir_sync_token_parse(NULL, &inc, &seq, &off) == -1);
+        CHECK(dav_vdir_sync_token_parse("urn:alldav:sync:abc123:42", NULL, &seq, &off) == -1);
+        CHECK(dav_vdir_sync_token_parse("garbage", &inc, &seq, &off) == -1);
+        CHECK(dav_vdir_sync_token_parse("urn:alldav:sync::42", &inc, &seq, &off) == -1);
+        CHECK(dav_vdir_sync_token_parse("urn:alldav:sync:abc:notanumber", &inc, &seq, &off) == -1);
+        CHECK(dav_vdir_sync_token_parse("urn:alldav:sync:abc:", &inc, &seq, &off) == -1);
+        CHECK(dav_vdir_sync_token_parse("urn:alldav:sync:abc:42~", &inc, &seq, &off) == -1);
+        CHECK(dav_vdir_sync_token_parse("urn:other:sync:abc:42", &inc, &seq, &off) == -1);
+    }
+
+    /* --- managed names, listing skips, tag defaults, open errors --- */
+    {
+        CHECK(ad_vdir_is_managed_name(".Radicale.props"));
+        CHECK(ad_vdir_is_managed_name(".hidden"));
+        CHECK(!ad_vdir_is_managed_name("visible.ics"));
+        CHECK(!ad_vdir_is_managed_name(""));
+        CHECK(!ad_vdir_is_managed_name(NULL));
+        ad_vdir_free_str(NULL); /* NULL-safe */
+        char *owned = strdup("x");
+        ad_vdir_free_str(owned);
+        char *et = ad_vdir_etag_for("abc", 3);
+        CHECK(et &&
+              strcmp(et, "\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\"") ==
+                  0);
+        free(et);
+
+        /* a managed-looking member file is excluded from listings */
+        char mp[1024];
+        snprintf(mp, sizeof(mp), "%s/collection-root/alice/personal/.hidden-member", dir);
+        FILE *mf = fopen(mp, "w");
+        CHECK(mf != NULL);
+        fputs("secret", mf);
+        fclose(mf);
+        ad_vdir_listing_t ml;
+        CHECK(ad_vdir_list(&v, "alice", "personal", &ml) == AD_VDIR_OK);
+        for (size_t i = 0; i < ml.count; i++)
+            CHECK(strcmp(ml.items[i].href, ".hidden-member") != 0);
+        ad_vdir_listing_free(&ml);
+        unlink(mp);
+
+        /* collection without a tag prop -> empty tag string */
+        CHECK(ad_vdir_create_collection(&v, "carol", "plain", NULL, NULL) == AD_VDIR_OK);
+        char *ptag2 = NULL;
+        CHECK(ad_vdir_collection_tag(&v, "carol", "plain", &ptag2) == AD_VDIR_OK);
+        CHECK(ptag2 && ptag2[0] == '\0');
+        free(ptag2);
+        /* re-create on an existing collection updates its tag prop */
+        CHECK(ad_vdir_create_collection(&v, "carol", "plain", "VCALENDAR", NULL) == AD_VDIR_OK);
+        ptag2 = NULL;
+        CHECK(ad_vdir_collection_tag(&v, "carol", "plain", &ptag2) == AD_VDIR_OK);
+        CHECK(ptag2 && strcmp(ptag2, "VCALENDAR") == 0);
+        free(ptag2);
+
+        /* NULL/invalid argument guards */
+        ad_vdir_t bad;
+        CHECK(ad_vdir_open(NULL, &bad) == AD_VDIR_ERR_INVALID);
+        CHECK(ad_vdir_open(dir, NULL) == AD_VDIR_ERR_INVALID);
+        CHECK(ad_vdir_list(NULL, "alice", "personal", &ml) == AD_VDIR_ERR_INVALID);
+        CHECK(ad_vdir_sync_since(&v, "alice", "personal", NULL, 0, NULL) == AD_VDIR_ERR_INVALID);
+        CHECK(ad_vdir_current_token(&v, "alice", "personal", NULL) == AD_VDIR_ERR_INVALID);
+        CHECK(ad_vdir_write(&v, "alice", "personal", ".hidden", "x", 1, NULL) ==
+              AD_VDIR_ERR_INVALID);
+        CHECK(ad_vdir_delete(&v, "alice", "personal", "nope.ics") == AD_VDIR_ERR_NOTFOUND);
     }
 
     /* cross-user isolation smoke */
