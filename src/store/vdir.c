@@ -667,6 +667,8 @@ static int cmp_jent(const void *a, const void *b_) {
     return strcmp(x->href, y->href);
 }
 
+static void free_journal(jent_t *a, size_t n);
+
 static int load_journal(ad_vdir_t *v, const char *uid, const char *col, jent_t **out,
                         size_t *nout) {
     *out = NULL;
@@ -729,6 +731,15 @@ static int load_journal(ad_vdir_t *v, const char *uid, const char *col, jent_t *
                 }
                 arr[n].seq = (uint64_t)seq;
                 arr[n].href = strdup(t1 + 1);
+                if (!arr[n].href) {
+                    ad_buf_free(&b);
+                    free(fp);
+                    closedir(d);
+                    free(cdir);
+                    free(hdir);
+                    free_journal(arr, n);
+                    return AD_VDIR_ERR_NOMEM;
+                }
                 arr[n].deleted = (strcmp(t2 + 1, "-") == 0);
                 arr[n].etag = arr[n].deleted ? NULL : strdup(t2 + 1);
                 n++;
@@ -1065,12 +1076,23 @@ int ad_vdir_list(ad_vdir_t *v, const char *uid, const char *collection, ad_vdir_
             if (!na) {
                 closedir(d);
                 free(cdir);
+                for (size_t k = 0; k < n; k++)
+                    free(arr[k].href);
+                free(arr);
                 return AD_VDIR_ERR_NOMEM;
             }
             arr = na;
             cap = nc;
         }
         arr[n].href = strdup(de->d_name);
+        if (!arr[n].href) {
+            closedir(d);
+            free(cdir);
+            for (size_t k = 0; k < n; k++)
+                free(arr[k].href);
+            free(arr);
+            return AD_VDIR_ERR_NOMEM;
+        }
         arr[n].etag = NULL;
         arr[n].size = (uint64_t)st.st_size;
         arr[n].mtime_ns = (int64_t)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
@@ -1498,6 +1520,18 @@ int ad_vdir_sync_since(ad_vdir_t *v, const char *uid, const char *collection, co
         for (size_t i = 0; i < take; i++) {
             size_t li = begin + i;
             arr[i].href = strdup(lst.items[li].href);
+            if (!arr[i].href) {
+                ad_vdir_listing_free(&lst);
+                free_journal(j, nj);
+                props_free(&props);
+                free(cdir);
+                for (size_t k = 0; k < n; k++) {
+                    free(arr[k].href);
+                    free(arr[k].etag);
+                }
+                free(arr);
+                return AD_VDIR_ERR_NOMEM;
+            }
             arr[i].etag = strdup(lst.items[li].etag ? lst.items[li].etag : "\"\"");
             arr[i].deleted = false;
             arr[i].seq = 0;
@@ -1533,7 +1567,10 @@ int ad_vdir_sync_since(ad_vdir_t *v, const char *uid, const char *collection, co
                     size_t nc = cap ? cap * 2 : 32;
                     ad_vdir_change_t *na = realloc(arr, nc * sizeof(*na));
                     if (!na) {
-                        ad_vdir_changes_free(out);
+                        for (size_t q = 0; q < n; q++) {
+                            free(arr[q].href);
+                            free(arr[q].etag);
+                        }
                         free(arr);
                         free_journal(j, nj);
                         props_free(&props);
@@ -1545,6 +1582,17 @@ int ad_vdir_sync_since(ad_vdir_t *v, const char *uid, const char *collection, co
                 }
                 found = n++;
                 arr[found].href = strdup(j[k].href);
+                if (!arr[found].href) {
+                    for (size_t q = 0; q < n; q++) {
+                        free(arr[q].href);
+                        free(arr[q].etag);
+                    }
+                    free(arr);
+                    free_journal(j, nj);
+                    props_free(&props);
+                    free(cdir);
+                    return AD_VDIR_ERR_NOMEM;
+                }
                 arr[found].etag = NULL;
             }
             free(arr[found].etag);
