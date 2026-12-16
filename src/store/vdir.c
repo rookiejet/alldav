@@ -582,6 +582,8 @@ static int ensure_incarnation(ad_vdir_t *v, const char *uid, const char *col, pr
 }
 
 static int collection_dir(ad_vdir_t *v, const char *uid, const char *col, char **out) {
+    if (!v || !v->croot || !uid || !out)
+        return AD_VDIR_ERR_INVALID;
     if (!ad_segment_valid(uid, strlen(uid)))
         return AD_VDIR_ERR_INVALID;
     if (col && col[0] && !ad_segment_valid(col, strlen(col)))
