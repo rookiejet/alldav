@@ -518,6 +518,8 @@ static int depth_of(const dav_request_t *req) {
 static dav_err_t report_calendar_query(dav_store_t *store, const dav_request_t *req,
                                        dav_response_t *resp, const char *mount,
                                        const ad_xml_node_t *root) {
+    dav_quota_memo_t qmemo;
+    memset(&qmemo, 0, sizeof(qmemo));
     if (!(store->caps & DAV_CAP_CALDAV)) {
         resp->status = 501;
         return DAV_OK;
@@ -615,7 +617,7 @@ static dav_err_t report_calendar_query(dav_store_t *store, const dav_request_t *
                 if (match) {
                     dav_prop_list_t all;
                     dav_props_init(&all);
-                    if (dav_collect_props(store, mount, &kids[i], &all) == 0) {
+                    if (dav_collect_props_memo(store, mount, &kids[i], &all, &qmemo) == 0) {
                         if (payload && dav_inject_data_prop(&all, "C:calendar-data", DAV_NS_CALDAV,
                                                             "calendar-data", payload) != 0)
                             free(payload);
@@ -641,6 +643,8 @@ static dav_err_t report_calendar_query(dav_store_t *store, const dav_request_t *
 static dav_err_t report_addressbook_query(dav_store_t *store, const dav_request_t *req,
                                           dav_response_t *resp, const char *mount,
                                           const ad_xml_node_t *root) {
+    dav_quota_memo_t qmemo;
+    memset(&qmemo, 0, sizeof(qmemo));
     if (!(store->caps & DAV_CAP_CARDDAV)) {
         resp->status = 501;
         return DAV_OK;
@@ -727,7 +731,7 @@ static dav_err_t report_addressbook_query(dav_store_t *store, const dav_request_
                 if (match) {
                     dav_prop_list_t all;
                     dav_props_init(&all);
-                    if (dav_collect_props(store, mount, &kids[i], &all) == 0) {
+                    if (dav_collect_props_memo(store, mount, &kids[i], &all, &qmemo) == 0) {
                         if (payload &&
                             dav_inject_data_prop(&all, "CR:addressbook-data", DAV_NS_CARDDAV,
                                                  "addressbook-data", payload) != 0)

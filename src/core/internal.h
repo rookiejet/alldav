@@ -21,8 +21,22 @@ int davw_text_elem(ad_xmlw_t *w, const char *q, const char *text);
 
 /* Prop collection + response serialisation (dav.c), reused by the
  * REPORT engine so REPORT prop selection matches PROPFIND exactly. */
+/* Per-request memo for quota-used computation: collect_live_props
+ * otherwise re-walks the quota-root subtree for every resource in
+ * a listing (O(members x subtree)). Stack-allocate one (zeroed)
+ * per request handler and pass it to dav_collect_props_memo for
+ * every resource of that request; read-only requests only. */
+typedef struct {
+    char root[DAV_MAX_PATH];
+    uint64_t used;
+    bool known;
+    bool have;
+} dav_quota_memo_t;
+
 int dav_collect_props(dav_store_t *store, const char *mount, const dav_meta_t *meta,
                       dav_prop_list_t *out);
+int dav_collect_props_memo(dav_store_t *store, const char *mount, const dav_meta_t *meta,
+                           dav_prop_list_t *out, dav_quota_memo_t *memo);
 int dav_write_prop_response(ad_xmlw_t *w, const char *mount, const dav_meta_t *meta,
                             const dav_prop_list_t *all, const ad_xml_node_t *wanted,
                             bool propname_only);

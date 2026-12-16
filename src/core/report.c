@@ -163,6 +163,8 @@ static int parse_expand(const ad_xml_node_t *data_node, time_t *start, time_t *e
 static dav_err_t report_sync_collection(dav_store_t *store, const dav_request_t *req,
                                         dav_response_t *resp, const char *mount,
                                         const ad_xml_node_t *root) {
+    dav_quota_memo_t qmemo;
+    memset(&qmemo, 0, sizeof(qmemo));
     if (!(store->caps & DAV_CAP_SYNC_TOKENS) || !store->ops->sync_since) {
         resp->status = 501;
         return DAV_OK;
@@ -271,7 +273,7 @@ static dav_err_t report_sync_collection(dav_store_t *store, const dav_request_t 
         }
         dav_prop_list_t all;
         dav_props_init(&all);
-        if (dav_collect_props(store, mount, &mm, &all) == 0) {
+        if (dav_collect_props_memo(store, mount, &mm, &all, &qmemo) == 0) {
             (void)dav_write_prop_response(&w, mount, &mm, &all, propn, false);
         }
         dav_props_free(&all);
@@ -301,6 +303,8 @@ static dav_err_t report_sync_collection(dav_store_t *store, const dav_request_t 
 
 static dav_err_t report_multiget(dav_store_t *store, const dav_request_t *req, dav_response_t *resp,
                                  const char *mount, const ad_xml_node_t *root, bool is_calendar) {
+    dav_quota_memo_t qmemo;
+    memset(&qmemo, 0, sizeof(qmemo));
     (void)req;
     if (is_calendar && !(store->caps & DAV_CAP_CALDAV)) {
         resp->status = 501;
@@ -355,7 +359,7 @@ static dav_err_t report_multiget(dav_store_t *store, const dav_request_t *req, d
         }
         dav_prop_list_t all;
         dav_props_init(&all);
-        if (dav_collect_props(store, mount, &mm, &all) != 0) {
+        if (dav_collect_props_memo(store, mount, &mm, &all, &qmemo) != 0) {
             dav_props_free(&all);
             dav_meta_free(&mm);
             continue;
@@ -530,7 +534,7 @@ static dav_err_t report_principal_search(dav_store_t *store, const dav_request_t
    Returns entries emitted. */
 static size_t filter_walk(dav_store_t *store, const char *mount, const char *path, long depth,
                           bool want_favorite, const ad_xml_node_t *propn, ad_xmlw_t *w,
-                          size_t budget) {
+                          size_t budget, dav_quota_memo_t *qmemo) {
     dav_meta_t *members = NULL;
     size_t n = 0;
     if (store->ops->list(store, path, &members, &n) != DAV_OK)
@@ -541,12 +545,12 @@ static size_t filter_walk(dav_store_t *store, const char *mount, const char *pat
         if (mm->kind == DAV_RES_COLLECTION) {
             if (depth != 0 && mm->path)
                 emitted += filter_walk(store, mount, mm->path, depth - 1, want_favorite, propn, w,
-                                       budget - emitted);
+                                       budget - emitted, qmemo);
             continue;
         }
         dav_prop_list_t all;
         dav_props_init(&all);
-        if (dav_collect_props(store, mount, mm, &all) != 0) {
+        if (dav_collect_props_memo(store, mount, mm, &all, qmemo) != 0) {
             dav_props_free(&all);
             continue;
         }
@@ -572,6 +576,8 @@ static size_t filter_walk(dav_store_t *store, const char *mount, const char *pat
 static dav_err_t report_filter_files(dav_store_t *store, const dav_request_t *req,
                                      dav_response_t *resp, const char *mount,
                                      const ad_xml_node_t *root) {
+    dav_quota_memo_t qmemo;
+    memset(&qmemo, 0, sizeof(qmemo));
     /* <oc:filter-rules><oc:favorite>true</oc:favorite></oc:filter-rules> */
     bool want_favorite = false;
     const ad_xml_node_t *rules = child_ns(root, DAV_NS_NEXTCLOUD, "filter-rules");
@@ -605,7 +611,7 @@ static dav_err_t report_filter_files(dav_store_t *store, const dav_request_t *re
     if (target_is_file) {
         dav_prop_list_t all;
         dav_props_init(&all);
-        if (dav_collect_props(store, mount, &meta, &all) == 0) {
+        if (dav_collect_props_memo(store, mount, &meta, &all, &qmemo) == 0) {
             bool fav = false;
             for (size_t pi = 0; pi < all.nprops; pi++)
                 if (strcmp(all.props[pi].ns_uri, DAV_NS_NEXTCLOUD) == 0 &&
@@ -618,7 +624,7 @@ static dav_err_t report_filter_files(dav_store_t *store, const dav_request_t *re
         dav_props_free(&all);
     } else if (depth != 0) {
         (void)filter_walk(store, mount, req->path, depth - 1, want_favorite, propn, &w,
-                          REPORT_MAX_LIMIT);
+                          REPORT_MAX_LIMIT, &qmemo);
     }
     dav_meta_free(&meta);
     (void)davw_close(&w, "D:multistatus");

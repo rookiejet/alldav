@@ -532,6 +532,8 @@ static dav_err_t nc_handle_propfind(dav_store_t *store, dav_store_t *upload_stor
     const ad_xml_node_t *prop_node = NULL;
     bool propname_only = false;
     bool allprop = true;
+    dav_quota_memo_t qmemo;
+    memset(&qmemo, 0, sizeof(qmemo));
     if (req->has_body && req->body_len > 0) {
         int pr = ad_xml_parse(req->body, req->body_len, NULL, &tree, NULL);
         if (pr != 0) {
@@ -602,7 +604,7 @@ static dav_err_t nc_handle_propfind(dav_store_t *store, dav_store_t *upload_stor
     {
         dav_prop_list_t all;
         dav_props_init(&all);
-        if (dav_collect_props(store, mount, &meta, &all) != 0 ||
+        if (dav_collect_props_memo(store, mount, &meta, &all, &qmemo) != 0 ||
             nc_inject_props(store, upload_store, &meta, store_path, is_upload_area, &all) != 0 ||
             dav_write_prop_response(&w, mount, &meta, &all, (allprop ? NULL : prop_node),
                                     propname_only && !allprop) != 0)
@@ -616,7 +618,7 @@ static dav_err_t nc_handle_propfind(dav_store_t *store, dav_store_t *upload_stor
             for (size_t i = 0; i < nk; i++) {
                 dav_prop_list_t all;
                 dav_props_init(&all);
-                if (dav_collect_props(store, mount, &kids[i], &all) == 0) {
+                if (dav_collect_props_memo(store, mount, &kids[i], &all, &qmemo) == 0) {
                     (void)nc_inject_props(store, upload_store, &kids[i], kids[i].path,
                                           is_upload_area, &all);
                     (void)dav_write_prop_response(&w, mount, &kids[i], &all,

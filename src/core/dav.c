@@ -739,12 +739,18 @@ static void quota_root_for(dav_store_t *store, const char *path, char *out, size
 /* Bytes currently used under the quota root for `path`. Returns
  * false when the walk budget ran out (usage unknown - enforcement
  * then fails open, reporting stays as before). */
-static bool quota_used(dav_store_t *store, const char *path, uint64_t *used_out) {
+static bool quota_used_memo(dav_store_t *store, const char *path, uint64_t *used_out,
+                            dav_quota_memo_t *memo) {
     char root[DAV_MAX_PATH];
     quota_root_for(store, path, root, sizeof(root));
+    if (memo && memo->have && strcmp(memo->root, root) == 0) {
+        *used_out = memo->used;
+        return memo->known;
+    }
     size_t budget = 100000;
     bool over = false;
     uint64_t used;
+    bool known = true;
     if (strcmp(root, "/") == 0) {
         /* subtree_bytes lists children; count files below root plus
            nothing at root itself (root is a collection). */
@@ -755,6 +761,12 @@ static bool quota_used(dav_store_t *store, const char *path, uint64_t *used_out)
         if (store->ops->stat(store, root, &m) != DAV_OK) {
             dav_meta_free(&m);
             *used_out = 0;
+            if (memo) {
+                snprintf(memo->root, sizeof(memo->root), "%s", root);
+                memo->used = 0;
+                memo->known = true;
+                memo->have = true;
+            }
             return true;
         }
         if (m.kind == DAV_RES_FILE) {
@@ -765,9 +777,21 @@ static bool quota_used(dav_store_t *store, const char *path, uint64_t *used_out)
         dav_meta_free(&m);
     }
     if (over)
+        known = false;
+    if (memo) {
+        snprintf(memo->root, sizeof(memo->root), "%s", root);
+        memo->used = used;
+        memo->known = known;
+        memo->have = true;
+    }
+    if (!known)
         return false;
     *used_out = used;
     return true;
+}
+
+static bool quota_used(dav_store_t *store, const char *path, uint64_t *used_out) {
+    return quota_used_memo(store, path, used_out, NULL);
 }
 
 /* 507 gate: would adding `add` bytes (net of `credit`, bytes being
@@ -790,7 +814,7 @@ static bool quota_would_exceed(dav_store_t *store, const char *path, uint64_t ad
 }
 
 static int collect_live_props(dav_store_t *store, const char *mount, const dav_meta_t *meta,
-                              dav_prop_list_t *out) {
+                              dav_prop_list_t *out, dav_quota_memo_t *qmemo) {
     const bool caldav = (store->caps & DAV_CAP_CALDAV) != 0;
     const bool carddav = (store->caps & DAV_CAP_CARDDAV) != 0;
     const bool is_principal =
@@ -932,7 +956,7 @@ static int collect_live_props(dav_store_t *store, const char *mount, const dav_m
        configured, else -1 (no imposed quota). */
     {
         uint64_t qroot_used = 0;
-        bool have_used = quota_used(store, meta->path, &qroot_used);
+        bool have_used = quota_used_memo(store, meta->path, &qroot_used, qmemo);
         if (have_used) {
             uint64_t quota = dav_store_quota(store);
             char buf[32];
@@ -1176,9 +1200,9 @@ static int collect_live_props(dav_store_t *store, const char *mount, const dav_m
     return 0;
 }
 
-int dav_collect_props(dav_store_t *store, const char *mount, const dav_meta_t *meta,
-                      dav_prop_list_t *out) {
-    if (collect_live_props(store, mount, meta, out) != 0)
+static int collect_props_impl(dav_store_t *store, const char *mount, const dav_meta_t *meta,
+                              dav_prop_list_t *out, dav_quota_memo_t *qmemo) {
+    if (collect_live_props(store, mount, meta, out, qmemo) != 0)
         return -1;
     if ((store->caps & DAV_CAP_DEAD_PROPS) && store->ops->props_get_all) {
         dav_prop_list_t dead;
@@ -1209,6 +1233,16 @@ int dav_collect_props(dav_store_t *store, const char *mount, const dav_meta_t *m
         dav_props_free(&dead);
     }
     return 0;
+}
+
+int dav_collect_props(dav_store_t *store, const char *mount, const dav_meta_t *meta,
+                      dav_prop_list_t *out) {
+    return collect_props_impl(store, mount, meta, out, NULL);
+}
+
+int dav_collect_props_memo(dav_store_t *store, const char *mount, const dav_meta_t *meta,
+                           dav_prop_list_t *out, dav_quota_memo_t *memo) {
+    return collect_props_impl(store, mount, meta, out, memo);
 }
 
 /* ---------------- XML response helpers ---------------- */
@@ -3115,6 +3149,8 @@ static dav_err_t handle_propfind(dav_store_t *store, const dav_request_t *req, c
     const ad_xml_node_t *prop_node = NULL;
     bool propname_only = false;
     bool allprop = true;
+    dav_quota_memo_t qmemo;
+    memset(&qmemo, 0, sizeof(qmemo));
     if (req->has_body && req->body_len > 0) {
         int pr = ad_xml_parse(req->body, req->body_len, NULL, &tree, NULL);
         if (pr != 0) {
@@ -3192,7 +3228,7 @@ static dav_err_t handle_propfind(dav_store_t *store, const dav_request_t *req, c
     {
         dav_prop_list_t all;
         dav_props_init(&all);
-        if (dav_collect_props(store, mount, &meta, &all) != 0 ||
+        if (dav_collect_props_memo(store, mount, &meta, &all, &qmemo) != 0 ||
             dav_write_prop_response(&w, mount, &meta, &all, (allprop ? NULL : prop_node),
                                     propname_only && !allprop) != 0) {
             dav_props_free(&all);
@@ -3212,7 +3248,7 @@ static dav_err_t handle_propfind(dav_store_t *store, const dav_request_t *req, c
             for (size_t i = 0; i < nk; i++) {
                 dav_prop_list_t all;
                 dav_props_init(&all);
-                if (dav_collect_props(store, mount, &kids[i], &all) != 0 ||
+                if (dav_collect_props_memo(store, mount, &kids[i], &all, &qmemo) != 0 ||
                     dav_write_prop_response(&w, mount, &kids[i], &all, (allprop ? NULL : prop_node),
                                             propname_only && !allprop) != 0) {
                     /* skip broken child rather than failing the listing */
