@@ -1567,11 +1567,48 @@ static int rm_tree_path(const char *dirpath, int depth) {
     return bad ? -1 : 0;
 }
 
+/* Purge a vdir collection directory's backend sidecars (props file
+ * and cache tree) so the rmdir in fs_remove can succeed. Members
+ * were already removed by core recursion. */
+static void vdir_purge_collection(fs_impl_t *im, const char *collpath) {
+    ad_buf_t pb;
+    ad_buf_init(&pb);
+    ad_buf_append_str(&pb, im->root);
+    ad_buf_append_str(&pb, collpath);
+    ad_buf_append_str(&pb, "/.Radicale.props");
+    if (pb.data)
+        (void)unlink(pb.data);
+    ad_buf_free(&pb);
+    ad_buf_init(&pb);
+    ad_buf_append_str(&pb, im->root);
+    ad_buf_append_str(&pb, collpath);
+    ad_buf_append_str(&pb, "/.Radicale.cache");
+    if (pb.data)
+        (void)rm_tree_path(pb.data, 0);
+    ad_buf_free(&pb);
+}
+
 static dav_err_t vdir_remove(dav_store_t *s, const char *path) {
     fs_impl_t *im = (fs_impl_t *)s->impl;
     char **segs = NULL, *copy = NULL;
     int n = vdir_depth(path, &segs, &copy);
     if (n == 2) {
+        /* A subcollection (plain MKCOL below a collection) is a
+           directory on disk, not a vdir member: ad_vdir_delete would
+           fail on it. Purge + fs_remove like a top collection. */
+        dav_meta_t m;
+        dav_meta_init(&m);
+        dav_err_t se = fill_meta(im, path, &m);
+        bool is_coll = se == DAV_OK && m.kind == DAV_RES_COLLECTION;
+        dav_meta_free(&m);
+        if (is_coll) {
+            vdir_purge_collection(im, path);
+            free_split(segs, copy);
+            dav_err_t e = fs_remove(s, path);
+            if (e == DAV_OK)
+                sidecar_remove(im, path);
+            return e;
+        }
         int r = ad_vdir_delete(im->vdir, im->uid, segs[0], segs[1]);
         free_split(segs, copy);
         if (r == AD_VDIR_OK) {
@@ -1581,29 +1618,7 @@ static dav_err_t vdir_remove(dav_store_t *s, const char *path) {
         return vdir_map_err(r);
     }
     if (n == 1) {
-        /* collection: purge backend sidecars so rmdir can succeed
-           (members were already removed by core recursion) */
-        ad_buf_t cp;
-        ad_buf_init(&cp);
-        ad_buf_append_str(&cp, im->root);
-        ad_buf_append_str(&cp, "/");
-        ad_buf_append_str(&cp, segs[0]);
-        if (cp.data) {
-            ad_buf_t pb;
-            ad_buf_init(&pb);
-            ad_buf_append_str(&pb, cp.data);
-            ad_buf_append_str(&pb, "/.Radicale.props");
-            if (pb.data)
-                (void)unlink(pb.data);
-            ad_buf_free(&pb);
-            ad_buf_init(&pb);
-            ad_buf_append_str(&pb, cp.data);
-            ad_buf_append_str(&pb, "/.Radicale.cache");
-            if (pb.data)
-                (void)rm_tree_path(pb.data, 0);
-            ad_buf_free(&pb);
-        }
-        ad_buf_free(&cp);
+        vdir_purge_collection(im, path);
         free_split(segs, copy);
         dav_err_t e = fs_remove(s, path);
         if (e == DAV_OK)
