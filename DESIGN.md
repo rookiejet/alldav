@@ -461,7 +461,10 @@ systemd socket activation + `ExecReload`).
 
 Daemon drops privileges after bind; ships a hardened systemd unit
 (`NoNewPrivileges`, `ProtectSystem=strict`, `PrivateTmp`, restricted
-`SystemCallFilter`, `StateDirectory`) and a FreeBSD rc.d example. Structured
+`SystemCallFilter`, `StateDirectory`) and a FreeBSD rc.d script, with
+CPack DEB/RPM packaging (`-DALLDAV_PACKAGING=ON`: runtime component
+with config and service assets, feature-probed dependencies) and a
+FreeBSD port skeleton. Structured
 access log (method, principal, path, status, bytes, auth result, LDAP result
 code - no passwords, no bodies) + optional loopback Prometheus `/metrics`.
 

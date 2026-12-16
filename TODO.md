@@ -245,9 +245,15 @@ list (gate exclusions included, since they are also targets).
 - **Production soak.** Persistent installed service on comet/redstar
   (source install is fine until then); the soak also settles the
   sync-history retention default left open in DESIGN Sec. 17.
-- **Packaging.** No deb/rpm/FreeBSD port recipes; `packaging/`
-  examples only (`docs/packaging.md`). Deferred until production
-  readiness is proven.
+- ~~**Packaging.**~~ **recipes shipped 2026-12-16**: CPack DEB/RPM
+  (`-DALLDAV_PACKAGING=ON`, runtime component: daemon, config,
+  systemd/sysusers/tmpfiles/preset/logrotate payloads, conditional
+  deps from the feature probes) plus a FreeBSD port skeleton in
+  `packaging/freebsd-port/`. DEB generation validated end to end;
+  RPM awaits a host with rpmbuild; publication (and the port
+  submission) still waits on the production soak above, which
+  also settles the sync-journal retention default (currently
+  keep-all when unset).
 - **Nextcloud Tier 2** (DESIGN Sec. 10): bulk upload, comments,
   public-link mounts, trashbin/versions. Each individually gated
   with client-contract tests. `oc:favorite` + `filter-files` and
