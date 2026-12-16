@@ -16,6 +16,111 @@
         }                                                                                          \
     } while (0)
 
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#include <fcntl.h>
+#include <malloc.h>
+#include <sys/resource.h>
+/* Cap RLIMIT_AS at current VmSize + slack (arena trimmed first;
+ * VmSize read with raw syscalls so the helper allocates nothing
+ * after the trim). */
+static void sfx_cap_as(size_t slack, struct rlimit *save) {
+    malloc_trim(0);
+    int sfd = open("/proc/self/status", O_RDONLY);
+    CHECK(sfd >= 0);
+    char sbuf[4096];
+    ssize_t sn = read(sfd, sbuf, sizeof(sbuf) - 1);
+    close(sfd);
+    CHECK(sn > 0);
+    sbuf[sn] = '\0';
+    unsigned long vm = 0;
+    const char *hit = strstr(sbuf, "VmSize:");
+    CHECK(hit != NULL);
+    CHECK(sscanf(hit, "VmSize: %lu kB", &vm) == 1);
+    CHECK(vm > 0);
+    CHECK(getrlimit(RLIMIT_AS, save) == 0);
+    struct rlimit rl = *save;
+    rl.rlim_cur = (rlim_t)(vm * 1024UL + slack);
+    CHECK(setrlimit(RLIMIT_AS, &rl) == 0);
+}
+
+static void sfx_restore_as(struct rlimit *save) { CHECK(setrlimit(RLIMIT_AS, save) == 0); }
+
+/* Drain bin classes (and heap top) by allocating each request size
+ * until failure under a small cap, skipping sizes below keep_below
+ * and any size in keep[]. Held blocks keep the bins empty for the
+ * capped calls that follow; release with undrain_bins. */
+static void drain_bins(void **blks, size_t maxblk, size_t *nout, size_t keep_below,
+                       const size_t *keep, size_t nkeep, struct rlimit *save_as) {
+    mallopt(M_MMAP_THRESHOLD, 32 * 1024 * 1024);
+    sfx_cap_as(64 * 1024, save_as);
+    size_t n = 0;
+    for (size_t sz = 16; sz <= 300000 && n < maxblk; sz += 16) {
+        if (sz < keep_below)
+            continue;
+        bool skip = false;
+        for (size_t k = 0; k < nkeep; k++)
+            if (keep[k] == sz)
+                skip = true;
+        /* Sizes above 64 KiB are only drained when explicitly kept
+           out via keep[]; otherwise pre-warmed large chunks (e.g.
+           for getline growth) would be split-consumed here. */
+        if (!skip && sz > 65536) {
+            bool listed = false;
+            for (size_t k = 0; k < nkeep; k++)
+                if (keep[k] == sz)
+                    listed = true;
+            if (!listed)
+                continue;
+        }
+        if (skip)
+            continue;
+        void *q;
+        while (n < maxblk && (q = malloc(sz)) != NULL)
+            blks[n++] = q;
+    }
+    *nout = n;
+    sfx_restore_as(save_as);
+}
+
+/* Second drain pass under the final cap: consumes whatever the
+ * intervening trim/cap calls left in the heap top (up to a page),
+ * which would otherwise satisfy small requests. */
+static void drain_more(void **blks, size_t maxblk, size_t *nout, size_t keep_below,
+                       const size_t *keep, size_t nkeep) {
+    size_t n = *nout;
+    for (size_t sz = 16; sz <= 300000 && n < maxblk; sz += 16) {
+        if (sz < keep_below)
+            continue;
+        bool skip = false;
+        for (size_t k = 0; k < nkeep; k++)
+            if (keep[k] == sz)
+                skip = true;
+        /* Sizes above 64 KiB are only drained when explicitly kept
+           out via keep[]; otherwise pre-warmed large chunks (e.g.
+           for getline growth) would be split-consumed here. */
+        if (!skip && sz > 65536) {
+            bool listed = false;
+            for (size_t k = 0; k < nkeep; k++)
+                if (keep[k] == sz)
+                    listed = true;
+            if (!listed)
+                continue;
+        }
+        if (skip)
+            continue;
+        void *q;
+        while (n < maxblk && (q = malloc(sz)) != NULL)
+            blks[n++] = q;
+    }
+    *nout = n;
+}
+
+static void undrain_bins(void **blks, size_t n) {
+    for (size_t i = 0; i < n; i++)
+        free(blks[i]);
+}
+#endif
+
 static char g_dir[256];
 
 static void write_file(const char *path, const char *content, mode_t mode) {
@@ -722,6 +827,256 @@ int main(void) {
         ad_config_free(NULL); /* NULL-safe */
         ad_config_free(cfg);
         cfg = NULL;
+    }
+
+    /* ---- config edge tranche: leading whitespace, tls key as a
+       directory, secret-file size guard, allocation failures ---- */
+    {
+        ad_config_t *cfg2 = NULL;
+        char body[8192];
+
+        /* leading whitespace before a key line */
+        CHECK(try_load("leading-ws.ini",
+                       "[storage]\n"
+                       "  root = /x\n",
+                       &cfg2) == AD_CFG_OK);
+        ad_config_free(cfg2);
+        cfg2 = NULL;
+
+        /* tls private_key_file pointing at a directory */
+        {
+            int wn = snprintf(body, sizeof(body),
+                              "[storage]\n"
+                              "root = /x\n"
+                              "[tls]\n"
+                              "enabled = yes\n"
+                              "certificate_file = /etc/alldav/cert.pem\n"
+                              "private_key_file = %s\n",
+                              g_dir);
+            CHECK(wn >= 0 && wn < (int)sizeof(body));
+            CHECK(try_load("tlskey-dir.ini", body, &cfg2) == AD_CFG_ERR_SECRET);
+        }
+        /* secret file with invalid size (empty) */
+        {
+            char sec[512];
+            int wn = snprintf(sec, sizeof(sec), "%s/empty-secret", g_dir);
+            CHECK(wn >= 0 && wn < (int)sizeof(sec));
+            write_file(sec, "", 0600);
+            wn = snprintf(body, sizeof(body),
+                          "[storage]\n"
+                          "root = /x\n"
+                          "[auth_ldap]\n"
+                          "bind_password_file = %s\n",
+                          sec);
+            CHECK(wn >= 0 && wn < (int)sizeof(body));
+            CHECK(try_load("secret-empty.ini", body, &cfg2) == AD_CFG_ERR_SECRET);
+        }
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+        {
+            struct rlimit save_as;
+            char *errbuf = malloc(512);
+            CHECK(errbuf != NULL);
+            const size_t keep_file[] = {464}; /* FILE struct chunk */
+            const size_t keep_lines[] = {464, 4096, 8192};
+            const size_t keep_entries[] = {1024, 4096, 8192};
+            void **blks = malloc(2000000 * sizeof(*blks));
+            CHECK(blks != NULL);
+            size_t nblk = 0;
+
+            /* cfg calloc failure (331): drain every class except the
+               FILE struct's, so fopen still succeeds */
+            {
+                char pbuf[512];
+                int wn = snprintf(pbuf, sizeof(pbuf), "%s/minimal.ini", g_dir);
+                CHECK(wn >= 0 && wn < (int)sizeof(pbuf));
+                drain_bins(blks, 2000000, &nblk, 0, keep_file, 1, &save_as);
+                sfx_cap_as(0, &save_as);
+                mallopt(M_MMAP_THRESHOLD, 4096);
+                drain_more(blks, 2000000, &nblk, 0, keep_file, 1);
+                CHECK(ad_config_load(pbuf, &cfg2, errbuf, 512) == AD_CFG_ERR_NOMEM && cfg2 == NULL);
+                sfx_restore_as(&save_as);
+                undrain_bins(blks, nblk);
+                nblk = 0;
+            }
+            /* trim_dup failure (408-412): a 4000-char key makes the
+               trim_dup request (4201) land in a drained class while
+               getline's growth classes, the FILE struct chunk, and
+               the cfg calloc chunk stay available */
+            {
+                const size_t keep_td[] = {1024,  2048,  4096,   8192,  16384,
+                                          32768, 65536, 131072, 262144};
+                char *longkey = malloc(200001);
+                CHECK(longkey != NULL);
+                memset(longkey, 'k', 200000);
+                longkey[200000] = '\0';
+                char *body2 = malloc(200300);
+                CHECK(body2 != NULL);
+                int wn = snprintf(body2, 200300, "[storage]\n%s = /x\n", longkey);
+                CHECK(wn >= 0 && wn < 200300);
+                char pbuf[512];
+                wn = snprintf(pbuf, sizeof(pbuf), "%s/longkey.ini", g_dir);
+                CHECK(wn >= 0 && wn < (int)sizeof(pbuf));
+                write_file(pbuf, body2, 0);
+                /* Pre-warm free chunks at getline's growth sizes so
+                   the 200000-char line parses under cap (its buffer
+                   then holds the large chunk trim_dup needs). The
+                   filler is allocated first so the warmed chunks sit
+                   below it and survive the drain's malloc_trim. */
+                mallopt(M_MMAP_THRESHOLD, 32 * 1024 * 1024);
+                char *warm_filler = malloc(4 * 1024 * 1024);
+                CHECK(warm_filler != NULL);
+                {
+                    const size_t warm[] = {1024,  2048,  4096,   8192,  16384,
+                                           32768, 65536, 131072, 262144};
+                    for (size_t wi = 0; wi < sizeof(warm) / sizeof(warm[0]); wi++) {
+                        void *q = malloc(warm[wi]);
+                        CHECK(q != NULL);
+                        free(q);
+                    }
+                }
+                drain_bins(blks, 2000000, &nblk, 512, keep_td, 9, &save_as);
+                sfx_cap_as(0, &save_as);
+                mallopt(M_MMAP_THRESHOLD, 4096);
+                drain_more(blks, 2000000, &nblk, 512, keep_td, 9);
+                CHECK(ad_config_load(pbuf, &cfg2, errbuf, 512) == AD_CFG_ERR_NOMEM && cfg2 == NULL);
+                sfx_restore_as(&save_as);
+                undrain_bins(blks, nblk);
+                nblk = 0;
+                free(warm_filler);
+                free(longkey);
+                free(body2);
+            }
+            /* cfg_add entry-array realloc failure (153/484): small
+               allocations stay available, the 1536-byte growth dies */
+            {
+                char pbuf[512];
+                int wn = snprintf(pbuf, sizeof(pbuf), "%s/minimal.ini", g_dir);
+                CHECK(wn >= 0 && wn < (int)sizeof(pbuf));
+                drain_bins(blks, 2000000, &nblk, 512, keep_lines, 3, &save_as);
+                sfx_cap_as(0, &save_as);
+                mallopt(M_MMAP_THRESHOLD, 4096);
+                drain_more(blks, 2000000, &nblk, 512, keep_lines, 3);
+                CHECK(ad_config_load(pbuf, &cfg2, errbuf, 512) == AD_CFG_ERR_NOMEM && cfg2 == NULL);
+                sfx_restore_as(&save_as);
+                undrain_bins(blks, nblk);
+                nblk = 0;
+            }
+            /* secret buffer malloc failure (280-283): a 60000-byte
+               secret whose buffer cannot be allocated under cap */
+            {
+                char sec[512];
+                int wn = snprintf(sec, sizeof(sec), "%s/big-secret", g_dir);
+                CHECK(wn >= 0 && wn < (int)sizeof(sec));
+                {
+                    int fd = open(sec, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+                    CHECK(fd >= 0);
+                    char chunk[4096];
+                    memset(chunk, 's', sizeof(chunk));
+                    for (int i = 0; i < 60000 / (int)sizeof(chunk); i++)
+                        CHECK(write(fd, chunk, sizeof(chunk)) == (ssize_t)sizeof(chunk));
+                    CHECK(write(fd, chunk, 60000 % (int)sizeof(chunk)) ==
+                          (ssize_t)(60000 % (int)sizeof(chunk)));
+                    CHECK(close(fd) == 0);
+                    CHECK(chmod(sec, 0600) == 0);
+                }
+                char pbuf[512];
+                wn = snprintf(pbuf, sizeof(pbuf), "%s/secret-big.ini", g_dir);
+                CHECK(wn >= 0 && wn < (int)sizeof(pbuf));
+                {
+                    char body2[1024];
+                    wn = snprintf(body2, sizeof(body2),
+                                  "[storage]\n"
+                                  "root = /x\n"
+                                  "[auth_ldap]\n"
+                                  "bind_password_file = %s\n",
+                                  sec);
+                    CHECK(wn >= 0 && wn < (int)sizeof(body2));
+                    write_file(pbuf, body2, 0);
+                }
+                drain_bins(blks, 2000000, &nblk, 512, keep_entries, 3, &save_as);
+                sfx_cap_as(0, &save_as);
+                mallopt(M_MMAP_THRESHOLD, 4096);
+                drain_more(blks, 2000000, &nblk, 512, keep_entries, 3);
+                CHECK(ad_config_load(pbuf, &cfg2, errbuf, 512) == AD_CFG_ERR_NOMEM && cfg2 == NULL);
+                sfx_restore_as(&save_as);
+                undrain_bins(blks, nblk);
+                nblk = 0;
+            }
+            /* defaults-loop cfg_add failure (509-512): 31 keys loaded
+               (entry array at 31/32), the second defaulted key needs
+               the 32->64 growth whose chunk class is drained */
+            {
+                char sec[512];
+                int wn = snprintf(sec, sizeof(sec), "%s/ok-secret", g_dir);
+                CHECK(wn >= 0 && wn < (int)sizeof(sec));
+                write_file(sec, "s3cr3t", 0600);
+                char body2[4096];
+                wn = snprintf(body2, sizeof(body2),
+                              "[server]\n"
+                              "proxy_protocol = yes\n"
+                              "user = u\n"
+                              "group = g\n"
+                              "job_workers = 2\n"
+                              "job_queue_capacity = 100\n"
+                              "[tls]\n"
+                              "enabled = no\n"
+                              "certificate_file = /c.pem\n"
+                              "private_key_file = /k.pem\n"
+                              "[auth_ldap]\n"
+                              "uri = ldap://127.0.0.1:389\n"
+                              "bind_dn = cn=svc\n"
+                              "bind_password_file = %s\n"
+                              "base_dn = dc=x\n"
+                              "user_filter = (uid={user})\n"
+                              "use_start_tls = yes\n"
+                              "allow_plaintext = no\n"
+                              "[auth_app_password]\n"
+                              "enabled = yes\n"
+                              "store_dir = /tmp/apppw\n"
+                              "[rights]\n"
+                              "type = owner_only\n"
+                              "file = /tmp/rights\n"
+                              "[storage]\n"
+                              "root = /x\n"
+                              "uid = alice\n"
+                              "journal_keep_entries = 5\n"
+                              "[dav]\n"
+                              "mount = /dav\n"
+                              "[nextcloud]\n"
+                              "enabled = no\n"
+                              "user = alice\n"
+                              "[limits]\n"
+                              "max_body_bytes = 1048576\n"
+                              "auth_max_failures = 10\n"
+                              "auth_refill_seconds = 6\n"
+                              "shutdown_timeout = 5\n"
+                              "[log]\n"
+                              "file = /tmp/log.txt\n"
+                              "metrics = no\n",
+                              sec);
+                CHECK(wn >= 0 && wn < (int)sizeof(body2));
+                char pbuf[512];
+                wn = snprintf(pbuf, sizeof(pbuf), "%s/manykeys.ini", g_dir);
+                CHECK(wn >= 0 && wn < (int)sizeof(pbuf));
+                write_file(pbuf, body2, 0);
+                /* sanity: loads fine uncapped */
+                CHECK(ad_config_load(pbuf, &cfg2, errbuf, 512) == AD_CFG_OK && cfg2 != NULL);
+                ad_config_free(cfg2);
+                cfg2 = NULL;
+                drain_bins(blks, 2000000, &nblk, 512, keep_entries, 3, &save_as);
+                sfx_cap_as(0, &save_as);
+                mallopt(M_MMAP_THRESHOLD, 4096);
+                drain_more(blks, 2000000, &nblk, 512, keep_entries, 3);
+                CHECK(ad_config_load(pbuf, &cfg2, errbuf, 512) == AD_CFG_ERR_NOMEM && cfg2 == NULL);
+                sfx_restore_as(&save_as);
+                undrain_bins(blks, nblk);
+                nblk = 0;
+            }
+            free(blks);
+            free(errbuf);
+            mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+        }
+#endif
     }
 
     fprintf(stderr, "test_config: ok\n");
