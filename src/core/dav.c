@@ -1867,12 +1867,18 @@ static bool validate_caldav_put(dav_store_t *store, const dav_request_t *req, da
         store->ops->collection_info && store->ops->collection_info(store, parent, &info) == DAV_OK;
     const char *tag = have_info && info.tag ? info.tag : "";
     bool addrbook = strcmp(tag, "VADDRESSBOOK") == 0;
+    bool calendar = strcmp(tag, "VCALENDAR") == 0;
     /* Generic (untyped) collections: sniff the payload shape so a
-       plain MKCOL address book still gets vCard validation. */
-    if (!addrbook && !tag[0] && req->body && strstr(req->body, "BEGIN:VCARD") &&
-        !strstr(req->body, "BEGIN:VCALENDAR"))
-        addrbook = true;
-    bool calendar = !addrbook;
+       plain MKCOL address book still gets vCard validation and an
+       iCalendar payload still gets calendar validation; any other
+       payload is a plain file and passes untouched. */
+    if (!tag[0]) {
+        bool vlook =
+            req->body && strstr(req->body, "BEGIN:VCARD") && !strstr(req->body, "BEGIN:VCALENDAR");
+        bool clook = req->body && strstr(req->body, "BEGIN:VCALENDAR");
+        addrbook = vlook;
+        calendar = clook;
+    }
     if (calendar && !(store->caps & DAV_CAP_CALDAV))
         calendar = false;
     if (addrbook && !(store->caps & DAV_CAP_CARDDAV))
@@ -1885,6 +1891,14 @@ static bool validate_caldav_put(dav_store_t *store, const dav_request_t *req, da
         dav_collection_info_free(&info);
         dav_err_resp(resp, 413, "C:max-resource-size-exceeded");
         return false;
+    }
+    /* Streamed (fd-backed) bodies have no in-memory bytes to
+       validate; they are stored as sent. (The size cap above still
+       applies.) Parsing req->body here would read past the empty
+       string with body_len length. */
+    if (req->body_fd >= 0 || !req->body) {
+        dav_collection_info_free(&info);
+        return true;
     }
     const char *body = req->body ? req->body : "";
     if (addrbook) {
