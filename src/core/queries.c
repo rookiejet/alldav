@@ -125,7 +125,11 @@ static bool negate_of(const ad_xml_node_t *n) {
 }
 
 static bool test_type_any(const ad_xml_node_t *n) {
-    const char *v = attr_of(n, "test-type");
+    /* RFC 4791 Sec. 9.2: the attribute is "test" ("all" | "any");
+       "test-type" is accepted as a legacy alias. */
+    const char *v = attr_of(n, "test");
+    if (!v)
+        v = attr_of(n, "test-type");
     return v && strcmp(v, "any") == 0;
 }
 

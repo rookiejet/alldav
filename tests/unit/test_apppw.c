@@ -95,6 +95,42 @@ int main(void) {
     CHECK(ad_apppw_add(dir, "bob", "", pw1, &idx) == AD_AUTH_ERR_INVALID);
     CHECK(ad_apppw_verify_user(dir, "../etc", pw1) == AD_AUTH_ERR_INVALID);
 
+    /* corrupt store: malformed lines are skipped, valid lines still
+       verify; a truncated final line does not break the load */
+    {
+        char cpath[512];
+        snprintf(cpath, sizeof(cpath), "%s/carol.apppw", dir);
+        FILE *f = fopen(cpath, "w");
+        CHECK(f != NULL);
+        fputs("garbage-no-tabs\n", f);
+        fputs("\n", f);
+        fputs("only\ttwo\tfields\n", f);
+        /* one well-formed line with a real hash of pw2 */
+        char chash[128];
+        CHECK(ad_app_password_hash(pw2, chash, sizeof(chash)) == AD_AUTH_OK);
+        fprintf(f, "0123456789abcdef\tvalid\t%s\t1700000000\t0\n", chash);
+        /* truncated tail without trailing newline */
+        fputs("truncated-line-no-newline", f);
+        fclose(f);
+        CHECK(ad_apppw_verify_user(dir, "carol", pw2) == AD_AUTH_OK);
+        CHECK(ad_apppw_verify_user(dir, "carol", pw1) == AD_AUTH_ERR_NOTFOUND);
+        ad_apppw_entry_t *ce = NULL;
+        size_t cn = 0;
+        CHECK(ad_apppw_list(dir, "carol", &ce, &cn) == AD_AUTH_OK);
+        CHECK(cn == 1 && strcmp(ce[0].id, "0123456789abcdef") == 0);
+        CHECK(ce[0].created == 1700000000);
+        ad_apppw_entries_free(ce, cn);
+        CHECK(ad_apppw_revoke(dir, "carol", "0123456789abcdef") == AD_AUTH_OK);
+        CHECK(ad_apppw_verify_user(dir, "carol", pw2) == AD_AUTH_ERR_NOTFOUND);
+        /* garbage hash field never verifies */
+        f = fopen(cpath, "w");
+        CHECK(f != NULL);
+        fputs("aaaaaaaaaaaaaaaa\tbadhash\tnot-an-argon2-hash\t1\t0\n", f);
+        fclose(f);
+        CHECK(ad_apppw_verify_user(dir, "carol", pw2) == AD_AUTH_ERR_NOTFOUND);
+        unlink(cpath);
+    }
+
     free(id1);
     free(id2);
     fprintf(stderr, "test_apppw: ok\n");

@@ -197,6 +197,61 @@ int main(void) {
         ad_vdir_set_journal_keep(&v, 0);
     }
 
+    /* paged initial sync: limit truncates and the returned token
+       resumes the listing dump; the final page hands back the plain
+       journal token (no ~offset suffix) */
+    {
+        ad_vdir_changes_t pc;
+        CHECK(ad_vdir_sync_since(&v, "alice", "personal", NULL, 3, &pc) == AD_VDIR_OK);
+        CHECK(pc.count == 3 && pc.truncated);
+        CHECK(pc.token && strstr(pc.token, "~") != NULL);
+        char *page_tok = pc.token;
+        pc.token = NULL;
+        ad_vdir_changes_free(&pc);
+        size_t total = 3;
+        int pages = 1;
+        while (pages < 20) {
+            ad_vdir_changes_t nc;
+            CHECK(ad_vdir_sync_since(&v, "alice", "personal", page_tok, 3, &nc) == AD_VDIR_OK);
+            total += nc.count;
+            pages++;
+            char *nt = nc.token;
+            bool trunc = nc.truncated;
+            nc.token = NULL;
+            ad_vdir_changes_free(&nc);
+            free(page_tok);
+            page_tok = nt;
+            if (!trunc)
+                break;
+        }
+        CHECK(pages >= 2);
+        CHECK(total >= 9);                                /* e1.ics + p0..p7 survive pruning */
+        CHECK(page_tok && strstr(page_tok, "~") == NULL); /* final: plain token */
+        /* the plain token resumes as an empty incremental */
+        ad_vdir_changes_t ic;
+        CHECK(ad_vdir_sync_since(&v, "alice", "personal", page_tok, 0, &ic) == AD_VDIR_OK);
+        CHECK(ic.count == 0);
+        ad_vdir_changes_free(&ic);
+        /* a paged token with a wild offset resumes at the end (no crash) */
+        char *wild = NULL;
+        {
+            /* build "<prefix>~99999" from the plain token's prefix */
+            char *colon = strrchr(page_tok, ':');
+            CHECK(colon != NULL);
+            size_t plen = (size_t)(colon - page_tok) + 1;
+            wild = malloc(plen + 16);
+            CHECK(wild != NULL);
+            memcpy(wild, page_tok, plen);
+            strcpy(wild + plen, "9999~99999");
+        }
+        ad_vdir_changes_t wc;
+        CHECK(ad_vdir_sync_since(&v, "alice", "personal", wild, 0, &wc) == AD_VDIR_OK);
+        CHECK(wc.count == 0);
+        ad_vdir_changes_free(&wc);
+        free(wild);
+        free(page_tok);
+    }
+
     /* cross-user isolation smoke */
     CHECK(ad_vdir_create_collection(&v, "bob", "work", "VADDRESSBOOK", NULL) == AD_VDIR_OK);
     ad_vdir_listing_t bl;

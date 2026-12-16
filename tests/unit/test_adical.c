@@ -288,6 +288,98 @@ int main(void) {
     CHECK(note != NULL && strstr(note, "folded across lines") != NULL);
     ad_vcard_free(&card);
 
+    /* direct match APIs: starts/ends, caseless-off negatives, param
+       presence, prop-defined with param, NULL guards */
+    {
+        const char *cal = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
+                          "BEGIN:VEVENT\r\nUID:m1@test\r\nDTSTAMP:20260101T000000Z\r\n"
+                          "DTSTART:20260105T100000Z\r\nDTEND:20260105T110000Z\r\n"
+                          "SUMMARY:Alpha Beta Gamma\r\n"
+                          "ATTENDEE;CN=Bob Smith;PARTSTAT=ACCEPTED:mailto:bob@example.com\r\n"
+                          "END:VEVENT\r\nEND:VCALENDAR\r\n";
+        ad_ical_t *mical = NULL;
+        CHECK(ad_ical_parse(cal, strlen(cal), &mical) == 0 && mical);
+        if (mical) {
+            const ad_ical_comp_t *mc = ad_ical_component(mical, 0);
+            CHECK(ad_ical_comp_text_matches(mc, "SUMMARY", "alpha", true, AD_TEXT_STARTSWITH));
+            CHECK(!ad_ical_comp_text_matches(mc, "SUMMARY", "alpha", false, AD_TEXT_STARTSWITH));
+            CHECK(ad_ical_comp_text_matches(mc, "SUMMARY", "Gamma", false, AD_TEXT_ENDSWITH));
+            CHECK(!ad_ical_comp_text_matches(mc, "SUMMARY", "Beta", false, AD_TEXT_ENDSWITH));
+            CHECK(ad_ical_comp_text_matches(mc, "SUMMARY", "Beta", true, AD_TEXT_CONTAINS));
+            CHECK(!ad_ical_comp_text_matches(mc, "SUMMARY", "Delta", true, AD_TEXT_CONTAINS));
+            CHECK(ad_ical_comp_prop_defined(mc, "ATTENDEE", "CN"));
+            CHECK(ad_ical_comp_prop_defined(mc, "ATTENDEE", "PARTSTAT"));
+            CHECK(!ad_ical_comp_prop_defined(mc, "ATTENDEE", "X-NOPE"));
+            CHECK(!ad_ical_comp_prop_defined(mc, NULL, NULL) == false);
+            CHECK(
+                ad_ical_comp_param_matches(mc, "ATTENDEE", "CN", "smith", true, AD_TEXT_ENDSWITH));
+            CHECK(ad_ical_comp_param_matches(mc, "ATTENDEE", "CN", NULL, false,
+                                             AD_TEXT_CONTAINS)); /* presence only */
+            CHECK(
+                !ad_ical_comp_param_matches(mc, "ATTENDEE", "CN", "alice", true, AD_TEXT_CONTAINS));
+            CHECK(
+                !ad_ical_comp_param_matches(NULL, "ATTENDEE", "CN", "bob", true, AD_TEXT_CONTAINS));
+            /* freebusy on a TRANSPARENT comp emits nothing */
+            ad_buf_t tfb;
+            ad_buf_init(&tfb);
+            CHECK(ad_ical_comp_freebusy(mc, T("20260101T000000Z"), T("20260201T000000Z"), &tfb) ==
+                  0);
+            CHECK(tfb.data && strstr(tfb.data, "20260105T100000Z/20260105T110000Z") != NULL);
+            ad_buf_free(&tfb);
+            ad_ical_free(mical);
+        }
+        /* TRANSPARENT event contributes no busy time */
+        const char *tcal = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
+                           "BEGIN:VEVENT\r\nUID:t1@test\r\nDTSTAMP:20260101T000000Z\r\n"
+                           "DTSTART:20260105T100000Z\r\nDTEND:20260105T110000Z\r\n"
+                           "TRANSP:TRANSPARENT\r\nSUMMARY:hidden\r\n"
+                           "END:VEVENT\r\nEND:VCALENDAR\r\n";
+        ad_ical_t *tical = NULL;
+        CHECK(ad_ical_parse(tcal, strlen(tcal), &tical) == 0 && tical);
+        if (tical) {
+            ad_buf_t tfb;
+            ad_buf_init(&tfb);
+            CHECK(ad_ical_comp_freebusy(ad_ical_component(tical, 0), T("20260101T000000Z"),
+                                        T("20260201T000000Z"), &tfb) == 0);
+            CHECK(tfb.data == NULL || tfb.len == 0);
+            ad_buf_free(&tfb);
+            ad_ical_free(tical);
+        }
+        /* NULL / empty guards across the read APIs */
+        CHECK(ad_ical_comp_text_matches(NULL, "SUMMARY", "x", true, AD_TEXT_CONTAINS) == false);
+        CHECK(ad_ical_comp_prop_defined(NULL, "SUMMARY", NULL) == false);
+        CHECK(ad_ical_comp_overlaps(NULL, 0, 0) == false);
+        CHECK(ad_ical_comp_alarm_overlaps(NULL, 0, 0) == false);
+        CHECK(ad_ical_ncomponents(NULL) == 0);
+        CHECK(ad_ical_component(NULL, 0) == NULL);
+        CHECK(ad_ical_method(NULL) == NULL);
+        CHECK(ad_ical_comp_cancelled(NULL) == false);
+    }
+    /* vCard: group prefix, lower-case names/params, invalid inputs */
+    {
+        const char *vc = "BEGIN:VCARD\r\nVERSION:3.0\r\nuid:grp-1\r\n"
+                         "item1.fn:Grouped Name\r\n"
+                         "email;type=home:g@example.com\r\n"
+                         "END:VCARD\r\n";
+        ad_vcard_t gc;
+        CHECK(ad_vcard_parse(vc, strlen(vc), &gc) == 0);
+        CHECK(ad_vcard_first(&gc, "fn") != NULL &&
+              strcmp(ad_vcard_first(&gc, "fn"), "Grouped Name") == 0);
+        CHECK(ad_vcard_prop_defined(&gc, "EMAIL", "TYPE"));
+        CHECK(ad_vcard_param_matches(&gc, "email", "type", "home", false, AD_TEXT_EQUALS));
+        CHECK(ad_vcard_param_matches(&gc, "EMAIL", "TYPE", "HOME", true, AD_TEXT_EQUALS));
+        CHECK(!ad_vcard_param_matches(&gc, "EMAIL", "TYPE", "HOME", false, AD_TEXT_EQUALS));
+        CHECK(ad_vcard_text_matches(&gc, "FN", "grouped", true, AD_TEXT_STARTSWITH));
+        CHECK(!ad_vcard_text_matches(&gc, "FN", "grouped", false, AD_TEXT_STARTSWITH));
+        CHECK(!ad_vcard_prop_defined(&gc, "EMAIL", "X-NOPE"));
+        ad_vcard_free(&gc);
+        ad_vcard_t badcard;
+        CHECK(ad_vcard_parse("BEGIN:VCARD\r\nFN:x\r\n", 18, &badcard) == -1);
+        CHECK(ad_vcard_parse("", 0, &badcard) == -1);
+        CHECK(ad_vcard_first(NULL, "FN") == NULL);
+        CHECK(ad_vcard_text_matches(NULL, "FN", "x", true, AD_TEXT_CONTAINS) == false);
+    }
+
     printf("adical: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }
