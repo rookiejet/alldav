@@ -207,12 +207,16 @@ int dav_props_add(dav_prop_list_t *l, const char *qname, const char *ns_uri, con
         free(p->qname);
         free(p->ns_uri);
         free(p->local);
-        free(p->value);
+        p->qname = p->ns_uri = p->local = NULL;
+        /* value stays the caller's on failure (see below) */
         return -1;
     }
     l->nprops++;
     return 0;
 }
+/* Ownership: value moves to the list only on success; on failure
+ * the caller still owns it and must free it (the field copies made
+ * here are released internally). */
 
 int dav_props_set(dav_prop_list_t *l, const char *qname, const char *ns_uri, const char *local,
                   const char *value) {
