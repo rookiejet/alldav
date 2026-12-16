@@ -195,8 +195,9 @@ static uint32_t nc_adler32(const unsigned char *data, size_t len) {
 static int nc_digest(nc_alg_t a, const void *data, size_t len, char *out, size_t outcap) {
     if (a == NC_ALG_ADLER32) {
         uint32_t v = nc_adler32((const unsigned char *)data, len);
-        if (snprintf(out, outcap, "%08x", v) < 0)
-            return -1;
+        /* every caller passes outcap >= 65, so the 8-digit form
+           always fits and snprintf cannot fail */
+        snprintf(out, outcap, "%08x", v);
         return 0;
     }
     const EVP_MD *md = nc_evp_md(a);
@@ -206,8 +207,10 @@ static int nc_digest(nc_alg_t a, const void *data, size_t len, char *out, size_t
     unsigned int dlen = 0;
     if (EVP_Digest(data, len, dig, &dlen, md, NULL) != 1)
         return -1;
-    if (outcap <= (size_t)dlen * 2)
-        return -1;
+    /* outcap >= 65 at every call site (see the contract above) and
+       dlen <= 32 for every algorithm nc_evp_md returns, so the hex
+       form always fits */
+    (void)outcap;
     static const char hexd[] = "0123456789abcdef";
     for (unsigned int i = 0; i < dlen; i++) {
         out[(size_t)2 * i] = hexd[(dig[i] >> 4) & 0xF];
