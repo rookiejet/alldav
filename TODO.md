@@ -59,7 +59,7 @@ list (gate exclusions included, since they are also targets).
   them in agreement).
 - ~~**Coverage goal (DESIGN Sec. 14 ratchet).**~~ **done 2026-12-16**: targets >=90% lines
   on parsers, path handling, auth, and sync logic. Measured
-  2026-12-16: 91.1% overall (13819/15165) clang source-based. Step (1) done: REPORT
+  2026-12-16: 91.2% overall (13823/15159) clang source-based. Step (1) done: REPORT
   dispatch tests (`test_report_queries`) lifted queries.c
   25.1% -> 49.8% and report.c 17.3% -> 51.1% (davcore 57.4% ->
   64.2%). Step (2) largely done 2026-12-15: REPORT surface tests
@@ -195,7 +195,12 @@ list (gate exclusions included, since they are also targets).
   above 90% with a blocking floor at its measured value, so the
   Sec. 14 ratchet goal is met; the floors now guard against
   regression. Remaining TODO items (Deployment, Nextcloud
-  Tier 2) are separately gated.
+  Tier 2) are separately gated. Follow-up push toward 100%
+  begun 2026-12-16: alldav-util reached 100.0% (403/403) first
+  (fault fixtures for buf.c plus removal of three provably dead
+  overflow guards in ad_path_normalize) and its floor rose to
+  100.0. Remaining TODO items (Deployment, Nextcloud Tier 2)
+  are separately gated.
 - ~~**clang-tidy widening.**~~ **done 2026-12-16 (steps 1-3)**:
   the gate now runs bugprone-branch-clone,
   bugprone-assignment-in-if-condition,
