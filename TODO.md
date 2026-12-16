@@ -59,7 +59,7 @@ list (gate exclusions included, since they are also targets).
   them in agreement).
 - **Coverage goal (DESIGN Sec. 14 ratchet).** Targets: >=90% lines
   on parsers, path handling, auth, and sync logic. Measured
-  2026-12-16: 90.6% overall (13662/15079) clang source-based. Step (1) done: REPORT
+  2026-12-16: 90.9% overall (13751/15125) clang source-based. Step (1) done: REPORT
   dispatch tests (`test_report_queries`) lifted queries.c
   25.1% -> 49.8% and report.c 17.3% -> 51.1% (davcore 57.4% ->
   64.2%). Step (2) largely done 2026-12-15: REPORT surface tests
@@ -176,7 +176,15 @@ list (gate exclusions included, since they are also targets).
   RLIMIT_AS allocation-failure sweeps (split growth, read_all,
   list, props lines/escape, store open, vdir spool/sync)
   lifted fs.c 84.3% -> 90.7%; davcore-fs joined BLOCKING_FLOORS
-  at 90.7. Next test target: vdir 87.4%.
+  at 90.7. Vdir tranche done 2026-12-16: corrupt-props JSON
+  edges, journal garbage/prune and token-parse edges, dedup
+  coalescing, RLIMIT_FSIZE props-save failure, and slack-ladder
+  RLIMIT_AS sweeps with mmap-threshold lowering lifted vdir.c
+  to 90.7%; vdir joined BLOCKING_FLOORS at 90.7. The sweeps
+  also exposed unchecked href strdups in the listing/journal/
+  sync builders (NULL href crashed the etag join under OOM);
+  those paths now fail cleanly with NOMEM. Next test target:
+  davappauth 86.5%.
 - ~~**clang-tidy widening.**~~ **done 2026-12-16 (steps 1-3)**:
   the gate now runs bugprone-branch-clone,
   bugprone-assignment-in-if-condition,
