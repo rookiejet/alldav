@@ -626,6 +626,150 @@ static void test_scheduling(void) {
     printf("scheduling ok\n");
 }
 
+static void test_report_queries(void) {
+    /* REPORT dispatch (queries.c/report.c): calendar-multiget,
+     * calendar-query (with expand), and sync-collection on a vdir
+     * store. These paths are otherwise only reached by litmus and
+     * the caldav tester, so ctest replay covered ~17-25% of them. */
+    char tmpl[] = "/tmp/alldav-reporttest-XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    CHECK(dir != NULL);
+    dav_err_t err = DAV_OK;
+    dav_store_t *vs = dav_store_open_vdir(dir, "alice", &err);
+    CHECK(vs != NULL && err == DAV_OK);
+    dav_store_t *save = g_store;
+    g_store = vs;
+    dav_response_t r;
+    CHECK(do_req("MKCALENDAR", "/cal", NULL, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    const char *ev1 = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
+                      "BEGIN:VEVENT\r\nUID:rep-1@test\r\nDTSTAMP:20261215T120000Z\r\n"
+                      "DTSTART:20261216T100000Z\r\nDTEND:20261216T110000Z\r\nSUMMARY:One\r\n"
+                      "ORGANIZER:mailto:alice@localhost\r\n"
+                      "ATTENDEE:mailto:bob@example.com\r\n"
+                      "END:VEVENT\r\n"
+                      "BEGIN:VEVENT\r\nUID:rep-2@test\r\nDTSTAMP:20261215T120000Z\r\n"
+                      "DTSTART:20261217T100000Z\r\nDTEND:20261217T110000Z\r\nSUMMARY:Two\r\n"
+                      "RRULE:FREQ=DAILY;COUNT=3\r\n"
+                      "END:VEVENT\r\nEND:VCALENDAR\r\n";
+    CHECK(do_req("PUT", "/cal/ev1.ics", ev1, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    const char *ev2 = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
+                      "BEGIN:VEVENT\r\nUID:rep-3@test\r\nDTSTAMP:20261215T120000Z\r\n"
+                      "DTSTART:20261220T090000Z\r\nDTEND:20261220T100000Z\r\nSUMMARY:Three\r\n"
+                      "END:VEVENT\r\nEND:VCALENDAR\r\n";
+    CHECK(do_req("PUT", "/cal/ev2.ics", ev2, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+
+    /* calendar-multiget: one hit, one miss */
+    const char *mg = "<?xml version=\"1.0\"?><C:calendar-multiget xmlns:D=\"DAV:\" "
+                     "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop>"
+                     "<D:getetag/><C:calendar-data/></D:prop>"
+                     "<D:href>/cal/ev1.ics</D:href><D:href>/cal/missing.ics</D:href>"
+                     "</C:calendar-multiget>";
+    CHECK(do_req("REPORT", "/cal", mg, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(body_contains(&r, "UID:rep-1@test"));
+    CHECK(body_contains(&r, "404"));
+    dav_response_free(&r);
+
+    /* calendar-query with a time-range filter + expand */
+    const char *cq = "<?xml version=\"1.0\"?><C:calendar-query xmlns:D=\"DAV:\" "
+                     "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop>"
+                     "<D:getetag/><C:calendar-data><C:expand start=\"20261216T000000Z\" "
+                     "end=\"20261219T000000Z\"/></C:calendar-data></D:prop>"
+                     "<C:filter><C:comp-filter name=\"VCALENDAR\"><C:comp-filter "
+                     "name=\"VEVENT\"><C:time-range start=\"20261216T000000Z\" "
+                     "end=\"20261219T000000Z\"/></C:comp-filter></C:comp-filter>"
+                     "</C:filter></C:calendar-query>";
+    const char *hdrs_d1[] = {"Depth: 1"};
+    CHECK(do_req_h("REPORT", "/cal", cq, hdrs_d1, 1, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(body_contains(&r, "rep-1@test"));
+    CHECK(body_contains(&r, "rep-2@test"));
+    dav_response_free(&r);
+
+    /* calendar-query on a missing collection -> 404; on a file -> 403 */
+    CHECK(do_req_h("REPORT", "/nope", cq, hdrs_d1, 1, &r) == DAV_OK);
+    CHECK(r.status == 404);
+    dav_response_free(&r);
+    CHECK(do_req_h("REPORT", "/cal/ev1.ics", cq, hdrs_d1, 1, &r) == DAV_OK);
+    CHECK(r.status == 403);
+    dav_response_free(&r);
+
+    /* sync-collection: full sync, then incremental with the token */
+    const char *sc0 = "<?xml version=\"1.0\"?><D:sync-collection xmlns:D=\"DAV:\">"
+                      "<D:sync-token/><D:sync-level>1</D:sync-level><D:prop>"
+                      "<D:getetag/></D:prop></D:sync-collection>";
+    CHECK(do_req("REPORT", "/cal", sc0, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(body_contains(&r, "ev1.ics"));
+    CHECK(body_contains(&r, "ev2.ics"));
+    CHECK(body_contains(&r, "sync-token"));
+    dav_response_free(&r);
+    /* token from a fresh full sync drives an (empty) incremental */
+    char tokbuf[256];
+    CHECK(do_req("REPORT", "/cal", sc0, &r) == DAV_OK);
+    CHECK(body_contains(&r, "sync-token"));
+    {
+        /* crude token scrape: text between <D:sync-token> and </D:sync-token> */
+        const char *b = r.body.data;
+        const char *s = strstr(b, "<D:sync-token>");
+        CHECK(s != NULL);
+        s += strlen("<D:sync-token>");
+        const char *e = strstr(s, "</D:sync-token>");
+        CHECK(e != NULL && (size_t)(e - s) < sizeof(tokbuf));
+        memcpy(tokbuf, s, (size_t)(e - s));
+        tokbuf[e - s] = '\0';
+    }
+    dav_response_free(&r);
+    char sc1[1024];
+    snprintf(sc1, sizeof(sc1),
+             "<?xml version=\"1.0\"?><D:sync-collection xmlns:D=\"DAV:\">"
+             "<D:sync-token>%s</D:sync-token><D:sync-level>1</D:sync-level>"
+             "<D:prop><D:getetag/></D:prop></D:sync-collection>",
+             tokbuf);
+    CHECK(do_req("REPORT", "/cal", sc1, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    dav_response_free(&r);
+    /* delete one member: incremental sync reports the deletion */
+    CHECK(do_req("DELETE", "/cal/ev2.ics", NULL, &r) == DAV_OK);
+    CHECK(r.status == 204);
+    dav_response_free(&r);
+    CHECK(do_req("REPORT", "/cal", sc1, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(body_contains(&r, "ev2.ics"));
+    CHECK(body_contains(&r, "404"));
+    dav_response_free(&r);
+    /* bad token -> 403 D:valid-sync-token */
+    const char *sc_bad = "<?xml version=\"1.0\"?><D:sync-collection xmlns:D=\"DAV:\">"
+                         "<D:sync-token>bogus-token</D:sync-token><D:sync-level>1</D:sync-level>"
+                         "<D:prop><D:getetag/></D:prop></D:sync-collection>";
+    CHECK(do_req("REPORT", "/cal", sc_bad, &r) == DAV_OK);
+    CHECK(r.status == 403);
+    CHECK(body_contains(&r, "valid-sync-token"));
+    dav_response_free(&r);
+    /* unknown REPORT root -> 501; empty body -> 400 */
+    const char *unk = "<?xml version=\"1.0\"?><D:blah xmlns:D=\"DAV:\"></D:blah>";
+    CHECK(do_req("REPORT", "/cal", unk, &r) == DAV_OK);
+    CHECK(r.status == 501);
+    dav_response_free(&r);
+    CHECK(do_req("REPORT", "/cal", NULL, &r) == DAV_OK);
+    CHECK(r.status == 400);
+    dav_response_free(&r);
+
+    g_store = save;
+    dav_store_close(vs);
+    char cmd[512];
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
+    int rc = system(cmd);
+    (void)rc;
+    printf("report queries ok\n");
+}
+
 static void test_filter_files(void) {
     /* Nextcloud Tier 2: oc:favorite + filter-files REPORT. */
     dav_response_t r;
@@ -1029,6 +1173,7 @@ int main(void) {
 
     test_options();
     test_scheduling();
+    test_report_queries();
     test_filter_files();
     test_quota();
     test_basic_cycle();

@@ -79,9 +79,10 @@ visible in gate output, never silent):
   not fail the gate. The coverage stage emits per-library line
   percentages (ctest replay over the gcc Debug build) into the
   stage log and `$WORK/logs/coverage.txt`, which CI uploads with
-  the gate logs. Measured 2026-12-16: 65.4% overall (7946/12155
-  lines) - davcore-fs 61.8%, davcore 57.4%, adical 65.4%, vdir
-  67.5%, lockdav 72.6%, davxml 70.5%, nextcloud 77.5%,
+  the gate logs. Measured 2026-12-16: 68.1% overall (8281/12159
+  lines) - davcore 64.2% (queries.c 49.8%, report.c 51.1% after
+  the REPORT dispatch tests), davcore-fs 63.5%, adical 65.4%,
+  vdir 67.5%, lockdav 72.6%, davxml 70.5%, nextcloud 77.5%,
   davappauth 77.5%, alldav-util 81.1%, davconfig 79.9%. The
   ratchet plan toward the Sec. 14 targets is in `TODO.md`
   (lift replay coverage first; make a library blocking only

@@ -55,17 +55,19 @@ list (gate exclusions included, since they are also targets).
   build) into the gate log and `$WORK/logs/coverage.txt` (uploaded
   by CI with the gate logs). Measured: 65.4% overall (7946/12155).
 - **Coverage goal (DESIGN Sec. 14 ratchet).** Targets: >=90% lines
-  on parsers, path handling, auth, and sync logic. Current replay
-  gaps: davcore 57.4% (queries.c 25.1%, report.c 17.3% - exercised
-  by litmus/tester, not ctest), davcore-fs 61.8%, adical 65.4%,
-  davxml 70.5%, lockdav 72.6%, davappauth 77.5%, nextcloud 77.5%,
-  davconfig 79.9%, alldav-util 81.1%. Ratchet plan, in order:
-  (1) lift ctest-replay coverage on `queries.c`/`report.c` with
-  dispatch-level unit tests so replay numbers approach litmus/
-  tester reach; (2) add unit tests for parser/path/auth/sync
-  holes (uri, xml, ldap/apppw, vdir sync); (3) once a library
-  crosses 90% on the replay metric, make that library blocking
-  in `stage_coverage` (fail below threshold, never below the
+  on parsers, path handling, auth, and sync logic. Measured
+  2026-12-16: 68.1% overall (8281/12159). Step (1) done: REPORT
+  dispatch tests (`test_report_queries`) lifted queries.c
+  25.1% -> 49.8% and report.c 17.3% -> 51.1% (davcore 57.4% ->
+  64.2%). Remaining gaps: davcore-fs 63.5%, adical 65.4%, vdir
+  67.5%, davxml 70.5%, lockdav 72.6%, davappauth 77.5%,
+  nextcloud 77.5%, davconfig 79.9%, alldav-util 81.1%. Ratchet
+  plan, remaining steps: (2) add unit tests for parser/path/
+  auth/sync holes (uri, xml, ldap/apppw, vdir sync) and the
+  rest of queries.c/report.c (free-busy, addressbook-query,
+  principal search); (3) once a library crosses 90% on the
+  replay metric, make that library blocking in
+  `stage_coverage` (fail below threshold, never below the
   measured floor); (4) track floors in `docs/gates.md` so a
   regression fails loudly instead of silently eroding.
 - ~~**clang-tidy widening.**~~ **done 2026-12-16 (steps 1-3)**:
