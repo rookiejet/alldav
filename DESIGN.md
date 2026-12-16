@@ -335,7 +335,10 @@ features actually pass their gates.
   counterpart on DELETE (Sec. 3.2.1/3.2.2, local arms only).
   `calendar-auto-schedule` is advertised. Cross-user delivery is
   not implemented (single-principal stores; remote recipients get
-  `5.3`/`3.7`), and the inbox/outbox path is vdir-only.
+  `5.3`/`3.7`). Typed collections and the inbox/outbox machinery
+  run on both backends (vdir `.Radicale.props`, fs `.collinfo`
+  sidecar); local-address delivery needs a backend owner id and
+  stays vdir-only.
 
 ## 8. CardDAV (RFC 6352, vCard RFC 6350/2426)
 

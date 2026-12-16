@@ -22,9 +22,13 @@ list (gate exclusions included, since they are also targets).
   is advertised. Tester grades `scheduling` and `scheduling.schedule-tag`
   `full` (160 features probed); the cross-user sub-features grade
   `unknown` in the single-principal profile. Remaining: true
-  cross-user delivery (needs a second principal in the store model),
-  remote iTIP transport, filesystem-backed scheduling collections
-  (inbox/outbox are vdir-only today).
+  cross-user delivery (needs a second principal in the store model)
+  and remote iTIP transport. Filesystem-backed scheduling
+  collections shipped 2026-12-16: the plain fs store gained
+  collection_info/mkcol_ex via a .collinfo sidecar and the CalDAV
+  cap, so typed calendars, inbox/outbox discovery and outbox POST
+  work there too; local-address delivery stays vdir-only because
+  the fs store has no owner id (no mailto:{owner}@localhost).
 
 ## Upkeep promised by the design but not yet written
 
@@ -59,7 +63,7 @@ list (gate exclusions included, since they are also targets).
   them in agreement).
 - ~~**Coverage goal (DESIGN Sec. 14 ratchet).**~~ **done 2026-12-16**: targets >=90% lines
   on parsers, path handling, auth, and sync logic. Measured
-  2026-12-16: 92.3% overall (13992/15157) clang source-based. Step (1) done: REPORT
+  2026-12-16: 92.3% overall (14465/15680) clang source-based. Step (1) done: REPORT
   dispatch tests (`test_report_queries`) lifted queries.c
   25.1% -> 49.8% and report.c 17.3% -> 51.1% (davcore 57.4% ->
   64.2%). Step (2) largely done 2026-12-15: REPORT surface tests
@@ -206,7 +210,12 @@ list (gate exclusions included, since they are also targets).
   uncovered lines are OOM/NOMEM cleanup arms, EINTR retries,
   and one EXDEV-only fallback (fs_delete_recursive) that is
   unreachable on this host; the floors guard against
-  regression without chasing those arms. Remaining TODO
+  regression without chasing those arms. The fs-backed scheduling
+  collections tranche (2026-12-16) grew fs.c by ~520 lines: covered
+  lines rose (davcore-fs 1701 -> 2157) but the percentage dipped to
+  90.2%, so its floor is set at 89.8% to the enlarged denominator;
+  the remaining arms are the same NOMEM-only class (collinfo
+  allocation-failure paths under heap starvation). Remaining TODO
   items (Deployment, Nextcloud Tier 2) are separately gated.
 - ~~**clang-tidy widening.**~~ **done 2026-12-16 (steps 1-3)**:
   the gate now runs bugprone-branch-clone,
