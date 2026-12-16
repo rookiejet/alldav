@@ -5,6 +5,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 #include <unistd.h>
 
 /* If-header parser fuzz/test surface (src/core/internal.h). */
@@ -3558,6 +3560,654 @@ static void test_dav_scheduling2(void) {
     printf("scheduling2 ok\n");
 }
 
+/* ---------- store-ops surface (fs.c): direct ops calls and
+   on-disk fixtures - symlinks, permission errors, sparse
+   oversize members, sidecar formats, deep trees ---------- */
+static void test_store_ops(void) {
+    dav_response_t r;
+    char pathbuf[1024];
+    put("/storeops.txt", "store-ops-body", 201);
+
+    /* content types not covered elsewhere */
+    {
+        static const struct {
+            const char *file;
+            const char *ct;
+        } cts[] = {{"ct2.txt", "text/plain"},
+                   {"ct2.htm", "text/html"},
+                   {"ct2.ics", "text/calendar"},
+                   {"ct2.vcf", "text/vcard"},
+                   {"ct2.JPG", "image/jpeg"}};
+        for (size_t i = 0; i < sizeof(cts) / sizeof(cts[0]); i++) {
+            char pth[64];
+            snprintf(pth, sizeof(pth), "/%s", cts[i].file);
+            put(pth, "x", 201);
+            CHECK(do_req("GET", pth, NULL, &r) == DAV_OK);
+            CHECK(r.status == 200);
+            const char *h = dav_response_header(&r, "Content-Type");
+            CHECK(h && strcmp(h, cts[i].ct) == 0);
+            dav_response_free(&r);
+        }
+        /* dot in a directory component, no extension on the file */
+        CHECK(do_req("MKCOL", "/a.b", NULL, &r) == DAV_OK);
+        dav_response_free(&r);
+        put("/a.b/noext", "x", 201);
+        CHECK(do_req("GET", "/a.b/noext", NULL, &r) == DAV_OK);
+        const char *h = dav_response_header(&r, "Content-Type");
+        CHECK(h && strcmp(h, "application/octet-stream") == 0);
+        dav_response_free(&r);
+    }
+
+    /* direct stat/list/read/open_read argument and error shapes */
+    {
+        dav_meta_t m;
+        dav_meta_init(&m);
+        CHECK(g_store->ops->stat(g_store, "relative", &m) == DAV_ERR_INVALID);
+        dav_meta_free(&m);
+        dav_meta_init(&m);
+        CHECK(g_store->ops->stat(g_store, "/a/../b", &m) == DAV_ERR_INVALID);
+        dav_meta_free(&m);
+        dav_meta_init(&m);
+        CHECK(g_store->ops->stat(g_store, "/.hidden/x", &m) == DAV_ERR_INVALID);
+        dav_meta_free(&m);
+        dav_meta_init(&m);
+        CHECK(g_store->ops->stat(g_store, "//storeops.txt", &m) == DAV_OK);
+        CHECK(m.kind == DAV_RES_FILE);
+        dav_meta_free(&m);
+        dav_meta_init(&m);
+        CHECK(g_store->ops->stat(g_store, "/storeops.txt/", &m) == DAV_OK);
+        dav_meta_free(&m);
+        dav_meta_init(&m);
+        CHECK(g_store->ops->stat(g_store, "/", &m) == DAV_OK);
+        CHECK(m.kind == DAV_RES_COLLECTION && m.etag != NULL);
+        dav_meta_free(&m);
+        /* list on a file / missing dir */
+        dav_meta_t *kids = NULL;
+        size_t nk = 0;
+        CHECK(g_store->ops->list(g_store, "/storeops.txt", &kids, &nk) == DAV_ERR_NOTFOUND);
+        CHECK(g_store->ops->list(g_store, "/missing-dir-xyz", &kids, &nk) == DAV_ERR_NOTFOUND);
+        CHECK(g_store->ops->list(g_store, "relative", &kids, &nk) == DAV_ERR_INVALID);
+        /* root listing sees members with filled metas */
+        CHECK(g_store->ops->list(g_store, "/", &kids, &nk) == DAV_OK);
+        CHECK(nk >= 1);
+        dav_meta_free(&kids[0]);
+        for (size_t i = 0; i < nk; i++)
+            dav_meta_free(&kids[i]);
+        free(kids);
+        /* read_all shapes */
+        ad_buf_t buf;
+        ad_buf_init(&buf);
+        dav_meta_init(&m);
+        CHECK(g_store->ops->read_all(g_store, "/storeops.txt", &buf, &m) == DAV_OK);
+        CHECK(buf.data && strcmp(buf.data, "store-ops-body") == 0);
+        dav_meta_free(&m);
+        ad_buf_free(&buf);
+        ad_buf_init(&buf);
+        CHECK(g_store->ops->read_all(g_store, "/missing.txt", &buf, NULL) == DAV_ERR_NOTFOUND);
+        CHECK(g_store->ops->read_all(g_store, "/no-dir/f.txt", &buf, NULL) == DAV_ERR_NOTFOUND);
+        CHECK(g_store->ops->read_all(g_store, "/", &buf, NULL) == DAV_ERR_INVALID);
+        CHECK(g_store->ops->read_all(g_store, "/litmus", &buf, NULL) == DAV_ERR_INVALID);
+        ad_buf_free(&buf);
+        /* open_read shapes */
+        int fd = -2;
+        dav_err_t oe = DAV_OK;
+        dav_meta_init(&m);
+        CHECK(g_store->ops->open_read(g_store, "/storeops.txt", &fd, &m, &oe) == 0);
+        CHECK(fd >= 0);
+        close(fd);
+        dav_meta_free(&m);
+        dav_meta_init(&m);
+        CHECK(g_store->ops->open_read(g_store, "/missing.txt", &fd, &m, &oe) == -1);
+        CHECK(oe == DAV_ERR_NOTFOUND);
+        dav_meta_free(&m);
+        dav_meta_init(&m);
+        CHECK(g_store->ops->open_read(g_store, "/litmus", &fd, &m, &oe) == -1);
+        CHECK(oe == DAV_ERR_INVALID);
+        dav_meta_free(&m);
+        CHECK(g_store->ops->open_read(g_store, "/", &fd, NULL, &oe) == -1);
+        CHECK(oe == DAV_ERR_INVALID);
+        CHECK(g_store->ops->open_read(g_store, "/litmus", &fd, NULL, &oe) == -1);
+        CHECK(oe == DAV_ERR_INVALID);
+    }
+
+    /* oversize member: sparse 65MiB file - read_all TOO_LARGE,
+     * stat/HEAD still work */
+    {
+        snprintf(pathbuf, sizeof(pathbuf), "%s/big.bin", g_dir);
+        {
+            int bfd = open(pathbuf, O_CREAT | O_WRONLY, 0644);
+            CHECK(bfd >= 0);
+            CHECK(ftruncate(bfd, (off_t)65 * 1024 * 1024) == 0);
+            close(bfd);
+        }
+        ad_buf_t buf;
+        ad_buf_init(&buf);
+        CHECK(g_store->ops->read_all(g_store, "/big.bin", &buf, NULL) == DAV_ERR_TOO_LARGE);
+        ad_buf_free(&buf);
+        CHECK(do_req("HEAD", "/big.bin", NULL, &r) == DAV_OK);
+        CHECK(r.status == 200);
+        const char *cl = dav_response_header(&r, "Content-Length");
+        char want[32];
+        snprintf(want, sizeof(want), "%lld", (long long)65 * 1024 * 1024);
+        CHECK(cl && strcmp(cl, want) == 0);
+        dav_response_free(&r);
+        unlink(pathbuf);
+    }
+
+    /* symlinks are forbidden targets and invisible in listings */
+    {
+        snprintf(pathbuf, sizeof(pathbuf), "%s/link.txt", g_dir);
+        CHECK(symlink("storeops.txt", pathbuf) == 0);
+        CHECK(do_req("GET", "/link.txt", NULL, &r) == DAV_OK);
+        CHECK(r.status == 403);
+        dav_response_free(&r);
+        snprintf(pathbuf, sizeof(pathbuf), "%s/dirlink", g_dir);
+        CHECK(symlink("litmus", pathbuf) == 0);
+        CHECK(do_req("PROPFIND", "/dirlink", NULL, &r) == DAV_OK);
+        /* PROPFIND maps every stat failure to 404 (the symlink is
+           invisible rather than forbidden here; GET above shows 403) */
+        CHECK(r.status == 404);
+        dav_response_free(&r);
+        CHECK(do_req("PROPFIND", "/", NULL, &r) == DAV_OK);
+        CHECK(r.status == 207);
+        CHECK(body_contains(&r, "storeops.txt"));
+        CHECK(!body_contains(&r, "link.txt"));
+        CHECK(!body_contains(&r, "dirlink"));
+        dav_response_free(&r);
+    }
+
+    /* permission errors: EACCES parent on stat (IO), read-only
+     * parent on PUT/COPY/mkcol */
+    {
+        char dpath[1024], fpath[1024];
+        snprintf(dpath, sizeof(dpath), "%s/privdir", g_dir);
+        CHECK(mkdir(dpath, 0755) == 0);
+        snprintf(fpath, sizeof(fpath), "%s/privdir/secret.txt", g_dir);
+        int fd = open(fpath, O_CREAT | O_WRONLY, 0644);
+        CHECK(fd >= 0);
+        CHECK(write(fd, "s", 1) == 1);
+        close(fd);
+        CHECK(chmod(dpath, 0000) == 0);
+        CHECK(do_req("GET", "/privdir/secret.txt", NULL, &r) == DAV_OK);
+        CHECK(r.status == 500); /* EACCES inside resolve_parent -> IO */
+        dav_response_free(&r);
+        CHECK(chmod(dpath, 0755) == 0);
+        /* read-only parent: PUT 500, COPY 500, mkcol IO */
+        CHECK(chmod(dpath, 0555) == 0);
+        CHECK(do_req("PUT", "/privdir/new.txt", "x", &r) == DAV_OK);
+        CHECK(r.status == 500);
+        dav_response_free(&r);
+        CHECK(g_store->ops->mkcol(g_store, "/privdir/sub") == DAV_ERR_IO);
+        CHECK(chmod(dpath, 0755) == 0);
+    }
+    /* COPY into a read-only parent via dispatch (Destination) */
+    {
+        const char *hdrs[] = {"Destination: /privdir/copied.txt"};
+        snprintf(pathbuf, sizeof(pathbuf), "%s/privdir", g_dir);
+        CHECK(chmod(pathbuf, 0555) == 0);
+        CHECK(do_req_h("COPY", "/storeops.txt", NULL, hdrs, 1, &r) == DAV_OK);
+        CHECK(r.status == 500);
+        dav_response_free(&r);
+        CHECK(chmod(pathbuf, 0755) == 0);
+    }
+    /* COPY a collection whose child file is unreadable -> 500 */
+    {
+        char dpath[1024], fpath[1024];
+        snprintf(dpath, sizeof(dpath), "%s/treeu", g_dir);
+        CHECK(mkdir(dpath, 0755) == 0);
+        snprintf(fpath, sizeof(fpath), "%s/treeu/inner.txt", g_dir);
+        int fd = open(fpath, O_CREAT | O_WRONLY, 0644);
+        CHECK(fd >= 0);
+        CHECK(write(fd, "u", 1) == 1);
+        close(fd);
+        CHECK(chmod(fpath, 0000) == 0);
+        CHECK(do_req("COPY", "/treeu", NULL, &r) == DAV_OK); /* no Destination: 400 guard first */
+        CHECK(r.status == 400);
+        dav_response_free(&r);
+        const char *hdrs[] = {"Destination: /treeu-copy"};
+        CHECK(do_req_h("COPY", "/treeu", NULL, hdrs, 1, &r) == DAV_OK);
+        CHECK(r.status == 500);
+        dav_response_free(&r);
+        CHECK(chmod(fpath, 0644) == 0);
+    }
+
+    /* direct mkcol/remove/move/copy/write shapes */
+    {
+        CHECK(g_store->ops->mkcol(g_store, "/") == DAV_ERR_INVALID);
+        CHECK(g_store->ops->mkcol(g_store, "/litmus") == DAV_ERR_EXISTS);
+        CHECK(g_store->ops->mkcol(g_store, "/newdir-ops") == DAV_OK);
+        CHECK(g_store->ops->remove(g_store, "/newdir-ops") == DAV_OK);
+        CHECK(g_store->ops->remove(g_store, "/") == DAV_ERR_INVALID);
+        CHECK(g_store->ops->remove(g_store, "/missing.txt") == DAV_ERR_NOTFOUND);
+        /* remove of a non-empty directory fails (IO) */
+        char dpath[1024];
+        snprintf(dpath, sizeof(dpath), "%s/nonempty", g_dir);
+        CHECK(mkdir(dpath, 0755) == 0);
+        char kpath[1024];
+        snprintf(kpath, sizeof(kpath), "%s/nonempty/kid.txt", g_dir);
+        int fd = open(kpath, O_CREAT | O_WRONLY, 0644);
+        CHECK(fd >= 0);
+        close(fd);
+        CHECK(g_store->ops->remove(g_store, "/nonempty") == DAV_ERR_IO);
+        CHECK(g_store->ops->remove(g_store, "/nonempty/kid.txt") == DAV_OK);
+        CHECK(g_store->ops->remove(g_store, "/nonempty") == DAV_OK);
+        /* move shapes */
+        CHECK(g_store->ops->move(g_store, "relative", "/x.txt", false) == DAV_ERR_INVALID);
+        CHECK(g_store->ops->move(g_store, "/missing.txt", "/x.txt", false) == DAV_ERR_NOTFOUND);
+        CHECK(g_store->ops->move(g_store, "/storeops.txt", "/nodir-xyz/x.txt", false) ==
+              DAV_ERR_NOTFOUND);
+        /* copy shapes */
+        CHECK(g_store->ops->copy(g_store, "/storeops.txt", "/storeops.txt", false, 1) ==
+              DAV_ERR_EXISTS);
+        CHECK(g_store->ops->copy(g_store, "/missing.txt", "/copy-x.txt", false, 1) ==
+              DAV_ERR_NOTFOUND);
+        CHECK(g_store->ops->copy(g_store, "/storeops.txt", "", false, 1) == DAV_ERR_INVALID);
+        CHECK(g_store->ops->copy(g_store, "/litmus", "", false, 1) == DAV_ERR_INVALID);
+        /* write_new shapes */
+        CHECK(g_store->ops->write_new(g_store, "/", "x", 1, NULL) == DAV_ERR_INVALID);
+        CHECK(g_store->ops->write_new(g_store, "/nodir-xyz/x.txt", "x", 1, NULL) ==
+              DAV_ERR_NOTFOUND);
+    }
+
+    /* write_new_fd: short spool and pipe source */
+    {
+        char tmpl2[] = "/tmp/alldav-shortspool-XXXXXX";
+        int tfd = mkstemp(tmpl2);
+        CHECK(tfd >= 0);
+        CHECK(write(tfd, "abc", 3) == 3);
+        CHECK(g_store->ops->write_new_fd(g_store, "/short.txt", tfd, 100, NULL) == DAV_ERR_IO);
+        close(tfd);
+        unlink(tmpl2);
+        dav_meta_t m;
+        dav_meta_init(&m);
+        CHECK(g_store->ops->stat(g_store, "/short.txt", &m) == DAV_ERR_NOTFOUND);
+        dav_meta_free(&m);
+        int pfd2[2];
+        CHECK(pipe(pfd2) == 0);
+        CHECK(write(pfd2[1], "x", 1) == 1);
+        CHECK(g_store->ops->write_new_fd(g_store, "/pipe.txt", pfd2[0], 1, NULL) == DAV_ERR_IO);
+        close(pfd2[0]);
+        close(pfd2[1]);
+    }
+
+    /* deep tree (>16 segments exercises split growth) */
+    {
+        char deep[1024];
+        snprintf(deep, sizeof(deep), "%s", g_dir);
+        char rel[512] = "";
+        for (int i = 0; i < 20; i++) {
+            char seg[16];
+            snprintf(seg, sizeof(seg), "/d%02d", i);
+            strncat(deep, seg, sizeof(deep) - strlen(deep) - 1);
+            strncat(rel, seg, sizeof(rel) - strlen(rel) - 1);
+            CHECK(mkdir(deep, 0755) == 0);
+        }
+        char target[600];
+        snprintf(target, sizeof(target), "%s/deep.txt", rel);
+        put(target, "deep", 201);
+        CHECK(do_req("GET", target, NULL, &r) == DAV_OK);
+        CHECK(r.status == 200);
+        CHECK(body_contains(&r, "deep"));
+        dav_response_free(&r);
+        CHECK(do_req("DELETE", rel, NULL, &r) == DAV_OK);
+        CHECK(r.status == 204);
+        dav_response_free(&r);
+    }
+
+    /* sidecar formats: legacy two-field lines, trailing-backslash
+       unescape, prop cap, unreadable/readonly sidecars */
+    {
+        put("/leg.txt", "legacy", 201);
+        char sp[1024];
+        snprintf(sp, sizeof(sp), "%s/.alldav.d/leg.txt.props", g_dir);
+        /* ensure the sidecar dir exists (created lazily by props_set) */
+        {
+            char dd[1024];
+            snprintf(dd, sizeof(dd), "%s/.alldav.d", g_dir);
+            mkdir(dd, 0755);
+        }
+        FILE *f = fopen(sp, "w");
+        CHECK(f != NULL);
+        fputs("Z:author\tlegacy-val\n", f);
+        fputs("urn:test:z\tZ:note\tcurrent-val\n", f);
+        fputs("urn:test:z\tZ:trail\tends-with-backslash\\\n", f);
+        fclose(f);
+        const char *pf = "<?xml version=\"1.0\"?><D:propfind xmlns:D=\"DAV:\">"
+                         "<D:prop><author/><Z:note xmlns:Z=\"urn:test:z\"/>"
+                         "<Z:trail xmlns:Z=\"urn:test:z\"/></D:prop></D:propfind>";
+        CHECK(do_req("PROPFIND", "/leg.txt", pf, &r) == DAV_OK);
+        CHECK(r.status == 207);
+        CHECK(body_contains(&r, "legacy-val"));
+        CHECK(body_contains(&r, "current-val"));
+        CHECK(body_contains(&r, "ends-with-backslash\\"));
+        dav_response_free(&r);
+        /* replace the legacy line in place: a stored legacy qname
+           (prefix kept, no ns field) only matches a set whose ns is
+           empty - expressible through the ops API directly */
+        const char *pp = "<?xml version=\"1.0\"?><D:propertyupdate xmlns:D=\"DAV:\">"
+                         "<D:set><D:prop><author>newauthor</author></D:prop></D:set>"
+                         "</D:propertyupdate>";
+        CHECK(g_store->ops->props_set(g_store, "/leg.txt", "Z:author", "", "author", "newauthor") ==
+              DAV_OK);
+        CHECK(do_req("PROPFIND", "/leg.txt", pf, &r) == DAV_OK);
+        CHECK(body_contains(&r, "newauthor"));
+        CHECK(!body_contains(&r, "legacy-val"));
+        dav_response_free(&r);
+        /* unreadable sidecar: reads skip dead props, writes fail 500 */
+        CHECK(chmod(sp, 0000) == 0);
+        CHECK(do_req("PROPFIND", "/leg.txt", pf, &r) == DAV_OK);
+        CHECK(r.status == 207);
+        CHECK(!body_contains(&r, "current-val"));
+        dav_response_free(&r);
+        CHECK(do_req("PROPPATCH", "/leg.txt", pp, &r) == DAV_OK);
+        CHECK(r.status == 207);
+        CHECK(body_contains(&r, "500"));
+        dav_response_free(&r);
+        CHECK(chmod(sp, 0444) == 0);
+        const char *pp2 = "<?xml version=\"1.0\"?><D:propertyupdate xmlns:D=\"DAV:\">"
+                          "<D:set><D:prop><Z:other xmlns:Z=\"urn:test:z\">w</Z:other>"
+                          "</D:prop></D:set></D:propertyupdate>";
+        CHECK(do_req("PROPPATCH", "/leg.txt", pp2, &r) == DAV_OK);
+        CHECK(r.status == 207);
+        CHECK(body_contains(&r, "500")); /* fopen("w") on the readonly sidecar fails */
+        dav_response_free(&r);
+        CHECK(chmod(sp, 0644) == 0);
+        /* prop cap: >DAV_MAX_PROPS lines make the whole read fail */
+        f = fopen(sp, "w");
+        CHECK(f != NULL);
+        for (int i = 0; i < DAV_MAX_PROPS + 2; i++)
+            fprintf(f, "urn:test:z\tZ:p%d\tuniqval%d\n", i, i);
+        fclose(f);
+        CHECK(do_req("PROPFIND", "/leg.txt", pf, &r) == DAV_OK);
+        CHECK(r.status == 207);
+        CHECK(!body_contains(&r, "uniqval0"));
+        dav_response_free(&r);
+        unlink(sp);
+    }
+
+    /* dead props on the root collection itself */
+    {
+        const char *pp = "<?xml version=\"1.0\"?><D:propertyupdate xmlns:D=\"DAV:\">"
+                         "<D:set><D:prop><Z:rootprop xmlns:Z=\"urn:test:z\">rootval</Z:rootprop>"
+                         "</D:prop></D:set></D:propertyupdate>";
+        CHECK(do_req("PROPPATCH", "/", pp, &r) == DAV_OK);
+        CHECK(r.status == 207);
+        dav_response_free(&r);
+        CHECK(do_req("PROPFIND", "/", NULL, &r) == DAV_OK);
+        CHECK(r.status == 207);
+        CHECK(body_contains(&r, "rootval"));
+        CHECK(body_contains(&r, "storeops.txt"));
+        dav_response_free(&r);
+    }
+
+    /* open-error shapes */
+    {
+        dav_err_t e = DAV_OK;
+        CHECK(dav_store_open_fs("", &e) == NULL && e == DAV_ERR_INVALID);
+        CHECK(dav_store_open_fs(NULL, NULL) == NULL);
+        char fpath[1024];
+        snprintf(fpath, sizeof(fpath), "%s/storeops.txt/sub", g_dir);
+        CHECK(dav_store_open_fs(fpath, &e) == NULL && e == DAV_ERR_IO);
+        static char longr[4200];
+        memset(longr, 'a', sizeof(longr) - 1);
+        longr[0] = '/';
+        longr[sizeof(longr) - 1] = '\0';
+        CHECK(dav_store_open_fs(longr, &e) == NULL && e == DAV_ERR_IO);
+        CHECK(dav_store_open_vdir(NULL, "alice", &e) == NULL && e == DAV_ERR_INVALID);
+        CHECK(dav_store_open_vdir(g_dir, "", &e) == NULL && e == DAV_ERR_INVALID);
+        snprintf(fpath, sizeof(fpath), "%s/storeops.txt", g_dir);
+        CHECK(dav_store_open_vdir(fpath, "alice", &e) == NULL && e == DAV_ERR_IO);
+        /* trailing slashes on the root are trimmed */
+        {
+            char withslash[1024];
+            snprintf(withslash, sizeof(withslash), "%s///", g_dir);
+            dav_store_t *alt = dav_store_open_fs(withslash, &e);
+            CHECK(alt != NULL && e == DAV_OK);
+            dav_meta_t m;
+            dav_meta_init(&m);
+            CHECK(alt->ops->stat(alt, "/storeops.txt", &m) == DAV_OK);
+            dav_meta_free(&m);
+            dav_store_close(alt);
+        }
+        dav_store_close(NULL);
+    }
+    printf("store ops ok\n");
+}
+
+/* ---------- vdir store ops: depth routing, member sidecars,
+   collection copy carries, rm-tree depth guard ---------- */
+static void test_store_ops_vdir(void) {
+    char tmpl[] = "/tmp/alldav-sopsv-XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    CHECK(dir != NULL);
+    dav_err_t err = DAV_OK;
+    dav_store_t *vs = dav_store_open_vdir(dir, "alice", &err);
+    CHECK(vs != NULL && err == DAV_OK);
+    dav_store_t *save = g_store;
+    g_store = vs;
+    dav_response_t r;
+    char pathbuf[1024];
+
+    CHECK(do_req("MKCALENDAR", "/calS", NULL, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    /* depth-1 plain file goes through the fs fallback writer */
+    put("/rootfile.txt", "rootlevel", 201);
+    CHECK(do_req("GET", "/rootfile.txt", NULL, &r) == DAV_OK);
+    CHECK(body_contains(&r, "rootlevel"));
+    dav_response_free(&r);
+    CHECK(do_req("DELETE", "/rootfile.txt", NULL, &r) == DAV_OK);
+    CHECK(r.status == 204);
+    dav_response_free(&r);
+    /* vdir_write_new_fd spool errors (direct ops) */
+    {
+        int pfd2[2];
+        CHECK(pipe(pfd2) == 0);
+        CHECK(write(pfd2[1], "x", 1) == 1);
+        CHECK(vs->ops->write_new_fd(vs, "/calS/pipe.ics", pfd2[0], 1, NULL) == DAV_ERR_IO);
+        close(pfd2[0]);
+        close(pfd2[1]);
+        char tmpl2[] = "/tmp/alldav-vshort-XXXXXX";
+        int tfd = mkstemp(tmpl2);
+        CHECK(tfd >= 0);
+        CHECK(write(tfd, "abc", 3) == 3);
+        CHECK(vs->ops->write_new_fd(vs, "/calS/short.ics", tfd, 100, NULL) == DAV_ERR_IO);
+        close(tfd);
+        unlink(tmpl2);
+    }
+    /* depth-2 subcollection: create, populate, delete */
+    CHECK(do_req("MKCOL", "/calS/sub", NULL, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    put("/calS/sub/f.txt", "f", 201);
+    CHECK(do_req("DELETE", "/calS/sub", NULL, &r) == DAV_OK);
+    CHECK(r.status == 204);
+    dav_response_free(&r);
+    CHECK(do_req("GET", "/calS/sub/f.txt", NULL, &r) == DAV_OK);
+    CHECK(r.status == 404);
+    dav_response_free(&r);
+    /* member delete removes its fs sidecar too */
+    put("/calS/m1.txt",
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
+        "BEGIN:VEVENT\r\nUID:m1@test\r\nDTSTAMP:20261215T120000Z\r\n"
+        "DTSTART:20261216T100000Z\r\nDTEND:20261216T110000Z\r\nSUMMARY:m1\r\n"
+        "END:VEVENT\r\nEND:VCALENDAR\r\n",
+        201);
+    {
+        const char *pp = "<?xml version=\"1.0\"?><D:propertyupdate xmlns:D=\"DAV:\">"
+                         "<D:set><D:prop><Z:tag xmlns:Z=\"urn:test:z\">keepme</Z:tag>"
+                         "</D:prop></D:set></D:propertyupdate>";
+        CHECK(do_req("PROPPATCH", "/calS/m1.txt", pp, &r) == DAV_OK);
+        dav_response_free(&r);
+        snprintf(pathbuf, sizeof(pathbuf), "%s/collection-root/alice/calS/.alldav.d/m1.txt.props",
+                 dir);
+        CHECK(access(pathbuf, F_OK) == 0);
+    }
+    CHECK(do_req("DELETE", "/calS/m1.txt", NULL, &r) == DAV_OK);
+    CHECK(r.status == 204);
+    dav_response_free(&r);
+    CHECK(access(pathbuf, F_OK) != 0);
+    /* direct vdir ops error shapes */
+    {
+        CHECK(vs->ops->remove(vs, "/calS/missing.ics") == DAV_ERR_NOTFOUND);
+        CHECK(vs->ops->move(vs, "/calS/x.ics", "/x.txt", false) == DAV_ERR_INVALID);
+        CHECK(vs->ops->copy(vs, "/calS/x.ics", "/x.txt", false, 1) == DAV_ERR_INVALID);
+        put("/calS/mv.ics",
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
+            "BEGIN:VEVENT\r\nUID:mv@test\r\nDTSTAMP:20261215T120000Z\r\n"
+            "DTSTART:20261216T100000Z\r\nDTEND:20261216T110000Z\r\nSUMMARY:mv\r\n"
+            "END:VEVENT\r\nEND:VCALENDAR\r\n",
+            201);
+        CHECK(vs->ops->move(vs, "/calS/mv.ics", "/nocal/x.ics", false) == DAV_ERR_NOTFOUND);
+        CHECK(vs->ops->copy(vs, "/calS/mv.ics", "/nocal/x.ics", false, 1) == DAV_ERR_NOTFOUND);
+        CHECK(vs->ops->mkcol_ex(vs, "/", "VCALENDAR", NULL) == DAV_OK);
+        CHECK(vs->ops->mkcol_ex(vs, "/", NULL, NULL) == DAV_ERR_EXISTS);
+        CHECK(vs->ops->mkcol_ex(vs, "/calS", "VCALENDAR", NULL) == DAV_ERR_EXISTS);
+        CHECK(vs->ops->mkcol_ex(vs, "/calS/plain-sub", NULL, NULL) == DAV_OK);
+        dav_collection_info_t ci;
+        dav_collection_info_init(&ci);
+        CHECK(vs->ops->collection_info(vs, "/missing-coll", &ci) == DAV_ERR_NOTFOUND);
+        dav_collection_info_free(&ci);
+        dav_collection_info_init(&ci);
+        CHECK(vs->ops->collection_info(vs, "/a/b", &ci) == DAV_OK);
+        CHECK(ci.tag != NULL && ci.tag[0] == '\0');
+        dav_collection_info_free(&ci);
+        char *tok = NULL;
+        CHECK(vs->ops->sync_token_current(vs, "/", &tok) == DAV_ERR_NOSUPP);
+        CHECK(tok == NULL);
+        CHECK(vs->ops->sync_token_current(vs, "/a/b", &tok) == DAV_ERR_INVALID);
+        char *oid = NULL;
+        CHECK(vs->ops->owner_id(vs, &oid) == DAV_OK);
+        CHECK(oid && strcmp(oid, "alice") == 0);
+        free(oid);
+    }
+    /* COPY of a member whose sidecar is unreadable: the copy
+       succeeds, the sidecar is silently not carried */
+    {
+        const char *pp = "<?xml version=\"1.0\"?><D:propertyupdate xmlns:D=\"DAV:\">"
+                         "<D:set><D:prop><Z:tag xmlns:Z=\"urn:test:z\">carryme</Z:tag>"
+                         "</D:prop></D:set></D:propertyupdate>";
+        CHECK(do_req("PROPPATCH", "/calS/mv.ics", pp, &r) == DAV_OK);
+        dav_response_free(&r);
+        snprintf(pathbuf, sizeof(pathbuf), "%s/collection-root/alice/calS/.alldav.d/mv.ics.props",
+                 dir);
+        CHECK(access(pathbuf, F_OK) == 0);
+        CHECK(chmod(pathbuf, 0000) == 0);
+        const char *hdrs[] = {"Destination: /calS/mv-copy.ics"};
+        CHECK(do_req_h("COPY", "/calS/mv.ics", NULL, hdrs, 1, &r) == DAV_OK);
+        CHECK(r.status == 201);
+        dav_response_free(&r);
+        CHECK(chmod(pathbuf, 0644) == 0);
+        CHECK(do_req("PROPFIND", "/calS/mv-copy.ics", NULL, &r) == DAV_OK);
+        CHECK(r.status == 207);
+        CHECK(!body_contains(&r, "carryme"));
+        dav_response_free(&r);
+    }
+    /* collection COPY carries .Radicale.props and the fs sidecar */
+    {
+        const char *pp = "<?xml version=\"1.0\"?><D:propertyupdate xmlns:D=\"DAV:\">"
+                         "<D:set><D:prop><D:displayname>Props Cal</D:displayname>"
+                         "</D:prop></D:set></D:propertyupdate>";
+        CHECK(do_req("PROPPATCH", "/calS", pp, &r) == DAV_OK);
+        dav_response_free(&r);
+        const char *pp2 = "<?xml version=\"1.0\"?><D:propertyupdate xmlns:D=\"DAV:\">"
+                          "<D:set><D:prop><Z:extra xmlns:Z=\"urn:test:z\">sidecarry</Z:extra>"
+                          "</D:prop></D:set></D:propertyupdate>";
+        CHECK(do_req("PROPPATCH", "/calS", pp2, &r) == DAV_OK);
+        dav_response_free(&r);
+        const char *cp[] = {"Destination: /calQ"};
+        CHECK(do_req_h("COPY", "/calS", NULL, cp, 1, &r) == DAV_OK);
+        CHECK(r.status == 201);
+        dav_response_free(&r);
+        const char *pf = "<?xml version=\"1.0\"?><D:propfind xmlns:D=\"DAV:\">"
+                         "<D:prop><D:displayname/><Z:extra xmlns:Z=\"urn:test:z\"/>"
+                         "</D:prop></D:propfind>";
+        const char *d0[] = {"Depth: 0"};
+        CHECK(do_req_h("PROPFIND", "/calQ", pf, d0, 1, &r) == DAV_OK);
+        CHECK(body_contains(&r, "Props Cal"));
+        CHECK(body_contains(&r, "sidecarry"));
+        dav_response_free(&r);
+        /* Depth: 0 copy of the collection carries the sidecar too */
+        const char *cp0[] = {"Destination: /calR", "Depth: 0"};
+        CHECK(do_req_h("COPY", "/calS", NULL, cp0, 2, &r) == DAV_OK);
+        CHECK(r.status == 201);
+        dav_response_free(&r);
+        CHECK(do_req_h("PROPFIND", "/calR", pf, d0, 1, &r) == DAV_OK);
+        CHECK(body_contains(&r, "sidecarry"));
+        dav_response_free(&r);
+    }
+    /* unreadable vdir member: listing still shows it (identity etag) */
+    {
+        put("/calS/noperm.txt",
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
+            "BEGIN:VEVENT\r\nUID:np@test\r\nDTSTAMP:20261215T120000Z\r\n"
+            "DTSTART:20261216T100000Z\r\nDTEND:20261216T110000Z\r\nSUMMARY:np\r\n"
+            "END:VEVENT\r\nEND:VCALENDAR\r\n",
+            201);
+        snprintf(pathbuf, sizeof(pathbuf), "%s/collection-root/alice/calS/noperm.txt", dir);
+        CHECK(chmod(pathbuf, 0000) == 0);
+        const char *d1[] = {"Depth: 1"};
+        CHECK(do_req_h("PROPFIND", "/calS", NULL, d1, 1, &r) == DAV_OK);
+        CHECK(r.status == 207);
+        CHECK(body_contains(&r, "noperm.txt"));
+        dav_response_free(&r);
+        CHECK(chmod(pathbuf, 0644) == 0);
+    }
+    /* oversize vdir member: identity etag path (no content hash) */
+    {
+        snprintf(pathbuf, sizeof(pathbuf), "%s/collection-root/alice/calS/big.ics", dir);
+        {
+            int bfd = open(pathbuf, O_CREAT | O_WRONLY, 0644);
+            CHECK(bfd >= 0);
+            CHECK(ftruncate(bfd, (off_t)65 * 1024 * 1024) == 0);
+            close(bfd);
+        }
+        CHECK(do_req("HEAD", "/calS/big.ics", NULL, &r) == DAV_OK);
+        CHECK(r.status == 200);
+        const char *cl = dav_response_header(&r, "Content-Length");
+        char want[32];
+        snprintf(want, sizeof(want), "%lld", (long long)65 * 1024 * 1024);
+        CHECK(cl && strcmp(cl, want) == 0);
+        dav_response_free(&r);
+        const char *d1[] = {"Depth: 1"};
+        CHECK(do_req_h("PROPFIND", "/calS", NULL, d1, 1, &r) == DAV_OK);
+        CHECK(r.status == 207);
+        CHECK(body_contains(&r, "big.ics"));
+        dav_response_free(&r);
+    }
+    /* rm-tree depth guard: a .Radicale.cache nested past depth 12
+       makes the collection delete fail (500), then cleans up */
+    {
+        CHECK(do_req("MKCALENDAR", "/deepc", NULL, &r) == DAV_OK);
+        dav_response_free(&r);
+        char cache[1024];
+        snprintf(cache, sizeof(cache), "%s/collection-root/alice/deepc/.Radicale.cache", dir);
+        char cur[1200];
+        snprintf(cur, sizeof(cur), "%s", cache);
+        CHECK(mkdir(cur, 0755) == 0);
+        for (int i = 0; i < 14; i++) {
+            strncat(cur, "/d", sizeof(cur) - strlen(cur) - 1);
+            CHECK(mkdir(cur, 0755) == 0);
+        }
+        CHECK(do_req("DELETE", "/deepc", NULL, &r) == DAV_OK);
+        CHECK(r.status == 500);
+        dav_response_free(&r);
+        char cmd[1400];
+        snprintf(cmd, sizeof(cmd), "rm -rf '%s'", cache);
+        CHECK(system(cmd) == 0);
+        CHECK(do_req("DELETE", "/deepc", NULL, &r) == DAV_OK);
+        CHECK(r.status == 204);
+        dav_response_free(&r);
+    }
+    g_store = save;
+    dav_store_close(vs);
+    char cmd[512];
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
+    int rc = system(cmd);
+    (void)rc;
+    printf("store ops vdir ok\n");
+}
+
 int main(void) {
     char tmpl[] = "/tmp/alldav-davtest-XXXXXX";
     char *dir = mkdtemp(tmpl);
@@ -3589,6 +4239,8 @@ int main(void) {
     test_dav_put_validation();
     test_dav_mkcol_bodies();
     test_dav_scheduling2();
+    test_store_ops();
+    test_store_ops_vdir();
 
     dav_store_close(g_store);
     char cmd[512];
