@@ -4,39 +4,47 @@
 # are accepting (Type=notify), and STOPPING=1 when SIGTERM begins
 # the graceful drain ([limits] shutdown_timeout bounds it).
 # ExecReload delivers SIGHUP: [log], [limits] (body cap, auth rate
-# limit) and [rights] reload live; a bad reload keeps the running
-# settings.
+# limit, quota) and [rights] reload live; a bad reload keeps the
+# running settings.
 #
 # Hardening, per DESIGN Sec. 12: NoNewPrivileges, ProtectSystem=strict
-# with read-write access only to StateDirectory, PrivateTmp, and a
-# restricted SystemCallFilter for the syscalls the engine uses.
+# with read-write access only to the state and log directories,
+# PrivateTmp, and a restricted SystemCallFilter for the syscalls
+# the engine uses.
+#
+# Installed disabled (systemd preset). Enable deliberately after
+# editing @CMAKE_INSTALL_FULL_SYSCONFDIR@/alldav/alldavd.ini:
+#   systemctl enable --now alldavd
 
 [Unit]
 Description=alldav DAV server (CalDAV/CardDAV/WebDAV)
-Documentation=file:///usr/share/doc/alldav/DESIGN.md
 After=network.target
 Wants=network.target
 
 [Service]
 Type=notify
-ExecStart=/usr/libexec/alldavd /etc/alldav/alldavd.ini
+ExecStart=@CMAKE_INSTALL_FULL_BINDIR@/alldavd @CMAKE_INSTALL_FULL_SYSCONFDIR@/alldav/alldavd.ini
 ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=2s
 
-# Run as a dedicated system user; StateDirectory creates
-# /var/lib/alldav owned by this user (the daemon's storage root
-# default). Do not use RuntimeDirectory for the storage root: it is
-# always root-owned and is wiped at boot.
+# Run as the packaged system user (see sysusers.d). The daemon
+# additionally drops privileges itself when [server] user/group
+# is set; under systemd pick one mechanism (here: systemd).
+# Do not use RuntimeDirectory for the storage root: it is always
+# root-owned and is wiped at boot. StateDirectory is created by
+# systemd (and by tmpfiles.d) owned by this user.
 User=alldav
 Group=alldav
 StateDirectory=alldav
 StateDirectoryMode=0750
+LogsDirectory=alldav
+LogsDirectoryMode=0750
 
 # Sandbox (DESIGN Sec. 12).
 NoNewPrivileges=true
 ProtectSystem=strict
-ReadWritePaths=/var/lib/alldav
+ReadWritePaths=@ALLDAV_STATE_DIR@ @ALLDAV_LOG_DIR@
 PrivateTmp=true
 PrivateDevices=true
 ProtectKernelTunables=true
@@ -48,12 +56,9 @@ MemoryDenyWriteExecute=true
 SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM
 
-# The daemon drops privileges itself when [server] user/group is
-# set (DESIGN Sec. 12). AmbientCapabilities is only for the
-# initial low-port bind; the daemon must re-acquire
-# CAP_NET_BIND_SERVICE before dropping if it relies on it. Remove
-# if binding ports >= 1024 only. Note the daemon also drops to
-# User=/Group= via systemd itself - pick one mechanism.
+# AmbientCapabilities is only for the initial low-port bind;
+# remove if binding ports >= 1024 only (the packaged default
+# binds a high loopback port).
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 

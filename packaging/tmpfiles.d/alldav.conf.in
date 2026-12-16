@@ -1,0 +1,3 @@
+#Type Path                  Mode UID    GID    Age Argument
+d     @ALLDAV_STATE_DIR@    0750 alldav alldav -   -
+d     @ALLDAV_LOG_DIR@      0750 alldav alldav -   -

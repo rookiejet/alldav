@@ -1,0 +1,6 @@
+# distinfo is generated at release time (see docs/packaging.md):
+#   shasum -a 256 alldav-<version>.tar.gz
+#   wc -c < alldav-<version>.tar.gz
+# then recorded as:
+# SHA256 (alldav-<version>.tar.gz) = <hex>
+# SIZE (alldav-<version>.tar.gz) = <bytes>

@@ -1,0 +1,36 @@
+# alldavd default configuration (installed by the alldavd package).
+#
+# This is a safe starting point, not a production setup: the daemon
+# binds loopback only and refuses to start on a non-loopback host
+# until TLS or PROXY protocol is configured (see the annotated
+# worked example in the source tree's examples/alldavd.ini and
+# docs/configuration.md). Validate edits with:
+#   alldavd -t @CMAKE_INSTALL_FULL_SYSCONFDIR@/alldav/alldavd.ini
+
+[server]
+host = 127.0.0.1
+port = 8080
+
+[tls]
+enabled = no
+
+[auth_app_password]
+enabled = no
+
+[rights]
+type = owner_only
+
+[storage]
+root = @ALLDAV_STATE_DIR@
+
+[dav]
+mount = /dav
+
+[nextcloud]
+enabled = no
+
+[limits]
+max_body_bytes = 16777216
+
+[log]
+level = info

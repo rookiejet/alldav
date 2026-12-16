@@ -1,0 +1,18 @@
+#!/bin/sh
+# alldavd DEB maintainer script (configure stage): provision the
+# system user and runtime directories. Guarded throughout - a
+# package install on a non-systemd system is a no-op here.
+set -eu
+
+case "$1" in
+  configure)
+    if command -v systemd-sysusers >/dev/null 2>&1; then
+      systemd-sysusers /usr/lib/sysusers.d/alldav.conf >/dev/null 2>&1 || true
+    fi
+    if command -v systemd-tmpfiles >/dev/null 2>&1; then
+      systemd-tmpfiles --create /usr/lib/tmpfiles.d/alldav.conf >/dev/null 2>&1 || true
+    fi
+    ;;
+esac
+
+exit 0

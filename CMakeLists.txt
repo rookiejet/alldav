@@ -454,7 +454,14 @@ if(ALLDAV_BUILD_MAN)
       list(APPEND ALLDAV_MAN_OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/man/${page}.1)
     endforeach()
     add_custom_target(man ALL DEPENDS ${ALLDAV_MAN_OUTPUT})
-    install(FILES ${ALLDAV_MAN_OUTPUT} DESTINATION ${CMAKE_INSTALL_MANDIR}/man1)
+    install(FILES ${CMAKE_CURRENT_BINARY_DIR}/man/alldavd.1
+                  ${CMAKE_CURRENT_BINARY_DIR}/man/alldav-admin.1
+            DESTINATION ${CMAKE_INSTALL_MANDIR}/man1
+            COMPONENT runtime)
+    install(FILES ${CMAKE_CURRENT_BINARY_DIR}/man/alldavd-h2o.1
+                  ${CMAKE_CURRENT_BINARY_DIR}/man/alldavd-standalone.1
+            DESTINATION ${CMAKE_INSTALL_MANDIR}/man1
+            COMPONENT dev)
   else()
     message(WARNING "lowdown/awk not found: man pages not built (sources in man/)")
   endif()
@@ -465,11 +472,61 @@ endif()
 # installed as documentation/examples, never auto-enabled.
 option(ALLDAV_INSTALL_PACKAGING "Install packaging examples" ON)
 if(ALLDAV_INSTALL_PACKAGING)
-  install(FILES packaging/systemd/alldavd.service
-          DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/alldav/examples/systemd)
+  install(FILES ${CMAKE_CURRENT_BINARY_DIR}/packaging/alldavd.service
+          DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/alldav/examples/systemd
+          COMPONENT dev)
   install(FILES packaging/freebsd/alldavd
           DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/alldav/examples/freebsd
-          PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE WORLD_READ WORLD_EXECUTE)
+          PERMISSIONS OWNER_READ OWNER_WRITE OWNER_EXECUTE WORLD_READ WORLD_EXECUTE
+          COMPONENT dev)
+endif()
+
+# ---- deployment payload (packaged installs, DESIGN Sec. 12) ----
+# Service assets for packaged installs: default config, systemd unit
+# (real install enabled; the doc copy above stays an example),
+# sysusers/tmpfiles provisioning, preset (disabled by default) and a
+# logrotate snippet. Paths are substituted at configure time so the
+# unit ExecStart always matches CMAKE_INSTALL_BINDIR. Runtime files
+# carry COMPONENT runtime so CPack below ships the daemon payload
+# without the development libraries.
+# Packaged installs put config under /etc regardless of prefix
+# layout conventions (CMAKE_INSTALL_SYSCONFDIR defaults to
+# <prefix>/etc, which would nest it as /usr/etc for /usr builds).
+if(ALLDAV_PACKAGING AND NOT CMAKE_INSTALL_SYSCONFDIR)
+  set(CMAKE_INSTALL_SYSCONFDIR "/etc")
+endif()
+set(ALLDAV_STATE_DIR "/var/lib/alldav" CACHE PATH "alldavd state/storage directory")
+set(ALLDAV_LOG_DIR "/var/log/alldav" CACHE PATH "alldavd log directory")
+configure_file(packaging/systemd/alldavd.service.in
+               ${CMAKE_CURRENT_BINARY_DIR}/packaging/alldavd.service @ONLY)
+configure_file(packaging/alldavd.ini.in
+               ${CMAKE_CURRENT_BINARY_DIR}/packaging/alldavd.ini @ONLY)
+configure_file(packaging/sysusers.d/alldav.conf.in
+               ${CMAKE_CURRENT_BINARY_DIR}/packaging/sysusers.d/alldav.conf @ONLY)
+configure_file(packaging/tmpfiles.d/alldav.conf.in
+               ${CMAKE_CURRENT_BINARY_DIR}/packaging/tmpfiles.d/alldav.conf @ONLY)
+configure_file(packaging/logrotate/alldavd.in
+               ${CMAKE_CURRENT_BINARY_DIR}/packaging/logrotate/alldavd @ONLY)
+option(ALLDAV_INSTALL_SERVICE "Install systemd service assets" ON)
+if(ALLDAV_INSTALL_SERVICE AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  install(FILES ${CMAKE_CURRENT_BINARY_DIR}/packaging/alldavd.service
+          DESTINATION ${CMAKE_INSTALL_LIBDIR}/systemd/system
+          COMPONENT runtime)
+  install(FILES ${CMAKE_CURRENT_BINARY_DIR}/packaging/sysusers.d/alldav.conf
+          DESTINATION ${CMAKE_INSTALL_LIBDIR}/sysusers.d
+          COMPONENT runtime)
+  install(FILES ${CMAKE_CURRENT_BINARY_DIR}/packaging/tmpfiles.d/alldav.conf
+          DESTINATION ${CMAKE_INSTALL_LIBDIR}/tmpfiles.d
+          COMPONENT runtime)
+  install(FILES packaging/systemd/alldavd.preset
+          DESTINATION ${CMAKE_INSTALL_LIBDIR}/systemd/system-preset
+          COMPONENT runtime)
+  install(FILES ${CMAKE_CURRENT_BINARY_DIR}/packaging/logrotate/alldavd
+          DESTINATION ${CMAKE_INSTALL_DATADIR}/logrotate.d RENAME alldav
+          COMPONENT runtime)
+  install(FILES ${CMAKE_CURRENT_BINARY_DIR}/packaging/alldavd.ini
+          DESTINATION ${CMAKE_INSTALL_SYSCONFDIR}/alldav RENAME alldavd.ini
+          COMPONENT runtime)
 endif()
 
 # ---- alldav-admin (credential administration) ----
@@ -515,28 +572,36 @@ if(ALLDAV_INSTALL)
           ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
           LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
           RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
-          INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR})
+          INCLUDES DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+          COMPONENT dev)
   install(DIRECTORY include/alldav
           DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}
+          COMPONENT dev
           FILES_MATCHING PATTERN "*.h")
   if(TARGET alldavd)
-    install(TARGETS alldavd RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    install(TARGETS alldavd RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+            COMPONENT runtime)
   endif()
   if(TARGET alldavd-h2o)
-    install(TARGETS alldavd-h2o RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    install(TARGETS alldavd-h2o RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+            COMPONENT dev)
   endif()
   if(TARGET alldavd-standalone)
-    install(TARGETS alldavd-standalone RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    install(TARGETS alldavd-standalone RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+            COMPONENT dev)
   endif()
   if(TARGET alldav-admin)
-    install(TARGETS alldav-admin RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    install(TARGETS alldav-admin RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+            COMPONENT runtime)
   endif()
   install(FILES LICENSE README.md
-          DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/alldav)
+          DESTINATION ${CMAKE_INSTALL_DATADIR}/doc/alldav
+          COMPONENT dev)
   install(EXPORT alldav-targets
           FILE alldav-targets.cmake
           NAMESPACE alldav::
-          DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/alldav)
+          DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/alldav
+          COMPONENT dev)
   configure_package_config_file(
       ${CMAKE_CURRENT_SOURCE_DIR}/cmake/alldav-config.cmake.in
       ${CMAKE_CURRENT_BINARY_DIR}/alldav-config.cmake
@@ -547,5 +612,74 @@ if(ALLDAV_INSTALL)
       COMPATIBILITY SameMajorVersion)
   install(FILES ${CMAKE_CURRENT_BINARY_DIR}/alldav-config.cmake
                 ${CMAKE_CURRENT_BINARY_DIR}/alldav-config-version.cmake
-          DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/alldav)
+          DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/alldav
+          COMPONENT dev)
+endif()
+
+# ---- source/binary packaging (CPack DEB/RPM, DESIGN Sec. 12) ----
+# Opt-in: ALLDAV_PACKAGING=ON. The runtime generators ship only the
+# `runtime` component (daemon + admin tool, man pages, config and
+# service assets); the development libraries/headers install
+# separately via the default component. Dependencies mirror the
+# feature probes above, so a build without libical simply omits it.
+option(ALLDAV_PACKAGING "Configure CPack DEB/RPM packaging" OFF)
+if(ALLDAV_PACKAGING)
+  set(CPACK_PACKAGE_NAME "alldavd")
+  set(CPACK_PACKAGE_VENDOR "alldav project")
+  set(CPACK_PACKAGE_CONTACT "Mazen <mazen@illumed.net>")
+  set(CPACK_PACKAGE_DESCRIPTION_SUMMARY "CalDAV/CardDAV/WebDAV server")
+  set(CPACK_PACKAGE_DESCRIPTION "alldav (alldavd) is a CalDAV, CardDAV and WebDAV server in C, built on libh2o, with an LDAP/app-password auth backends and optional Nextcloud-compatible DAV extensions. This package installs the production daemon (alldavd) and the alldav-admin credential tool; it is disabled by default and binds loopback until configured.")
+  set(CPACK_PACKAGE_VERSION ${PROJECT_VERSION})
+  set(CPACK_PACKAGE_FILE_NAME "alldavd-${PROJECT_VERSION}-${CMAKE_SYSTEM_PROCESSOR}")
+  set(CPACK_DEBIAN_PACKAGE_SECTION "web")
+  set(CPACK_DEBIAN_PACKAGE_PRIORITY "optional")
+  set(CPACK_DEBIAN_PACKAGE_MAINTAINER "Mazen <mazen@illumed.net>")
+  set(CPACK_DEBIAN_PACKAGE_HOMEPAGE "https://github.com/rookiejet/alldav")
+  set(CPACK_RPM_PACKAGE_LICENSE "MIT")
+  set(CPACK_RPM_PACKAGE_GROUP "Applications/Internet")
+  set(CPACK_RPM_PACKAGE_URL "https://github.com/rookiejet/alldav")
+  set(CPACK_RPM_PACKAGE_REQUIRES_PREUN "systemd")
+  set(CPACK_RPM_PACKAGE_REQUIRES_POSTUN "systemd")
+  # Runtime dependencies follow the feature probes.
+  set(_alldav_deb_depends "libc6, libgcc-s1, zlib1g")
+  set(_alldav_rpm_requires "glibc, zlib")
+  if(ALLDAV_HAVE_ICAL)
+    string(APPEND _alldav_deb_depends ", libical3")
+    string(APPEND _alldav_rpm_requires ", libical")
+  endif()
+  if(ALLDAV_HAVE_LDAP)
+    string(APPEND _alldav_deb_depends ", libldap-2.5-0")
+    string(APPEND _alldav_rpm_requires ", openldap-libs")
+  endif()
+  if(ALLDAV_HAVE_ARGON2)
+    string(APPEND _alldav_deb_depends ", libargon2-1")
+    string(APPEND _alldav_rpm_requires ", libargon2")
+  endif()
+  if(TARGET davh2o OR ALLDAV_HAVE_NEXTCLOUD)
+    string(APPEND _alldav_deb_depends ", libssl3")
+    string(APPEND _alldav_rpm_requires ", openssl-libs")
+  endif()
+  set(CPACK_DEBIAN_PACKAGE_DEPENDS ${_alldav_deb_depends})
+  set(CPACK_RPM_PACKAGE_REQUIRES ${_alldav_rpm_requires})
+  set(CPACK_GENERATOR "DEB;RPM")
+  set(CPACK_COMPONENTS_ALL runtime)
+  set(CPACK_COMPONENT_RUNTIME_DISPLAY_NAME "alldavd daemon")
+  set(CPACK_COMPONENT_RUNTIME_DESCRIPTION "Production daemon, admin tool, configuration and service assets.")
+  # DEB/RPM package per-component by default; without these CPack
+  # falls back to a monolithic package with every component's files.
+  set(CPACK_DEB_COMPONENT_INSTALL ON)
+  set(CPACK_RPM_COMPONENT_INSTALL ON)
+  set(CPACK_DEBIAN_RUNTIME_PACKAGE_CONTROL_EXTRA "${CMAKE_CURRENT_SOURCE_DIR}/packaging/debian/postinst")
+  set(CPACK_RPM_RUNTIME_POST_INSTALL_SCRIPT_FILE "${CMAKE_CURRENT_SOURCE_DIR}/packaging/rpm-post.in")
+  set(CPACK_DEBIAN_RUNTIME_PACKAGE_NAME "alldavd")
+  if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|amd64)$")
+    set(_alldav_deb_arch "amd64")
+  elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^aarch64")
+    set(_alldav_deb_arch "arm64")
+  else()
+    set(_alldav_deb_arch ${CMAKE_SYSTEM_PROCESSOR})
+  endif()
+  set(CPACK_DEBIAN_RUNTIME_FILE_NAME "alldavd_${PROJECT_VERSION}_${_alldav_deb_arch}.deb")
+  set(CPACK_RPM_RUNTIME_PACKAGE_NAME "alldavd")
+  include(CPack)
 endif()

@@ -1,0 +1,13 @@
+# alldavd RPM scriptlet (%post): provision the system user and
+# runtime directories on systemd systems; no-op elsewhere.
+if [ $1 -eq 1 ]; then
+  if command -v systemd-sysusers >/dev/null 2>&1; then
+    systemd-sysusers /usr/lib/sysusers.d/alldav.conf >/dev/null 2>&1 || :
+  fi
+  if command -v systemd-tmpfiles >/dev/null 2>&1; then
+    systemd-tmpfiles --create /usr/lib/tmpfiles.d/alldav.conf >/dev/null 2>&1 || :
+  fi
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl preset alldavd.service >/dev/null 2>&1 || :
+  fi
+fi

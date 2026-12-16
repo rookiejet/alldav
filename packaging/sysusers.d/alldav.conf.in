@@ -1,0 +1,2 @@
+#Type Name             ID        GECOS                  Home directory        Shell
+u     alldav           -         "alldav DAV server"    @ALLDAV_STATE_DIR@    /usr/sbin/nologin

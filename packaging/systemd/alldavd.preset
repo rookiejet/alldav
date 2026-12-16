@@ -1,0 +1,5 @@
+# alldavd preset policy (installed under the systemd preset directory).
+# The daemon serves authenticated calendar/file data and must be
+# enabled deliberately by the operator; the distro default policy
+# (which enables most units) is overridden here.
+disable alldavd.service
