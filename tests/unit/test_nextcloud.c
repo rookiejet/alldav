@@ -2,6 +2,7 @@
 #define _DEFAULT_SOURCE 1
 #include "alldav/dav.h"
 #include "alldav/nextcloud.h"
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -688,6 +689,503 @@ int main(void) {
               extract(&resp, "oc:id", id3, sizeof(id3)) ||
               extract(&resp, "P2:id", id3, sizeof(id3)));
         CHECK(strcmp(id3, id2) == 0);
+        dav_response_free(&resp);
+    }
+
+    /* --- edge tranche: PROPFIND body/depth shapes --- */
+    {
+        const char *h0[] = {"Depth: 0"};
+        /* malformed XML body -> 400 */
+        CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/", "<not-xml", NULL, 0, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 400);
+        dav_response_free(&resp);
+        /* wrong root element -> 400 */
+        CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/",
+                     "<?xml version=\"1.0\"?><D:other xmlns:D=\"DAV:\"/>", NULL, 0,
+                     &resp) == DAV_OK);
+        CHECK(resp.status == 400);
+        dav_response_free(&resp);
+        /* propname-only -> names without values */
+        CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/",
+                     "<?xml version=\"1.0\"?><D:propfind xmlns:D=\"DAV:\"><D:propname/>"
+                     "</D:propfind>",
+                     h0, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 207);
+        CHECK(contains(&resp, "getetag"));
+        dav_response_free(&resp);
+        /* explicit allprop */
+        CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/",
+                     "<?xml version=\"1.0\"?><D:propfind xmlns:D=\"DAV:\"><D:allprop/>"
+                     "</D:propfind>",
+                     h0, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 207);
+        dav_response_free(&resp);
+        /* Depth: infinity -> 403; garbage depth -> 400 */
+        const char *hinf[] = {"Depth: infinity"};
+        CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/", NULL, hinf, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 403);
+        dav_response_free(&resp);
+        const char *hbad[] = {"Depth: sideways"};
+        CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/", NULL, hbad, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 400);
+        dav_response_free(&resp);
+        /* unreadable collection: oc:size falls back to the
+           collection's own (zero) size when the listing fails */
+        CHECK(nc_req("MKCOL", "/remote.php/dav/files/alice/noperm", NULL, NULL, 0, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 201);
+        dav_response_free(&resp);
+        char nppath[512];
+        snprintf(nppath, sizeof(nppath), "%s/noperm", g_dir);
+        CHECK(chmod(nppath, 0) == 0);
+        CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/noperm", NULL, h0, 1, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 207);
+        CHECK(contains(&resp, ":size>0<") || contains(&resp, ":size>0<") ||
+              contains(&resp, ">0</oc:size>") || contains(&resp, "<oc:size>0</oc:size>"));
+        dav_response_free(&resp);
+        CHECK(chmod(nppath, 0700) == 0);
+    }
+
+    /* --- header parse edges: X-OC-MTime / OC-Total-Length --- */
+    {
+        const char *cases[][2] = {
+            {"X-OC-MTime: ", "empty"},
+            {"X-OC-MTime: abc", "garbage"},
+            {"X-OC-MTime: 12x", "trailing junk"},
+            {"X-OC-MTime: 99999999999999999999999999", "overflow"},
+            {"X-OC-MTime: -5", "negative"},
+            {"OC-Total-Length: ", "empty total"},
+            {"OC-Total-Length: abc", "garbage total"},
+            {"OC-Total-Length: 99999999999999999999999999", "overflow total"},
+        };
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            const char *hh[] = {cases[i][0]};
+            char path[256];
+            snprintf(path, sizeof(path), "/remote.php/dav/files/alice/parse%zu.txt", i);
+            CHECK(nc_req("PUT", path, "x", hh, 1, &resp) == DAV_OK);
+            /* bad mtime/total headers are ignored, PUT succeeds */
+            CHECK(resp.status == 201 || resp.status == 204);
+            if (strncmp(cases[i][0], "X-OC-MTime", 10) == 0)
+                CHECK(hdr(&resp, "X-OC-MTime") == NULL);
+            dav_response_free(&resp);
+        }
+        /* surrounding whitespace parses fine */
+        const char *hsp[] = {"X-OC-MTime:  1700000000 "};
+        CHECK(nc_req("PUT", "/remote.php/dav/files/alice/parsespace.txt", "x", hsp, 1, &resp) ==
+              DAV_OK);
+        CHECK(hdr(&resp, "X-OC-MTime") && strcmp(hdr(&resp, "X-OC-MTime"), "accepted") == 0);
+        dav_response_free(&resp);
+    }
+
+    /* --- AutoMkcol through a file fails; root-level AutoMkcol ok --- */
+    {
+        CHECK(nc_req("PUT", "/remote.php/dav/files/alice/blocker", "x", NULL, 0, &resp) == DAV_OK);
+        CHECK(resp.status == 201 || resp.status == 204);
+        dav_response_free(&resp);
+        const char *ham[] = {"X-NC-WebDAV-AutoMkcol: 1"};
+        CHECK(nc_req("PUT", "/remote.php/dav/files/alice/blocker/sub/f.txt", "x", ham, 1, &resp) ==
+              DAV_OK);
+        CHECK(resp.status != 201 && resp.status != 204);
+        dav_response_free(&resp);
+        /* header value other than "1" does not create parents */
+        CHECK(nc_req("PUT", "/remote.php/dav/files/alice/noauto/deep/f.txt", "x",
+                     (const char *[]){"X-NC-WebDAV-AutoMkcol: 0"}, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 409);
+        dav_response_free(&resp);
+    }
+
+    /* --- chunk_name + dispatch arg validation (direct units) --- */
+    {
+        long v = 0;
+        CHECK(!dav_nextcloud_chunk_name(NULL, &v));
+        CHECK(!dav_nextcloud_chunk_name("", &v));
+        CHECK(!dav_nextcloud_chunk_name("abc", &v));
+        CHECK(!dav_nextcloud_chunk_name("1a", &v));
+        CHECK(!dav_nextcloud_chunk_name("0", &v));
+        CHECK(!dav_nextcloud_chunk_name("-3", &v));
+        CHECK(!dav_nextcloud_chunk_name("10001", &v));
+        CHECK(dav_nextcloud_chunk_name("1", &v) && v == 1);
+        CHECK(dav_nextcloud_chunk_name("10000", &v) && v == 10000);
+        CHECK(dav_nextcloud_chunk_name("007", &v) && v == 7);
+
+        dav_response_t dummy;
+        dav_request_t rq;
+        dav_request_init(&rq);
+        CHECK(dav_nextcloud_dispatch(NULL, &rq, &g_nc, &dummy) == DAV_ERR_INVALID);
+        CHECK(dav_nextcloud_dispatch(g_store, NULL, &g_nc, &dummy) == DAV_ERR_INVALID);
+        CHECK(dav_nextcloud_dispatch(g_store, &rq, &g_nc, &dummy) ==
+              DAV_ERR_INVALID); /* no method/path */
+        rq.method = "GET";
+        rq.path = strdup("/remote.php/dav/files/alice/nope.txt");
+        CHECK(dav_nextcloud_dispatch(g_store, &rq, &g_nc, NULL) == DAV_ERR_INVALID);
+        /* non-NC path through dispatch -> NOSUPP */
+        free(rq.path);
+        rq.path = strdup("/other/files/alice/nope.txt");
+        dav_response_init(&dummy);
+        CHECK(dav_nextcloud_dispatch(g_store, &rq, &g_nc, &dummy) == DAV_ERR_NOSUPP);
+        dav_response_free(&dummy);
+        dav_request_free(&rq); /* frees rq.path */
+        CHECK(dav_nextcloud_sweep_uploads(NULL, &g_nc) == -1);
+    }
+
+    /* --- routing edges via is_request --- */
+    {
+        struct {
+            const char *path;
+            bool want;
+        } rcases[] = {
+            {"/remote.php/dav", false},                    /* bare mount */
+            {"/remote.php/davextra/files/alice", false},   /* boundary */
+            {"/remote.php/dav/files", false},              /* bare files: mismatch vs user */
+            {"/remote.php/dav/uploads/alice/../x", false}, /* dotdot */
+            {"/remote.php/dav/uploads/bob/1", false},      /* wrong user */
+            {"/remote.php/dav/calendars/bob/x", false},
+            {"/remote.php/dav/addressbooks/bob/x", false},
+            {"/remote.php/dav/principals/users/bob/x", false},
+            {"/remote.php/dav/principals/users/alice/x", true},
+            {"/remote.php/dav/calendars/alice/x", true},
+        };
+        for (size_t i = 0; i < sizeof(rcases) / sizeof(rcases[0]); i++) {
+            dav_request_t rq;
+            dav_request_init(&rq);
+            rq.method = "GET";
+            rq.path = strdup(rcases[i].path);
+            bool got = dav_nextcloud_is_request(&g_nc, &rq);
+            if (got != rcases[i].want)
+                fprintf(stderr, "route2 %s got=%d want=%d\n", rcases[i].path, got, rcases[i].want);
+            CHECK(got == rcases[i].want);
+            dav_request_free(&rq); /* owns rq.path */
+        }
+        /* options with NULL mount falls back to the default mount;
+           a trailing-slash mount is trimmed */
+        {
+            const dav_nextcloud_options_t defopt = {NULL, NULL, 0};
+            dav_request_t rq;
+            dav_request_init(&rq);
+            rq.method = "GET";
+            rq.path = strdup("/remote.php/dav/files/anyone/x.txt");
+            CHECK(dav_nextcloud_is_request(&defopt, &rq));
+            dav_request_free(&rq); /* owns rq.path */
+        }
+        {
+            const dav_nextcloud_options_t slopt = {"/remote.php/dav/", "alice", 0};
+            dav_request_t rq;
+            dav_request_init(&rq);
+            rq.method = "GET";
+            rq.path = strdup("/remote.php/dav/files/alice/x.txt");
+            CHECK(dav_nextcloud_is_request(&slopt, &rq));
+            dav_request_free(&rq); /* owns rq.path */
+        }
+        /* principals mount join overflow -> not ours */
+        {
+            static char bigmount[4200];
+            static char bigpath[4400];
+            memset(bigmount, 'm', sizeof(bigmount) - 1);
+            bigmount[0] = '/';
+            bigmount[sizeof(bigmount) - 1] = '\0';
+            const dav_nextcloud_options_t bigopt = {bigmount, NULL, 0};
+            snprintf(bigpath, sizeof(bigpath), "%s/principals/users/alice/x", bigmount);
+            dav_request_t rq;
+            dav_request_init(&rq);
+            rq.method = "GET";
+            rq.path = strdup(bigpath);
+            CHECK(!dav_nextcloud_is_request(&bigopt, &rq));
+            dav_request_free(&rq); /* owns rq.path */
+        }
+    }
+
+    /* --- uploads-area method edges --- */
+    {
+        const char *hmk[] = {"Destination: http://example.com/remote.php/dav/files/alice/x.bin"};
+        CHECK(nc_req("MKCOL", "/remote.php/dav/uploads/alice/sess1", NULL, hmk, 1, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 201);
+        dav_response_free(&resp);
+        /* MKCOL on the existing session -> 405 */
+        CHECK(nc_req("MKCOL", "/remote.php/dav/uploads/alice/sess1", NULL, hmk, 1, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 405);
+        dav_response_free(&resp);
+        /* MKCOL without Destination -> 400 */
+        CHECK(nc_req("MKCOL", "/remote.php/dav/uploads/alice/sess2", NULL, NULL, 0, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 400);
+        dav_response_free(&resp);
+        /* PUT one chunk, then the method edges */
+        CHECK(nc_req("PUT", "/remote.php/dav/uploads/alice/sess1/1", "data", NULL, 0, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 201);
+        dav_response_free(&resp);
+        /* GET and COPY into the upload area are refused */
+        CHECK(nc_req("GET", "/remote.php/dav/uploads/alice/sess1/1", NULL, NULL, 0, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 403);
+        dav_response_free(&resp);
+        const char *hcp[] = {"Destination: http://example.com/remote.php/dav/files/alice/y.bin"};
+        CHECK(nc_req("COPY", "/remote.php/dav/uploads/alice/sess1/1", NULL, hcp, 1, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 403);
+        dav_response_free(&resp);
+        /* PROPFIND on the upload area lists the session */
+        const char *h0[] = {"Depth: 1"};
+        CHECK(nc_req("PROPFIND", "/remote.php/dav/uploads/alice/sess1", NULL, h0, 1, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 207);
+        dav_response_free(&resp);
+        /* OPTIONS falls through to ordinary dispatch on the
+           upload store */
+        CHECK(nc_req("OPTIONS", "/remote.php/dav/uploads/alice/sess1", NULL, NULL, 0, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 200);
+        dav_response_free(&resp);
+        /* DELETE a single chunk, then the whole session */
+        CHECK(nc_req("DELETE", "/remote.php/dav/uploads/alice/sess1/1", NULL, NULL, 0, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 204);
+        dav_response_free(&resp);
+        CHECK(nc_req("DELETE", "/remote.php/dav/uploads/alice/sess1", NULL, NULL, 0, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 204);
+        dav_response_free(&resp);
+        /* DELETE a session that does not exist -> 404 */
+        CHECK(nc_req("DELETE", "/remote.php/dav/uploads/alice/sess1", NULL, NULL, 0, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 404);
+        dav_response_free(&resp);
+    }
+
+    /* --- chunk MOVE edges: checksum verify/rollback, headers,
+       missing parent, overwrite, empty session, unreadable chunk,
+       unwritable destination, stray subcollection --- */
+    {
+        /* session with a bad OC-Checksum on MOVE: 400, file rolled
+           back, session kept; retry with the right checksum works
+           and answers X-Hash-SHA1 + X-OC-MTime */
+        const char *hmk[] = {"Destination: http://example.com/remote.php/dav/files/alice/z.bin"};
+        CHECK(nc_req("MKCOL", "/remote.php/dav/uploads/alice/sess3", NULL, hmk, 1, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 201);
+        dav_response_free(&resp);
+        CHECK(nc_req("PUT", "/remote.php/dav/uploads/alice/sess3/1", "hello", NULL, 0, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 201);
+        dav_response_free(&resp);
+        const char *hbad[] = {"Destination: http://example.com/remote.php/dav/files/alice/z.bin",
+                              "OC-Checksum: md5:00000000000000000000000000000000"};
+        CHECK(nc_req("MOVE", "/remote.php/dav/uploads/alice/sess3/.file", NULL, hbad, 2, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 400);
+        dav_response_free(&resp);
+        CHECK(nc_req("GET", "/remote.php/dav/files/alice/z.bin", NULL, NULL, 0, &resp) == DAV_OK);
+        CHECK(resp.status == 404);
+        dav_response_free(&resp);
+        const char *hok[] = {"Destination: http://example.com/remote.php/dav/files/alice/z.bin",
+                             "OC-Checksum: md5:5d41402abc4b2a76b9719d911017c592", "X-Hash: sha1",
+                             "X-OC-MTime: 1700000000", "X-OC-CTime: 1700000001"};
+        CHECK(nc_req("MOVE", "/remote.php/dav/uploads/alice/sess3/.file", NULL, hok, 5, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 201);
+        CHECK(hdr(&resp, "X-Hash-SHA1") &&
+              strcmp(hdr(&resp, "X-Hash-SHA1"), "aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d") == 0);
+        CHECK(hdr(&resp, "X-Hash-MD5") == NULL);
+        CHECK(hdr(&resp, "X-OC-MTime") && strcmp(hdr(&resp, "X-OC-MTime"), "accepted") == 0);
+        CHECK(hdr(&resp, "X-OC-CTime") && strcmp(hdr(&resp, "X-OC-CTime"), "accepted") == 0);
+        dav_response_free(&resp);
+        /* retry onto the now-existing destination -> 204 */
+        CHECK(nc_req("MKCOL", "/remote.php/dav/uploads/alice/sess3", NULL, hmk, 1, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 201);
+        dav_response_free(&resp);
+        CHECK(nc_req("PUT", "/remote.php/dav/uploads/alice/sess3/1", "hello", NULL, 0, &resp) ==
+              DAV_OK);
+        dav_response_free(&resp);
+        CHECK(nc_req("MOVE", "/remote.php/dav/uploads/alice/sess3/.file", NULL, hmk, 1, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 204);
+        dav_response_free(&resp);
+
+        /* empty session MOVE -> 409 */
+        CHECK(nc_req("MKCOL", "/remote.php/dav/uploads/alice/sess4", NULL, hmk, 1, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 201);
+        dav_response_free(&resp);
+        CHECK(nc_req("MOVE", "/remote.php/dav/uploads/alice/sess4/.file", NULL, hmk, 1, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 409);
+        dav_response_free(&resp);
+
+        /* MOVE to a destination whose parent does not exist -> 409 */
+        const char *hmk5[] = {
+            "Destination: http://example.com/remote.php/dav/files/alice/no-dir/z.bin"};
+        CHECK(nc_req("PUT", "/remote.php/dav/uploads/alice/sess4/1", "x", NULL, 0, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 201);
+        dav_response_free(&resp);
+        CHECK(nc_req("MOVE", "/remote.php/dav/uploads/alice/sess4/.file", NULL, hmk5, 1, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 409);
+        dav_response_free(&resp);
+        /* stray subcollection inside the session is ignored by
+           assembly; cleanup of the session still works */
+        CHECK(nc_req("MKCOL", "/remote.php/dav/uploads/alice/sess4/subdir", NULL, hmk, 1, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 201);
+        dav_response_free(&resp);
+        CHECK(nc_req("MOVE", "/remote.php/dav/uploads/alice/sess4/.file", NULL, hmk, 1, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 201 || resp.status == 204); /* z.bin exists from sess3 */
+        dav_response_free(&resp);
+
+        /* unreadable chunk: assembly read fails, session kept */
+        CHECK(nc_req("MKCOL", "/remote.php/dav/uploads/alice/sess5", NULL, hmk, 1, &resp) ==
+              DAV_OK);
+        dav_response_free(&resp);
+        CHECK(nc_req("PUT", "/remote.php/dav/uploads/alice/sess5/1", "hello", NULL, 0, &resp) ==
+              DAV_OK);
+        dav_response_free(&resp);
+        char chunkpath[512];
+        snprintf(chunkpath, sizeof(chunkpath), "%s/.alldav.d/uploads/alice/sess5/1", g_dir);
+        CHECK(access(chunkpath, F_OK) == 0);
+        CHECK(chmod(chunkpath, 0) == 0);
+        CHECK(nc_req("MOVE", "/remote.php/dav/uploads/alice/sess5/.file", NULL, hmk, 1, &resp) ==
+              DAV_OK);
+        CHECK(resp.status != 201 && resp.status != 204);
+        dav_response_free(&resp);
+        CHECK(chmod(chunkpath, 0644) == 0);
+        /* session tree removal fails partway on a read-only
+           session dir, then succeeds once writable again */
+        {
+            char sessdir[512];
+            snprintf(sessdir, sizeof(sessdir), "%s/.alldav.d/uploads/alice/sess5", g_dir);
+            CHECK(chmod(sessdir, 0500) == 0);
+            CHECK(nc_req("DELETE", "/remote.php/dav/uploads/alice/sess5", NULL, NULL, 0, &resp) ==
+                  DAV_OK);
+            CHECK(resp.status != 204);
+            dav_response_free(&resp);
+            CHECK(chmod(sessdir, 0700) == 0);
+            CHECK(nc_req("DELETE", "/remote.php/dav/uploads/alice/sess5", NULL, NULL, 0, &resp) ==
+                  DAV_OK);
+            CHECK(resp.status == 204);
+            dav_response_free(&resp);
+        }
+    }
+
+    /* --- sweep with a custom short expiry + nested newer member --- */
+    {
+        char spath[1024];
+        int wn = snprintf(spath, sizeof(spath), "%s/.alldav.d/uploads/alice", g_dir);
+        CHECK(wn >= 0 && wn < (int)sizeof(spath));
+        CHECK(mkdir(spath, 0700) == 0 || errno == EEXIST);
+        char sess[1024];
+        wn = snprintf(sess, sizeof(sess), "%s/sess6", spath);
+        CHECK(wn >= 0 && wn < (int)sizeof(sess));
+        CHECK(mkdir(sess, 0700) == 0);
+        char subd[1024];
+        wn = snprintf(subd, sizeof(subd), "%s/sub", sess);
+        CHECK(wn >= 0 && wn < (int)sizeof(subd));
+        CHECK(mkdir(subd, 0700) == 0);
+        char c1[1024];
+        wn = snprintf(c1, sizeof(c1), "%s/1", sess);
+        CHECK(wn >= 0 && wn < (int)sizeof(c1));
+        FILE *cf = fopen(c1, "w");
+        CHECK(cf != NULL);
+        fputs("x", cf);
+        fclose(cf);
+        char c2[1024];
+        wn = snprintf(c2, sizeof(c2), "%s/2", subd);
+        CHECK(wn >= 0 && wn < (int)sizeof(c2));
+        cf = fopen(c2, "w");
+        CHECK(cf != NULL);
+        fputs("y", cf);
+        fclose(cf);
+        /* age everything by 2h; the nested chunk stays fresh, so a
+           1h-expiry sweep must spare the session */
+        struct utimbuf ub;
+        ub.actime = ub.modtime = time(NULL) - 7200;
+        CHECK(utime(sess, &ub) == 0);
+        CHECK(utime(c1, &ub) == 0);
+        const dav_nextcloud_options_t shopt = {"/remote.php/dav", "alice", 3600};
+        CHECK(dav_nextcloud_sweep_uploads(g_store, &shopt) == 0);
+        CHECK(access(sess, F_OK) == 0);
+        /* age the nested chunk too: now the session is swept */
+        CHECK(utime(c2, &ub) == 0);
+        CHECK(utime(subd, &ub) == 0);
+        CHECK(dav_nextcloud_sweep_uploads(g_store, &shopt) == 1);
+        CHECK(access(sess, F_OK) != 0);
+    }
+
+    /* --- MOVE without/with a broken Destination header --- */
+    {
+        CHECK(nc_req("PUT", "/remote.php/dav/files/alice/mvsrc.txt", "x", NULL, 0, &resp) ==
+              DAV_OK);
+        dav_response_free(&resp);
+        CHECK(nc_req("MOVE", "/remote.php/dav/files/alice/mvsrc.txt", NULL, NULL, 0, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 400);
+        dav_response_free(&resp);
+        const char *hnd[] = {"Destination: http://example.com"};
+        CHECK(nc_req("MOVE", "/remote.php/dav/files/alice/mvsrc.txt", NULL, hnd, 1, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 400);
+        dav_response_free(&resp);
+    }
+
+    /* --- MOVE checksum travel + fallback when the sidecar cannot
+       travel (read-only source sidecar dir) --- */
+    {
+        const char *h1[] = {"OC-Checksum: md5:5d41402abc4b2a76b9719d911017c592"};
+        CHECK(nc_req("PUT", "/remote.php/dav/files/alice/cksrc.txt", "hello", h1, 1, &resp) ==
+              DAV_OK);
+        dav_response_free(&resp);
+        /* a wrong checksum cannot be PUT; write the destination via
+           the store so it carries its own stored checksum */
+        dav_meta_t wm;
+        dav_meta_init(&wm);
+        CHECK(g_store->ops->write_new(g_store, "/ckdst.txt", "hello", 5, &wm) == DAV_OK);
+        dav_meta_free(&wm);
+        CHECK(g_store->ops->props_set(g_store, "/ckdst.txt", "oc:checksum", DAV_NS_OWNCLOUD,
+                                      "checksum",
+                                      "md5:11111111111111111111111111111111") == DAV_OK);
+        const char *hmv[] = {"Destination: http://example.com/remote.php/dav/files/alice/ckdst.txt",
+                             "Overwrite: T"};
+        CHECK(nc_req("MOVE", "/remote.php/dav/files/alice/cksrc.txt", NULL, hmv, 2, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 201 || resp.status == 204);
+        dav_response_free(&resp);
+        /* the sidecar travels with the rename: the destination now
+           carries the SOURCE checksum, replacing its own */
+        CHECK(nc_req("GET", "/remote.php/dav/files/alice/ckdst.txt", NULL, NULL, 0, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 200);
+        const char *cs = hdr(&resp, "OC-Checksum");
+        CHECK(cs && strcmp(cs, "md5:5d41402abc4b2a76b9719d911017c592") == 0);
+        dav_response_free(&resp);
+
+        /* sidecar rename blocked (read-only .alldav.d): the wrapper
+           re-applies the source checksum itself after the move */
+        CHECK(nc_req("MKCOL", "/remote.php/dav/files/alice/d1", NULL, NULL, 0, &resp) == DAV_OK);
+        dav_response_free(&resp);
+        CHECK(nc_req("PUT", "/remote.php/dav/files/alice/d1/f.txt", "hello", h1, 1, &resp) ==
+              DAV_OK);
+        dav_response_free(&resp);
+        char scdir[512];
+        int wn = snprintf(scdir, sizeof(scdir), "%s/d1/.alldav.d", g_dir);
+        CHECK(wn >= 0 && wn < (int)sizeof(scdir));
+        CHECK(chmod(scdir, 0500) == 0);
+        const char *hmv2[] = {
+            "Destination: http://example.com/remote.php/dav/files/alice/ckdst2.txt"};
+        CHECK(nc_req("MOVE", "/remote.php/dav/files/alice/d1/f.txt", NULL, hmv2, 1, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 201 || resp.status == 204);
+        dav_response_free(&resp);
+        CHECK(chmod(scdir, 0700) == 0);
+        CHECK(nc_req("GET", "/remote.php/dav/files/alice/ckdst2.txt", NULL, NULL, 0, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 200);
+        cs = hdr(&resp, "OC-Checksum");
+        CHECK(cs && strcmp(cs, "md5:5d41402abc4b2a76b9719d911017c592") == 0);
         dav_response_free(&resp);
     }
 
