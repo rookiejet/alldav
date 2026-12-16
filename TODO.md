@@ -59,7 +59,7 @@ list (gate exclusions included, since they are also targets).
   them in agreement).
 - ~~**Coverage goal (DESIGN Sec. 14 ratchet).**~~ **done 2026-12-16**: targets >=90% lines
   on parsers, path handling, auth, and sync logic. Measured
-  2026-12-16: 91.1% overall (13782/15125) clang source-based. Step (1) done: REPORT
+  2026-12-16: 91.1% overall (13819/15165) clang source-based. Step (1) done: REPORT
   dispatch tests (`test_report_queries`) lifted queries.c
   25.1% -> 49.8% and report.c 17.3% -> 51.1% (davcore 57.4% ->
   64.2%). Step (2) largely done 2026-12-15: REPORT surface tests
@@ -231,9 +231,15 @@ list (gate exclusions included, since they are also targets).
   public-link mounts, trashbin/versions. Each individually gated
   with client-contract tests. `oc:favorite` + `filter-files` and
   webcal subscriptions already shipped.
-- **Performance baselines.** Phase 5 comparison numbers vs
-  Radicale/Nextcloud and stated targets (`docs/benchmarks.md` has
-  dispatch-level numbers only). Regression value, not a blocker.
+- ~~**Performance baselines.**~~ **done 2026-12-16**: dispatch
+  and HTTP baselines refreshed in `docs/benchmarks.md`, including
+  a same-harness Radicale 3.9.3 comparison (embedded wsgiref;
+  its launcher cannot start in the sandbox). Sequentially alldav
+  leads by ~4x on GET, ~16x on Depth:1 PROPFIND over 200 members,
+  and ~3.5x on PUT+DELETE churn. The refresh caught and fixed a
+  quadratic quota-walk regression in Depth:1 listings. No
+  Nextcloud numbers (no server available here); regression
+  value, not a blocker.
 
 ## Non-goals for v1 (deliberate, not TODOs)
 

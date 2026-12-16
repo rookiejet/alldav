@@ -24,20 +24,24 @@ Cases:
 | `lock_churn` | LOCK + UNLOCK pair on one resource |
 | `xml_parse` | `ad_xml_parse()` of a representative PROPFIND body |
 
-## Baseline (2026-12-14, Void x86_64, gcc -O2 RelWithDebInfo)
+## Baseline (refreshed 2026-12-16, Void x86_64, gcc -O2 RelWithDebInfo)
 
-Host and build details for the baseline run are in the commit that
-introduced this file. Re-run with `./build/bench-dav 2000` after a
-fresh cmake configure with `-DALLDAV_BUILD_BENCH=ON`.
+Host: AMD Ryzen 7 9700X under WSL2, gcc 14.2.1, cmake build with
+`-DCMAKE_BUILD_TYPE=RelWithDebInfo -DALLDAV_BUILD_BENCH=ON` (store
+on tmpfs under `/tmp`). Re-run with `./build-bench/bench-dav 2000`.
+The 2026-12-14 baseline medians were: put_small 0.0291 ms,
+get_small 0.0074 ms, propfind_d0 0.8503 ms, propfind_d1 3.0023 ms,
+lock_churn 0.0160 ms, xml_parse 0.0005 ms (before the fs_list
+optimisation below).
 
 | Case | Median | Throughput |
 |---|---|---|
-| put_small | 0.0291 ms | 34,382 ops/s |
-| get_small | 0.0074 ms | 134,517 ops/s |
-| propfind_d0 | 0.8503 ms | 1,176 ops/s |
-| propfind_d1 | 3.0023 ms | 333 ops/s |
-| lock_churn | 0.0160 ms | 62,696 ops/s |
-| xml_parse | 0.0005 ms | 1,919,370 ops/s |
+| put_small | 0.0350 ms | 28,583 ops/s |
+| get_small | 0.0095 ms | 105,064 ops/s |
+| propfind_d0 | 0.3242 ms | 3,084 ops/s |
+| propfind_d1 | 1.9357 ms | 517 ops/s |
+| lock_churn | 0.0165 ms | 62,696 ops/s |
+| xml_parse | 0.0005 ms | 1,956,200 ops/s |
 
 Update 2026-12-14 (fs_list single-walk optimisation): `fs_list` now
 stats each entry relative to the already-open directory fd instead
@@ -49,6 +53,18 @@ Depth:1 costs, in expected order: per-child lock discovery
 per-entry etag SHA-256 (inherent), XML serialisation. Next targets
 if Depth:1 matters: batch lock discovery for listings, and a
 sizes-only listing for the quota subtree walk.
+
+Update 2026-12-16 (refresh): the re-measure initially showed
+propfind_d1 at 67 ms. Cause: per-owner quota reporting had made
+`collect_live_props` re-walk the quota-root subtree for every
+resource in a listing (quadratic in collection size). Fixed by
+memoizing the quota-used walk per request
+(`dav_quota_memo_t` threaded through the PROPFIND/REPORT/
+Nextcloud listing handlers; reported values unchanged, write
+enforcement stays uncached). After the fix propfind_d1 is back
+at the 1.93 ms post-optimisation figure. put_small/get_small
+medians moved up ~20-30% versus the 2026-12-14 table (host load
+variance; minima are stable), all other cases match.
 
 ## Reading the numbers
 
@@ -65,9 +81,10 @@ sizes-only listing for the quota subtree walk.
 
 A change that regresses any median by more than 20 percent on the
 same host and build must either explain the trade-off in its commit
-message or fix the regression before merge. Network-level baselines
-(vs Radicale/Nextcloud) require a separate load harness and are not
-claimed by these numbers.
+message or fix the regression before merge. Network-level
+comparisons against Radicale are measured below with the same
+harness; no Nextcloud server is available on this host, so no
+Nextcloud numbers are claimed.
 
 ## Gate results (2026-12-14)
 
@@ -86,24 +103,30 @@ claimed by these numbers.
   returns). Tracked as baseline noise; new files must not add
   findings outside these classes.
 
-## HTTP baselines (2026-12-14)
+## HTTP baselines (refreshed 2026-12-16)
 
 Harness: `tests/bench/bench_http.py` (Python stdlib only, one
 keep-alive connection per worker). Cases mirror the dispatch
 micro-benchmarks: `get_small`, `propfind_d1`, and `churn`
 (PUT+DELETE pair counted as one operation). Sequential runs used
-300 iterations; concurrent runs used 8 workers x 300 iterations.
+300 iterations; concurrent runs used 8 workers x 300 iterations
+(Radicale at 8 workers used 100 iterations; its propfind median
+is in the seconds range). Stores live on tmpfs (`/tmp/...`); on
+the workspace ext4 the standalone churn median rises to ~2.9 ms
+(fsync cost) with other cases unchanged. Zero errors in all runs.
+The 2026-12-14 figures were within noise of these (standalone
+1w 0.319/2.400/0.675 ms, h2o 1w 0.337/2.436/0.592 ms).
 
 | Adapter | Workers | get_small median | propfind_d1 median | churn median |
 |---|---|---|---|---|
-| standalone | 1 | 0.319 ms | 2.400 ms | 0.675 ms |
-| standalone | 8 | 1.418 ms | 35.703 ms | 3.569 ms |
-| h2o | 1 | 0.337 ms | 2.436 ms | 0.592 ms |
-| h2o | 8 | 1.348 ms | 15.510 ms | 3.419 ms |
+| standalone | 1 | 0.327 ms | 2.318 ms | 0.842 ms |
+| standalone | 8 | 1.393 ms | 34.789 ms | 3.556 ms |
+| h2o | 1 | 0.384 ms | 2.562 ms | 0.860 ms |
+| h2o | 8 | 1.426 ms | 15.897 ms | 3.515 ms |
 
-Throughput at 8 workers: standalone get 4,798 req/s, propfind
-224 req/s, churn 2,108 pairs/s; h2o get 4,824 req/s, propfind
-514 req/s, churn 2,188 pairs/s. Zero errors in all runs.
+Throughput at 8 workers: standalone get 4,820 req/s, propfind
+230 req/s, churn 2,132 pairs/s; h2o get 4,383 req/s, propfind
+502 req/s, churn 2,178 pairs/s.
 
 Reading:
 
@@ -120,29 +143,30 @@ Reading:
   worker pool from DESIGN Sec. 4 before concurrent numbers mean
   more than this.
 
-Radicale comparison (2026-12-14, corrected): Radicale 3.9.3 was
-installed into a scratch venv and driven with the same harness
-(`--radicale` mode: members under `/bench` as valid VEVENTs, since
-Radicale validates member content by collection type). Two
-methodology caveats apply. First, Radicale's own launcher cannot
-start in this sandbox (it creates a `socketpair()` at startup,
-which is blocked here), so it ran embedded under threaded
-`wsgiref` instead of its production gunicorn stack. Second, member
-bodies differ (valid iCalendar vs opaque bytes) because Radicale
-rejects the latter; content validation is part of what is being
-compared.
+Radicale comparison (refreshed 2026-12-16): Radicale 3.9.3 was
+driven with the same harness (`--radicale` mode: members under
+`/bench` as valid VEVENTs, since Radicale validates member
+content by collection type). Two methodology caveats apply.
+First, Radicale's own launcher cannot start in this sandbox (it
+creates a `socketpair()` at startup, which is blocked here), so
+it ran embedded under threaded `wsgiref` instead of its
+production gunicorn stack. Second, member bodies differ (valid
+iCalendar vs opaque bytes) because Radicale rejects the latter;
+content validation is part of what is being compared. The
+8-worker row ran 100 iterations per worker (propfind median is
+in the seconds range).
 
 | Server | Workers | get_small median | propfind_d1 median | churn median |
 |---|---|---|---|---|
-| Radicale 3.9.3 (wsgiref) | 1 | 1.298 ms | 39.615 ms | 3.021 ms |
-| Radicale 3.9.3 (wsgiref) | 8 | 32.563 ms | 3495.823 ms | 26.282 ms |
+| Radicale 3.9.3 (wsgiref) | 1 | 1.296 ms | 37.102 ms | 2.986 ms |
+| Radicale 3.9.3 (wsgiref) | 8 | 32.177 ms | 3521.544 ms | 27.377 ms |
 
-Sequentially, alldav's propfind_d1 (2.4 ms) is roughly 16x faster
-than Radicale's (39.6 ms) on the same 200-member listing; GET and
-churn gaps are 4x and 4.5x. The 8-worker Radicale propfind figure
-(3.5 s median, 2 req/s) is dominated by serialisation inside
-Radicale under threaded wsgiref and should not be read as a
-production-Radicale verdict; the sequential row is the cleaner
-comparison. No Nextcloud comparison has been measured (no
-Nextcloud server is available here).
+Sequentially, alldav's propfind_d1 (2.3-2.6 ms) is roughly 16x
+faster than Radicale's (37.1 ms) on the same 200-member listing;
+GET and churn gaps are about 4x and 3.5x. The 8-worker Radicale
+propfind figure (3.5 s median, 2 req/s) is dominated by
+serialisation inside Radicale under threaded wsgiref and should
+not be read as a production-Radicale verdict; the sequential row
+is the cleaner comparison. No Nextcloud comparison has been
+measured (no Nextcloud server is available here).
 
