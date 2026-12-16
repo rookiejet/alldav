@@ -86,6 +86,31 @@ static void sfx_cap_as(size_t slack, struct rlimit *save) {
 }
 
 static void sfx_restore_as(struct rlimit *save) { CHECK(setrlimit(RLIMIT_AS, save) == 0); }
+static void **sx_blks;
+static size_t sx_nblk;
+static void *sx_holds[4];
+static size_t sx_nholds;
+
+/* Ascending sweep: allocate every request class from 16 to
+ * 300000 (step 16) until failure. Run twice (see the call site):
+ * the second pass under the final cap consumes whatever the
+ * intervening trim/cap calls left in the top. */
+static void sx_sweep_full(void) {
+    for (size_t sz = 16; sz <= 300000; sz += 16) {
+        void *q;
+        while ((q = malloc(sz)) != NULL) {
+            CHECK(sx_nblk < 400000);
+            sx_blks[sx_nblk++] = q;
+        }
+    }
+}
+
+static void sx_undrain(void) {
+    for (size_t i = 0; i < sx_nblk; i++)
+        free(sx_blks[i]);
+    sx_nblk = 0;
+}
+
 #endif
 
 int main(void) {
@@ -417,6 +442,48 @@ int main(void) {
         CHECK(ad_ldap_open(&cacfg, &lc) == AD_LDAP_OK && lc != NULL);
         ad_ldap_close(lc);
     }
+    /* positive-cache eviction: fill all 256 slots with distinct
+       aliceNNN logins (the fixture returns alice's entry for any
+       filter naming her), then one more distinct login evicts the
+       oldest entry */
+    for (int i = 0; i < 300; i++) {
+        char user[32];
+        int wn = snprintf(user, sizeof(user), "alice%03d", i);
+        CHECK(wn >= 0 && wn < (int)sizeof(user));
+        CHECK(ad_ldap_verify(ldap, user, "wonderland", principal, sizeof(principal)) == AD_LDAP_OK);
+        CHECK(strcmp(principal, "alice") == 0);
+    }
+
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+    /* build_filter output allocation failure: escape succeeds
+       (exactly one chunk-32 block left), the filter malloc fails */
+    {
+        sx_blks = malloc(400000 * sizeof(void *));
+        CHECK(sx_blks != NULL);
+        /* one chunk-32 block: the HMAC message takes and frees it,
+           the escaped login inside build_filter retakes it, and the
+           filter output allocation then fails */
+        sx_holds[sx_nholds++] = malloc(16);
+        CHECK(sx_holds[0] != NULL);
+        struct rlimit save_as;
+        mallopt(M_MMAP_THRESHOLD, 32 * 1024 * 1024);
+        sfx_cap_as(64 * 1024, &save_as);
+        sx_sweep_full();
+        sfx_restore_as(&save_as);
+        sfx_cap_as(0, &save_as);
+        mallopt(M_MMAP_THRESHOLD, 4096);
+        sx_sweep_full();
+        while (sx_nholds > 0)
+            free(sx_holds[--sx_nholds]);
+        CHECK(ad_ldap_verify(ldap, "alice777", "wonderland", principal, sizeof(principal)) ==
+              AD_LDAP_ERR_NOMEM);
+        sfx_restore_as(&save_as);
+        sx_undrain();
+        free(sx_blks);
+        sx_blks = NULL;
+    }
+#endif
+
     ad_ldap_close(NULL);
 
     ad_ldap_close(ldap);

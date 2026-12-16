@@ -1,6 +1,7 @@
 #define _POSIX_C_SOURCE 200809L
 #define _DEFAULT_SOURCE 1
 #include "alldav/auth.h"
+#include <fcntl.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -45,6 +46,7 @@ static void sfx_cap_as(size_t slack, struct rlimit *save) {
 }
 
 static void sfx_restore_as(struct rlimit *save) { CHECK(setrlimit(RLIMIT_AS, save) == 0); }
+
 #endif
 
 int main(void) {
@@ -553,6 +555,38 @@ int main(void) {
             mallopt(M_MMAP_THRESHOLD, 128 * 1024);
         }
 #endif
+        /* save fails when the store directory is not writable */
+        if (geteuid() != 0) {
+            char rodir[] = "/tmp/alldav-apppw-ro-XXXXXX";
+            CHECK(mkdtemp(rodir) != NULL);
+            CHECK(chmod(rodir, 0500) == 0);
+            char *id = NULL;
+            CHECK(ad_apppw_add(rodir, "judy", "lbl", "password-password", &id) == AD_AUTH_ERR_IO);
+            free(id);
+            CHECK(chmod(rodir, 0700) == 0);
+            CHECK(rmdir(rodir) == 0);
+        }
+        /* /dev/urandom open failure (EMFILE) falls back to the
+           time/pid filler and still produces a shaped password */
+        {
+            struct rlimit ofsave, oflow;
+            CHECK(getrlimit(RLIMIT_NOFILE, &ofsave) == 0);
+            oflow = ofsave;
+            oflow.rlim_cur = 64;
+            if (oflow.rlim_cur < ofsave.rlim_cur && setrlimit(RLIMIT_NOFILE, &oflow) == 0) {
+                int fds[64];
+                int nf = 0;
+                int fd;
+                while (nf < 64 && (fd = open("/dev/null", O_RDONLY)) >= 0)
+                    fds[nf++] = fd;
+                char pw[44];
+                CHECK(ad_app_password_generate(pw, sizeof(pw)) == AD_AUTH_OK);
+                CHECK(strlen(pw) == 43);
+                for (int i = 0; i < nf; i++)
+                    close(fds[i]);
+                CHECK(setrlimit(RLIMIT_NOFILE, &ofsave) == 0);
+            }
+        }
         {
             char cmd[1400];
             wn = snprintf(cmd, sizeof(cmd), "chmod -R u+w '%s' 2>/dev/null; rm -rf '%s'", edir,
