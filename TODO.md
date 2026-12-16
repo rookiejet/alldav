@@ -59,7 +59,7 @@ list (gate exclusions included, since they are also targets).
   them in agreement).
 - **Coverage goal (DESIGN Sec. 14 ratchet).** Targets: >=90% lines
   on parsers, path handling, auth, and sync logic. Measured
-  2026-12-16: 90.9% overall (13751/15125) clang source-based. Step (1) done: REPORT
+  2026-12-16: 91.1% overall (13782/15125) clang source-based. Step (1) done: REPORT
   dispatch tests (`test_report_queries`) lifted queries.c
   25.1% -> 49.8% and report.c 17.3% -> 51.1% (davcore 57.4% ->
   64.2%). Step (2) largely done 2026-12-15: REPORT surface tests
@@ -183,8 +183,14 @@ list (gate exclusions included, since they are also targets).
   to 90.7%; vdir joined BLOCKING_FLOORS at 90.7. The sweeps
   also exposed unchecked href strdups in the listing/journal/
   sync builders (NULL href crashed the etag join under OOM);
-  those paths now fail cleanly with NOMEM. Next test target:
-  davappauth 86.5%.
+  those paths now fail cleanly with NOMEM. Davappauth tranche
+  done 2026-12-16: malformed store lines, RLIMIT_FSIZE save
+  failures, rename-onto-empty-dir failure, argon2 OOM inside
+  add, list array calloc failure over a 1.5M-entry store,
+  and drain-starved allocation failures lifted apppw.c
+  83.3% -> 87.7% and ldap.c 90.7% -> 94.7% (combined 90.7%);
+  davappauth joined BLOCKING_FLOORS at 90.7. Remaining TODO
+  items (Deployment, Nextcloud Tier 2) are separately gated.
 - ~~**clang-tidy widening.**~~ **done 2026-12-16 (steps 1-3)**:
   the gate now runs bugprone-branch-clone,
   bugprone-assignment-in-if-condition,
