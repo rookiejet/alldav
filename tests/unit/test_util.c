@@ -319,9 +319,9 @@ static void test_buf_faults(void) {
     ad_buf_init(&b);
     /* reserve growth overflow: doubling crosses SIZE_MAX/2 and the
        clamp-to-need break fires; the huge realloc then fails.
-       (ASan aborts on the absurd allocation size instead of
-       returning NULL, so this one check is non-ASan only.) */
-#ifndef __SANITIZE_ADDRESS__
+       (ASan/TSan abort on the absurd allocation size instead of
+       returning NULL, so this one check is non-sanitizer only.) */
+#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
     CHECK(ad_buf_reserve(&b, SIZE_MAX / 2 + 100) == -1);
     CHECK(b.data == NULL && b.len == 0);
 #endif
