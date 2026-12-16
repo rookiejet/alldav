@@ -464,9 +464,9 @@ gtot = gran = 0
 cov_fail = False
 # Ratchet (DESIGN Sec. 14): a library at/above 90% becomes blocking
 # below its floor. Floors are the measured values in docs/gates.md
-# (source-based metric, measured 2026-12-15); never ratchet a
+# (source-based metric, measured 2026-12-16); never ratchet a
 # floor down to make a drop pass.
-BLOCKING_FLOORS = {"alldav-util": 96.1, "davxml": 92.5, "davconfig": 90.4, "adical": 91.6}
+BLOCKING_FLOORS = {"alldav-util": 96.1, "davxml": 92.5, "davconfig": 90.4, "adical": 91.6, "davcore": 90.5}
 for name in order:
     ran, tot, files = agg[name]
     p = 100.0 * ran / tot if tot else 0.0

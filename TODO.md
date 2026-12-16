@@ -59,7 +59,7 @@ list (gate exclusions included, since they are also targets).
   them in agreement).
 - **Coverage goal (DESIGN Sec. 14 ratchet).** Targets: >=90% lines
   on parsers, path handling, auth, and sync logic. Measured
-  2026-12-15: 87.3% overall (13182/15094) clang source-based. Step (1) done: REPORT
+  2026-12-16: 88.8% overall (13380/15066) clang source-based. Step (1) done: REPORT
   dispatch tests (`test_report_queries`) lifted queries.c
   25.1% -> 49.8% and report.c 17.3% -> 51.1% (davcore 57.4% ->
   64.2%). Step (2) largely done 2026-12-15: REPORT surface tests
@@ -147,9 +147,18 @@ list (gate exclusions included, since they are also targets).
   (read-only dirs, unreadable props/members, journal
   append/prune tolerance), hand-written journal replay,
   incarnation/token edges lifted vdir 79.7% -> 87.4%
-  (overall 86.6% -> 87.3%). Next test targets: davcore
-  subfiles (report.c 82.1%, queries.c/locking.c 85.1%);
-  davcore crossing 90% makes the whole bucket blocking.
+  (overall 86.6% -> 87.3%). Davcore subfiles tranche done
+  2026-12-16: REPORT surface3/4/5 and locking surface2/3/4
+  fixtures (fs-store 501 shapes, multiget expand/href edges,
+  query filter combinators, TZID: collection timezone,
+  Timeout/owner/If-gate edges, lock-null rollback, no-lock-table
+  501s) lifted report.c 82.1% -> 94.0%, queries.c 85.1% ->
+  96.7% and locking.c 85.1% -> 93.5%, taking davcore 86.8% ->
+  90.5%; davcore joined BLOCKING_FLOORS at 90.5. The tranche
+  also fixed a tag_meta leak in the If gate on a failed tagged
+  stat and removed the unused dav_report_begin/end helpers.
+  Next test targets: davcore-fs 84.0%, lockdav 85.1%,
+  nextcloud 85.4%.
 - ~~**clang-tidy widening.**~~ **done 2026-12-16 (steps 1-3)**:
   the gate now runs bugprone-branch-clone,
   bugprone-assignment-in-if-condition,
