@@ -19,10 +19,6 @@ int davw_close(ad_xmlw_t *w, const char *q);
 int davw_empty(ad_xmlw_t *w, const char *q);
 int davw_text_elem(ad_xmlw_t *w, const char *q, const char *text);
 
-/* 207 multistatus framing for REPORT (report.c). */
-int dav_report_begin(dav_response_t *resp);
-int dav_report_end(dav_response_t *resp);
-
 /* Prop collection + response serialisation (dav.c), reused by the
  * REPORT engine so REPORT prop selection matches PROPFIND exactly. */
 int dav_collect_props(dav_store_t *store, const char *mount, const dav_meta_t *meta,

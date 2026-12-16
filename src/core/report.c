@@ -26,32 +26,6 @@
 
 /* ---------------- multistatus framing ---------------- */
 
-int dav_report_begin(dav_response_t *resp) {
-    resp->status = 207;
-    dav_response_set_header(resp, "Content-Type", "application/xml; charset=utf-8");
-    ad_xmlw_t w;
-    ad_xmlw_init(&w, &resp->body);
-    if (ad_xmlw_raw(&w, "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n") != 0)
-        return -1;
-    const char *attrs[] = {"xmlns:D", "DAV:", NULL};
-    if (ad_xmlw_element_open(&w, "D:multistatus", attrs) != 0)
-        return -1;
-    return ad_xmlw_done(&w);
-}
-
-int dav_report_end(dav_response_t *resp) {
-    ad_xmlw_t w;
-    ad_xmlw_init(&w, &resp->body);
-    if (davw_close(&w, "D:multistatus") != 0)
-        return -1;
-    if (ad_xmlw_done(&w) != 0) {
-        resp->status = 500;
-        ad_buf_clear(&resp->body);
-        return -1;
-    }
-    return 0;
-}
-
 /* ---------------- small helpers ---------------- */
 
 static const ad_xml_node_t *child_ns(const ad_xml_node_t *n, const char *ns, const char *local) {
