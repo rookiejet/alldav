@@ -59,7 +59,7 @@ list (gate exclusions included, since they are also targets).
   them in agreement).
 - ~~**Coverage goal (DESIGN Sec. 14 ratchet).**~~ **done 2026-12-16**: targets >=90% lines
   on parsers, path handling, auth, and sync logic. Measured
-  2026-12-16: 91.2% overall (13823/15159) clang source-based. Step (1) done: REPORT
+  2026-12-16: 91.4% overall (13859/15159) clang source-based. Step (1) done: REPORT
   dispatch tests (`test_report_queries`) lifted queries.c
   25.1% -> 49.8% and report.c 17.3% -> 51.1% (davcore 57.4% ->
   64.2%). Step (2) largely done 2026-12-15: REPORT surface tests
@@ -85,7 +85,7 @@ list (gate exclusions included, since they are also targets).
   vdir 87.4%, davxml 92.5%, nextcloud 85.4%. Steps (3) and
   (4) done 2026-12-15: libraries crossing 90% join
   `BLOCKING_FLOORS` in `stage_coverage` (alldav-util 96.1%,
-  davxml 92.5%, davconfig 90.4%, adical 91.6% source-based;
+  davxml 92.5%, davconfig 97.2%, adical 91.6% source-based;
   mirrored in `docs/gates.md`); floors never ratchet down. davxml crossed
   90% on 2026-12-15 via err_pos/error-shape tests
   (82.8% -> 92.5%). Next test targets: lock.c error paths,
