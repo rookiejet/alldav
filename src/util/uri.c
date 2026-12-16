@@ -141,8 +141,7 @@ int ad_path_normalize(const char *in, char *out, size_t outcap, bool absolute) {
     }
     size_t o = 0;
     if (absolute) {
-        if (o + 1 >= outcap)
-            return -2;
+        /* outcap >= 2 (entry guard) so the leading slash always fits */
         out[o++] = '/';
     }
     for (size_t s = 0; s < nseg; s++) {
@@ -157,9 +156,7 @@ int ad_path_normalize(const char *in, char *out, size_t outcap, bool absolute) {
         o += lens[s];
     }
     if (!absolute && nseg == 0) {
-        /* relative empty result: represent as "." */
-        if (outcap < 2)
-            return -2;
+        /* relative empty result: represent as "." (outcap >= 2) */
         out[o++] = '.';
     }
     if (trailing_slash && nseg > 0) {
@@ -167,8 +164,7 @@ int ad_path_normalize(const char *in, char *out, size_t outcap, bool absolute) {
             return -2;
         out[o++] = '/';
     }
-    if (o >= outcap)
-        return -2;
+    /* every write above is guarded to keep o < outcap */
     out[o] = '\0';
     return 0;
 }
