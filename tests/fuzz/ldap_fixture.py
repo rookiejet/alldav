@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#!/ usr / bin / env python3
 """Minimal fake LDAP directory for the auth-backend unit test.
 
 Speaks just enough LDAPv3 (BER over TCP) for libldap: simple binds,
@@ -88,7 +88,7 @@ def ldap_result(app_tag, mid, code):
 
 
 def handle_bind(mid, content):
-    # BindRequest: [APPLICATION 0] version, name, authentication
+#BindRequest : [APPLICATION 0] version, name, authentication
     _, _, p = ber_read(content, 0)          # version
     _, p, name_end = ber_read(content, p)   # name
     name = content[p:name_end].decode("utf-8", "replace")
@@ -98,6 +98,13 @@ def handle_bind(mid, content):
     if tag != 0x80:                          # simple is [0] primitive
         return ldap_result(0x61, mid, 48)    # inappropriateAuthentication
     password = content[p:p_end].decode("utf-8", "replace")
+#error -mapping probes: special passwords yield specific codes
+    if password == "nosuchobject":
+        return ldap_result(0x61, mid, 32)  # noSuchObject
+    if password == "badnsyntax":
+        return ldap_result(0x61, mid, 34)  # invalidDNSyntax
+    if password == "serverdown":
+        return ldap_result(0x61, mid, 81)  # serverDown
     ok = (name == USER_DN and password == USER_PASSWORD) or \
          (name == SVC_DN and password == SVC_PASSWORD) or \
          (name == "" and password == "")
@@ -105,22 +112,38 @@ def handle_bind(mid, content):
 
 
 def handle_search(mid, content):
-    # SearchRequest fields before the filter: baseObject, scope,
-    # derefAliases, sizeLimit, timeLimit, typesOnly.
+#SearchRequest fields before the filter : baseObject, scope,
+#derefAliases, sizeLimit, timeLimit, typesOnly.
     _, p, base_end = ber_read(content, 0)
     base = content[p:base_end].decode("utf-8", "replace")
     p = base_end
     for _ in range(5):
         _, _, p = ber_read(content, p)
-    # Present filter: [APPLICATION 8] constructed wrapping the
-    # assertion value OCTET STRING; equalityMatch in the auth
-    # backend arrives as (uid=<user>) which encodes the value in
-    # the same slot. Accept if the value names our user and the
-    # search base covers the user entry.
+#Present filter : [APPLICATION 8] constructed wrapping the
+#assertion value OCTET STRING; equalityMatch in the auth
+#backend arrives as(uid = <user>) which encodes the value in
+#the same slot.Accept if the value names our user and the
+#search base covers the user entry.
     _, p, fend = ber_read(content, p)
     inner = content[p:fend]
     out = b""
-    if b"alice" in inner and ("dc=example,dc=org" in base or base == ""):
+
+    def entry(attrs):
+        return ber(0x30, ber_int(mid) + ber(0x64, ber(0x04, USER_DN.encode()) + attrs))
+
+    def uid_attr(value):
+        return ber(0x30, ber(0x04, b"uid") + ber(0x31, ber(0x04, value)))
+
+#marker - driven shapes for backend edge coverage; each marker is
+#a substring the test puts in the searched login name
+    if b"multi" in inner:
+        e = entry(uid_attr(b"alice"))
+        out += e + e  # ambiguous: two hits for one filter
+    elif b"nouidattr" in inner:
+        out += entry(ber(0x30, b""))  # entry with no attributes at all
+    elif b"emptyuid" in inner:
+        out += entry(uid_attr(b""))
+    elif b"alice" in inner and ("dc=example,dc=org" in base or base == ""):
         attr = ber(0x30, ber(0x04, b"uid") + ber(0x31, ber(0x04, b"alice")))
         entry = ber(0x64, ber(0x04, USER_DN.encode()) + ber(0x30, attr))
         out += ber(0x30, ber_int(mid) + entry)

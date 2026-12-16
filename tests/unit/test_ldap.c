@@ -69,6 +69,45 @@ int main(void) {
     garbaged.uri = "http://example.com";
     garbaged.base_dn = "dc=example,dc=org";
     CHECK(ad_ldap_open(&garbaged, &bad) == AD_LDAP_ERR_INVALID && bad == NULL);
+    /* open argument guards */
+    CHECK(ad_ldap_open(NULL, &bad) == AD_LDAP_ERR_INVALID && bad == NULL);
+    CHECK(ad_ldap_open(&garbaged, NULL) == AD_LDAP_ERR_INVALID);
+    {
+        ad_ldap_config_t c2 = {0};
+        c2.uri = "ldap://127.0.0.1:389";
+        c2.allow_plaintext = true;
+        /* missing base DN */
+        CHECK(ad_ldap_open(&c2, &bad) == AD_LDAP_ERR_INVALID && bad == NULL);
+        c2.base_dn = "dc=example,dc=org";
+        /* bind DN without a password */
+        c2.bind_dn = "cn=svc,dc=example,dc=org";
+        CHECK(ad_ldap_open(&c2, &bad) == AD_LDAP_ERR_INVALID && bad == NULL);
+        c2.bind_password = "";
+        CHECK(ad_ldap_open(&c2, &bad) == AD_LDAP_ERR_INVALID && bad == NULL);
+        c2.bind_dn = NULL;
+        c2.bind_password = NULL;
+        /* filter templates without a {user} placeholder */
+        c2.user_filter = "(uid=*)";
+        CHECK(ad_ldap_open(&c2, &bad) == AD_LDAP_ERR_INVALID && bad == NULL);
+        c2.user_filter = "{USER}";
+        CHECK(ad_ldap_open(&c2, &bad) == AD_LDAP_ERR_INVALID && bad == NULL);
+        c2.user_filter = "{user";
+        CHECK(ad_ldap_open(&c2, &bad) == AD_LDAP_ERR_INVALID && bad == NULL);
+        /* ldaps:// URI shape accepted */
+        c2.user_filter = NULL;
+        c2.uri = "ldaps://127.0.0.1:636";
+        CHECK(ad_ldap_open(&c2, &bad) == AD_LDAP_OK && bad != NULL);
+        /* verify argument guards */
+        char pr[64];
+        CHECK(ad_ldap_verify(NULL, "alice", "x", pr, sizeof(pr)) == AD_LDAP_ERR_INVALID);
+        CHECK(ad_ldap_verify(bad, NULL, "x", pr, sizeof(pr)) == AD_LDAP_ERR_INVALID);
+        CHECK(ad_ldap_verify(bad, "", "x", pr, sizeof(pr)) == AD_LDAP_ERR_INVALID);
+        CHECK(ad_ldap_verify(bad, "alice", NULL, pr, sizeof(pr)) == AD_LDAP_ERR_INVALID);
+        CHECK(ad_ldap_verify(bad, "alice", "x", NULL, sizeof(pr)) == AD_LDAP_ERR_INVALID);
+        CHECK(ad_ldap_verify(bad, "alice", "x", pr, 0) == AD_LDAP_ERR_INVALID);
+        ad_ldap_close(bad);
+        bad = NULL;
+    }
     /* plain ldap:// without StartTLS and without the plaintext
        opt-in is refused at open */
     ad_ldap_config_t plain = {0};
@@ -108,6 +147,110 @@ int main(void) {
     /* cache: second good verify still OK */
     CHECK(ad_ldap_verify(ldap, "alice", "wonderland", principal, sizeof(principal)) == AD_LDAP_OK);
 
+    /* filter construction: multi-placeholder template substitutes
+       every {user} (the fixture matches on the escaped bytes) */
+    {
+        ad_ldap_config_t multi = cfg;
+        multi.user_filter = "(|(uid={user})(mail={user}))";
+        ad_ldap_t *lm = NULL;
+        CHECK(ad_ldap_open(&multi, &lm) == AD_LDAP_OK && lm != NULL);
+        CHECK(ad_ldap_verify(lm, "alice", "wonderland", principal, sizeof(principal)) ==
+              AD_LDAP_OK);
+        CHECK(strcmp(principal, "alice") == 0);
+        ad_ldap_close(lm);
+    }
+    /* RFC 4515 escaping: *, (, ) and backslash in the login are
+       hex-escaped before they reach the filter, so these names do
+       not match the directory entry (and take the unknown-user
+       dummy-bind path) */
+    CHECK(ad_ldap_verify(ldap, "al*ce", "wonderland", principal, sizeof(principal)) ==
+          AD_LDAP_DENIED);
+    CHECK(ad_ldap_verify(ldap, "al(ic)e", "wonderland", principal, sizeof(principal)) ==
+          AD_LDAP_DENIED);
+    CHECK(ad_ldap_verify(ldap, "al\\ice", "wonderland", principal, sizeof(principal)) ==
+          AD_LDAP_DENIED);
+    /* ambiguous (multi-hit) filter results are refused */
+    CHECK(ad_ldap_verify(ldap, "multi", "wonderland", principal, sizeof(principal)) ==
+          AD_LDAP_DENIED);
+    /* entry without a uid attribute: principal falls back to the DN */
+    CHECK(ad_ldap_verify(ldap, "nouidattr", "wonderland", principal, sizeof(principal)) ==
+          AD_LDAP_OK);
+    CHECK(strcmp(principal, "uid=alice,ou=people,dc=example,dc=org") == 0);
+    /* empty uid attribute value: same DN fallback */
+    CHECK(ad_ldap_verify(ldap, "emptyuid", "wonderland", principal, sizeof(principal)) ==
+          AD_LDAP_OK);
+    CHECK(strcmp(principal, "uid=alice,ou=people,dc=example,dc=org") == 0);
+    /* user-bind result mapping: noSuchObject / invalidDNSyntax
+       deny; other errors are unavailable */
+    CHECK(ad_ldap_verify(ldap, "alice", "nosuchobject", principal, sizeof(principal)) ==
+          AD_LDAP_DENIED);
+    CHECK(ad_ldap_verify(ldap, "alice", "badnsyntax", principal, sizeof(principal)) ==
+          AD_LDAP_DENIED);
+    CHECK(ad_ldap_verify(ldap, "alice", "serverdown", principal, sizeof(principal)) ==
+          AD_LDAP_UNAVAILABLE);
+    /* anonymous service connection (no bind DN configured) */
+    {
+        ad_ldap_config_t anon = cfg;
+        anon.bind_dn = NULL;
+        anon.bind_password = NULL;
+        ad_ldap_t *la = NULL;
+        CHECK(ad_ldap_open(&anon, &la) == AD_LDAP_OK && la != NULL);
+        CHECK(ad_ldap_verify(la, "alice", "wonderland", principal, sizeof(principal)) ==
+              AD_LDAP_OK);
+        ad_ldap_close(la);
+    }
+    /* service bind with a wrong password: unavailable, retried once */
+    {
+        ad_ldap_config_t badsvc = cfg;
+        badsvc.bind_password = "wrong";
+        ad_ldap_t *lb = NULL;
+        CHECK(ad_ldap_open(&badsvc, &lb) == AD_LDAP_OK && lb != NULL);
+        CHECK(ad_ldap_verify(lb, "alice", "wonderland", principal, sizeof(principal)) ==
+              AD_LDAP_UNAVAILABLE);
+        ad_ldap_close(lb);
+    }
+    /* StartTLS against the plain fixture fails the handshake */
+    {
+        ad_ldap_config_t tls = cfg;
+        tls.use_start_tls = true;
+        tls.allow_plaintext = false;
+        ad_ldap_t *lt = NULL;
+        CHECK(ad_ldap_open(&tls, &lt) == AD_LDAP_OK && lt != NULL);
+        CHECK(ad_ldap_verify(lt, "alice", "wonderland", principal, sizeof(principal)) ==
+              AD_LDAP_UNAVAILABLE);
+        ad_ldap_close(lt);
+    }
+    /* ldaps:// against the plain fixture likewise */
+    {
+        ad_ldap_config_t ldaps_cfg = cfg;
+        char luri[64];
+        snprintf(luri, sizeof(luri), "ldaps://127.0.0.1:%d", port);
+        ldaps_cfg.uri = luri;
+        ad_ldap_t *ls = NULL;
+        CHECK(ad_ldap_open(&ldaps_cfg, &ls) == AD_LDAP_OK && ls != NULL);
+        CHECK(ad_ldap_verify(ls, "alice", "wonderland", principal, sizeof(principal)) ==
+              AD_LDAP_UNAVAILABLE);
+        ad_ldap_close(ls);
+    }
+    /* small principal buffer truncates without failing the verify */
+    {
+        char small[4];
+        ad_ldap_t *lk = NULL;
+        CHECK(ad_ldap_open(&cfg, &lk) == AD_LDAP_OK && lk != NULL);
+        CHECK(ad_ldap_verify(lk, "alice", "wonderland", small, sizeof(small)) == AD_LDAP_OK);
+        CHECK(strcmp(small, "ali") == 0);
+        ad_ldap_close(lk);
+    }
+    /* CA file option is recorded at open (global option, best effort) */
+    {
+        ad_ldap_config_t cacfg = cfg;
+        cacfg.tls_cacert_file = "/nonexistent/ca.pem";
+        ad_ldap_t *lc = NULL;
+        CHECK(ad_ldap_open(&cacfg, &lc) == AD_LDAP_OK && lc != NULL);
+        ad_ldap_close(lc);
+    }
+    ad_ldap_close(NULL);
+
     ad_ldap_close(ldap);
 
     /* directory unreachable -> UNAVAILABLE (fresh backend, dead port) */
@@ -118,6 +261,21 @@ int main(void) {
     CHECK(ad_ldap_verify(ldap2, "alice", "wonderland", principal, sizeof(principal)) ==
           AD_LDAP_UNAVAILABLE);
     ad_ldap_close(ldap2);
+
+    /* stale service connection: after the fixture dies, an
+       uncached verify fails the search, drops the connection and
+       retries once before reporting unavailable */
+    {
+        ad_ldap_t *lstale = NULL;
+        CHECK(ad_ldap_open(&cfg, &lstale) == AD_LDAP_OK && lstale != NULL);
+        CHECK(ad_ldap_verify(lstale, "alice", "wonderland", principal, sizeof(principal)) ==
+              AD_LDAP_OK); /* establishes the service connection */
+        kill(pid, 15);
+        /* different password: positive-cache miss, hits the dead conn */
+        CHECK(ad_ldap_verify(lstale, "alice", "another-password", principal, sizeof(principal)) ==
+              AD_LDAP_UNAVAILABLE);
+        ad_ldap_close(lstale);
+    }
 
     kill(pid, 15);
     int status = 0;
