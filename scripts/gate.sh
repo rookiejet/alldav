@@ -432,7 +432,7 @@ for name, src in libs:
     # Ratchet (DESIGN Sec. 14): a library at/above 90% becomes
     # blocking below its floor. Floors are the measured values in
     # docs/gates.md; never ratchet a floor down to make a drop pass.
-    BLOCKING_FLOORS = {"alldav-util": 96.3}
+    BLOCKING_FLOORS = {"alldav-util": 96.3, "davconfig": 91.1}
     if name in BLOCKING_FLOORS and p < BLOCKING_FLOORS[name]:
         lines.append(f"{name:14s} {p:5.1f}%  ({int(ran)}/{int(tot)} lines)  "
                      f"BELOW FLOOR {BLOCKING_FLOORS[name]:.1f}% (blocking)")

@@ -59,7 +59,7 @@ list (gate exclusions included, since they are also targets).
   them in agreement).
 - **Coverage goal (DESIGN Sec. 14 ratchet).** Targets: >=90% lines
   on parsers, path handling, auth, and sync logic. Measured
-  2026-12-15: 73.0% overall (8879/12161). Step (1) done: REPORT
+  2026-12-15: 74.8% overall (9093/12164). Step (1) done: REPORT
   dispatch tests (`test_report_queries`) lifted queries.c
   25.1% -> 49.8% and report.c 17.3% -> 51.1% (davcore 57.4% ->
   64.2%). Step (2) largely done 2026-12-15: REPORT surface tests
@@ -68,17 +68,19 @@ list (gate exclusions included, since they are also targets).
   sync-collection limits) plus util/xml/ical/vcard/vdir-sync/apppw
   hole tests lifted queries.c to 85.3%, report.c to 82.5%,
   davxml to 82.7%, alldav-util to 96.3% (sha256 100%; overall
-  68.1% -> 73.0%). Remaining gaps: davcore-fs 63.7%, vdir 68.9%,
-  adical 72.3%, davcore 72.1% (locking.c 57.2%), lockdav 72.6%,
-  nextcloud 77.5%, davappauth 78.4%, davconfig 79.9%. Steps (3)
-  and (4) done 2026-12-15 for alldav-util: it crossed 90%
-  (96.3%), so `stage_coverage` now fails the gate below its
-  floor (`BLOCKING_FLOORS = {"alldav-util": 96.3}`, mirrored in
-  `docs/gates.md`); a library joins the blocking set as it
-  crosses 90%, floors never ratchet down. Next test targets:
-  locking.c If-header parsing, fs.c/vdir.c error paths,
-  nextcloud route/checksum edges, config parse errors, then
-  davcore-fs (63.7%) and vdir (68.9%) lifts toward 90%.
+  68.1% -> 73.0%). Locking/config tranche done 2026-12-15:
+  If-header parser and gate semantics, LOCK timeout/depth/owner/
+  lock-null shapes, and config parse-error tests lifted
+  locking.c 57.2% -> 85.5% and davconfig 79.9% -> 91.1%
+  (overall 73.0% -> 74.8%). Remaining gaps: davcore-fs 63.7%,
+  vdir 68.9%, adical 72.3%, davcore 75.9%, lockdav 72.6%,
+  nextcloud 77.5%, davappauth 78.4%. Steps (3) and (4) done
+  2026-12-15: libraries crossing 90% join `BLOCKING_FLOORS`
+  in `stage_coverage` (alldav-util 96.3%, davconfig 91.1%;
+  mirrored in `docs/gates.md`); floors never ratchet down.
+  Next test targets: fs.c/vdir.c error paths, nextcloud
+  route/checksum edges, then davcore-fs (63.7%) and vdir
+  (68.9%) lifts toward 90%.
 - ~~**clang-tidy widening.**~~ **done 2026-12-16 (steps 1-3)**:
   the gate now runs bugprone-branch-clone,
   bugprone-assignment-in-if-condition,
