@@ -60,6 +60,51 @@ static void sfx_cap_as(size_t slack, struct rlimit *save) {
 }
 
 static void sfx_restore_as(struct rlimit *save) { CHECK(setrlimit(RLIMIT_AS, save) == 0); }
+/* Leave-N bin stocking: hold blocks uncapped, sweep-drain under
+ * cap, then free the holds so the bins hold exactly the held
+ * counts. Chunk math: chunk = align16(req + 8), minimum 32. */
+static void **sx_blks;
+static size_t sx_nblk;
+static void *sx_holds[64];
+static size_t sx_nholds;
+
+static void sx_hold(size_t req, int count) {
+    for (int i = 0; i < count; i++) {
+        CHECK(sx_nholds < 64);
+        sx_holds[sx_nholds] = malloc(req);
+        CHECK(sx_holds[sx_nholds] != NULL);
+        sx_nholds++;
+    }
+}
+
+static void sx_release_holds(void) {
+    for (size_t i = 0; i < sx_nholds; i++)
+        free(sx_holds[i]);
+    sx_nholds = 0;
+}
+
+/* Ascending sweep (two passes): allocate every request class from
+ * 16 to 300000 until failure, emptying bins and the heap top. The
+ * second pass consumes split remainders the first pass left in the
+ * unsorted bin. */
+static void sx_sweep_all(void) {
+    for (int pass = 0; pass < 2; pass++) {
+        for (size_t sz = 16; sz <= 300000; sz += 16) {
+            void *q;
+            while ((q = malloc(sz)) != NULL) {
+                CHECK(sx_nblk < 1000000);
+                sx_blks[sx_nblk++] = q;
+            }
+        }
+    }
+}
+
+static void sx_undrain(void) {
+    for (size_t i = 0; i < sx_nblk; i++)
+        free(sx_blks[i]);
+    sx_nblk = 0;
+}
+
 #endif
 
 int main(void) {
@@ -1180,8 +1225,438 @@ int main(void) {
                         dav_lock_table_close(tx);
                 }
             }
+            /* precise-count fault fixtures */
+            {
+                sx_blks = malloc(1000000 * sizeof(void *));
+                CHECK(sx_blks != NULL);
+                struct rlimit save;
+                char dirx[256];
+                dav_lock_table_t *tx = NULL;
+                dav_lock_info_t oi;
+                dav_err_t e;
+
+                /* owner strdup failure in acquire */
+                {
+                    snprintf(dirx, sizeof(dirx), "/tmp/alldav-lock-testx1-%ld", (long)getpid());
+                    rm_rf(dirx);
+                    tx = dav_lock_table_open(dirx);
+                    CHECK(tx != NULL);
+                    sx_hold(40, 1); /* token copy (chunk 48) */
+                    sx_hold(16, 1); /* root copy (chunk 32) */
+                    sfx_cap_as(64 * 1024, &save);
+                    sx_sweep_all();
+                    sx_release_holds();
+                    memset(&oi, 0, sizeof(oi));
+                    e = dav_lock_acquire(tx, "/own.txt", false, false, "x", 600, false, &oi);
+                    sfx_restore_as(&save);
+                    sx_undrain();
+                    CHECK(e == DAV_ERR_NOMEM);
+                    dav_lock_info_clear(&oi);
+                    dav_lock_table_close(tx);
+                    tx = NULL;
+                    rm_rf(dirx);
+                }
+
+                /* acquire outcome-copy failure (lock still taken) */
+                {
+                    snprintf(dirx, sizeof(dirx), "/tmp/alldav-lock-testx2-%ld", (long)getpid());
+                    rm_rf(dirx);
+                    tx = dav_lock_table_open(dirx);
+                    CHECK(tx != NULL);
+                    sx_hold(40, 2);  /* token copy + cache realloc */
+                    sx_hold(16, 4);  /* root, owner, pct(root), pct(owner) */
+                    sx_hold(85, 1);  /* pct(token) worst-case (chunk 96) */
+                    sx_hold(128, 1); /* format line (chunk 144) */
+                    sx_hold(64, 2);  /* record + append buffer (chunk 80) */
+                    sfx_cap_as(64 * 1024, &save);
+                    sx_sweep_all();
+                    sx_release_holds();
+                    memset(&oi, 0, sizeof(oi));
+                    e = dav_lock_acquire(tx, "/own.txt", false, false, "x", 600, false, &oi);
+                    sfx_restore_as(&save);
+                    sx_undrain();
+                    CHECK(e == DAV_ERR_NOMEM);
+                    dav_lock_info_clear(&oi);
+                    /* the lock was journaled despite the copy failure */
+                    dav_lock_info_t *lst = NULL;
+                    size_t ln = dav_lock_discover(tx, "/own.txt", &lst);
+                    CHECK(ln == 1);
+                    CHECK(dav_lock_unlock(tx, lst[0].token, NULL) == DAV_OK);
+                    dav_lock_info_list_free(lst, ln);
+                    dav_lock_table_close(tx);
+                    tx = NULL;
+                    rm_rf(dirx);
+                }
+
+                /* acquire cache-push realloc failure */
+                {
+                    snprintf(dirx, sizeof(dirx), "/tmp/alldav-lock-testx3-%ld", (long)getpid());
+                    rm_rf(dirx);
+                    tx = dav_lock_table_open(dirx);
+                    CHECK(tx != NULL);
+                    sx_hold(40, 1); /* token copy only */
+                    sx_hold(16, 4);
+                    sx_hold(85, 1);
+                    sx_hold(128, 1);
+                    sx_hold(64, 2);
+                    sfx_cap_as(64 * 1024, &save);
+                    sx_sweep_all();
+                    sx_release_holds();
+                    memset(&oi, 0, sizeof(oi));
+                    e = dav_lock_acquire(tx, "/own.txt", false, false, "x", 600, false, &oi);
+                    sfx_restore_as(&save);
+                    sx_undrain();
+                    CHECK(e == DAV_ERR_NOMEM);
+                    dav_lock_info_clear(&oi);
+                    dav_lock_table_close(tx);
+                    tx = NULL;
+                    rm_rf(dirx);
+                }
+
+                /* acquire record-buffer allocation failure */
+                {
+                    snprintf(dirx, sizeof(dirx), "/tmp/alldav-lock-testx4-%ld", (long)getpid());
+                    rm_rf(dirx);
+                    tx = dav_lock_table_open(dirx);
+                    CHECK(tx != NULL);
+                    sx_hold(40, 1);
+                    sx_hold(16, 4);
+                    sx_hold(85, 1);
+                    sx_hold(128, 1);
+                    sfx_cap_as(64 * 1024, &save);
+                    sx_sweep_all();
+                    sx_release_holds();
+                    memset(&oi, 0, sizeof(oi));
+                    e = dav_lock_acquire(tx, "/own.txt", false, false, "x", 600, false, &oi);
+                    sfx_restore_as(&save);
+                    sx_undrain();
+                    CHECK(e == DAV_ERR_NOMEM);
+                    dav_lock_info_clear(&oi);
+                    dav_lock_table_close(tx);
+                    tx = NULL;
+                    rm_rf(dirx);
+                }
+
+                /* append_record buffer allocation failure */
+                {
+                    snprintf(dirx, sizeof(dirx), "/tmp/alldav-lock-testx5-%ld", (long)getpid());
+                    rm_rf(dirx);
+                    tx = dav_lock_table_open(dirx);
+                    CHECK(tx != NULL);
+                    sx_hold(40, 1);
+                    sx_hold(16, 4);
+                    sx_hold(85, 1);
+                    sx_hold(128, 1);
+                    sx_hold(64, 1); /* record buffer only */
+                    sfx_cap_as(64 * 1024, &save);
+                    sx_sweep_all();
+                    sx_release_holds();
+                    memset(&oi, 0, sizeof(oi));
+                    e = dav_lock_acquire(tx, "/own.txt", false, false, "x", 600, false, &oi);
+                    sfx_restore_as(&save);
+                    sx_undrain();
+                    CHECK(e == DAV_ERR_NOMEM);
+                    dav_lock_info_clear(&oi);
+                    dav_lock_table_close(tx);
+                    tx = NULL;
+                    rm_rf(dirx);
+                }
+
+                /* unlock outcome-copy failure: same handle, journal
+                   already loaded, so the copy's token strdup is the
+                   first chunk-48 allocation and it is starved */
+                {
+                    snprintf(dirx, sizeof(dirx), "/tmp/alldav-lock-testx6-%ld", (long)getpid());
+                    rm_rf(dirx);
+                    tx = dav_lock_table_open(dirx);
+                    CHECK(tx != NULL);
+                    dav_lock_info_t seed;
+                    memset(&seed, 0, sizeof(seed));
+                    CHECK(dav_lock_acquire(tx, "/own.txt", false, false, "x", 600, false, &seed) ==
+                          DAV_OK);
+                    char *tok = seed.token;
+                    sfx_cap_as(64 * 1024, &save);
+                    sx_sweep_all();
+                    sx_release_holds();
+                    dav_lock_info_t uo;
+                    memset(&uo, 0, sizeof(uo));
+                    e = dav_lock_unlock(tx, tok, &uo);
+                    sfx_restore_as(&save);
+                    sx_undrain();
+                    CHECK(e == DAV_ERR_NOMEM);
+                    dav_lock_info_clear(&uo);
+                    dav_lock_info_clear(&seed);
+                    dav_lock_table_close(tx);
+                    tx = NULL;
+                    rm_rf(dirx);
+                }
+
+                /* refresh outcome-copy failure: pct, record and append
+                   allocations are stocked; the copy's token strdup
+                   (second chunk-48) is starved */
+                {
+                    snprintf(dirx, sizeof(dirx), "/tmp/alldav-lock-testx7-%ld", (long)getpid());
+                    rm_rf(dirx);
+                    tx = dav_lock_table_open(dirx);
+                    CHECK(tx != NULL);
+                    dav_lock_info_t seed;
+                    memset(&seed, 0, sizeof(seed));
+                    CHECK(dav_lock_acquire(tx, "/own.txt", false, false, "x", 600, false, &seed) ==
+                          DAV_OK);
+                    char *tok = seed.token;
+                    sx_hold(85, 1); /* pct(token) buffer (chunk 96) */
+                    sx_hold(64, 1); /* refresh record (chunk 80) */
+                    sx_hold(40, 1); /* append buffer (chunk 48) */
+                    sfx_cap_as(64 * 1024, &save);
+                    sx_sweep_all();
+                    sx_release_holds();
+                    dav_lock_info_t uo;
+                    memset(&uo, 0, sizeof(uo));
+                    e = dav_lock_refresh(tx, tok, 600, &uo);
+                    sfx_restore_as(&save);
+                    sx_undrain();
+                    CHECK(e == DAV_ERR_NOMEM);
+                    dav_lock_info_clear(&uo);
+                    dav_lock_info_clear(&seed);
+                    dav_lock_table_close(tx);
+                    tx = NULL;
+                    rm_rf(dirx);
+                }
+
+                /* discover array calloc failure */
+                {
+                    snprintf(dirx, sizeof(dirx), "/tmp/alldav-lock-testx8-%ld", (long)getpid());
+                    rm_rf(dirx);
+                    tx = dav_lock_table_open(dirx);
+                    CHECK(tx != NULL);
+                    dav_lock_info_t seed;
+                    memset(&seed, 0, sizeof(seed));
+                    CHECK(dav_lock_acquire(tx, "/disc.txt", false, false, NULL, 600, false,
+                                           &seed) == DAV_OK);
+                    sfx_cap_as(64 * 1024, &save);
+                    sx_sweep_all();
+                    sx_release_holds();
+                    dav_lock_info_t *lst = (void *)0x1;
+                    size_t ln = dav_lock_discover(tx, "/disc.txt", &lst);
+                    sfx_restore_as(&save);
+                    sx_undrain();
+                    CHECK(ln == 0 && lst == NULL);
+                    dav_lock_info_clear(&seed);
+                    dav_lock_table_close(tx);
+                    tx = NULL;
+                    rm_rf(dirx);
+                }
+
+                /* discover element copy failure: the array calloc is
+                   stocked, the copy's token strdup is starved */
+                {
+                    snprintf(dirx, sizeof(dirx), "/tmp/alldav-lock-testx9-%ld", (long)getpid());
+                    rm_rf(dirx);
+                    tx = dav_lock_table_open(dirx);
+                    CHECK(tx != NULL);
+                    dav_lock_info_t seed;
+                    memset(&seed, 0, sizeof(seed));
+                    CHECK(dav_lock_acquire(tx, "/disc.txt", false, false, NULL, 600, false,
+                                           &seed) == DAV_OK);
+                    sx_hold(40, 1); /* discover calloc (chunk 48) */
+                    sfx_cap_as(64 * 1024, &save);
+                    sx_sweep_all();
+                    sx_release_holds();
+                    dav_lock_info_t *lst = NULL;
+                    size_t ln = dav_lock_discover(tx, "/disc.txt", &lst);
+                    sfx_restore_as(&save);
+                    sx_undrain();
+                    CHECK(ln == 0 && lst == NULL);
+                    dav_lock_info_clear(&seed);
+                    dav_lock_table_close(tx);
+                    tx = NULL;
+                    rm_rf(dirx);
+                }
+
+                /* replay cache-push failure on the third entry */
+                {
+                    snprintf(dirx, sizeof(dirx), "/tmp/alldav-lock-testxa-%ld", (long)getpid());
+                    rm_rf(dirx);
+                    CHECK(mkdir(dirx, 0700) == 0);
+                    char dbp[512];
+                    snprintf(dbp, sizeof(dbp), "%s/locks.db", dirx);
+                    FILE *jf = fopen(dbp, "w");
+                    CHECK(jf != NULL);
+                    for (int i = 1; i <= 3; i++)
+                        fprintf(jf, "A\ttok%d\t/r%d\tE\t0\t9999999999\t0\t\n", i, i);
+                    fclose(jf);
+                    struct stat st;
+                    CHECK(stat(dbp, &st) == 0);
+                    tx = dav_lock_table_open(dirx);
+                    CHECK(tx != NULL);
+                    sx_hold((size_t)st.st_size + 1, 1); /* replay buffer */
+                    sx_hold(40, 4);                     /* entry tokens + first cache realloc */
+                    sx_hold(16, 6);                     /* roots + owners */
+                    sx_hold(80, 1);                     /* second cache realloc (chunk 96) */
+                    sfx_cap_as(64 * 1024, &save);
+                    sx_sweep_all();
+                    sx_release_holds();
+                    bool c1 = dav_lock_token_covers(tx, "/r1", "tok1");
+                    bool c3 = dav_lock_token_covers(tx, "/r3", "tok3");
+                    sfx_restore_as(&save);
+                    sx_undrain();
+                    CHECK(c1 && !c3);
+                    dav_lock_table_close(tx);
+                    tx = NULL;
+                    rm_rf(dirx);
+                }
+
+                /* table_open calloc failure */
+                {
+                    snprintf(dirx, sizeof(dirx), "/tmp/alldav-lock-testxb-%ld", (long)getpid());
+                    rm_rf(dirx);
+                    CHECK(mkdir(dirx, 0700) == 0);
+                    sfx_cap_as(64 * 1024, &save);
+                    sx_sweep_all();
+                    sx_release_holds();
+                    tx = dav_lock_table_open(dirx);
+                    sfx_restore_as(&save);
+                    sx_undrain();
+                    CHECK(tx == NULL);
+                    rm_rf(dirx);
+                }
+
+                /* table_open path_join failure (db path) */
+                {
+                    snprintf(dirx, sizeof(dirx), "/tmp/alldav-lock-testxc-%ld", (long)getpid());
+                    rm_rf(dirx);
+                    CHECK(mkdir(dirx, 0700) == 0);
+                    sx_hold(136, 1); /* table calloc (chunk 144) */
+                    sx_hold(16, 1);  /* dir copy (chunk 32) */
+                    sfx_cap_as(64 * 1024, &save);
+                    sx_sweep_all();
+                    sx_release_holds();
+                    tx = dav_lock_table_open(dirx);
+                    sfx_restore_as(&save);
+                    sx_undrain();
+                    CHECK(tx == NULL);
+                    rm_rf(dirx);
+                }
+                free(sx_blks);
+                sx_blks = NULL;
+            }
         }
 #endif
+    }
+
+    /* gen_token under EMFILE: /dev/urandom open fails, acquire
+       surfaces NOMEM from the token allocation */
+    {
+        char dire[256];
+        snprintf(dire, sizeof(dire), "/tmp/alldav-lock-teste-%ld", (long)getpid());
+        rm_rf(dire);
+        dav_lock_table_t *te = dav_lock_table_open(dire);
+        CHECK(te != NULL);
+        dav_lock_info_t ei;
+        memset(&ei, 0, sizeof(ei));
+        CHECK(dav_lock_acquire(te, "/e1.txt", false, false, NULL, 600, false, &ei) == DAV_OK);
+        struct rlimit ofsave, oflow;
+        CHECK(getrlimit(RLIMIT_NOFILE, &ofsave) == 0);
+        oflow = ofsave;
+        oflow.rlim_cur = 64;
+        if (oflow.rlim_cur < ofsave.rlim_cur && setrlimit(RLIMIT_NOFILE, &oflow) == 0) {
+            int fds[64];
+            int nf = 0;
+            int fd;
+            while (nf < 64 && (fd = open("/dev/null", O_RDONLY)) >= 0)
+                fds[nf++] = fd;
+            dav_lock_info_t ei2;
+            memset(&ei2, 0, sizeof(ei2));
+            CHECK(dav_lock_acquire(te, "/e2.txt", false, false, NULL, 600, false, &ei2) ==
+                  DAV_ERR_NOMEM);
+            dav_lock_info_clear(&ei2);
+            for (int i = 0; i < nf; i++)
+                close(fds[i]);
+            CHECK(setrlimit(RLIMIT_NOFILE, &ofsave) == 0);
+        }
+        dav_lock_info_clear(&ei);
+        dav_lock_table_close(te);
+        rm_rf(dire);
+    }
+
+    /* compaction write failures: the temp snapshot path is symlinked
+       to /dev/full so fprintf (large snapshot) and fflush (small
+       snapshot) fail; the triggering acquire still succeeds */
+    for (int variant = 0; variant < 2; variant++) {
+        char dirc[256];
+        snprintf(dirc, sizeof(dirc), "/tmp/alldav-lock-testc%d-%ld", variant, (long)getpid());
+        rm_rf(dirc);
+        CHECK(mkdir(dirc, 0700) == 0);
+        char dbp[512];
+        snprintf(dbp, sizeof(dbp), "%s/locks.db", dirc);
+        {
+            FILE *jf = fopen(dbp, "w");
+            CHECK(jf != NULL);
+            long long exp = variant == 0 ? 9999999999LL : 1;
+            for (int i = 0; i < 8200; i++)
+                fprintf(jf, "A\ttok%04d\t/c%04d.txt\tE\t0\t%lld\t0\t\n", i, i, exp);
+            fclose(jf);
+        }
+        {
+            char linkp[600];
+            snprintf(linkp, sizeof(linkp), "%s.tmp.%ld.0", dbp, (long)getpid());
+            CHECK(symlink("/dev/full", linkp) == 0);
+        }
+        dav_lock_table_t *tc = dav_lock_table_open(dirc);
+        CHECK(tc != NULL);
+        dav_lock_info_t ci;
+        memset(&ci, 0, sizeof(ci));
+        CHECK(dav_lock_acquire(tc, "/new.txt", false, false, NULL, 600, false, &ci) == DAV_OK);
+        dav_lock_info_clear(&ci);
+        dav_lock_table_close(tc);
+        rm_rf(dirc);
+    }
+
+    /* compaction temp-name overflow: db path near PATH_MAX makes the
+       "<db>.tmp.<pid>.<n>" name exceed the fixed buffer */
+    {
+        static char deep[8192];
+        snprintf(deep, sizeof(deep), "/tmp/alldav-lock-deep-%ld", (long)getpid());
+        while (strlen(deep) < 4079)
+            strcat(deep, "/aa");
+        while (strlen(deep) < 4081)
+            strcat(deep, "/a");
+        {
+            /* clear any leftover from a pid-reusing earlier run */
+            char *cmd0 = malloc(strlen(deep) + 32);
+            CHECK(cmd0 != NULL);
+            snprintf(cmd0, strlen(deep) + 32, "rm -rf %s", deep);
+            (void)!system(cmd0);
+            free(cmd0);
+        }
+        dav_lock_table_t *td = dav_lock_table_open(deep);
+        CHECK(td != NULL);
+        dav_lock_table_close(td);
+        char *dbp = malloc(strlen(deep) + 16);
+        CHECK(dbp != NULL);
+        snprintf(dbp, strlen(deep) + 16, "%s/locks.db", deep);
+        {
+            FILE *jf = fopen(dbp, "w");
+            CHECK(jf != NULL);
+            for (int i = 0; i < 8200; i++)
+                fprintf(jf, "A\ttok%04d\t/c%04d.txt\tE\t0\t9999999999\t0\t\n", i, i);
+            fclose(jf);
+        }
+        free(dbp);
+        td = dav_lock_table_open(deep);
+        CHECK(td != NULL);
+        dav_lock_info_t di;
+        memset(&di, 0, sizeof(di));
+        CHECK(dav_lock_acquire(td, "/new.txt", false, false, NULL, 600, false, &di) == DAV_OK);
+        dav_lock_info_clear(&di);
+        dav_lock_table_close(td);
+        {
+            char *cmd = malloc(strlen(deep) + 32);
+            CHECK(cmd != NULL);
+            snprintf(cmd, strlen(deep) + 32, "rm -rf %s", deep);
+            CHECK(system(cmd) == 0);
+            free(cmd);
+        }
     }
 
     dav_lock_info_clear(&a);
