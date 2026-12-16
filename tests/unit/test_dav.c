@@ -1222,8 +1222,8 @@ static void test_report_surface3(void) {
     const char *hdrs_d1[] = {"Depth: 1"};
     const char *hdrs_d0[] = {"Depth: 0"};
 
-    /* --- fs store: no CALDAV/CARDDAV/SYNC caps -> every REPORT
-       family answers 501 --- */
+    /* --- fs store: CALDAV cap only (no CARDDAV/SYNC) -> calendar
+       REPORT families run; addressbook/sync-collection answer 501 --- */
     char ftmpl[] = "/tmp/alldav-rep3fs-XXXXXX";
     char *fdir = mkdtemp(ftmpl);
     CHECK(fdir != NULL);
@@ -1235,7 +1235,7 @@ static void test_report_surface3(void) {
     const char *mgfs = "<?xml version=\"1.0\"?><C:calendar-multiget xmlns:D=\"DAV:\" "
                        "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop/></C:calendar-multiget>";
     CHECK(do_req("REPORT", "/", mgfs, &r) == DAV_OK);
-    CHECK(r.status == 501);
+    CHECK(r.status == 207);
     dav_response_free(&r);
     const char *amgfs = "<?xml version=\"1.0\"?><CR:addressbook-multiget xmlns:D=\"DAV:\" "
                         "xmlns:CR=\"urn:ietf:params:xml:ns:carddav\">"
@@ -1246,12 +1246,12 @@ static void test_report_surface3(void) {
     const char *ppsfs = "<?xml version=\"1.0\"?><D:principal-property-search xmlns:D=\"DAV:\">"
                         "<D:prop/></D:principal-property-search>";
     CHECK(do_req("REPORT", "/", ppsfs, &r) == DAV_OK);
-    CHECK(r.status == 501);
+    CHECK(r.status == 207);
     dav_response_free(&r);
     const char *cqfs = "<?xml version=\"1.0\"?><C:calendar-query xmlns:D=\"DAV:\" "
                        "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop/></C:calendar-query>";
     CHECK(do_req("REPORT", "/", cqfs, &r) == DAV_OK);
-    CHECK(r.status == 501);
+    CHECK(r.status == 207);
     dav_response_free(&r);
     const char *aqfs =
         "<?xml version=\"1.0\"?><CR:addressbook-query xmlns:D=\"DAV:\" "
@@ -1262,8 +1262,12 @@ static void test_report_surface3(void) {
     const char *fbfs = "<?xml version=\"1.0\"?><C:free-busy-query xmlns:D=\"DAV:\" "
                        "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><C:time-range "
                        "start=\"20261216T000000Z\" end=\"20261217T000000Z\"/></C:free-busy-query>";
+    /* free-busy at the principal root: the caps gate passes now;
+       RFC 4791 Sec. 7.10 answers the VFREEBUSY object directly
+       (200, not a multistatus) - never the old caps 501. */
     CHECK(do_req("REPORT", "/", fbfs, &r) == DAV_OK);
-    CHECK(r.status == 501);
+    CHECK(r.status == 200);
+    CHECK(body_contains(&r, "VFREEBUSY"));
     dav_response_free(&r);
     const char *scfs = "<?xml version=\"1.0\"?><D:sync-collection xmlns:D=\"DAV:\">"
                        "<D:sync-token/><D:prop/></D:sync-collection>";
@@ -2257,18 +2261,19 @@ static void test_filter_files(void) {
 }
 
 static void test_options(void) {
-    /* plain fs store: no CalDAV/card caps, so the feature tokens and
-     * MKCALENDAR/REPORT must stay absent from DAV/Allow. */
+    /* plain fs store: CalDAV caps (typed collections) but no
+     * CardDAV/sync tokens, so addressbook/sync-token stay absent
+     * while calendar tokens, MKCALENDAR and REPORT appear. */
     dav_response_t r;
     CHECK(do_req("OPTIONS", "/", NULL, &r) == DAV_OK);
     CHECK(r.status == 200);
     const char *dav = dav_response_header(&r, "DAV");
     CHECK(dav != NULL && strstr(dav, "1, 2, 3") != NULL);
-    CHECK(strstr(dav, "sync-token") == NULL && strstr(dav, "calendar-access") == NULL);
-    CHECK(strstr(dav, "calendar-auto-schedule") == NULL && strstr(dav, "addressbook") == NULL);
+    CHECK(strstr(dav, "sync-token") == NULL && strstr(dav, "calendar-access") != NULL);
+    CHECK(strstr(dav, "calendar-auto-schedule") != NULL && strstr(dav, "addressbook") == NULL);
     const char *allow = dav_response_header(&r, "Allow");
-    CHECK(allow != NULL && strstr(allow, "REPORT") == NULL);
-    CHECK(strstr(allow, "MKCALENDAR") == NULL);
+    CHECK(allow != NULL && strstr(allow, "REPORT") != NULL);
+    CHECK(strstr(allow, "MKCALENDAR") != NULL);
     CHECK(dav_response_header(&r, "MS-Author-Via") != NULL);
     dav_response_free(&r);
     /* vdir store: CalDAV+CardDAV caps turn on calendar-access,
@@ -4077,12 +4082,13 @@ static void test_dav_shapes(void) {
         dav_response_free(&r);
     }
 
-    /* unknown method -> 405; MKCALENDAR on a non-caldav store -> 501 */
+    /* unknown method -> 405; MKCALENDAR on the fs store (CalDAV
+     * cap since typed collections landed there) -> 201 */
     CHECK(do_req("FOOBAR", "/shapes.txt", NULL, &r) == DAV_OK);
     CHECK(r.status == 405);
     dav_response_free(&r);
     CHECK(do_req("MKCALENDAR", "/shapes-cal", NULL, &r) == DAV_OK);
-    CHECK(r.status == 501);
+    CHECK(r.status == 201);
     dav_response_free(&r);
     printf("dav shapes ok\n");
 }

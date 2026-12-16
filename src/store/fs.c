@@ -755,6 +755,9 @@ static dav_err_t fs_mkcol(dav_store_t *s, const char *path) {
    fs_remove uses them so a collection whose members carried dead
    props can be rmdir'd after the members are gone. */
 static void sidecar_remove(fs_impl_t *im, const char *path);
+static void collinfo_move(fs_impl_t *im, const char *src, const char *dst);
+static int collinfo_copy(fs_impl_t *im, const char *src, const char *dst);
+static void collinfo_remove(fs_impl_t *im, const char *path);
 static int rm_tree_path(const char *dirpath, int depth);
 
 static dav_err_t fs_remove(dav_store_t *s, const char *path) {
@@ -808,6 +811,7 @@ static dav_err_t fs_remove(dav_store_t *s, const char *path) {
         return e == ENOENT ? DAV_ERR_NOTFOUND : DAV_ERR_IO;
     /* drop the removed resource's own dead-prop sidecar */
     sidecar_remove(im, path);
+    collinfo_remove(im, path);
     return DAV_OK;
 }
 
@@ -815,6 +819,9 @@ static dav_err_t fs_remove(dav_store_t *s, const char *path) {
  * Sidecars are plain paths under im->root (see props_path_for below);
  * these helpers are declared here because copy/move/delete precede it. */
 static char *props_path_for(fs_impl_t *im, const char *path);
+static char *collinfo_path_for(fs_impl_t *im, const char *path);
+static dav_err_t collinfo_set(fs_impl_t *im, const char *path, const char *key, const char *value);
+static bool fs_coll_prop_key(const char *ns_uri, const char *local, const char **key_out);
 
 static int copy_file_path(const char *spath, const char *dpath) {
     int sfd = open(spath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
@@ -942,8 +949,10 @@ static dav_err_t fs_delete_recursive(dav_store_t *s, const char *path) {
     free(kids);
     {
         dav_err_t re = s->ops->remove(s, path);
-        if (re == DAV_OK)
+        if (re == DAV_OK) {
             sidecar_remove((fs_impl_t *)s->impl, path);
+            collinfo_remove((fs_impl_t *)s->impl, path);
+        }
         return re;
     }
 }
@@ -1032,14 +1041,18 @@ static dav_err_t copy_tree(fs_impl_t *im, dav_store_t *store, const char *src, c
             if (rc != 0)
                 return DAV_ERR_IO;
             /* dead props travel with the resource */
-            return sidecar_copy(im, src, dst) == 0 ? DAV_OK : DAV_ERR_IO;
+            if (sidecar_copy(im, src, dst) != 0)
+                return DAV_ERR_IO;
+            return collinfo_copy(im, src, dst) == 0 ? DAV_OK : DAV_ERR_IO;
         }
         int rc = mkdirat(dpfd, dsegs[dn - 1], 0755);
         close(dpfd);
         free_split(dsegs, dcopy);
         if (rc != 0)
             return DAV_ERR_IO;
-        return sidecar_copy(im, src, dst) == 0 ? DAV_OK : DAV_ERR_IO;
+        if (sidecar_copy(im, src, dst) != 0)
+            return DAV_ERR_IO;
+        return collinfo_copy(im, src, dst) == 0 ? DAV_OK : DAV_ERR_IO;
     }
     /* collection: create dst dir, copy children */
     {
@@ -1061,6 +1074,8 @@ static dav_err_t copy_tree(fs_impl_t *im, dav_store_t *store, const char *src, c
         if (rc != 0)
             return DAV_ERR_IO;
         if (sidecar_copy(im, src, dst) != 0)
+            return DAV_ERR_IO;
+        if (collinfo_copy(im, src, dst) != 0)
             return DAV_ERR_IO;
     }
     dav_meta_t *kids = NULL;
@@ -1130,8 +1145,9 @@ static dav_err_t fs_move(dav_store_t *s, const char *src, const char *dst, bool 
     free_split(dsegs, dcopy);
     if (rc == 0) {
         /* children carry their own sidecars inside the moved tree; only
-           this resource's sidecar (in the parent's .alldav.d) moves too */
+           this resource's sidecars (in the parent's .alldav.d) move too */
         sidecar_move(im, src, dst);
+        collinfo_move(im, src, dst);
         return DAV_OK;
     }
     if (e == EXDEV) {
@@ -1185,6 +1201,35 @@ static char *props_path_for(fs_impl_t *im, const char *path) {
     ad_buf_append_str(&b, "/.alldav.d/");
     ad_buf_append_str(&b, segs[n - 1]);
     ad_buf_append_str(&b, ".props");
+    free_split(segs, copy);
+    return b.data;
+}
+
+/* Collection-info sidecar path (see the collinfo block below
+ * fs_props_set for the format). */
+static char *collinfo_path_for(fs_impl_t *im, const char *path) {
+    char **segs = NULL;
+    char *copy = NULL;
+    int n = split_path(path, &segs, &copy);
+    if (n < 0) {
+        free_split(segs, copy);
+        return NULL;
+    }
+    ad_buf_t b;
+    ad_buf_init(&b);
+    ad_buf_append_str(&b, im->root);
+    if (n == 0) {
+        ad_buf_append_str(&b, "/.alldav.d/.root.collinfo");
+        free_split(segs, copy);
+        return b.data;
+    }
+    for (int i = 0; i < n - 1; i++) {
+        ad_buf_append_char(&b, '/');
+        ad_buf_append_str(&b, segs[i]);
+    }
+    ad_buf_append_str(&b, "/.alldav.d/");
+    ad_buf_append_str(&b, segs[n - 1]);
+    ad_buf_append_str(&b, ".collinfo");
     free_split(segs, copy);
     return b.data;
 }
@@ -1316,8 +1361,13 @@ static dav_err_t fs_props_get_all(dav_store_t *s, const char *path, dav_prop_lis
 
 static dav_err_t fs_props_set(dav_store_t *s, const char *path, const char *qname,
                               const char *ns_uri, const char *local, const char *value) {
-    (void)local;
     fs_impl_t *im = (fs_impl_t *)s->impl;
+    if (!im->is_vdir) {
+        const char *ckey = NULL;
+        if (fs_coll_prop_key(ns_uri, local, &ckey))
+            return collinfo_set(im, path, ckey, value);
+    }
+    (void)local;
     char *pp = props_path_for(im, path);
     if (!pp)
         return DAV_ERR_NOMEM;
@@ -1435,6 +1485,529 @@ static dav_err_t fs_props_set(dav_store_t *s, const char *path, const char *qnam
     return DAV_OK;
 }
 
+/* ---- collection-info sidecar (typed collections on the plain fs
+ * store, mirroring .Radicale.props for vdir) ----
+ * <parent>/.alldav.d/<base>.collinfo, lines "key<TAB>escaped-value"
+ * with the same escaping as the dead-prop sidecar. Keys are the flat
+ * collection keys the core consumes (tag, displayname,
+ * calendar-timezone, calendar-color, calendar-order,
+ * supported-calendar-component-set, schedule-kind,
+ * schedule-calendar-transp, schedule-default-calendar-URL,
+ * description); unknown keys are preserved verbatim across rewrites. */
+
+static dav_err_t collinfo_write_lines(fs_impl_t *im, const char *path, char **lines, size_t n) {
+    char *pp = collinfo_path_for(im, path);
+    if (!pp)
+        return DAV_ERR_NOMEM;
+    mkdir_parent_of(pp);
+    FILE *f = fopen(pp, "w");
+    if (!f) {
+        free(pp);
+        return DAV_ERR_IO;
+    }
+    for (size_t i = 0; i < n; i++)
+        fprintf(f, "%s\n", lines[i]);
+    fclose(f);
+    free(pp);
+    return DAV_OK;
+}
+
+/* Load the collinfo lines for path. Returns 1 when no file exists
+ * (*lines_out NULL, *n_out 0), 0 on success, -1 on IO error. */
+static int collinfo_load(fs_impl_t *im, const char *path, char ***lines_out, size_t *n_out) {
+    *lines_out = NULL;
+    *n_out = 0;
+    char *pp = collinfo_path_for(im, path);
+    if (!pp)
+        return -1;
+    int r = read_lines(pp, lines_out, n_out);
+    free(pp);
+    return r;
+}
+
+/* Find key in loaded lines. Returns 1 found (*val_out malloc'd,
+ * unescaped), 0 absent, -1 nomem. */
+static int collinfo_get(char **lines, size_t n, const char *key, char **val_out) {
+    *val_out = NULL;
+    size_t klen = strlen(key);
+    for (size_t i = 0; i < n; i++) {
+        if (strncmp(lines[i], key, klen) == 0 && lines[i][klen] == '\t') {
+            *val_out = unescape_prop_value(lines[i] + klen + 1);
+            return *val_out ? 1 : -1;
+        }
+    }
+    return 0;
+}
+
+/* Set (value non-NULL) or clear (value NULL) one collinfo key. */
+static dav_err_t collinfo_set(fs_impl_t *im, const char *path, const char *key, const char *value) {
+    char **lines = NULL;
+    size_t n = 0;
+    int r = collinfo_load(im, path, &lines, &n);
+    if (r < 0)
+        return DAV_ERR_IO;
+    size_t klen = strlen(key);
+    bool found = false;
+    for (size_t i = 0; i < n; i++) {
+        if (strncmp(lines[i], key, klen) == 0 && lines[i][klen] == '\t') {
+            found = true;
+            if (value) {
+                char *esc = escape_prop_value(value);
+                if (!esc) {
+                    free_lines(lines, n);
+                    return DAV_ERR_NOMEM;
+                }
+                ad_buf_t b;
+                ad_buf_init(&b);
+                ad_buf_append_str(&b, key);
+                ad_buf_append_char(&b, '\t');
+                ad_buf_append_str(&b, esc);
+                free(esc);
+                free(lines[i]);
+                lines[i] = b.data ? b.data : strdup("");
+                if (!lines[i]) {
+                    free_lines(lines, n);
+                    return DAV_ERR_NOMEM;
+                }
+            } else {
+                free(lines[i]);
+                memmove(&lines[i], &lines[i + 1], (n - i - 1) * sizeof(char *));
+                n--;
+            }
+            break;
+        }
+    }
+    if (!found) {
+        if (!value) {
+            /* clearing an absent key: no write needed */
+            free_lines(lines, n);
+            return DAV_OK;
+        }
+        char *esc = escape_prop_value(value);
+        if (!esc) {
+            free_lines(lines, n);
+            return DAV_ERR_NOMEM;
+        }
+        ad_buf_t b;
+        ad_buf_init(&b);
+        ad_buf_append_str(&b, key);
+        ad_buf_append_char(&b, '\t');
+        ad_buf_append_str(&b, esc);
+        free(esc);
+        char **nl = realloc(lines, (n + 1) * sizeof(char *));
+        if (!nl) {
+            ad_buf_free(&b);
+            free_lines(lines, n);
+            return DAV_ERR_NOMEM;
+        }
+        lines = nl;
+        lines[n++] = b.data ? b.data : strdup("");
+        if (!lines[n - 1]) {
+            free_lines(lines, n);
+            return DAV_ERR_NOMEM;
+        }
+    }
+    dav_err_t e = collinfo_write_lines(im, path, lines, n);
+    free_lines(lines, n);
+    return e;
+}
+
+/* Parse the mkcol_ex extra fragment: the bridge emits strict
+ * "key":"value" pairs joined by commas (mkcol_extra_json escapes
+ * values as JSON strings). Malformed input yields -1 (caller then
+ * persists the tag only, mirroring vdir's silent merge). */
+struct collinfo_kv {
+    char *key;
+    char *val;
+};
+
+static void cf_skipws(const char **p) {
+    while (**p == ' ' || **p == '\t' || **p == '\n' || **p == '\r')
+        (*p)++;
+}
+
+static int cf_parse_string(const char **p, ad_buf_t *out) {
+    if (**p != '"')
+        return -1;
+    (*p)++;
+    while (**p && **p != '"') {
+        unsigned char c = (unsigned char)**p;
+        if (c == '\\') {
+            (*p)++;
+            char e = **p;
+            if (!e)
+                return -1;
+            switch (e) {
+            case '"':
+                ad_buf_append_char(out, '"');
+                break;
+            case '\\':
+                ad_buf_append_char(out, '\\');
+                break;
+            case '/':
+                ad_buf_append_char(out, '/');
+                break;
+            case 'b':
+                ad_buf_append_char(out, '\b');
+                break;
+            case 'f':
+                ad_buf_append_char(out, '\f');
+                break;
+            case 'n':
+                ad_buf_append_char(out, '\n');
+                break;
+            case 'r':
+                ad_buf_append_char(out, '\r');
+                break;
+            case 't':
+                ad_buf_append_char(out, '\t');
+                break;
+            case 'u': {
+                unsigned cp = 0;
+                for (int k = 1; k <= 4; k++) {
+                    char h = (*p)[k];
+                    cp <<= 4;
+                    if (h >= '0' && h <= '9')
+                        cp |= (unsigned)(h - '0');
+                    else if (h >= 'a' && h <= 'f')
+                        cp |= (unsigned)(h - 'a' + 10);
+                    else if (h >= 'A' && h <= 'F')
+                        cp |= (unsigned)(h - 'A' + 10);
+                    else
+                        return -1;
+                }
+                *p += 4;
+                if (cp < 0x80)
+                    ad_buf_append_char(out, (char)cp);
+                else if (cp < 0x800) {
+                    ad_buf_append_char(out, (char)(0xC0 | (cp >> 6)));
+                    ad_buf_append_char(out, (char)(0x80 | (cp & 0x3F)));
+                } else {
+                    ad_buf_append_char(out, (char)(0xE0 | (cp >> 12)));
+                    ad_buf_append_char(out, (char)(0x80 | ((cp >> 6) & 0x3F)));
+                    ad_buf_append_char(out, (char)(0x80 | (cp & 0x3F)));
+                }
+                break;
+            }
+            default:
+                return -1;
+            }
+            (*p)++;
+        } else {
+            ad_buf_append_char(out, (char)c);
+            (*p)++;
+        }
+    }
+    if (**p != '"')
+        return -1;
+    (*p)++;
+    return 0;
+}
+
+static void collinfo_kv_free(struct collinfo_kv *kv, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        free(kv[i].key);
+        free(kv[i].val);
+    }
+    free(kv);
+}
+
+static int collinfo_parse_extra(const char *extra, struct collinfo_kv **out, size_t *nout) {
+    *out = NULL;
+    *nout = 0;
+    if (!extra || !extra[0])
+        return 0;
+    const char *p = extra;
+    struct collinfo_kv *arr = NULL;
+    size_t n = 0, cap = 0;
+    for (;;) {
+        cf_skipws(&p);
+        ad_buf_t kb;
+        ad_buf_init(&kb);
+        if (cf_parse_string(&p, &kb) != 0) {
+            ad_buf_free(&kb);
+            collinfo_kv_free(arr, n);
+            return -1;
+        }
+        cf_skipws(&p);
+        if (*p != ':') {
+            ad_buf_free(&kb);
+            collinfo_kv_free(arr, n);
+            return -1;
+        }
+        p++;
+        cf_skipws(&p);
+        ad_buf_t vb;
+        ad_buf_init(&vb);
+        if (cf_parse_string(&p, &vb) != 0) {
+            ad_buf_free(&kb);
+            ad_buf_free(&vb);
+            collinfo_kv_free(arr, n);
+            return -1;
+        }
+        if (n == cap) {
+            size_t nc = cap ? cap * 2 : 8;
+            struct collinfo_kv *na = realloc(arr, nc * sizeof(*na));
+            if (!na) {
+                ad_buf_free(&kb);
+                ad_buf_free(&vb);
+                collinfo_kv_free(arr, n);
+                return -1;
+            }
+            arr = na;
+            cap = nc;
+        }
+        arr[n].key = kb.data ? kb.data : strdup("");
+        arr[n].val = vb.data ? vb.data : strdup("");
+        if (!arr[n].key || !arr[n].val) {
+            free(arr[n].key);
+            free(arr[n].val);
+            ad_buf_free(&kb);
+            ad_buf_free(&vb);
+            collinfo_kv_free(arr, n);
+            return -1;
+        }
+        kb.data = NULL;
+        vb.data = NULL;
+        n++;
+        cf_skipws(&p);
+        if (*p == ',') {
+            p++;
+            continue;
+        }
+        break;
+    }
+    *out = arr;
+    *nout = n;
+    return 0;
+}
+
+/* Collection-level DAV properties persisted in the collinfo sidecar:
+ * PROPPATCH on collections routes these here so all readers agree
+ * (same table as the vdir .Radicale.props routing). */
+static bool fs_coll_prop_key(const char *ns_uri, const char *local, const char **key_out) {
+    if (strcmp(local, "displayname") == 0 && strcmp(ns_uri, DAV_NS) == 0) {
+        *key_out = "displayname";
+        return true;
+    }
+    if (strcmp(ns_uri, DAV_NS_CALDAV) == 0) {
+        if (strcmp(local, "calendar-timezone") == 0) {
+            *key_out = "calendar-timezone";
+            return true;
+        }
+        if (strcmp(local, "calendar-color") == 0) {
+            *key_out = "calendar-color";
+            return true;
+        }
+        if (strcmp(local, "calendar-order") == 0) {
+            *key_out = "calendar-order";
+            return true;
+        }
+        if (strcmp(local, "calendar-description") == 0) {
+            *key_out = "description";
+            return true;
+        }
+        if (strcmp(local, "schedule-calendar-transp") == 0) {
+            *key_out = "schedule-calendar-transp";
+            return true;
+        }
+        if (strcmp(local, "schedule-default-calendar-URL") == 0) {
+            *key_out = "schedule-default-calendar-URL";
+            return true;
+        }
+    }
+    return false;
+}
+
+static dav_err_t fs_collection_info(dav_store_t *s, const char *path, dav_collection_info_t *out) {
+    fs_impl_t *im = (fs_impl_t *)s->impl;
+    dav_collection_info_init(out);
+    dav_meta_t m;
+    dav_meta_init(&m);
+    dav_err_t se = fill_meta(im, path, &m);
+    bool is_coll = se == DAV_OK && m.kind == DAV_RES_COLLECTION;
+    dav_meta_free(&m);
+    if (se != DAV_OK)
+        return se;
+    out->tag = strdup("");
+    if (!out->tag)
+        return DAV_ERR_NOMEM;
+    if (!is_coll)
+        return DAV_OK;
+    char **lines = NULL;
+    size_t n = 0;
+    int r = collinfo_load(im, path, &lines, &n);
+    if (r < 0) {
+        dav_collection_info_free(out);
+        dav_collection_info_init(out);
+        return DAV_ERR_IO;
+    }
+    if (r == 1)
+        return DAV_OK;
+    struct {
+        const char *key;
+        const char *qname;
+        const char *ns;
+        const char *local;
+    } propmap[] = {
+        {"displayname", "D:displayname", DAV_NS, "displayname"},
+        {"calendar-timezone", "C:calendar-timezone", DAV_NS_CALDAV, "calendar-timezone"},
+        {"calendar-color", "C:calendar-color", DAV_NS_CALDAV, "calendar-color"},
+        {"calendar-order", "C:calendar-order", DAV_NS_CALDAV, "calendar-order"},
+        {"schedule-default-calendar-URL", "C:schedule-default-calendar-URL", DAV_NS_CALDAV,
+         "schedule-default-calendar-URL"},
+        {"description", "C:calendar-description", DAV_NS_CALDAV, "calendar-description"},
+    };
+    dav_err_t fail = DAV_OK;
+    char *v = NULL;
+    int gr = collinfo_get(lines, n, "tag", &v);
+    if (gr < 0)
+        fail = DAV_ERR_NOMEM;
+    else if (gr == 1) {
+        free(out->tag);
+        out->tag = v;
+        v = NULL;
+    }
+    for (size_t i = 0; i < sizeof(propmap) / sizeof(propmap[0]) && fail == DAV_OK; i++) {
+        gr = collinfo_get(lines, n, propmap[i].key, &v);
+        if (gr < 0) {
+            fail = DAV_ERR_NOMEM;
+            break;
+        }
+        if (gr == 1) {
+            if (dav_props_add(&out->props, propmap[i].qname, propmap[i].ns, propmap[i].local, v) !=
+                0) {
+                free(v);
+                v = NULL;
+                fail = DAV_ERR_NOMEM;
+                break;
+            }
+            v = NULL;
+        }
+    }
+    if (fail == DAV_OK) {
+        gr = collinfo_get(lines, n, "supported-calendar-component-set", &v);
+        if (gr < 0)
+            fail = DAV_ERR_NOMEM;
+        else if (gr == 1) {
+            out->supported_components = v;
+            v = NULL;
+        }
+    }
+    if (fail == DAV_OK) {
+        gr = collinfo_get(lines, n, "schedule-kind", &v);
+        if (gr < 0)
+            fail = DAV_ERR_NOMEM;
+        else if (gr == 1) {
+            if (strcmp(v, "inbox") == 0)
+                out->schedule_kind = 1;
+            else if (strcmp(v, "outbox") == 0)
+                out->schedule_kind = 2;
+            free(v);
+            v = NULL;
+        }
+    }
+    if (fail == DAV_OK) {
+        gr = collinfo_get(lines, n, "schedule-calendar-transp", &v);
+        if (gr < 0)
+            fail = DAV_ERR_NOMEM;
+        else if (gr == 1) {
+            const char *frag = strcmp(v, "transparent") == 0
+                                   ? "<C:transparent xmlns:C=\"urn:ietf:params:xml:ns:caldav\"/>"
+                                   : "<C:opaque xmlns:C=\"urn:ietf:params:xml:ns:caldav\"/>";
+            char *fv = strdup(frag);
+            free(v);
+            v = NULL;
+            if (!fv || dav_props_add(&out->props, "C:schedule-calendar-transp", DAV_NS_CALDAV,
+                                     "schedule-calendar-transp", fv) != 0) {
+                free(fv);
+                fail = DAV_ERR_NOMEM;
+            }
+        }
+    }
+    free(v);
+    free_lines(lines, n);
+    if (fail != DAV_OK) {
+        dav_collection_info_free(out);
+        dav_collection_info_init(out);
+        return fail;
+    }
+    return DAV_OK;
+}
+
+static dav_err_t fs_mkcol_ex(dav_store_t *s, const char *path, const char *tag,
+                             const char *extra_json_pairs) {
+    fs_impl_t *im = (fs_impl_t *)s->impl;
+    dav_err_t e = fs_mkcol(s, path);
+    if (e != DAV_OK)
+        return e;
+    if (tag && tag[0]) {
+        e = collinfo_set(im, path, "tag", tag);
+        if (e != DAV_OK) {
+            (void)fs_remove(s, path);
+            return e;
+        }
+    }
+    struct collinfo_kv *kv = NULL;
+    size_t nkv = 0;
+    if (collinfo_parse_extra(extra_json_pairs, &kv, &nkv) == 0) {
+        for (size_t i = 0; i < nkv && e == DAV_OK; i++)
+            e = collinfo_set(im, path, kv[i].key, kv[i].val);
+        collinfo_kv_free(kv, nkv);
+        if (e != DAV_OK) {
+            (void)fs_remove(s, path);
+            return e;
+        }
+    }
+    return DAV_OK;
+}
+
+/* collinfo sidecar lifecycle (move/copy/delete), mirroring the
+ * dead-prop sidecar helpers. */
+static void collinfo_move(fs_impl_t *im, const char *src, const char *dst) {
+    char *sp = collinfo_path_for(im, src);
+    char *dp = collinfo_path_for(im, dst);
+    if (!sp || !dp) {
+        free(sp);
+        free(dp);
+        return;
+    }
+    if (access(sp, F_OK) == 0) {
+        mkdir_parent_of(dp);
+        (void)rename(sp, dp);
+    }
+    free(sp);
+    free(dp);
+}
+
+static int collinfo_copy(fs_impl_t *im, const char *src, const char *dst) {
+    char *sp = collinfo_path_for(im, src);
+    char *dp = collinfo_path_for(im, dst);
+    if (!sp || !dp) {
+        free(sp);
+        free(dp);
+        return -1;
+    }
+    if (access(sp, F_OK) != 0) {
+        free(sp);
+        free(dp);
+        return 0;
+    }
+    mkdir_parent_of(dp);
+    int rc = copy_file_path(sp, dp);
+    free(sp);
+    free(dp);
+    return rc;
+}
+
+static void collinfo_remove(fs_impl_t *im, const char *path) {
+    char *sp = collinfo_path_for(im, path);
+    if (sp) {
+        (void)unlink(sp);
+        free(sp);
+    }
+}
+
 static void fs_close(dav_store_t *s) {
     fs_impl_t *im = (fs_impl_t *)s->impl;
     if (s->locks) {
@@ -1467,6 +2040,8 @@ static const dav_store_ops_t fs_ops = {
     .copy = fs_copy,
     .props_get_all = fs_props_get_all,
     .props_set = fs_props_set,
+    .collection_info = fs_collection_info,
+    .mkcol_ex = fs_mkcol_ex,
     .close = fs_close,
 };
 
@@ -2021,7 +2596,10 @@ dav_store_t *dav_store_open_fs(const char *root, dav_err_t *err_out) {
     }
     s->ops = &fs_ops;
     s->impl = im;
-    s->caps = DAV_CAP_RANGES | DAV_CAP_DEAD_PROPS;
+    /* CalDAV on the plain store (typed collections + scheduling
+     * collections via the collinfo sidecar); CardDAV and sync
+     * tokens stay vdir-only (they need the libvdir journal). */
+    s->caps = DAV_CAP_RANGES | DAV_CAP_DEAD_PROPS | DAV_CAP_CALDAV;
     {
         char lockdir[4296];
         int wn = snprintf(lockdir, sizeof(lockdir), "%s/.alldav.d", im->root);

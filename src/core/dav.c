@@ -1117,12 +1117,14 @@ static int collect_live_props(dav_store_t *store, const char *mount, const dav_m
             }
             free(home);
         }
-        /* RFC 6638: scheduling inbox/outbox under the calendar home
-           (vdir stores only - collection_info has no fs shape).
+        /* RFC 6638: scheduling inbox/outbox under the calendar home.
            Lazily created on first principal discovery; clients
            then POST iTIP messages to the outbox. Creation failure
-           just omits the scheduling props. */
-        if (caldav && store->ops->owner_id && store->ops->mkcol_ex) {
+           just omits the scheduling props. Both backends carry
+           typed collections now (vdir .Radicale.props, fs
+           .collinfo); local delivery still needs an owner address
+           (owner_id), which only vdir stores provide. */
+        if (caldav && store->ops->mkcol_ex) {
             static const struct {
                 const char *path;
                 const char *dn;
@@ -1144,15 +1146,21 @@ static int collect_live_props(dav_store_t *store, const char *mount, const dav_m
                 }
             }
         }
-        if (caldav && store->ops->owner_id) {
+        if (caldav) {
+            /* calendar-user-address-set needs a backend owner id
+             * (vdir); fs stores advertise the scheduling discovery
+             * props below without an address. */
             char *uid = NULL;
-            if (store->ops->owner_id(store, &uid) == DAV_OK && uid) {
+            bool have_owner =
+                store->ops->owner_id && store->ops->owner_id(store, &uid) == DAV_OK && uid != NULL;
+            if (have_owner) {
                 ad_buf_t b;
                 ad_buf_init(&b);
                 ad_buf_append_str(&b, "<D:href>mailto:");
                 ad_buf_append_str(&b, uid);
                 ad_buf_append_str(&b, "@localhost</D:href>");
                 free(uid);
+                uid = NULL;
                 char *v = b.data ? b.data : ad_xstrdup("");
                 if (!v || add_live_prop_ns(out, "C:calendar-user-address-set", DAV_NS_CALDAV,
                                            "calendar-user-address-set", v) != 0) {
@@ -1160,42 +1168,43 @@ static int collect_live_props(dav_store_t *store, const char *mount, const dav_m
                     dav_collection_info_free(&info);
                     return -1;
                 }
-                /* RFC 6638 scheduling discovery (v1): inbox/outbox
-                   URLs + free-busy-set when the collections exist;
-                   calendar-user-type INDIVIDUAL. */
-                {
-                    char *v2 = ad_xstrdup("INDIVIDUAL");
-                    if (v2)
-                        (void)add_live_prop_ns(out, "CS:calendar-user-type", DAV_NS_CALDAV,
-                                               "calendar-user-type", v2);
-                    static const struct {
-                        const char *path;
-                        const char *prop;
-                    } sprops[] = {
-                        {"inbox", "schedule-inbox-URL"},
-                        {"outbox", "schedule-outbox-URL"},
-                        {"inbox", "free-busy-set"},
-                    };
-                    for (size_t pi = 0; pi < 3; pi++) {
-                        char pbuf[DAV_MAX_PATH];
-                        snprintf(pbuf, sizeof(pbuf), "/%s", sprops[pi].path);
-                        dav_meta_t sm;
-                        dav_meta_init(&sm);
-                        bool sexists = store->ops->stat(store, pbuf, &sm) == DAV_OK;
-                        dav_meta_free(&sm);
-                        if (!sexists)
-                            continue;
-                        char *href = dav_href_for(mount, pbuf, true);
-                        if (!href)
-                            continue;
-                        char *hv = href_wrap(href);
-                        free(href);
-                        if (!hv)
-                            continue;
-                        if (add_live_prop_ns(out, sprops[pi].prop, DAV_NS_CALDAV, sprops[pi].prop,
-                                             hv) != 0)
-                            free(hv);
-                    }
+            }
+            free(uid);
+            /* RFC 6638 scheduling discovery (v1): inbox/outbox
+               URLs + free-busy-set when the collections exist;
+               calendar-user-type INDIVIDUAL. */
+            {
+                char *v2 = ad_xstrdup("INDIVIDUAL");
+                if (v2)
+                    (void)add_live_prop_ns(out, "CS:calendar-user-type", DAV_NS_CALDAV,
+                                           "calendar-user-type", v2);
+                static const struct {
+                    const char *path;
+                    const char *prop;
+                } sprops[] = {
+                    {"inbox", "schedule-inbox-URL"},
+                    {"outbox", "schedule-outbox-URL"},
+                    {"inbox", "free-busy-set"},
+                };
+                for (size_t pi = 0; pi < 3; pi++) {
+                    char pbuf[DAV_MAX_PATH];
+                    snprintf(pbuf, sizeof(pbuf), "/%s", sprops[pi].path);
+                    dav_meta_t sm;
+                    dav_meta_init(&sm);
+                    bool sexists = store->ops->stat(store, pbuf, &sm) == DAV_OK;
+                    dav_meta_free(&sm);
+                    if (!sexists)
+                        continue;
+                    char *href = dav_href_for(mount, pbuf, true);
+                    if (!href)
+                        continue;
+                    char *hv = href_wrap(href);
+                    free(href);
+                    if (!hv)
+                        continue;
+                    if (add_live_prop_ns(out, sprops[pi].prop, DAV_NS_CALDAV, sprops[pi].prop,
+                                         hv) != 0)
+                        free(hv);
                 }
             }
         }
