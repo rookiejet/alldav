@@ -98,7 +98,11 @@ if(ALLDAV_USE_ICAL)
       src/ical/ical.c
       src/ical/vcard.c
     )
-    target_include_directories(adical PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include> ${LIBICAL_INCLUDE_DIRS} /usr/include/libical)
+    # pkg-config reports the prefix include dir (/usr/local/include
+    # on FreeBSD, /usr/include on Debian) while ical.h itself lives
+    # in the libical/ subdirectory; the suffix probe below covers
+    # the header location on both layouts.
+    target_include_directories(adical PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include> ${LIBICAL_INCLUDE_DIRS} ${LIBICAL_INCLUDE_DIRS}/libical /usr/include/libical)
     target_link_libraries(adical PUBLIC alldav-util ${LIBICAL_LIBRARIES})
     alldav_harden(adical)
   else()
