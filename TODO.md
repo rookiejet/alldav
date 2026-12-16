@@ -51,8 +51,8 @@ list (gate exclusions included, since they are also targets).
   any new deviation or grade change; no substantive pinned deviation
   is left (`scheduling` grades `full`).
 - ~~**Coverage reporting.**~~ **done 2026-12-16**: `stage_coverage`
-  now emits per-library line percentages (ctest replay, gcc Debug
-  build) into the gate log and `$WORK/logs/coverage.txt` (uploaded
+  now emits per-library line percentages (ctest replay,
+  clang coverage build) into the gate log and `$WORK/logs/coverage.txt` (uploaded
   by CI with the gate logs). Measured at introduction: 65.4%
   overall; current measurement is the one in the next bullet
   and in `docs/gates.md` (the docs-sync gate stage keeps

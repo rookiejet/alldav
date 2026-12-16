@@ -56,7 +56,8 @@ that carries the claim in the same commit. Run
 
 ## Build and gates
 
-- gcc build: `cmake -S . -B build -DCMAKE_C_COMPILER=gcc -DALLDAV_USE_H2O=ON && cmake --build build -j4`
+- clang build (default/dev tree): `cmake -S . -B build -DCMAKE_C_COMPILER=clang -DALLDAV_USE_H2O=ON && cmake --build build -j4`
+- gcc build: the gate's second `-Werror` diagnostics pass (`build-gcc` stage); gcc is no longer the default, ctest, or coverage compiler
 - clang gate: `-DCMAKE_C_COMPILER=clang -DALLDAV_WERROR=ON` must build clean.
 - ASan/LSan gate: `build-asan` with `-DALLDAV_SANITIZE=ON`, run `ctest` with `ASAN_OPTIONS=detect_leaks=1`; must be leak-free.
 - Format: clang-format (see `.clang-format`; LLVM style, indent 4, column limit 100) must be clean on touched C files.

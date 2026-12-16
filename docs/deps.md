@@ -27,7 +27,7 @@ Run from the agent WSL shell (loopback sockets OK; outbound HTTPS works once a C
 raw sockets unavailable - no suite needs them):
 
 ```
-cmake -S . -B build -DCMAKE_C_COMPILER=gcc -DALLDAV_USE_H2O=ON && cmake --build build -j4
+cmake -S . -B build -DCMAKE_C_COMPILER=clang -DALLDAV_USE_H2O=ON && cmake --build build -j4
 export no_proxy=127.0.0.1,localhost; unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY
 TESTROOT=$PWD/deps/litmus ./build/litmus_run.sh ./build/alldavd-h2o 18766 h2o basic http copymove props
 TESTROOT=$PWD/deps/litmus ./build/litmus_run.sh ./build/alldavd-standalone 18765 standalone basic http copymove props

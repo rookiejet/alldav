@@ -9,7 +9,7 @@
 #   tidy          clang-tidy (cert/core/deadcode subset, see below)
 #   build-gcc     gcc build, ALLDAV_WERROR=ON
 #   build-clang   clang build, ALLDAV_WERROR=ON
-#   ctest         unit tests (gcc build)
+#   ctest         unit tests (clang build)
 #   asan          ASan+UBSan build (clang), ctest with leak detection
 #   tsan          TSan build (clang), ctest with suppressions
 #   litmus        basic/http/copymove/props/locks on both adapters
@@ -216,9 +216,9 @@ stage_tidy() {
         --header-filter='^((?!deps/).)*$' $files
 }
 
-stage_build_gcc()   { configure gcc   build && build build; }
+stage_build_gcc()   { configure gcc   build-gcc && build build-gcc; }
 stage_build_clang() { configure clang build-clang && build build-clang; }
-stage_ctest()       { ctest --test-dir build -j"$JOBS" --output-on-failure; }
+stage_ctest()       { ctest --test-dir build-clang -j"$JOBS" --output-on-failure; }
 stage_asan() {
     configure asan build-asan && build build-asan && \
         ASAN_OPTIONS=detect_leaks=1 ctest --test-dir build-asan -j"$JOBS" --output-on-failure
