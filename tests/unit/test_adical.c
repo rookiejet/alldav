@@ -1,10 +1,16 @@
 #define _POSIX_C_SOURCE 200809L
 #define _DEFAULT_SOURCE 1
 #include "alldav/ical.h"
+#include <fcntl.h>
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#include <malloc.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <time.h>
+#include <unistd.h>
 
 static int failures = 0;
 static int checks = 0;
@@ -16,6 +22,61 @@ static int checks = 0;
             printf("FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond);                                 \
         }                                                                                          \
     } while (0)
+
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+/* Fault injection under an RLIMIT_AS cap: trim the arena, read the
+   raw VmSize (no stdio allocation after the trim), cap at
+   VmSize + slack, optionally sweep-drain every bin class. */
+static void sfx_cap_as(size_t slack, struct rlimit *save) {
+    malloc_trim(0);
+    int fd = open("/proc/self/status", O_RDONLY);
+    if (fd < 0)
+        abort();
+    char buf[4096];
+    ssize_t nr = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (nr <= 0)
+        abort();
+    buf[nr] = '\0';
+    unsigned long vm = 0;
+    const char *p = strstr(buf, "VmSize:");
+    if (!p || sscanf(p, "VmSize: %lu kB", &vm) != 1 || vm == 0)
+        abort();
+    if (getrlimit(RLIMIT_AS, save) != 0)
+        abort();
+    struct rlimit rl = *save;
+    rl.rlim_cur = (rlim_t)(vm * 1024UL + slack);
+    if (setrlimit(RLIMIT_AS, &rl) != 0)
+        abort();
+}
+
+static void sfx_restore_as(struct rlimit *save) {
+    if (setrlimit(RLIMIT_AS, save) != 0)
+        abort();
+}
+
+static void **sx_blks;
+static size_t sx_nblk;
+
+static void sx_sweep_all(void) {
+    for (int pass = 0; pass < 2; pass++) {
+        for (size_t sz = 16; sz <= 300000; sz += 16) {
+            void *q;
+            while ((q = malloc(sz)) != NULL) {
+                if (sx_nblk >= 1000000)
+                    abort();
+                sx_blks[sx_nblk++] = q;
+            }
+        }
+    }
+}
+
+static void sx_undrain(void) {
+    for (size_t i = 0; i < sx_nblk; i++)
+        free(sx_blks[i]);
+    sx_nblk = 0;
+}
+#endif
 
 static time_t T(const char *iso) {
     /* "YYYYMMDDTHHMMSSZ" -> time_t via manual UTC math (mktime is TZ-based) */
@@ -1125,6 +1186,351 @@ int main(void) {
         CHECK(!ad_vcard_param_matches(&c, "EMAIL", "TYPE", "work", true, AD_TEXT_EQUALS));
         ad_vcard_free(&c);
     }
+
+    /* --- deterministic edges: RDATE/EXDATE/EXRULE enumeration,
+       validation sets, freebusy clipping, orphan expand, guards --- */
+    {
+        const char *cal = "BEGIN:VCALENDAR\r\n"
+                          "VERSION:2.0\r\n"
+                          "PRODID:-//test//EN\r\n"
+                          /* RDATE with a period end, an EXDATE holding two values
+                             in one property, a malformed PERIOD value (no slash) */
+                          "BEGIN:VEVENT\r\n"
+                          "UID:rdate@test\r\n"
+                          "DTSTAMP:20260101T000000Z\r\n"
+                          "DTSTART:20260105T100000Z\r\n"
+                          "DTEND:20260105T110000Z\r\n"
+                          "SUMMARY:Rdate Event\r\n"
+                          "RDATE;VALUE=PERIOD:20260120T100000Z/20260120T120000Z\r\n"
+                          "RDATE;VALUE=PERIOD:20260125T100000\r\n"
+                          "EXDATE:20260105T100000Z,20260210T100000Z\r\n"
+                          "END:VEVENT\r\n"
+                          /* EXRULE removes the Jan 12 instance only */
+                          "BEGIN:VEVENT\r\n"
+                          "UID:exrule@test\r\n"
+                          "DTSTAMP:20260101T000000Z\r\n"
+                          "DTSTART:20260105T100000Z\r\n"
+                          "DTEND:20260105T110000Z\r\n"
+                          "SUMMARY:Exrule Event\r\n"
+                          "RRULE:FREQ=WEEKLY;COUNT=4\r\n"
+                          "EXRULE:FREQ=WEEKLY;COUNT=1;INTERVAL=1\r\n"
+                          "END:VEVENT\r\n"
+                          /* orphan override: no master in the resource */
+                          "BEGIN:VEVENT\r\n"
+                          "UID:orphan@test\r\n"
+                          "RECURRENCE-ID:20260202T100000Z\r\n"
+                          "DTSTAMP:20260101T000000Z\r\n"
+                          "DTSTART:20260202T150000Z\r\n"
+                          "DTEND:20260202T160000Z\r\n"
+                          "SUMMARY:Orphan Override\r\n"
+                          "END:VEVENT\r\n"
+                          /* transparent events stay out of freebusy */
+                          "BEGIN:VEVENT\r\n"
+                          "UID:transp@test\r\n"
+                          "DTSTAMP:20260101T000000Z\r\n"
+                          "DTSTART:20260106T100000Z\r\n"
+                          "DTEND:20260106T110000Z\r\n"
+                          "TRANSP:TRANSPARENT\r\n"
+                          "SUMMARY:Transparent Event\r\n"
+                          "END:VEVENT\r\n"
+                          /* no UID: validate rejects */
+                          "BEGIN:VEVENT\r\n"
+                          "DTSTAMP:20260101T000000Z\r\n"
+                          "DTSTART:20260107T100000Z\r\n"
+                          "DTEND:20260107T110000Z\r\n"
+                          "SUMMARY:No Uid Event\r\n"
+                          "END:VEVENT\r\n"
+                          "END:VCALENDAR\r\n";
+        ad_ical_t *ci = NULL;
+        CHECK(ad_ical_parse(cal, strlen(cal), &ci) == 0);
+        CHECK(ci != NULL);
+        const ad_ical_comp_t *ec = ad_ical_component(ci, 0);
+        /* RDATE period occurrence overlaps its own window */
+        CHECK(ad_ical_comp_overlaps(ec, T("20260120T110000Z"), T("20260120T113000Z")));
+        /* EXDATE removed the DTSTART instance; the second EXDATE
+           value matches no occurrence and is simply unmatched */
+        CHECK(!ad_ical_comp_overlaps(ec, T("20260105T100000Z"), T("20260105T110000Z")));
+        /* the malformed PERIOD RDATE contributes no occurrence */
+        CHECK(!ad_ical_comp_overlaps(ec, T("20260125T100000Z"), T("20260125T110000Z")));
+        const ad_ical_comp_t *xc = ad_ical_component(ci, 1);
+        /* EXRULE removed only the first (DTSTART) instance */
+        CHECK(!ad_ical_comp_overlaps(xc, T("20260105T100000Z"), T("20260105T110000Z")));
+        CHECK(ad_ical_comp_overlaps(xc, T("20260112T100000Z"), T("20260112T110000Z")));
+
+        /* freebusy on a calendar without exclusions: the RDATE
+           period end wins over DTSTART duration; transparent events
+           contribute nothing; the window clips both ends */
+        {
+            const char *fcal = "BEGIN:VCALENDAR\r\n"
+                               "VERSION:2.0\r\n"
+                               "PRODID:-//test//EN\r\n"
+                               "BEGIN:VEVENT\r\n"
+                               "UID:fb@test\r\n"
+                               "DTSTAMP:20260101T000000Z\r\n"
+                               "DTSTART:20260105T100000Z\r\n"
+                               "DTEND:20260105T110000Z\r\n"
+                               "SUMMARY:Rdate Event\r\n"
+                               "RDATE;VALUE=PERIOD:20260120T100000Z/20260120T120000Z\r\n"
+                               "END:VEVENT\r\n"
+                               "BEGIN:VEVENT\r\n"
+                               "UID:transp2@test\r\n"
+                               "DTSTAMP:20260101T000000Z\r\n"
+                               "DTSTART:20260106T100000Z\r\n"
+                               "DTEND:20260106T110000Z\r\n"
+                               "TRANSP:TRANSPARENT\r\n"
+                               "SUMMARY:Transparent Event\r\n"
+                               "END:VEVENT\r\n"
+                               "END:VCALENDAR\r\n";
+            ad_ical_t *fi = NULL;
+            CHECK(ad_ical_parse(fcal, strlen(fcal), &fi) == 0);
+            ad_buf_t fbuf;
+            ad_buf_init(&fbuf);
+            const ad_ical_comp_t *fc = ad_ical_component(fi, 0);
+            CHECK(ad_ical_comp_freebusy(fc, T("20260120T000000Z"), T("20260121T000000Z"), &fbuf) ==
+                  0);
+            CHECK(fbuf.data != NULL &&
+                  strstr(fbuf.data, "20260120T100000Z/20260120T120000Z") != NULL);
+            ad_buf_free(&fbuf);
+            ad_buf_init(&fbuf);
+            const ad_ical_comp_t *tc2 = ad_ical_component(fi, 1);
+            CHECK(ad_ical_comp_freebusy(tc2, T("20260106T000000Z"), T("20260107T000000Z"), &fbuf) ==
+                  0);
+            CHECK(fbuf.data == NULL || fbuf.len == 0);
+            ad_buf_free(&fbuf);
+            /* a window strictly inside the period clips both ends */
+            ad_buf_init(&fbuf);
+            CHECK(ad_ical_comp_freebusy(fc, T("20260120T103000Z"), T("20260120T113000Z"), &fbuf) ==
+                  0);
+            CHECK(fbuf.data != NULL &&
+                  strstr(fbuf.data, "20260120T103000Z/20260120T113000Z") != NULL);
+            ad_buf_free(&fbuf);
+            ad_ical_free(fi);
+        }
+        ad_buf_t fb2;
+        ad_buf_init(&fb2);
+        CHECK(ad_ical_comp_freebusy(ec, T("20260120T000000Z"), T("20260121T000000Z"), &fb2) == 0);
+        ad_buf_free(&fb2);
+        /* non-VEVENT and bare-override/null guards */
+        const ad_ical_comp_t *oc = ad_ical_component(ci, 2);
+        ad_buf_init(&fb2);
+        CHECK(ad_ical_comp_freebusy(oc, 0, 0, &fb2) == 0);
+        ad_buf_free(&fb2);
+        CHECK(ad_ical_comp_freebusy(NULL, 0, 0, &fb2) == -1);
+        CHECK(ad_ical_comp_freebusy(ec, 0, 0, NULL) == -1);
+
+        /* validation: custom allowed set, missing UID, null input,
+           empty resource */
+        const char *const only_event[] = {"VEVENT", NULL};
+        const char *const only_todo[] = {"VTODO", NULL};
+        CHECK(ad_ical_validate(ci, only_event) == -1); /* UID-less comp */
+        CHECK(ad_ical_validate(ci, only_todo) == -1);
+        CHECK(ad_ical_validate(NULL, NULL) == -1);
+        CHECK(ad_ical_validate(ci, NULL) == -1); /* UID-less comp again */
+        {
+            const char *empty_cal = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nEND:VCALENDAR\r\n";
+            ad_ical_t *ei = NULL;
+            CHECK(ad_ical_parse(empty_cal, strlen(empty_cal), &ei) == 0);
+            CHECK(ad_ical_validate(ei, NULL) == -1); /* no components */
+            ad_ical_free(ei);
+        }
+        /* expand includes the orphan override once (pass 2) */
+        char *xout = NULL;
+        CHECK(ad_ical_expand(ci, T("20260101T000000Z"), T("20260301T000000Z"), 100, &xout) == 0);
+        CHECK(xout != NULL && strstr(xout, "Orphan Override") != NULL);
+        free(xout);
+        /* expand guards */
+        CHECK(ad_ical_expand(NULL, 0, 0, 1, &xout) == -1);
+        CHECK(ad_ical_expand(ci, 0, 0, 1, NULL) == -1);
+        CHECK(ad_ical_expand(ci, T("20260101T000000Z"), T("20260301T000000Z"), 0, &xout) == 1);
+        free(xout);
+
+        /* text/parameter search guards and miss paths */
+        CHECK(!ad_ical_comp_text_matches(NULL, "SUMMARY", "x", true, 0));
+        CHECK(!ad_ical_comp_prop_defined(NULL, "SUMMARY", NULL));
+        CHECK(!ad_ical_comp_param_matches(NULL, "SUMMARY", "CN", "x", true, 0));
+        CHECK(!ad_ical_comp_param_matches(ec, "SUMMARY", NULL, "x", true, 0));
+        CHECK(!ad_ical_comp_prop_defined(ec, "NOSUCHPROPX", NULL));
+        CHECK(!ad_ical_comp_prop_defined(ec, "SUMMARY", "XABSENT"));
+        CHECK(!ad_ical_comp_param_matches(ec, "SUMMARY", "XABSENT", "x", true, 0));
+        CHECK(ad_ical_comp_param_matches(ec, "SUMMARY", "XABSENT", NULL, true, 0) == false);
+        CHECK(ad_ical_comp_prop_defined(ec, "SUMMARY", "XABSENT") == false);
+        CHECK(!ad_ical_comp_overlaps(NULL, 0, 0));
+        CHECK(!ad_ical_comp_alarm_overlaps(NULL, 0, 0));
+
+        /* requeststatus accessors on a resource without any */
+        ad_ical_reqstatus_t rs;
+        CHECK(ad_ical_nrequeststatus(ci) == 0);
+        CHECK(ad_ical_requeststatus(ci, 0, &rs) == false);
+        CHECK(ad_ical_requeststatus(NULL, 0, &rs) == false);
+        CHECK(ad_ical_comp_schedule_agent(NULL) != NULL);
+        ad_ical_free(ci);
+    }
+
+    /* --- vCard null/edge guards --- */
+    {
+        ad_vcard_t vc0;
+        memset(&vc0, 0, sizeof(vc0));
+        CHECK(ad_vcard_parse(NULL, 5, &vc0) == -1);
+        CHECK(ad_vcard_parse("BEGIN:VCARD\r\nFN:X\r\nEND:VCARD\r\n", 5, NULL) == -1);
+        CHECK(ad_vcard_first(NULL, "FN") == NULL);
+        CHECK(ad_vcard_first(&vc0, NULL) == NULL);
+        CHECK(ad_vcard_text_matches(NULL, "FN", "x", true, 0) == false);
+        CHECK(ad_vcard_text_matches(&vc0, NULL, "x", true, 0) == false);
+        CHECK(!ad_vcard_param_matches(&vc0, NULL, "TYPE", "work", true, 0));
+        CHECK(!ad_vcard_param_matches(NULL, "EMAIL", "TYPE", "x", true, 0));
+        /* an empty card parses to no properties but stays valid */
+        ad_vcard_t vc1;
+        memset(&vc1, 0, sizeof(vc1));
+        CHECK(ad_vcard_parse("", 0, &vc1) == -1);
+        CHECK(ad_vcard_text_matches(&vc0, "FN", "x", true, AD_TEXT_CONTAINS) == false);
+        CHECK(ad_vcard_prop_defined(&vc0, "FN", NULL) == false);
+        CHECK(ad_vcard_text_matches(NULL, NULL, NULL, true, 0) == false);
+    }
+
+    /* --- REQUESTSTATUS, setters, remaining deterministic shapes --- */
+    {
+        const char *cal = "BEGIN:VCALENDAR\r\n"
+                          "VERSION:2.0\r\n"
+                          "PRODID:-//test//EN\r\n"
+                          "METHOD:REQUEST\r\n"
+                          "BEGIN:VEVENT\r\n"
+                          "UID:rs@test\r\n"
+                          "DTSTAMP:20260101T000000Z\r\n"
+                          "DTSTART:20260105T100000Z\r\n"
+                          "DTEND:20260105T110000Z\r\n"
+                          "ORGANIZER;CN=Boss:mailto:boss@test\r\n"
+                          "ATTENDEE;CN=Bob;PARTSTAT=NEEDS-ACTION:mailto:bob@test\r\n"
+                          "ATTENDEE;CN=Carol:mailto:carol@test\r\n"
+                          "SUMMARY:RS Event\r\n"
+                          "X-FOO\r\n"
+                          "BEGIN:VALARM\r\n"
+                          "TRIGGER:-PT15M\r\n"
+                          "ACTION:DISPLAY\r\n"
+                          "DESCRIPTION:Alarm bell text\r\n"
+                          "END:VALARM\r\n"
+                          "END:VEVENT\r\n"
+                          "BEGIN:VTODO\r\n"
+                          "UID:todo2@test\r\n"
+                          "DTSTAMP:20260101T000000Z\r\n"
+                          "DUE:20260108T100000Z\r\n"
+                          "SUMMARY:Todo Due Only\r\n"
+                          "END:VTODO\r\n"
+                          "REQUEST-STATUS:2.0;Success\r\n"
+                          "END:VCALENDAR\r\n";
+        ad_ical_t *ri = NULL;
+        CHECK(ad_ical_parse(cal, strlen(cal), &ri) == 0);
+        CHECK(ri != NULL);
+        CHECK(ad_ical_nrequeststatus(ri) == 1);
+        ad_ical_reqstatus_t rs1;
+        CHECK(ad_ical_requeststatus(ri, 0, &rs1));
+        CHECK(rs1.code != NULL && strstr(rs1.code, "2.0") != NULL);
+        CHECK(ad_ical_requeststatus(ri, 1, &rs1) == false);
+        CHECK(ad_ical_requeststatus(ri, 0, NULL) == false);
+        const ad_ical_comp_t *rc = ad_ical_component(ri, 0);
+        /* setters: known and unknown partstat, schedule-status set/clear */
+        CHECK(ad_ical_comp_set_attendee_partstat(rc, "mailto:bob@test", "ACCEPTED"));
+        CHECK(ad_ical_comp_set_attendee_partstat(rc, "mailto:bob@test", "WEIRDSTAT"));
+        CHECK(ad_ical_comp_set_attendee_partstat(rc, "mailto:nobody@test", "ACCEPTED") == false);
+        CHECK(ad_ical_comp_set_attendee_schedule_status(rc, "mailto:bob@test", "1.1"));
+        CHECK(ad_ical_comp_set_attendee_schedule_status(rc, "mailto:bob@test", ""));
+        CHECK(ad_ical_comp_set_attendee_schedule_status(rc, "mailto:nobody@test", "1.1") == false);
+        CHECK(ad_ical_comp_set_organizer_schedule_status(rc, "1.0"));
+        CHECK(ad_ical_comp_set_organizer_schedule_status(rc, ""));
+        CHECK(ad_ical_comp_set_attendee_partstat(NULL, "x", "ACCEPTED") == false);
+        CHECK(ad_ical_comp_set_attendee_partstat(rc, NULL, "ACCEPTED") == false);
+        CHECK(ad_ical_comp_set_attendee_schedule_status(NULL, "x", "1") == false);
+        CHECK(ad_ical_comp_set_organizer_schedule_status(NULL, "1") == false);
+        /* alarm subcomponent text search reaches the VALARM body */
+        CHECK(ad_ical_comp_text_matches(rc, "DESCRIPTION", "Alarm bell", true, AD_TEXT_CONTAINS));
+        /* VTODO with DUE but no DTSTART overlaps at the due instant */
+        const ad_ical_comp_t *td = ad_ical_component(ri, 1);
+        CHECK(ad_ical_comp_overlaps(td, T("20260108T100000Z"), T("20260108T110000Z")));
+        CHECK(!ad_ical_comp_overlaps(td, T("20260108T110000Z"), T("20260108T120000Z")));
+        /* organizer/uid/recurrence-id accessors and null guards */
+        CHECK(ad_ical_comp_organizer(rc) != NULL);
+        CHECK(ad_ical_comp_uid(rc) != NULL);
+        CHECK(ad_ical_comp_recurrence_id(rc) == NULL);
+        CHECK(ad_ical_comp_organizer(NULL) == NULL);
+        CHECK(ad_ical_comp_uid(NULL) == NULL);
+        CHECK(ad_ical_comp_recurrence_id(NULL) == NULL);
+        CHECK(ad_ical_comp_cancelled(rc) == false);
+        CHECK(ad_ical_comp_cancelled(NULL) == false);
+        size_t natt = ad_ical_comp_attendees(rc, NULL, 0);
+        CHECK(natt == 2);
+        CHECK(ad_ical_comp_attendees(NULL, NULL, 0) == 0);
+        /* kind/method/uid accessors on null and empty inputs */
+        CHECK(strcmp(ad_ical_comp_kind(NULL), "") == 0);
+        CHECK(ad_ical_method(NULL) == NULL);
+        CHECK(ad_ical_uid(NULL) == NULL);
+        CHECK(ad_ical_ncomponents(NULL) == 0);
+        CHECK(ad_ical_component(ri, 99) == NULL);
+        CHECK(ad_ical_component(NULL, 0) == NULL);
+        char *ser = ad_ical_serialize(ri);
+        CHECK(ser != NULL);
+        free(ser);
+        CHECK(ad_ical_serialize(NULL) == NULL);
+        /* param needle-NULL presence and eq-suffixed parameter forms */
+        CHECK(ad_ical_comp_param_matches(rc, "ATTENDEE", "CN", NULL, true, 0));
+        CHECK(ad_ical_comp_prop_defined(rc, "ATTENDEE", "CN"));
+        CHECK(ad_ical_comp_prop_defined(rc, NULL, NULL));
+        ad_ical_free(ri);
+    }
+
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+    /* --- allocation-failure ladders: parse, expand, and vCard under
+       a drained heap at increasing slack rungs --- */
+    {
+        sx_blks = malloc(1000000 * sizeof(void *));
+        CHECK(sx_blks != NULL);
+        struct rlimit save;
+        const char *small = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
+                            "BEGIN:VEVENT\r\nUID:sm@test\r\nDTSTAMP:20260101T000000Z\r\n"
+                            "DTSTART:20260105T100000Z\r\nDTEND:20260105T110000Z\r\n"
+                            "SUMMARY:Small\r\nRRULE:FREQ=DAILY;COUNT=3\r\nEND:VEVENT\r\n"
+                            "END:VCALENDAR\r\n";
+        const size_t islacks[] = {0, 4096, 16384, 65536, 262144, 1048576, 4194304};
+        for (size_t si = 0; si < 7; si++) {
+            ad_ical_t *pi = NULL;
+            sfx_cap_as(islacks[si], &save);
+            if (si == 0)
+                sx_sweep_all();
+            int pr = ad_ical_parse(small, strlen(small), &pi);
+            CHECK(pr == 0 || pr == -1);
+            if (pr == 0 && pi) {
+                char *xo = NULL;
+                int xr = ad_ical_expand(pi, T("20260101T000000Z"), T("20260201T000000Z"), 10, &xo);
+                CHECK(xr == 0 || xr == 1 || xr == -1);
+                free(xo);
+                ad_ical_free(pi);
+            }
+            sfx_restore_as(&save);
+            sx_undrain();
+        }
+        /* vCard parse ladder over a multi-property card */
+        char bigvc[8192];
+        strcpy(bigvc, "BEGIN:VCARD\r\nFN:Fault Ladder\r\n");
+        for (int i = 0; i < 40; i++) {
+            char line[64];
+            snprintf(line, sizeof(line), "X-PROP%d;TYPE=work:value-%d\r\n", i, i);
+            strcat(bigvc, line);
+        }
+        strcat(bigvc, "END:VCARD\r\n");
+        for (size_t si = 0; si < 7; si++) {
+            ad_vcard_t vc;
+            memset(&vc, 0, sizeof(vc));
+            sfx_cap_as(islacks[si], &save);
+            if (si == 0)
+                sx_sweep_all();
+            int vr = ad_vcard_parse(bigvc, strlen(bigvc), &vc);
+            CHECK(vr == 0 || vr == -1);
+            ad_vcard_free(&vc);
+            sfx_restore_as(&save);
+            sx_undrain();
+        }
+        free(sx_blks);
+        sx_blks = NULL;
+    }
+#endif
 
     printf("adical: %d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
