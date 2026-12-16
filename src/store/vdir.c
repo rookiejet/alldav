@@ -381,7 +381,7 @@ static char *path_join2(const char *a, const char *b) {
     char *r = malloc(na + nb + 2);
     if (!r)
         return NULL;
-    memcpy(r, a, na);
+    memcpy(r, a, na); /* NOLINT(bugprone-not-null-terminated-result) joined below */
     r[na] = '/';
     memcpy(r + na + 1, b, nb + 1);
     return r;
@@ -918,7 +918,8 @@ int ad_vdir_create_collection(ad_vdir_t *v, const char *uid, const char *collect
     if (!is_principal && !ad_segment_valid(coll, strlen(coll)))
         return AD_VDIR_ERR_INVALID;
     if (tag && tag[0]) {
-        if (strcmp(tag, "VCALENDAR") && strcmp(tag, "VADDRESSBOOK") && strcmp(tag, "VSUBSCRIBED"))
+        if (strcmp(tag, "VCALENDAR") != 0 && strcmp(tag, "VADDRESSBOOK") != 0 &&
+            strcmp(tag, "VSUBSCRIBED") != 0)
             return AD_VDIR_ERR_INVALID;
     }
     char *udir = path_join2(v->croot, uid);

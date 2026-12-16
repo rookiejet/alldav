@@ -583,9 +583,7 @@ static const char *peer_string(h2o_req_t *req, char *buf, size_t bufsz, bool *is
         static const unsigned char lo6[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
         static const unsigned char v4map[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
         const unsigned char *b = (const unsigned char *)&a->sin6_addr;
-        if (memcmp(b, lo6, 16) == 0)
-            *is_loopback = true;
-        else if (memcmp(b, v4map, 12) == 0 && b[12] == 127)
+        if (memcmp(b, lo6, 16) == 0 || (memcmp(b, v4map, 12) == 0 && b[12] == 127))
             *is_loopback = true;
     }
     return buf;
@@ -2126,7 +2124,8 @@ static void on_accept(h2o_socket_t *listener, const char *err) {
     davh2o_worker_t *w = (davh2o_worker_t *)listener->data;
     if (err != NULL || !w)
         return;
-    if ((sock = h2o_evloop_socket_accept(listener)) == NULL)
+    sock = h2o_evloop_socket_accept(listener);
+    if (!sock)
         return;
     if (g_h2o->proxy_protocol) {
         proxy_state_t *st = calloc(1, sizeof(*st));
@@ -2341,8 +2340,8 @@ static quicly_error_t quic_gen_resumption_token_cb(quicly_generate_resumption_to
     ptls_aead_context_t *aead = worker_token_aead(w, slot, true);
     if (!aead)
         return PTLS_ERROR_CLASS_INTERNAL;
-    int ret;
-    if ((ret = ptls_buffer_reserve(buf, 1)) != 0)
+    int ret = ptls_buffer_reserve(buf, 1);
+    if (ret != 0)
         return ret;
     buf->base[buf->off++] = (uint8_t)(slot + 1);
     return quicly_encrypt_address_token(ptls_openssl_random_bytes, aead, buf, buf->off - 1, token);
@@ -2414,7 +2413,8 @@ static int quic_validate_token(h2o_http3_server_ctx_t *ctx, struct sockaddr *rem
                                quicly_address_token_plaintext_t *token) {
     double now, age;
     ctx->super.quic->now->cb(ctx->super.quic->now, &now);
-    if ((age = now - (double)token->issued_at) < 0)
+    age = now - (double)token->issued_at;
+    if (age < 0)
         age = 0;
     int check_port = token->type == QUICLY_ADDRESS_TOKEN_TYPE_RETRY;
     token->address_mismatch =
@@ -2555,8 +2555,6 @@ static uint8_t *davh2o_encode_quic_address(uint8_t *dst, const quicly_address_t 
         dst += 2;
         break;
     case AF_UNSPEC:
-        *dst++ = 0;
-        break;
     default:
         *dst++ = 0;
         break;
@@ -2777,7 +2775,8 @@ static int quic_encrypt_ticket_cb(ptls_encrypt_ticket_t *_self, ptls_t *tls, int
         return ret;
     }
     size_t dst_start_off = dst->off;
-    if ((ret = ptls_openssl_decrypt_ticket_evp(dst, src, quic_ticket_key_cb_evp)) != 0)
+    ret = ptls_openssl_decrypt_ticket_evp(dst, src, quic_ticket_key_cb_evp);
+    if (ret != 0)
         return ret;
     if (dst->off - dst_start_off < sizeof(g->quic_ticket_tag))
         return PTLS_ALERT_DECODE_ERROR;

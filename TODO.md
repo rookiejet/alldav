@@ -59,11 +59,18 @@ list (gate exclusions included, since they are also targets).
   61.8%, adical 65.4%. Remaining: ratchet areas to blocking as
   each crosses its DESIGN Sec. 14 threshold (>=90% lines on
   parsers/path/auth/sync), once replay coverage matches them.
-- **clang-tidy widening.** The gate runs a narrow subset (cert
-  env/msc, analyzer core/deadcode) against 1000+ findings in the full
-  families (dominated by reserved-identifier on feature macros and
-  insecureAPI on length-checked string calls). Widen family by family
-  (bugprone first), keeping warnings-as-errors at each step.
+- ~~**clang-tidy widening.**~~ **done 2026-12-16 (first step)**:
+  the gate now runs bugprone-branch-clone,
+  bugprone-assignment-in-if-condition,
+  bugprone-suspicious-string-compare and
+  bugprone-not-null-terminated-result as warnings-as-errors
+  alongside the cert env/msc and analyzer core/deadcode subset
+  (real hits fixed, intentional parallel writers NOLINTed with
+  rationale). Remaining widening: signed-bitwise (138),
+  reserved-identifier (37), easily-swappable-parameters (54),
+  implicit-widening (21), unchecked-string-to-number (9),
+  multi-level-implicit-pointer-conversion (49) - each needs its
+  own noise decision before joining the gate.
 
 ## Deployment and Phase 6 (individually gated)
 

@@ -392,9 +392,7 @@ static int handle_conn(int fd) {
             char line[128];
             uint64_t clen = 0;
             if (!no_body_status) {
-                if (resp.file_fd >= 0 && !head_only)
-                    clen = resp.file_len;
-                else if (resp.file_fd >= 0)
+                if (resp.file_fd >= 0)
                     clen = resp.file_len; /* HEAD advertises the GET length */
                 else
                     clen = (uint64_t)resp.body.len;

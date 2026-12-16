@@ -268,6 +268,7 @@ static dav_err_t report_sync_collection(dav_store_t *store, const dav_request_t 
             size_t hlen = strlen(ch->href);
             if (cplen + 1 + hlen >= sizeof(mpath))
                 continue;
+            /* NOLINTNEXTLINE(bugprone-not-null-terminated-result) joined below */
             memcpy(mpath, collpath, cplen);
             mpath[cplen] = '/';
             memcpy(mpath + cplen + 1, ch->href, hlen + 1);

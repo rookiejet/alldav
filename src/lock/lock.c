@@ -91,7 +91,7 @@ static char *path_join(const char *a, const char *b) {
     char *r = malloc(la + 1 + lb + 1);
     if (!r)
         return NULL;
-    memcpy(r, a, la);
+    memcpy(r, a, la); /* NOLINT(bugprone-not-null-terminated-result) joined below */
     r[la] = '/';
     memcpy(r + la + 1, b, lb + 1);
     return r;
@@ -721,9 +721,8 @@ dav_err_t dav_lock_acquire(dav_lock_table_t *tbl, const char *path_in, bool shar
     bool conflict = false;
     for (size_t i = 0; i < tbl->ncache && !conflict; i++) {
         const dav_lock_info_t *l = &tbl->cache[i];
-        if (path_covers(l, path) && (!shared || !l->shared))
-            conflict = true;
-        else if (depth_inf && path_is_ancestor(path, l->root_path) && (!shared || !l->shared))
+        if ((path_covers(l, path) || (depth_inf && path_is_ancestor(path, l->root_path))) &&
+            (!shared || !l->shared))
             conflict = true;
     }
     if (conflict) {
@@ -733,8 +732,9 @@ dav_err_t dav_lock_acquire(dav_lock_table_t *tbl, const char *path_in, bool shar
     dav_lock_info_t nl;
     memset(&nl, 0, sizeof(nl));
     char tokbuf[64];
-    if (!gen_token(tokbuf, sizeof(tokbuf)) || (nl.token = xstrdup_or_empty(tokbuf)) == NULL ||
-        (nl.root_path = xstrdup_or_empty(path)) == NULL) {
+    nl.token = gen_token(tokbuf, sizeof(tokbuf)) ? xstrdup_or_empty(tokbuf) : NULL;
+    nl.root_path = nl.token ? xstrdup_or_empty(path) : NULL;
+    if (!nl.token || !nl.root_path) {
         dav_lock_info_clear(&nl);
         guard_unlock(tbl);
         return DAV_ERR_NOMEM;

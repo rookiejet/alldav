@@ -477,7 +477,6 @@ int dav_status_for_err(dav_err_t err) {
     case DAV_ERR_NOTFOUND:
         return 404;
     case DAV_ERR_EXISTS:
-        return 403;
     case DAV_ERR_FORBIDDEN:
         return 403;
     case DAV_ERR_NOTALLOWED:
@@ -489,7 +488,6 @@ int dav_status_for_err(dav_err_t err) {
     case DAV_ERR_TOO_LARGE:
         return 413;
     case DAV_ERR_IO:
-        return 500;
     case DAV_ERR_NOMEM:
         return 500;
     case DAV_ERR_NOSUPP:
@@ -1343,7 +1341,8 @@ int dav_write_prop_response(ad_xmlw_t *w, const char *mount, const dav_meta_t *m
                 const dav_prop_t *p = &all->props[i];
                 char qb[1200];
                 const char *dq = dav_display_qname(p, slots, &nslots, qb, sizeof(qb));
-                if (propname_only) {
+                if (propname_only) { /* NOLINT(bugprone-branch-clone)
+                    parallel 200-propstat writer */
                     if (davw_empty(w, dq) != 0)
                         goto done;
                 } else if (p->value && p->value[0]) {
@@ -1397,7 +1396,8 @@ int dav_write_prop_response(ad_xmlw_t *w, const char *mount, const dav_meta_t *m
                         continue;
                     char qb[1200];
                     const char *dq = dav_display_qname(f, slots, &nslots, qb, sizeof(qb));
-                    if (propname_only) {
+                    if (propname_only) { /* NOLINT(bugprone-branch-clone)
+                        parallel 200-propstat writer */
                         if (davw_empty(w, dq) != 0)
                             goto done;
                     } else if (f->value && f->value[0] == '<') {
@@ -2757,9 +2757,7 @@ static dav_err_t mkcol_finish(dav_store_t *store, const dav_request_t *req, dav_
         if (!pok)
             return dav_err_resp(resp, 409, "D:parent-not-found");
     }
-    if (tag && store->ops->mkcol_ex)
-        e = store->ops->mkcol_ex(store, req->path, tag, extra_json);
-    else if (store->ops->mkcol_ex && extra_json)
+    if (store->ops->mkcol_ex && (tag || extra_json))
         e = store->ops->mkcol_ex(store, req->path, tag, extra_json);
     else
         e = store->ops->mkcol(store, req->path);
@@ -3108,7 +3106,8 @@ static dav_err_t handle_propfind(dav_store_t *store, const dav_request_t *req, c
         } else if (pname) {
             allprop = false;
             propname_only = true;
-        } else if (ap) {
+        } else if (ap) { /* NOLINT(bugprone-branch-clone) <allprop/> and the
+            empty <propfind/> share the default */
             allprop = true;
         } else {
             /* empty <propfind/> or unrecognised: treat as allprop */
@@ -3295,11 +3294,7 @@ static dav_err_t handle_proppatch(dav_store_t *store, const dav_request_t *req,
              * only the server updates it. */
             bool schedtag_protected = strcmp(pr->local, DAV_SCHEDTAG_LOCAL) == 0 &&
                                       strcmp(pr->ns_uri, DAV_NS_CALDAV) == 0;
-            if (schedtag_protected) {
-                status = 403;
-            } else if (is_live) {
-                status = 403;
-            } else if (!caps_ok) {
+            if (schedtag_protected || is_live || !caps_ok) {
                 status = 403;
             } else {
                 /* serialise inner XML of the property element as the stored
@@ -3322,10 +3317,7 @@ static dav_err_t handle_proppatch(dav_store_t *store, const dav_request_t *req,
                                 (void)ad_xmlw_text(&fw, g->text);
                             (void)ad_xmlw_element_close(&fw, g->qname);
                         }
-                        if (ch->first_child)
-                            (void)ad_xmlw_element_close(&fw, ch->qname);
-                        else
-                            (void)ad_xmlw_element_close(&fw, ch->qname);
+                        (void)ad_xmlw_element_close(&fw, ch->qname);
                         if (ad_xmlw_done(&fw) != 0)
                             break;
                     }
@@ -4042,7 +4034,7 @@ static const char *sched_process_attendee_request(dav_store_t *store, ad_ical_t 
         size_t nl = strlen(name);
         if (cl + 1 + nl >= sizeof(dest))
             return NULL;
-        memcpy(dest, coll, cl);
+        memcpy(dest, coll, cl); /* NOLINT(bugprone-not-null-terminated-result) joined below */
         dest[cl] = '/';
         memcpy(dest + cl + 1, name, nl + 1);
     }

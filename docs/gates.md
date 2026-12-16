@@ -84,12 +84,22 @@ visible in gate output, never silent):
   67.5%, lockdav 72.6%, davxml 70.5%, nextcloud 77.3%,
   davappauth 77.5%, alldav-util 81.1%, davconfig 79.9%.
 - **clang-tidy scope** is narrowed from the full bugprone/cert
-  families named in DESIGN Sec. 14. Measured (2026-12-15): 1000+
-  findings, dominated by reserved-identifier on `_POSIX_C_SOURCE`
-  feature macros and `clang-analyzer-security.insecureAPI` on
-  checked-length `snprintf`/`strcpy` uses. The gate runs the
-  actionable subset (cert env/msc rules, analyzer core/deadcode);
-  the remainder is tracked debt to clear and widen deliberately.
+  families named in DESIGN Sec. 14. Measured (2026-12-16): the
+  gate now also runs bugprone-branch-clone,
+  bugprone-assignment-in-if-condition,
+  bugprone-suspicious-string-compare and
+  bugprone-not-null-terminated-result as warnings-as-errors
+  (real sites fixed; intentional parallel writers carry NOLINT
+  rationale). Still excluded as measured noise: signed-bitwise
+  (138 hits on flag arithmetic), reserved-identifier (37 on
+  `_POSIX_C_SOURCE` feature macros), easily-swappable-parameters
+  (54), implicit-widening-of-multiplication-result (21,
+  length-checked casts), unchecked-string-to-number-conversion
+  (9, checked `sscanf`), multi-level-implicit-pointer-conversion
+  (49 idiomatic realloc growth assignments left uncast by
+  design), and analyzer insecureAPI/Malloc false positives on
+  checked-length string calls and ownership idioms. The
+  remainder is tracked debt to clear and widen deliberately.
   cppcheck (warning/performance/portability) at zero findings is
   the blocking static-analysis gate today.
 
