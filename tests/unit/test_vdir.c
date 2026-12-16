@@ -431,6 +431,594 @@ int main(void) {
     CHECK(bl.count == 0);
     ad_vdir_listing_free(&bl);
 
+    /* --- error-path tranche: JSON parse edges, IO failures,
+       manual journal replay, token/incarnation edges --- */
+    {
+        char pf[1024];
+        ad_vdir_prop_entry_t *ents = NULL;
+        size_t nents = 0;
+
+        /* JSON: remaining escape forms round-trip through the parser */
+        snprintf(pf, sizeof(pf), "%s/collection-root/alice/personal/.Radicale.props", dir);
+        FILE *f = fopen(pf, "w");
+        CHECK(f != NULL);
+        fputs("{\"tag\":\"VCALENDAR\","
+              "\"esc2\":\"a\\/b\\bc\\fd\\re\","
+              "\"\":1,"
+              "\"arr\":[\"a\\\"b\",1],"
+              "\"ctl\":\"x\\u0001y\"}",
+              f);
+        fclose(f);
+        CHECK(ad_vdir_collection_props(&v, "alice", "personal", &ents, &nents) == AD_VDIR_OK);
+        const char *esc2 = NULL, *arr_v = NULL, *ctl = NULL;
+        bool saw_empty_key = false;
+        for (size_t i = 0; i < nents; i++) {
+            if (strcmp(ents[i].key, "esc2") == 0)
+                esc2 = ents[i].value;
+            else if (strcmp(ents[i].key, "arr") == 0)
+                arr_v = ents[i].value;
+            else if (strcmp(ents[i].key, "ctl") == 0)
+                ctl = ents[i].value;
+            else if (ents[i].key[0] == '\0')
+                saw_empty_key = true;
+        }
+        CHECK(esc2 && strcmp(esc2, "a/b\bc\f"
+                                   "d\re") == 0);
+        CHECK(arr_v && strcmp(arr_v, "[\"a\\\"b\",1]") == 0);
+        CHECK(ctl && strcmp(ctl, "x\x01"
+                                 "y") == 0);
+        CHECK(saw_empty_key);
+        ad_vdir_prop_entries_free(ents, nents);
+        ents = NULL;
+        nents = 0;
+        /* malformed variants are errors, not crashes */
+        static const char *bads[] = {
+            "{\"tag\":\"VCALENDAR\",\"k\" 1}",          /* missing colon */
+            "{\"tag\":\"VCALENDAR\",\"k\":\"bad\\q\"}", /* bad escape */
+            "{\"tag\":\"VCALENDAR\",\"k\":\"ends\\",    /* escape at EOF */
+            "{\"tag\":\"VCALENDAR\",\"k\":[1,2}",       /* unbalanced raw */
+            "\"not-an-object\"",
+        };
+        for (size_t i = 0; i < sizeof(bads) / sizeof(bads[0]); i++) {
+            f = fopen(pf, "w");
+            CHECK(f != NULL);
+            fputs(bads[i], f);
+            fclose(f);
+            CHECK(ad_vdir_collection_props(&v, "alice", "personal", &ents, &nents) != AD_VDIR_OK);
+        }
+        /* empty object / empty value / trailing ws parse fine */
+        f = fopen(pf, "w");
+        CHECK(f != NULL);
+        fputs("  {  }  ", f);
+        fclose(f);
+        CHECK(ad_vdir_collection_props(&v, "alice", "personal", &ents, &nents) == AD_VDIR_OK);
+        CHECK(nents == 0);
+        ad_vdir_prop_entries_free(ents, nents);
+        ents = NULL;
+        nents = 0;
+        f = fopen(pf, "w");
+        CHECK(f != NULL);
+        fputs("{\"tag\":\"VCALENDAR\",\"k\":}", f);
+        fclose(f);
+        CHECK(ad_vdir_collection_props(&v, "alice", "personal", &ents, &nents) == AD_VDIR_OK);
+        bool saw_k = false;
+        for (size_t i = 0; i < nents; i++)
+            if (strcmp(ents[i].key, "k") == 0 && !ents[i].is_string && ents[i].value[0] == '\0')
+                saw_k = true;
+        CHECK(saw_k);
+        ad_vdir_prop_entries_free(ents, nents);
+        ents = NULL;
+        nents = 0;
+        /* unreadable props file -> IO error; malformed -> IO on set */
+        CHECK(chmod(pf, 0000) == 0);
+        CHECK(ad_vdir_collection_props(&v, "alice", "personal", &ents, &nents) == AD_VDIR_ERR_IO);
+        CHECK(ad_vdir_set_collection_prop(&v, "alice", "personal", "x", "y") == AD_VDIR_ERR_IO);
+        CHECK(chmod(pf, 0644) == 0);
+        f = fopen(pf, "w");
+        CHECK(f != NULL);
+        fputs("{\"tag\":\"VCALENDAR\",\"k\":\"unterminated", f);
+        fclose(f);
+        CHECK(ad_vdir_set_collection_prop(&v, "alice", "personal", "x", "y") == AD_VDIR_ERR_IO);
+        /* restore clean props, then control-char escaping on save */
+        f = fopen(pf, "w");
+        CHECK(f != NULL);
+        fputs("{\"tag\":\"VCALENDAR\"}", f);
+        fclose(f);
+        CHECK(ad_vdir_set_collection_prop(&v, "alice", "personal", "ctl",
+                                          "a\x01"
+                                          "b\x08"
+                                          "c") == AD_VDIR_OK);
+        CHECK(ad_vdir_collection_props(&v, "alice", "personal", &ents, &nents) == AD_VDIR_OK);
+        saw_k = false;
+        for (size_t i = 0; i < nents; i++)
+            if (strcmp(ents[i].key, "ctl") == 0 && strcmp(ents[i].value, "a\x01"
+                                                                         "b\x08"
+                                                                         "c") == 0)
+                saw_k = true;
+        CHECK(saw_k);
+        ad_vdir_prop_entries_free(ents, nents);
+        ents = NULL;
+        nents = 0;
+        /* raw (non-string) values survive a rewrite cycle verbatim */
+        f = fopen(pf, "w");
+        CHECK(f != NULL);
+        fputs("{\"tag\":\"VCALENDAR\",\"num\":42}", f);
+        fclose(f);
+        CHECK(ad_vdir_set_collection_prop(&v, "alice", "personal", "displayname", "D") ==
+              AD_VDIR_OK);
+        {
+            /* the rewritten file still carries the raw numeric value */
+            FILE *rf = fopen(pf, "r");
+            CHECK(rf != NULL);
+            char rawbuf[1024];
+            size_t rn = fread(rawbuf, 1, sizeof(rawbuf) - 1, rf);
+            rawbuf[rn] = '\0';
+            fclose(rf);
+            CHECK(strstr(rawbuf, "\"num\":42") != NULL);
+        }
+        /* props path is a directory -> IO */
+        {
+            char dp[1024];
+            snprintf(dp, sizeof(dp), "%s/collection-root/alice/personal/.Radicale.props", dir);
+            unlink(dp);
+            CHECK(mkdir(dp, 0755) == 0);
+            CHECK(ad_vdir_collection_props(&v, "alice", "personal", &ents, &nents) ==
+                  AD_VDIR_ERR_IO);
+            CHECK(rmdir(dp) == 0);
+            f = fopen(pf, "w");
+            CHECK(f != NULL);
+            fputs("{\"tag\":\"VCALENDAR\"}", f);
+            fclose(f);
+        }
+        ad_vdir_prop_entries_free(NULL, 0);
+        ad_vdir_prop_entries_free(NULL, 4);
+
+        /* argument guards across the API */
+        {
+            ad_vdir_listing_t ml2;
+            ad_buf_t bb;
+            ad_buf_init(&bb);
+            CHECK(ad_vdir_collection_props(NULL, "alice", "personal", &ents, &nents) ==
+                  AD_VDIR_ERR_INVALID);
+            CHECK(ad_vdir_collection_props(&v, NULL, "personal", &ents, &nents) ==
+                  AD_VDIR_ERR_INVALID);
+            CHECK(ad_vdir_collection_props(&v, "alice", NULL, &ents, &nents) ==
+                  AD_VDIR_ERR_INVALID);
+            CHECK(ad_vdir_collection_props(&v, "alice", "personal", NULL, &nents) ==
+                  AD_VDIR_ERR_INVALID);
+            CHECK(ad_vdir_collection_props(&v, "alice", "personal", &ents, NULL) ==
+                  AD_VDIR_ERR_INVALID);
+            CHECK(ad_vdir_set_collection_prop(NULL, "alice", "personal", "k", "v") ==
+                  AD_VDIR_ERR_INVALID);
+            CHECK(ad_vdir_collection_tag(&v, "alice", "personal", NULL) == AD_VDIR_ERR_INVALID);
+            CHECK(ad_vdir_collection_tag(&v, "../bad", "personal", (char **)&ents) ==
+                  AD_VDIR_ERR_INVALID);
+            CHECK(ad_vdir_list(&v, "alice", "a/b", &ml2) == AD_VDIR_ERR_INVALID);
+            CHECK(ad_vdir_list(&v, "alice", "nosuchcol", &ml2) == AD_VDIR_ERR_NOTFOUND);
+            CHECK(ad_vdir_read(NULL, "alice", "personal", "e1.ics", &bb, NULL, NULL) ==
+                  AD_VDIR_ERR_INVALID);
+            CHECK(ad_vdir_read(&v, "alice", "personal", "a/b.ics", &bb, NULL, NULL) ==
+                  AD_VDIR_ERR_INVALID);
+            CHECK(ad_vdir_read(&v, "alice", "personal", ".e1.ics", &bb, NULL, NULL) ==
+                  AD_VDIR_ERR_INVALID);
+            CHECK(ad_vdir_write(&v, "alice", "personal", "a/b.ics", "x", 1, NULL) ==
+                  AD_VDIR_ERR_INVALID);
+            CHECK(ad_vdir_write(&v, "alice", "personal", "x.ics", NULL, 0, NULL) ==
+                  AD_VDIR_ERR_INVALID);
+            CHECK(ad_vdir_write(&v, "alice", "nosuchcol", "x.ics", "x", 1, NULL) ==
+                  AD_VDIR_ERR_NOTFOUND);
+            CHECK(ad_vdir_delete(NULL, "alice", "personal", "e1.ics") == AD_VDIR_ERR_INVALID);
+            CHECK(ad_vdir_delete(&v, "alice", "personal", "a/b.ics") == AD_VDIR_ERR_INVALID);
+            CHECK(ad_vdir_current_token(&v, "alice", "nosuchcol", (char **)&ents) ==
+                  AD_VDIR_ERR_NOTFOUND);
+            CHECK(ad_vdir_sync_since(NULL, "alice", "personal", NULL, 0, &ch) ==
+                  AD_VDIR_ERR_INVALID);
+            CHECK(ad_vdir_sync_since(&v, NULL, "personal", NULL, 0, &ch) == AD_VDIR_ERR_INVALID);
+            CHECK(ad_vdir_sync_since(&v, "alice", NULL, NULL, 0, &ch) == AD_VDIR_ERR_INVALID);
+            CHECK(ad_vdir_sync_since(&v, "alice", "nosuchcol", NULL, 0, &ch) ==
+                  AD_VDIR_ERR_NOTFOUND);
+            CHECK(ad_vdir_create_collection(NULL, "alice", "c", NULL, NULL) == AD_VDIR_ERR_INVALID);
+            CHECK(ad_vdir_create_collection(&v, NULL, "c", NULL, NULL) == AD_VDIR_ERR_INVALID);
+            CHECK(ad_vdir_create_collection(&v, "alice", NULL, NULL, NULL) == AD_VDIR_ERR_INVALID);
+            ad_buf_free(&bb);
+            ad_vdir_close(NULL);
+            ad_vdir_changes_free(NULL);
+            ad_vdir_listing_free(NULL);
+            /* VSUBSCRIBED is an accepted tag */
+            CHECK(ad_vdir_create_collection(&v, "alice", "sub1", "VSUBSCRIBED", NULL) ==
+                  AD_VDIR_OK);
+            char *stag = NULL;
+            CHECK(ad_vdir_collection_tag(&v, "alice", "sub1", &stag) == AD_VDIR_OK);
+            CHECK(stag && strcmp(stag, "VSUBSCRIBED") == 0);
+            free(stag);
+            /* extra pairs merging a raw numeric value */
+            CHECK(ad_vdir_create_collection(&v, "alice", "sub2", "VCALENDAR",
+                                            "\"num\":42,\"str\":\"v\"") == AD_VDIR_OK);
+            ents = NULL;
+            nents = 0;
+            CHECK(ad_vdir_collection_props(&v, "alice", "sub2", &ents, &nents) == AD_VDIR_OK);
+            bool saw_num = false, saw_str = false;
+            for (size_t i = 0; i < nents; i++) {
+                if (strcmp(ents[i].key, "num") == 0 && strcmp(ents[i].value, "42") == 0 &&
+                    !ents[i].is_string)
+                    saw_num = true;
+                if (strcmp(ents[i].key, "str") == 0 && strcmp(ents[i].value, "v") == 0 &&
+                    ents[i].is_string)
+                    saw_str = true;
+            }
+            CHECK(saw_num && saw_str);
+            ad_vdir_prop_entries_free(ents, nents);
+            ents = NULL;
+            nents = 0;
+            /* malformed extra pairs are ignored, creation succeeds */
+            CHECK(ad_vdir_create_collection(&v, "alice", "sub3", "VCALENDAR", "not json pairs") ==
+                  AD_VDIR_OK);
+        }
+
+        /* open errors: empty root, file-as-root, lock file best-effort */
+        {
+            ad_vdir_t tv;
+            CHECK(ad_vdir_open("", &tv) == AD_VDIR_ERR_IO);
+            char fp[1024];
+            snprintf(fp, sizeof(fp), "%s/plainfile2", dir);
+            FILE *ff = fopen(fp, "w");
+            CHECK(ff != NULL);
+            fclose(ff);
+            CHECK(ad_vdir_open(fp, &tv) == AD_VDIR_ERR_IO);
+            unlink(fp);
+            /* root exists (collection-root present) but is read-only:
+               the .Radicale.lock creation is best-effort and skipped */
+            char ro[1024];
+            snprintf(ro, sizeof(ro), "%s/roroot", dir);
+            char sub[1100];
+            snprintf(sub, sizeof(sub), "%s/collection-root", ro);
+            CHECK(mkdir(ro, 0755) == 0);
+            CHECK(mkdir(sub, 0755) == 0);
+            CHECK(chmod(ro, 0555) == 0);
+            CHECK(ad_vdir_open(ro, &tv) == AD_VDIR_OK);
+            ad_vdir_close(&tv);
+            CHECK(chmod(ro, 0755) == 0);
+            rm_rf(ro);
+            /* over-long root: mkdir_p refuses */
+            static char longroot[4200];
+            memset(longroot, 'a', sizeof(longroot) - 1);
+            longroot[0] = '/';
+            longroot[sizeof(longroot) - 1] = '\0';
+            CHECK(ad_vdir_open(longroot, &tv) == AD_VDIR_ERR_IO);
+        }
+
+        /* create_collection IO failures: RO user dir, RO coll dir,
+           malformed pre-existing props, RO save target */
+        {
+            char cdirpath[1024], collpath[1024];
+            snprintf(cdirpath, sizeof(cdirpath), "%s/collection-root/alice", dir);
+            CHECK(chmod(cdirpath, 0555) == 0);
+            CHECK(ad_vdir_create_collection(&v, "alice", "ro1", "VCALENDAR", NULL) ==
+                  AD_VDIR_ERR_IO);
+            CHECK(chmod(cdirpath, 0755) == 0);
+            CHECK(snprintf(collpath, sizeof(collpath), "%s/rodir", cdirpath) <
+                  (int)sizeof(collpath));
+            CHECK(mkdir(collpath, 0755) == 0);
+            CHECK(chmod(collpath, 0555) == 0);
+            CHECK(ad_vdir_create_collection(&v, "alice", "rodir", "VCALENDAR", NULL) ==
+                  AD_VDIR_ERR_IO);
+            CHECK(chmod(collpath, 0755) == 0);
+            /* malformed props already in place */
+            CHECK(snprintf(collpath, sizeof(collpath), "%s/badprops/.Radicale.props", cdirpath) <
+                  (int)sizeof(collpath));
+            {
+                char dd[1024];
+                CHECK(snprintf(dd, sizeof(dd), "%s/badprops", cdirpath) < (int)sizeof(dd));
+                CHECK(mkdir(dd, 0755) == 0);
+                FILE *bf = fopen(collpath, "w");
+                CHECK(bf != NULL);
+                fputs("{\"tag\":", bf);
+                fclose(bf);
+            }
+            CHECK(ad_vdir_create_collection(&v, "alice", "badprops", "VCALENDAR", NULL) ==
+                  AD_VDIR_ERR_IO);
+        }
+
+        /* list skips subdirectories; unreadable member gets "" etag */
+        {
+            char pdir[1024];
+            snprintf(pdir, sizeof(pdir), "%s/collection-root/alice/personal/subdir", dir);
+            CHECK(mkdir(pdir, 0755) == 0);
+            ad_vdir_listing_t ml3;
+            CHECK(ad_vdir_list(&v, "alice", "personal", &ml3) == AD_VDIR_OK);
+            for (size_t i = 0; i < ml3.count; i++)
+                CHECK(strcmp(ml3.items[i].href, "subdir") != 0);
+            ad_vdir_listing_free(&ml3);
+            /* collection path that is a regular file -> IO on list */
+            char fpath[1024];
+            snprintf(fpath, sizeof(fpath), "%s/collection-root/alice/afile", dir);
+            FILE *ff = fopen(fpath, "w");
+            CHECK(ff != NULL);
+            fclose(ff);
+            CHECK(ad_vdir_list(&v, "alice", "afile", &ml3) == AD_VDIR_ERR_IO);
+            unlink(fpath);
+            /* unreadable member: listed with the empty etag fallback */
+            char *e1tag = NULL;
+            CHECK(ad_vdir_write(&v, "alice", "personal", "noperm.ics", "zz", 2, &e1tag) ==
+                  AD_VDIR_OK);
+            free(e1tag);
+            char mp2[1024];
+            snprintf(mp2, sizeof(mp2), "%s/collection-root/alice/personal/noperm.ics", dir);
+            CHECK(chmod(mp2, 0000) == 0);
+            CHECK(ad_vdir_list(&v, "alice", "personal", &ml3) == AD_VDIR_OK);
+            bool saw_np = false;
+            for (size_t i = 0; i < ml3.count; i++)
+                if (strcmp(ml3.items[i].href, "noperm.ics") == 0) {
+                    saw_np = true;
+                    CHECK(strcmp(ml3.items[i].etag, "\"\"") == 0);
+                    CHECK(ml3.items[i].size == 2);
+                }
+            CHECK(saw_np);
+            ad_vdir_listing_free(&ml3);
+            CHECK(chmod(mp2, 0644) == 0);
+            /* read of the unreadable member -> IO (not NOTFOUND) */
+            CHECK(chmod(mp2, 0000) == 0);
+            ad_buf_t nb;
+            ad_buf_init(&nb);
+            CHECK(ad_vdir_read(&v, "alice", "personal", "noperm.ics", &nb, NULL, NULL) ==
+                  AD_VDIR_ERR_IO);
+            ad_buf_free(&nb);
+            CHECK(chmod(mp2, 0644) == 0);
+            /* read of a directory member -> IO */
+            char dp2[1024];
+            snprintf(dp2, sizeof(dp2), "%s/collection-root/alice/personal/d.ics", dir);
+            CHECK(mkdir(dp2, 0755) == 0);
+            ad_buf_init(&nb);
+            CHECK(ad_vdir_read(&v, "alice", "personal", "d.ics", &nb, NULL, NULL) ==
+                  AD_VDIR_ERR_IO);
+            ad_buf_free(&nb);
+        }
+
+        /* write IO failures: RO collection dir, dir-as-member rename,
+           unreadable props at seq-bump reload, long href tmpname */
+        {
+            char cdirpath[1024];
+            snprintf(cdirpath, sizeof(cdirpath), "%s/collection-root/alice/personal", dir);
+            CHECK(chmod(cdirpath, 0555) == 0);
+            CHECK(ad_vdir_write(&v, "alice", "personal", "ro.ics", "x", 1, NULL) == AD_VDIR_ERR_IO);
+            CHECK(chmod(cdirpath, 0755) == 0);
+            /* member name collides with an existing directory -> rename fails */
+            char dp3[1024];
+            CHECK(snprintf(dp3, sizeof(dp3), "%s/collide.ics", cdirpath) < (int)sizeof(dp3));
+            CHECK(mkdir(dp3, 0755) == 0);
+            CHECK(ad_vdir_write(&v, "alice", "personal", "collide.ics", "x", 1, NULL) ==
+                  AD_VDIR_ERR_IO);
+            /* props unreadable at reload: member write lands, seq bump fails */
+            char pp3[1024];
+            CHECK(snprintf(pp3, sizeof(pp3), "%s/.Radicale.props", cdirpath) < (int)sizeof(pp3));
+            CHECK(chmod(pp3, 0000) == 0);
+            CHECK(ad_vdir_write(&v, "alice", "personal", "landed.ics", "x", 1, NULL) ==
+                  AD_VDIR_ERR_IO);
+            CHECK(chmod(pp3, 0644) == 0);
+            ad_buf_t lb;
+            ad_buf_init(&lb);
+            CHECK(ad_vdir_read(&v, "alice", "personal", "landed.ics", &lb, NULL, NULL) ==
+                  AD_VDIR_OK);
+            ad_buf_free(&lb);
+            /* long href (250 chars): tmp name truncates, write still works */
+            char longhref[251];
+            memset(longhref, 'h', 246);
+            memcpy(longhref + 246, ".ics", 5);
+            CHECK(ad_vdir_write(&v, "alice", "personal", longhref, "x", 1, NULL) == AD_VDIR_OK);
+            ad_buf_init(&lb);
+            CHECK(ad_vdir_read(&v, "alice", "personal", longhref, &lb, NULL, NULL) == AD_VDIR_OK);
+            ad_buf_free(&lb);
+            CHECK(ad_vdir_delete(&v, "alice", "personal", longhref) == AD_VDIR_OK);
+            /* delete with malformed props: unlink still succeeds */
+            {
+                FILE *bf = fopen(pp3, "w");
+                CHECK(bf != NULL);
+                fputs("{\"broken\":", bf);
+                fclose(bf);
+            }
+            CHECK(ad_vdir_write(&v, "alice", "personal", "willdel.ics", "x", 1, NULL) ==
+                  AD_VDIR_ERR_IO); /* reload fails first, member landed */
+        }
+
+        /* journal read tolerance: hand-written history files with
+           junk lines, duplicate seqs, out-of-order entries --- */
+        {
+            CHECK(ad_vdir_create_collection(&v, "alice", "manual", "VCALENDAR", NULL) ==
+                  AD_VDIR_OK);
+            char hdir[1024];
+            snprintf(hdir, sizeof(hdir), "%s/collection-root/alice/manual/.Radicale.cache/history",
+                     dir);
+            {
+                char cmd[1400];
+                snprintf(cmd, sizeof(cmd), "mkdir -p '%s'", hdir);
+                CHECK(system(cmd) == 0);
+            }
+            char hp[1100];
+            FILE *hf;
+            snprintf(hp, sizeof(hp), "%s/a.ics", hdir);
+            hf = fopen(hp, "w");
+            CHECK(hf != NULL);
+            fputs("5\ta.ics\t\"ea5\"\n1\ta.ics\t\"ea1\"\n", hf);
+            fclose(hf);
+            snprintf(hp, sizeof(hp), "%s/b.ics", hdir);
+            hf = fopen(hp, "w");
+            CHECK(hf != NULL);
+            fputs("garbage-no-tabs\n5\tb.ics\t\"eb5\"\n9\tonly-two-fields\n", hf);
+            fclose(hf);
+            /* members on disk so the full sync lists them */
+            CHECK(ad_vdir_write(&v, "alice", "manual", "a.ics", "A", 1, NULL) == AD_VDIR_OK);
+            CHECK(ad_vdir_write(&v, "alice", "manual", "b.ics", "B", 1, NULL) == AD_VDIR_OK);
+            /* NOTE: the two API writes appended seq 1,2 entries after
+               our hand-written ones; journal now holds seqs {5,1,5,1,2} */
+            ad_vdir_changes_t mc;
+            CHECK(ad_vdir_sync_since(&v, "alice", "manual", NULL, 0, &mc) == AD_VDIR_OK);
+            CHECK(mc.count == 2);
+            ad_vdir_changes_free(&mc);
+            /* hand-craft an incremental token at seq 0 from the
+               collection incarnation */
+            char *ctok = NULL;
+            CHECK(ad_vdir_current_token(&v, "alice", "manual", &ctok) == AD_VDIR_OK);
+            char *inc = NULL;
+            uint64_t hseq = 0, hoff = 0;
+            CHECK(dav_vdir_sync_token_parse(ctok, &inc, &hseq, &hoff) == 0);
+            char tok0buf[512];
+            snprintf(tok0buf, sizeof(tok0buf), "urn:alldav:sync:%s:0", inc);
+            /* unreadable journal file is skipped silently */
+            snprintf(hp, sizeof(hp), "%s/b.ics", hdir);
+            CHECK(chmod(hp, 0000) == 0);
+            CHECK(ad_vdir_sync_since(&v, "alice", "manual", tok0buf, 0, &mc) == AD_VDIR_OK);
+            bool saw_a = false, saw_b = false;
+            for (size_t i = 0; i < mc.count; i++) {
+                if (strcmp(mc.items[i].href, "a.ics") == 0)
+                    saw_a = true;
+                if (strcmp(mc.items[i].href, "b.ics") == 0)
+                    saw_b = true;
+            }
+            CHECK(saw_a);  /* a.ics entries replayed */
+            CHECK(!saw_b); /* b.ics journal unreadable -> skipped */
+            CHECK(chmod(hp, 0644) == 0);
+            ad_vdir_changes_free(&mc);
+            CHECK(ad_vdir_sync_since(&v, "alice", "manual", tok0buf, 0, &mc) == AD_VDIR_OK);
+            saw_a = saw_b = false;
+            size_t cnt = mc.count;
+            for (size_t i = 0; i < mc.count; i++) {
+                if (strcmp(mc.items[i].href, "a.ics") == 0)
+                    saw_a = true;
+                if (strcmp(mc.items[i].href, "b.ics") == 0)
+                    saw_b = true;
+            }
+            CHECK(cnt == 2 && saw_a && saw_b);
+            ad_vdir_changes_free(&mc);
+            /* token with seq beyond the journal head -> BAD_TOKEN */
+            char farbuf[512];
+            snprintf(farbuf, sizeof(farbuf), "urn:alldav:sync:%s:999999", inc);
+            CHECK(ad_vdir_sync_since(&v, "alice", "manual", farbuf, 0, &mc) ==
+                  AD_VDIR_ERR_BAD_TOKEN);
+            ad_vdir_changes_free(&mc);
+            free(inc);
+            free(ctok);
+            /* empty token string means full sync */
+            CHECK(ad_vdir_sync_since(&v, "alice", "manual", "", 0, &mc) == AD_VDIR_OK);
+            CHECK(mc.count == 2);
+            ad_vdir_changes_free(&mc);
+            /* token parser tilde edges */
+            {
+                char *i2 = NULL;
+                uint64_t sq = 0, of = 0;
+                CHECK(dav_vdir_sync_token_parse("urn:alldav:sync:abc:42~x", &i2, &sq, &of) == -1);
+                CHECK(dav_vdir_sync_token_parse("urn:alldav:sync:abc:42~1x", &i2, &sq, &of) == -1);
+                CHECK(dav_vdir_sync_token_parse("urn:alldav:sync:abc:42~7", &i2, &sq, NULL) == 0);
+                free(i2);
+            }
+        }
+
+        /* incarnation edges: numeric (non-string) incarnation,
+           missing seq, mint-on-first-sync */
+        {
+            char incdir[1024], incprops[1100];
+            snprintf(incdir, sizeof(incdir), "%s/collection-root/alice/inc1", dir);
+            {
+                char cmd[1400];
+                snprintf(cmd, sizeof(cmd), "mkdir -p '%s'", incdir);
+                CHECK(system(cmd) == 0);
+            }
+            snprintf(incprops, sizeof(incprops), "%s/.Radicale.props", incdir);
+            FILE *ef = fopen(incprops, "w");
+            CHECK(ef != NULL);
+            fputs("{\"tag\":\"VCALENDAR\",\"alldav-incarnation\":123}", ef);
+            fclose(ef);
+            /* token sync against a non-string incarnation: refused */
+            ad_vdir_changes_t ic2;
+            CHECK(ad_vdir_sync_since(&v, "alice", "inc1", "urn:alldav:sync:123:0", 0, &ic2) ==
+                  AD_VDIR_ERR_BAD_TOKEN);
+            ad_vdir_changes_free(&ic2);
+            /* full sync mints a real incarnation and issues a token */
+            CHECK(ad_vdir_sync_since(&v, "alice", "inc1", NULL, 0, &ic2) == AD_VDIR_OK);
+            CHECK(ic2.token != NULL);
+            char *minted_inc = NULL;
+            uint64_t ms = 0, mo = 0;
+            CHECK(dav_vdir_sync_token_parse(ic2.token, &minted_inc, &ms, &mo) == 0);
+            CHECK(minted_inc && strcmp(minted_inc, "123") != 0);
+            free(minted_inc);
+            ad_vdir_changes_free(&ic2);
+            /* current_token on a props file with incarnation but no seq */
+            ef = fopen(incprops, "w");
+            CHECK(ef != NULL);
+            fputs("{\"tag\":\"VCALENDAR\",\"alldav-incarnation\":\"fixedinc\"}", ef);
+            fclose(ef);
+            char *ftok = NULL;
+            CHECK(ad_vdir_current_token(&v, "alice", "inc1", &ftok) == AD_VDIR_OK);
+            CHECK(ftok && strcmp(ftok, "urn:alldav:sync:fixedinc:0") == 0);
+            free(ftok);
+            /* seq prop absent: first write bumps from 0 to 1 */
+            CHECK(ad_vdir_write(&v, "alice", "inc1", "gone.ics", "x", 1, NULL) == AD_VDIR_OK);
+            /* delete with malformed props: the unlink still succeeds
+               (the journal bump is skipped when props fail to load) */
+            ef = fopen(incprops, "w");
+            CHECK(ef != NULL);
+            fputs("{\"tag\":\"VCALENDAR\",\"alldav-incarnation\":\"fixedinc\"", ef);
+            fclose(ef);
+            CHECK(ad_vdir_delete(&v, "alice", "inc1", "gone.ics") == AD_VDIR_OK);
+            ad_buf_t db2;
+            ad_buf_init(&db2);
+            CHECK(ad_vdir_read(&v, "alice", "inc1", "gone.ics", &db2, NULL, NULL) ==
+                  AD_VDIR_ERR_NOTFOUND);
+            ad_buf_free(&db2);
+        }
+
+        /* journal_append IO tolerance: history dir is a file /
+           read-only - writes still succeed, entries just missing */
+        {
+            CHECK(ad_vdir_create_collection(&v, "alice", "jfail", "VCALENDAR", NULL) == AD_VDIR_OK);
+            char cachef[1024];
+            snprintf(cachef, sizeof(cachef), "%s/collection-root/alice/jfail/.Radicale.cache", dir);
+            FILE *cf = fopen(cachef, "w");
+            CHECK(cf != NULL);
+            fclose(cf);
+            char *fetag = NULL;
+            CHECK(ad_vdir_write(&v, "alice", "jfail", "j1.ics", "x", 1, &fetag) == AD_VDIR_OK);
+            free(fetag);
+            /* incremental from seq 0 sees nothing (append failed) */
+            char *jtok = NULL;
+            CHECK(ad_vdir_current_token(&v, "alice", "jfail", &jtok) == AD_VDIR_OK);
+            char *jinc = NULL;
+            uint64_t js = 0, jo = 0;
+            CHECK(dav_vdir_sync_token_parse(jtok, &jinc, &js, &jo) == 0);
+            char jbuf[512];
+            snprintf(jbuf, sizeof(jbuf), "urn:alldav:sync:%s:0", jinc);
+            ad_vdir_changes_t jc;
+            CHECK(ad_vdir_sync_since(&v, "alice", "jfail", jbuf, 0, &jc) == AD_VDIR_OK);
+            CHECK(jc.count == 0);
+            ad_vdir_changes_free(&jc);
+            free(jinc);
+            free(jtok);
+            /* and prune tolerates a read-only history dir */
+            unlink(cachef);
+            {
+                char cmd[1400];
+                char hd[1100];
+                snprintf(hd, sizeof(hd), "%s/history", cachef);
+                snprintf(cmd, sizeof(cmd), "mkdir -p '%s'", hd);
+                CHECK(system(cmd) == 0);
+                ad_vdir_set_journal_keep(&v, 1);
+                for (int i = 0; i < 5; i++) {
+                    char nm[32];
+                    snprintf(nm, sizeof(nm), "jp%d.ics", i);
+                    CHECK(ad_vdir_write(&v, "alice", "jfail", nm, "x", 1, NULL) == AD_VDIR_OK);
+                }
+                /* journal files now hold entries; make the dir
+                   read-only so prune rewrites fail silently */
+                CHECK(chmod(hd, 0555) == 0);
+                ad_vdir_changes_t pc2;
+                /* triggers maybe_prune; tmp writes fail silently */
+                CHECK(ad_vdir_sync_since(&v, "alice", "jfail", NULL, 0, &pc2) == AD_VDIR_OK);
+                ad_vdir_changes_free(&pc2);
+                CHECK(chmod(hd, 0755) == 0);
+                ad_vdir_set_journal_keep(&v, 0);
+            }
+        }
+    }
+
     free(tok0);
     free(tok1);
     free(tok2);
