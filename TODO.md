@@ -59,7 +59,7 @@ list (gate exclusions included, since they are also targets).
   them in agreement).
 - ~~**Coverage goal (DESIGN Sec. 14 ratchet).**~~ **done 2026-12-16**: targets >=90% lines
   on parsers, path handling, auth, and sync logic. Measured
-  2026-12-16: 92.0% overall (13941/15157) clang source-based. Step (1) done: REPORT
+  2026-12-16: 92.2% overall (13980/15155) clang source-based. Step (1) done: REPORT
   dispatch tests (`test_report_queries`) lifted queries.c
   25.1% -> 49.8% and report.c 17.3% -> 51.1% (davcore 57.4% ->
   64.2%). Step (2) largely done 2026-12-15: REPORT surface tests
