@@ -258,10 +258,20 @@ static dav_err_t report_sync_collection(dav_store_t *store, const dav_request_t 
     for (size_t i = 0; i < changes.count; i++) {
         dav_sync_change_t *ch = &changes.items[i];
         char mpath[DAV_MAX_PATH];
-        if (strcmp(collpath, "/") == 0)
+        if (strcmp(collpath, "/") == 0) {
             snprintf(mpath, sizeof(mpath), "/%s", ch->href);
-        else
-            snprintf(mpath, sizeof(mpath), "%s/%s", collpath, ch->href);
+        } else {
+            /* bounded join: GCC -Wformat-truncation cannot prove the
+               href fits the remainder of the joined buffer - skip
+               members whose joined path would not fit */
+            size_t cplen = strlen(collpath);
+            size_t hlen = strlen(ch->href);
+            if (cplen + 1 + hlen >= sizeof(mpath))
+                continue;
+            memcpy(mpath, collpath, cplen);
+            mpath[cplen] = '/';
+            memcpy(mpath + cplen + 1, ch->href, hlen + 1);
+        }
         if (ch->deleted) {
             char *href = dav_href_for(mount, mpath, false);
             if (davw_open(&w, "D:response") == 0 && href) {

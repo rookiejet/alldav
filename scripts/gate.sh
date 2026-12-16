@@ -353,15 +353,71 @@ stage_fuzz_short() {
 }
 
 stage_coverage() {
-    # Informational: gcov over the gcc build via a replay ctest run.
-    # Never fails the gate; DESIGN Sec. 14 targets are aspirational.
+    # Informational: gcov line coverage per library over the gcc
+    # Debug build via a replay ctest run. Never fails the gate;
+    # DESIGN Sec. 14 targets are aspirational. The per-file table
+    # is written to $WORK/logs/coverage.txt (uploaded as a CI
+    # artifact) and printed to the gate log.
     dir="$WORK/coverage-build"
+    report="$WORK/logs/coverage.txt"
     configure gcc "$dir" >/dev/null 2>&1 || return 0
     cmake -S . -B "$dir" -DCMAKE_BUILD_TYPE=Debug \
         -DCMAKE_C_FLAGS=--coverage -DCMAKE_EXE_LINKER_FLAGS=--coverage >/dev/null 2>&1 || return 0
     cmake --build "$dir" -j"$JOBS" >/dev/null 2>&1 || return 0
     ctest --test-dir "$dir" >/dev/null 2>&1 || true
-    (cd "$dir" && gcov -b -o CMakeFiles/davcore.dir/src/core src/core/*.c >/dev/null 2>&1) || true
+    python3 - "$dir" "$report" <<'PYEOF' || true
+import glob, os, re, subprocess, sys
+build, report = sys.argv[1], sys.argv[2]
+libs = [("alldav-util", "src/util"), ("davxml", "src/xml"),
+        ("vdir", "src/store/vdir"), ("lockdav", "src/lock"),
+        ("adical", "src/ical"), ("davcore", "src/core"),
+        ("davcore-fs", "src/store/fs"), ("davappauth", "src/auth"),
+        ("davconfig", "src/config"), ("nextcloud", "src/nextcloud")]
+def cov(gcno):
+    rel = os.path.relpath(gcno, build)
+    r = subprocess.run(["gcov", "-n", rel], cwd=build,
+                       capture_output=True, text=True)
+    m = re.search(r"Lines executed:([0-9.]+)% of (\d+)", r.stdout)
+    if not m:
+        return None, 0
+    return float(m.group(1)), int(m.group(2))
+lines = ["line coverage by library (ctest replay, informational only)", ""]
+gtot = gran = 0
+for name, src in libs:
+    if name == "davcore-fs":
+        gcnos = sorted(glob.glob(os.path.join(build, "CMakeFiles/davcore.dir/src/store/*.gcno")))
+    elif name == "vdir":
+        gcnos = sorted(glob.glob(os.path.join(build, "CMakeFiles/vdir.dir/src/store/*.gcno")))
+    elif name == "davcore":
+        gcnos = sorted(glob.glob(os.path.join(build, "CMakeFiles/davcore.dir/src/core/*.gcno")))
+    else:
+        gcnos = sorted(glob.glob(os.path.join(build, f"CMakeFiles/{name}.dir/{src}/*.gcno")))
+    tot = ran = 0.0
+    files = []
+    for g in gcnos:
+        pct, n = cov(g)
+        if pct is None:
+            continue
+        r_ = pct * n / 100.0
+        tot += n
+        ran += r_
+        files.append(f"  {os.path.basename(g)[:-5]:14s} {pct:5.1f}% ({n} lines)")
+    p = 100.0 * ran / tot if tot else 0.0
+    gtot += tot
+    gran += ran
+    lines.append(f"{name:14s} {p:5.1f}%  ({int(ran)}/{int(tot)} lines)")
+    lines.extend(files)
+gp = 100.0 * gran / gtot if gtot else 0.0
+lines.append("")
+lines.append(f"{'TOTAL':14s} {gp:5.1f}%  ({int(gran)}/{int(gtot)} lines)")
+out = "\n".join(lines) + "\n"
+print(out, end="")
+try:
+    with open(report, "w") as fh:
+        fh.write(out)
+except OSError:
+    pass
+PYEOF
     echo "coverage artifacts (informational): $dir"
     return 0
 }

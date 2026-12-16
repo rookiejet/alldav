@@ -50,12 +50,15 @@ list (gate exclusions included, since they are also targets).
   pins the non-`full` feature set in `scripts/gate.sh` and fails on
   any new deviation or grade change; no substantive pinned deviation
   is left (`scheduling` grades `full`).
-- **Coverage reporting.** `stage_coverage` runs gcov over `src/core`
-  only, discards the output, and prints no percentages, so the
-  DESIGN Sec. 14 targets (>=90% lines on parsers/path/auth/sync) are
-  unmeasurable from gate output. Emit per-library percentages into
-  the gate log/CI artifact, then ratchet areas to blocking as each
-  crosses its threshold.
+- ~~**Coverage reporting.**~~ **done 2026-12-16**: `stage_coverage`
+  now emits per-library line percentages (ctest replay, gcc Debug
+  build) into the gate log and `$WORK/logs/coverage.txt` (uploaded
+  by CI with the gate logs). Measured: 65.3% overall (7949/12168);
+  caps are davcore 57.4% (queries.c 25.1%, report.c 17.3% - those
+  paths are exercised by litmus/tester, not ctest), davcore-fs
+  61.8%, adical 65.4%. Remaining: ratchet areas to blocking as
+  each crosses its DESIGN Sec. 14 threshold (>=90% lines on
+  parsers/path/auth/sync), once replay coverage matches them.
 - **clang-tidy widening.** The gate runs a narrow subset (cert
   env/msc, analyzer core/deadcode) against 1000+ findings in the full
   families (dominated by reserved-identifier on feature macros and

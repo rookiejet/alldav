@@ -983,7 +983,7 @@ typedef enum { NC_ROUTE_NONE = 0, NC_ROUTE_FILES, NC_ROUTE_UPLOADS, NC_ROUTE_ALI
 typedef struct {
     nc_route_t route;
     char store_path[DAV_MAX_PATH]; /* translated path in the target store */
-    char mount[128];               /* public mount for hrefs */
+    char mount[DAV_MAX_PATH];      /* public mount for hrefs; wide so length-checked joins cannot truncate */
     char user[128];
     char upload_id[128];
 } nc_route_info_t;
@@ -1090,7 +1090,9 @@ static nc_route_t nc_route(const dav_nextcloud_options_t *opt, const char *path,
                 return NC_ROUTE_NONE;
             snprintf(ri->user, sizeof(ri->user), "%s", usr);
             snprintf(ri->store_path, sizeof(ri->store_path), "%s", after[0] ? after : "/");
-            snprintf(ri->mount, sizeof(ri->mount), "%.*s/principals/users/%s", (int)ml, mount, usr);
+            if (ml + strlen("/principals/users/") + strlen(usr) >= sizeof(ri->mount))
+            return NC_ROUTE_NONE;
+        snprintf(ri->mount, sizeof(ri->mount), "%.*s/principals/users/%s", (int)ml, mount, usr);
             ri->route = NC_ROUTE_ALIAS;
             return NC_ROUTE_ALIAS;
         }
@@ -1609,7 +1611,17 @@ dav_err_t dav_nextcloud_dispatch(dav_store_t *store, const dav_request_t *req,
             for (size_t i = 0; i < r.nheaders; i++) {
                 if (ci_equal(hdrs_copy[i].name, "Destination")) {
                     char nh[DAV_MAX_PATH + 256];
-                    snprintf(nh, sizeof(nh), "%s%s", dri.mount, dri.store_path);
+                    /* dri.mount widened to DAV_MAX_PATH: explicit bounded join */
+                    size_t mlen = strlen(dri.mount);
+                    size_t plen = strlen(dri.store_path);
+                    if (mlen + plen >= sizeof(nh)) {
+                        dst_idx = i;
+                        saved_dst_value = hdrs_copy[i].value;
+                        hdrs_copy[i].value = xstrdup(hdrs_copy[i].value);
+                        continue;
+                    }
+                    memcpy(nh, dri.mount, mlen);
+                    memcpy(nh + mlen, dri.store_path, plen + 1);
                     /* The caller's string stays owned by the caller:
                      * save it, swap in our translated copy, and put
                      * the original back after dispatch. */
