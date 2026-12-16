@@ -256,12 +256,23 @@ list (gate exclusions included, since they are also targets).
   quadlet unit ("alldavd.container" under /containers/quadlet on
   comet) matches this shape but is not bootstrapped; the manual
   container must be removed before the unit can take the name.
-  Redstar leg **pending operator action**: the jail host lacks
-  cmake/ninja/libical/argon2 and mazen has no passwordless sudo;
-  run `sudo pkg install cmake ninja libical argon2` on redstar,
-  then create the jail under /usr/local/jails/containers/alldavd
-  (mkjail, following the radicale/acme pattern) with the source
-  tree already staged at `~/alldav-soak/src` on the host. The
+  Redstar leg **done 2026-12-16**: thinjail `alldavd` on redstar
+  (provision manifest at /data/jail_conf/provision/jails/alldavd,
+  source build inside the jail, PROXY-protocol listener on
+  10.0.0.39:8080 behind the host haproxy at alldav.illumed.net,
+  LDAP + app-password auth, `journal_keep_entries=100000`).
+  Verified end to end: 401 unauthenticated/wrong password,
+  PROPFIND 207, MKCALENDAR + event PUT 201, duplicate-UID 403,
+  calendar-query hit, untyped CRUD, 20/20 PUT/DELETE churn
+  cycles, sync-token increments with working incremental
+  REPORT, metrics not exposed through the proxy, structured log
+  with principal and PROXY peer, jail restart survival with
+  journal intact. Two deployment findings: the FreeBSD port
+  headers/libs need the libical/ include suffix and absolute
+  pkg-config library paths (fixed in CMake); and a root-minted
+  app-password store file is root-owned 0600, which the
+  privilege-dropped daemon cannot read - the provision manifest
+  chowns the store to the daemon user after every mint. The
   soak settled the sync-history retention default (DESIGN Sec.
   17): 100000 entries, now the packaged default.
 - ~~**Packaging.**~~ **recipes shipped 2026-12-16**: CPack DEB/RPM
@@ -269,9 +280,9 @@ list (gate exclusions included, since they are also targets).
   systemd/sysusers/tmpfiles/preset/logrotate payloads, conditional
   deps from the feature probes) plus a FreeBSD port skeleton in
   `packaging/freebsd-port/`. DEB generation validated end to end;
-  RPM awaits a host with rpmbuild; publication (and the port
-  submission) still waits on the redstar soak leg above (the
-  comet leg is done). The DEB depends list follows the build
+  RPM awaits a host with rpmbuild; the production soak gate is
+  now satisfied on both legs (comet + redstar, 2026-12-16), so
+  publication is unblocked pending an operator decision. The DEB depends list follows the build
   host: Debian trixie's libldap2 (found on the comet soak host)
   instead of the older libldap-2.5-0.
 - **Nextcloud Tier 2** (DESIGN Sec. 10): bulk upload, comments,
