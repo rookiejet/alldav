@@ -57,7 +57,7 @@ list (gate exclusions included, since they are also targets).
   overall; current measurement is the one in the next bullet
   and in `docs/gates.md` (the docs-sync gate stage keeps
   them in agreement).
-- **Coverage goal (DESIGN Sec. 14 ratchet).** Targets: >=90% lines
+- ~~**Coverage goal (DESIGN Sec. 14 ratchet).**~~ **done 2026-12-16**: targets >=90% lines
   on parsers, path handling, auth, and sync logic. Measured
   2026-12-16: 91.1% overall (13782/15125) clang source-based. Step (1) done: REPORT
   dispatch tests (`test_report_queries`) lifted queries.c
@@ -189,8 +189,13 @@ list (gate exclusions included, since they are also targets).
   add, list array calloc failure over a 1.5M-entry store,
   and drain-starved allocation failures lifted apppw.c
   83.3% -> 87.7% and ldap.c 90.7% -> 94.7% (combined 90.7%);
-  davappauth joined BLOCKING_FLOORS at 90.7. Remaining TODO
-  items (Deployment, Nextcloud Tier 2) are separately gated.
+  davappauth joined BLOCKING_FLOORS at 90.7. With that tranche
+  every library (alldav-util, davxml, davconfig, adical, davcore,
+  lockdav, nextcloud, davcore-fs, vdir, davappauth) sits at or
+  above 90% with a blocking floor at its measured value, so the
+  Sec. 14 ratchet goal is met; the floors now guard against
+  regression. Remaining TODO items (Deployment, Nextcloud
+  Tier 2) are separately gated.
 - ~~**clang-tidy widening.**~~ **done 2026-12-16 (steps 1-3)**:
   the gate now runs bugprone-branch-clone,
   bugprone-assignment-in-if-condition,
