@@ -511,7 +511,6 @@ bool dav_precondition_gate(dav_store_t *store, const dav_request_t *req, const c
             const dav_meta_t *res_meta = meta;
             dav_meta_t tag_meta;
             dav_meta_init(&tag_meta);
-            bool tag_meta_live = false;
             bool applicable = true;
             if (lst->resource) {
                 tag_path = tagged_to_path(lst->resource, mount);
@@ -522,12 +521,13 @@ bool dav_precondition_gate(dav_store_t *store, const dav_request_t *req, const c
                 res_path = tag_path;
                 applicable = strcmp(tag_path, path) == 0;
                 if (strcmp(tag_path, path) != 0) {
-                    if (store->ops->stat(store, tag_path, &tag_meta) == DAV_OK) {
+                    /* a failed stat may still have populated fields
+                       (the store strdups the path first); the cleanup
+                       below frees tag_meta unconditionally */
+                    if (store->ops->stat(store, tag_path, &tag_meta) == DAV_OK)
                         res_meta = &tag_meta;
-                        tag_meta_live = true;
-                    } else {
+                    else
                         res_meta = NULL;
-                    }
                 }
             }
             bool sat = true;
@@ -569,8 +569,7 @@ bool dav_precondition_gate(dav_store_t *store, const dav_request_t *req, const c
                 }
             }
             free(tag_path);
-            if (tag_meta_live)
-                dav_meta_free(&tag_meta);
+            dav_meta_free(&tag_meta);
         }
         if (have_local)
             dav_meta_free(&local_meta);
