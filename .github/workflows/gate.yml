@@ -66,3 +66,45 @@ jobs:
           name: gate-logs
           path: .gate-work/logs/
           retention-days: 14
+
+  # FreeBSD portability job. GitHub has no native FreeBSD runner,
+  # so this boots a FreeBSD VM (vmactions/freebsd-vm) and runs the
+  # same gate inside it. The coverage stage is skipped: the fault
+  # fixtures behind the floors are glibc-guarded and compile out
+  # on FreeBSD, so the measured floors cannot hold there; the
+  # remaining stages (format, cppcheck, tidy, builds, ctest,
+  # asan, tsan, docs-sync, fuzz-seed) run for real. litmus,
+  # tester, interop and nc-matrix are also skipped - they need
+  # the python venvs and loopback server fixtures the Ubuntu job
+  # provides; fuzz-short is skipped for VM wall-time.
+  gate-freebsd:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: false
+
+      - name: Fetch vendored deps (git-ignored in this repo)
+        run: |
+          git clone --recurse-submodules https://github.com/h2o/h2o deps/h2o
+          git clone --recurse-submodules https://github.com/notroj/litmus deps/litmus
+          git -C deps/litmus checkout 397b8de0eb95e173d7326b2318d010e7873cbc28
+          # No litmus build here: the binaries would be Ubuntu
+          # ELF objects, and the litmus stage is skipped on
+          # FreeBSD (see the job comment). Sources are fetched
+          # so the synced tree matches the Ubuntu job.
+
+      - uses: vmactions/freebsd-vm@v1
+        with:
+          release: '14.3'
+          prepare: |
+            pkg install -y git cmake ninja pkgconf gcc12 clang-format cppcheck clang-tidy llvm \
+              libical openldap26-client openssl argon2 neon python3
+          run: |
+            # vmactions syncs the checkout into the VM; locate it
+            # rather than assuming the exact synced path.
+            for d in "$HOME"/work/*/*; do
+              [ -x "$d/scripts/gate.sh" ] && cd "$d" && break
+            done
+            scripts/gate.sh --keep-going --skip coverage,litmus,tester,interop,nc-matrix,fuzz-short
