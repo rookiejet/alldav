@@ -172,8 +172,6 @@ static int decode_refs(ad_xml_tree_t *t, scan_t *sc, ad_buf_t *out, char stop) {
 
 static void append_child(ad_xml_node_t *parent, ad_xml_node_t *child) {
     child->parent = parent;
-    if (!parent)
-        return;
     child->next_sibling = NULL;
     if (!parent->first_child) {
         parent->first_child = parent->last_child = child;
