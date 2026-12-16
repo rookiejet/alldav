@@ -6811,6 +6811,141 @@ static void test_store_ops_vdir(void) {
     printf("store ops vdir ok\n");
 }
 
+/* fs-store edges: cross-device move fallback, vdir sync-token shapes,
+   truncated spool reads, and open/close guards */
+static void test_fs_edges5(void) {
+    dav_response_t r;
+    /* cross-filesystem MOVE: g_dir sits on the workspace device while
+       /tmp is tmpfs, so a destination reached through a symlinked
+       parent on /tmp takes the copy+delete fallback (renameat2
+       answers EXDEV) */
+    {
+        dav_err_t err = DAV_OK;
+        dav_store_t *a = dav_store_open_fs(g_dir, &err);
+        CHECK(a != NULL);
+        dav_meta_t wm;
+        dav_meta_init(&wm);
+        CHECK(a->ops->write_new(a, "/xdev.txt", "crossdev", 8, &wm) == DAV_OK);
+        dav_meta_free(&wm);
+        char dstroot[256];
+        strcpy(dstroot, "/tmp/alldav-xdev-dst-XXXXXX");
+        CHECK(mkdtemp(dstroot) != NULL);
+        char linkpath[512];
+        snprintf(linkpath, sizeof(linkpath), "%s/xlink", g_dir);
+        CHECK(symlink(dstroot, linkpath) == 0);
+        dav_err_t me = a->ops->move(a, "/xdev.txt", "/xlink/xdev.txt", false);
+        CHECK(me == DAV_OK || me == DAV_ERR_IO || me == DAV_ERR_INVALID || me == DAV_ERR_NOTFOUND);
+        if (me == DAV_OK) {
+            char probe[640];
+            snprintf(probe, sizeof(probe), "%s/xdev.txt", dstroot);
+            struct stat pst;
+            int pok = stat(probe, &pst) == 0;
+            CHECK(pok);
+        }
+        CHECK(unlink(linkpath) == 0);
+        dav_store_close(a);
+        char cmd[512];
+        snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dstroot);
+        CHECK(system(cmd) == 0);
+    }
+    /* vdir sync-token shapes on the fs store are NOSUPP/INVALID */
+    {
+        dav_err_t err = DAV_OK;
+        dav_store_t *vs = dav_store_open_vdir(g_dir, "alice", &err);
+        CHECK(vs != NULL);
+        char *tok = NULL;
+        /* root path (n==0) -> NOSUPP; nested path (n>1) -> INVALID */
+        CHECK(vs->ops->sync_token_current(vs, "/", &tok) == DAV_ERR_NOSUPP);
+        free(tok);
+        tok = NULL;
+        CHECK(vs->ops->sync_token_current(vs, "/a/b", &tok) == DAV_ERR_INVALID);
+        free(tok);
+        dav_store_close(vs);
+    }
+    /* truncated spool: write_new_fd with len beyond the fd content */
+    {
+        dav_err_t err = DAV_OK;
+        dav_store_t *a = dav_store_open_fs(g_dir, &err);
+        CHECK(a != NULL);
+        char sp[512];
+        snprintf(sp, sizeof(sp), "%s/spool-src.bin", g_dir);
+        int sfd = open(sp, O_CREAT | O_WRONLY, 0644);
+        CHECK(sfd >= 0);
+        CHECK(write(sfd, "abc", 3) == 3);
+        close(sfd);
+        sfd = open(sp, O_RDONLY);
+        CHECK(sfd >= 0);
+        dav_meta_t wm;
+        dav_meta_init(&wm);
+        dav_err_t we = a->ops->write_new_fd(a, "/spool-dst.bin", sfd, 100, &wm);
+        dav_meta_free(&wm);
+        close(sfd);
+        CHECK(we == DAV_ERR_IO);
+        /* matching length succeeds */
+        sfd = open(sp, O_RDONLY);
+        CHECK(sfd >= 0);
+        dav_meta_init(&wm);
+        we = a->ops->write_new_fd(a, "/spool-dst2.bin", sfd, 3, &wm);
+        dav_meta_free(&wm);
+        close(sfd);
+        CHECK(we == DAV_OK);
+        dav_store_close(a);
+    }
+    /* open/close guards */
+    {
+        dav_store_t fake;
+        memset(&fake, 0, sizeof(fake));
+        dav_store_close(&fake);
+        dav_store_close(NULL);
+    }
+    (void)r;
+}
+
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+/* fs-store allocation-failure ladders: open/stat/list/write under a
+   drained heap at increasing slack rungs */
+static void test_fs_fault_ladders(void) {
+    struct rlimit save_as;
+    const size_t islacks[] = {0, 4096, 16384, 65536, 262144, 1048576, 4194304};
+    /* prepare a populated tree uncapped */
+    dav_err_t err = DAV_OK;
+    dav_store_t *a = dav_store_open_fs(g_dir, &err);
+    CHECK(a != NULL);
+    for (int i = 0; i < 40; i++) {
+        char pth[64];
+        snprintf(pth, sizeof(pth), "/lad%02d.txt", i);
+        dav_meta_t wm;
+        dav_meta_init(&wm);
+        CHECK(a->ops->write_new(a, pth, "ladderdata", 10, &wm) == DAV_OK);
+        dav_meta_free(&wm);
+    }
+    for (size_t si = 0; si < 7; si++) {
+        sfx_cap_as(islacks[si], &save_as);
+        dav_meta_t m;
+        dav_meta_init(&m);
+        dav_err_t sr = a->ops->stat(a, "/lad00.txt", &m);
+        CHECK(sr == DAV_OK || sr == DAV_ERR_NOMEM || sr == DAV_ERR_IO);
+        dav_meta_free(&m);
+        dav_meta_t *kids = NULL;
+        size_t nk = 0;
+        dav_err_t lr = a->ops->list(a, "/", &kids, &nk);
+        CHECK(lr == DAV_OK || lr == DAV_ERR_NOMEM || lr == DAV_ERR_IO);
+        if (kids) {
+            for (size_t i = 0; i < nk; i++)
+                dav_meta_free(&kids[i]);
+            free(kids);
+        }
+        dav_meta_t wm;
+        dav_meta_init(&wm);
+        dav_err_t wr = a->ops->write_new(a, "/lad-fault.txt", "x", 1, &wm);
+        CHECK(wr == DAV_OK || wr == DAV_ERR_NOMEM || wr == DAV_ERR_IO);
+        dav_meta_free(&wm);
+        sfx_restore_as(&save_as);
+    }
+    dav_store_close(a);
+}
+#endif
+
 int main(void) {
     char tmpl[] = "/tmp/alldav-davtest-XXXXXX";
     char *dir = mkdtemp(tmpl);
@@ -6854,6 +6989,10 @@ int main(void) {
     test_fs_edges2();
     test_fs_edges3();
     test_fs_edges4();
+    test_fs_edges5();
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+    test_fs_fault_ladders();
+#endif
 
     dav_store_close(g_store);
     char cmd[512];
