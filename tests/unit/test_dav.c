@@ -2052,6 +2052,106 @@ static void test_fs_surface(void) {
     printf("fs surface ok\n");
 }
 
+static void test_vdir_dispatch(void) {
+    /* vdir-store dispatch paths ctest replay missed: collection-prop
+       key routing (displayname/calendar-timezone/color/order/
+       description through .Radicale.props), recursive collection
+       DELETE (rm_tree_path), MOVE of a vdir collection. */
+    char tmpl[] = "/tmp/alldav-vdtest-XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    CHECK(dir != NULL);
+    dav_err_t err = DAV_OK;
+    dav_store_t *vs = dav_store_open_vdir(dir, "alice", &err);
+    CHECK(vs != NULL && err == DAV_OK);
+    dav_store_t *save = g_store;
+    g_store = vs;
+    dav_response_t r;
+
+    CHECK(do_req("MKCALENDAR", "/cal", NULL, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    /* set every collection prop key that routes to .Radicale.props */
+    const char *pp = "<?xml version=\"1.0\"?><D:propertyupdate xmlns:D=\"DAV:\" "
+                     "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:set><D:prop>"
+                     "<D:displayname>Work Calendar</D:displayname>"
+                     "<C:calendar-timezone>BEGIN:VCALENDAR\r\nBEGIN:VTIMEZONE\r\n"
+                     "TZID:Europe/Berlin\r\nEND:VTIMEZONE\r\nEND:VCALENDAR</C:calendar-timezone>"
+                     "<C:calendar-color>#ff0000</C:calendar-color>"
+                     "<C:calendar-order>3</C:calendar-order>"
+                     "<C:calendar-description>Team events</C:calendar-description>"
+                     "</D:prop></D:set></D:propertyupdate>";
+    CHECK(do_req("PROPPATCH", "/cal", pp, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    dav_response_free(&r);
+    /* read them all back via PROPFIND propname */
+    const char *pf = "<?xml version=\"1.0\"?><D:propfind xmlns:D=\"DAV:\" "
+                     "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop>"
+                     "<D:displayname/><C:calendar-timezone/><C:calendar-color/>"
+                     "<C:calendar-order/><C:calendar-description/>"
+                     "</D:prop></D:propfind>";
+    const char *d0[] = {"Depth: 0"};
+    CHECK(do_req_h("PROPFIND", "/cal", pf, d0, 1, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(body_contains(&r, "Work Calendar"));
+    CHECK(body_contains(&r, "Europe/Berlin"));
+    CHECK(body_contains(&r, "#ff0000"));
+    CHECK(body_contains(&r, "Team events"));
+    dav_response_free(&r);
+    /* supported components surface on a calendar collection */
+    const char *pf2 = "<?xml version=\"1.0\"?><D:propfind xmlns:D=\"DAV:\" "
+                      "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop>"
+                      "<C:supported-calendar-component-set/>"
+                      "</D:prop></D:propfind>";
+    CHECK(do_req_h("PROPFIND", "/cal", pf2, d0, 1, &r) == DAV_OK);
+    CHECK(body_contains(&r, "VEVENT"));
+    dav_response_free(&r);
+
+    /* nested tree delete on the vdir store (rm_tree_path) */
+    CHECK(do_req("MKCOL", "/tree", NULL, &r) == DAV_OK);
+    dav_response_free(&r);
+    CHECK(do_req("MKCOL", "/tree/sub", NULL, &r) == DAV_OK);
+    dav_response_free(&r);
+    const char *ev = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
+                     "BEGIN:VEVENT\r\nUID:vd1@test\r\nDTSTAMP:20261215T120000Z\r\n"
+                     "DTSTART:20261216T100000Z\r\nDTEND:20261216T110000Z\r\nSUMMARY:x\r\n"
+                     "END:VEVENT\r\nEND:VCALENDAR\r\n";
+    CHECK(do_req("PUT", "/tree/sub/ev.ics", ev, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    const char *d1[] = {"Depth: 1"};
+    CHECK(do_req_h("DELETE", "/tree", NULL, d1, 1, &r) == DAV_OK);
+    CHECK(r.status == 204);
+    dav_response_free(&r);
+    CHECK(do_req("GET", "/tree/sub/ev.ics", NULL, &r) == DAV_OK);
+    CHECK(r.status == 404);
+    dav_response_free(&r);
+
+    /* MOVE a vdir collection (with a member) to a new name */
+    CHECK(do_req("PUT", "/cal/ev.ics", ev, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    const char *mv[] = {"Destination: /cal-moved"};
+    CHECK(do_req_h("MOVE", "/cal", NULL, mv, 1, &r) == DAV_OK);
+    CHECK(r.status == 201 || r.status == 204);
+    dav_response_free(&r);
+    CHECK(do_req("GET", "/cal-moved/ev.ics", NULL, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    CHECK(body_contains(&r, "vd1@test"));
+    dav_response_free(&r);
+    /* collection props survive the move */
+    CHECK(do_req_h("PROPFIND", "/cal-moved", pf, d0, 1, &r) == DAV_OK);
+    CHECK(body_contains(&r, "Work Calendar"));
+    dav_response_free(&r);
+
+    g_store = save;
+    dav_store_close(vs);
+    char cmd[512];
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
+    int rc = system(cmd);
+    (void)rc;
+    printf("vdir dispatch ok\n");
+}
+
 int main(void) {
     char tmpl[] = "/tmp/alldav-davtest-XXXXXX";
     char *dir = mkdtemp(tmpl);
@@ -2077,6 +2177,7 @@ int main(void) {
     test_if_header_parser();
     test_locking_surface();
     test_fs_surface();
+    test_vdir_dispatch();
 
     dav_store_close(g_store);
     char cmd[512];

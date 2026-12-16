@@ -506,6 +506,191 @@ int main(void) {
         CHECK(dav_nextcloud_sweep_uploads(g_store, &ncdefault) == 1);
     }
 
+    /* --- checksum header shape edges --- */
+    {
+        /* malformed shapes rejected 400, correct ones accepted */
+        static const struct {
+            const char *hdr;
+            bool ok;
+        } cases[] = {
+            {"md5", false},                                       /* no colon */
+            {"md999:5d41402abc4b2a76b9719d911017c592", false},    /* unknown alg */
+            {"md5:", false},                                      /* empty hex: mismatch */
+            {":5d41402abc4b2a76b9719d911017c592", false},         /* empty alg */
+            {"md5:5d41", false},                                  /* short hex: mismatch */
+            {"MD5:5D41402ABC4B2A76B9719D911017C592", true},       /* case-insensitive */
+            {"  md5 : 5d41402abc4b2a76b9719d911017c592  ", true}, /* whitespace */
+            {"sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824", true},
+            {"sha3_256:3338be694f50c5f338814986cdf0686453a888b84f424d792af4b9202398f392", true},
+        };
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            char hbuf[256], fname[64];
+            snprintf(hbuf, sizeof(hbuf), "OC-Checksum: %s", cases[i].hdr);
+            snprintf(fname, sizeof(fname), "/remote.php/dav/files/alice/cs%zu.txt", i);
+            const char *h[] = {hbuf};
+            CHECK(nc_req("PUT", fname, "hello", h, 1, &resp) == DAV_OK);
+            if (cases[i].ok) {
+                CHECK(resp.status == 201);
+            } else {
+                CHECK(resp.status == 400);
+                dav_response_free(&resp);
+                /* rejected PUT leaves no file behind */
+                CHECK(nc_req("PROPFIND", fname, NULL, h, 1, &resp) == DAV_OK);
+                CHECK(resp.status == 404);
+            }
+            dav_response_free(&resp);
+        }
+    }
+
+    /* --- route + is_request edges --- */
+    {
+        struct {
+            const char *path;
+            bool is_nc;
+        } routes[] = {
+            {"/remote.php/dav", false}, /* bare mount: no sub-route */
+            {"/remote.php/dav/", false},
+            {"/remote.php/davx/files/alice/f.txt", false}, /* prefix w/o boundary */
+            {"/remote.php/dav/files", false}, /* no user seg: mismatch vs configured user */
+            {"/remote.php/dav/files/alice/f.txt", true},
+            {"/remote.php/dav/files/bob/f.txt", false},     /* wrong user */
+            {"/remote.php/dav/calendars/alice/cal/", true}, /* alias */
+            {"/remote.php/dav/addressbooks/alice/", true},  /* alias */
+            {"/remote.php/dav/principals/users/alice/", true},
+            {"/remote.php/dav/principals/users/bob/", false},
+            {"/remote.php/dav/uploads/alice/sess1/1", true},
+            {"/remote.php/dav/uploads/bob/sess1/1", false},
+            {"/remote.php/dav/unknown/alice/x", false},
+            {"/dav/files/alice/f.txt", false},
+        };
+        for (size_t i = 0; i < sizeof(routes) / sizeof(routes[0]); i++) {
+            dav_request_t req;
+            dav_request_init(&req);
+            req.method = "GET";
+            req.path = strdup(routes[i].path);
+            bool got = dav_nextcloud_is_request(&g_nc, &req);
+            if (got != routes[i].is_nc)
+                fprintf(stderr, "route %s is_nc=%d want %d\n", routes[i].path, got,
+                        routes[i].is_nc);
+            CHECK(got == routes[i].is_nc);
+            dav_request_free(&req);
+        }
+        /* any-user options: bare /files and other users route */
+        {
+            dav_nextcloud_options_t anyu = {"/remote.php/dav", NULL, 0};
+            dav_request_t req;
+            dav_request_init(&req);
+            req.method = "GET";
+            req.path = strdup("/remote.php/dav/files");
+            CHECK(dav_nextcloud_is_request(&anyu, &req) == true);
+            free(req.path);
+            req.path = strdup("/remote.php/dav/files/bob/f.txt");
+            CHECK(dav_nextcloud_is_request(&anyu, &req) == true);
+            dav_request_free(&req);
+        }
+        /* NULL guards */
+        dav_request_t req;
+        dav_request_init(&req);
+        req.method = "GET";
+        req.path = strdup("/remote.php/dav/files/alice/f.txt");
+        CHECK(dav_nextcloud_is_request(NULL, &req) == false);
+        CHECK(dav_nextcloud_is_request(&g_nc, NULL) == false);
+        dav_request_free(&req);
+        /* alias dispatch actually serves (calendars -> store root) */
+        CHECK(nc_req("PUT", "/remote.php/dav/files/alice/alias.txt", "zz", NULL, 0, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 201);
+        dav_response_free(&resp);
+        CHECK(nc_req("GET", "/remote.php/dav/calendars/alice/alias.txt", NULL, NULL, 0, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 200);
+        dav_response_free(&resp);
+    }
+
+    /* --- assembly MOVE: X-OC-MTime/X-Hash headers, bad checksum rollback --- */
+    {
+        const char *hm[] = {"Destination: http://example.com/remote.php/dav/files/alice/asm.bin"};
+        CHECK(nc_req("MKCOL", "/remote.php/dav/uploads/alice/asm1", NULL, hm, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 201);
+        dav_response_free(&resp);
+        CHECK(nc_req("PUT", "/remote.php/dav/uploads/alice/asm1/1", "hello", NULL, 0, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 201);
+        dav_response_free(&resp);
+        const char *hmb[] = {"Destination: http://example.com/remote.php/dav/files/alice/asm.bin",
+                             "OC-Checksum: md5:00000000000000000000000000000000"};
+        CHECK(nc_req("MOVE", "/remote.php/dav/uploads/alice/asm1/.file", NULL, hmb, 2, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 400); /* checksum mismatch: file rolled back */
+        dav_response_free(&resp);
+        CHECK(nc_req("GET", "/remote.php/dav/files/alice/asm.bin", NULL, NULL, 0, &resp) == DAV_OK);
+        CHECK(resp.status == 404);
+        dav_response_free(&resp);
+        /* session kept for retry; assemble with good checksum + hash asks */
+        const char *hfull[] = {
+            "Destination: http://example.com/remote.php/dav/files/alice/asm.bin",
+            "OC-Checksum: sha256:2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+            "X-OC-MTime: 1700000002", "X-OC-CTime: 1700000003", "X-Hash: sha256"};
+        CHECK(nc_req("MOVE", "/remote.php/dav/uploads/alice/asm1/.file", NULL, hfull, 5, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 201 || resp.status == 204);
+        CHECK(hdr(&resp, "X-OC-MTime") != NULL);
+        CHECK(hdr(&resp, "X-OC-CTime") != NULL);
+        const char *xh = hdr(&resp, "X-Hash-SHA256");
+        CHECK(xh &&
+              strcmp(xh, "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824") == 0);
+        dav_response_free(&resp);
+        /* empty-session assembly -> 409 */
+        CHECK(nc_req("MKCOL", "/remote.php/dav/uploads/alice/empty9", NULL, hm, 1, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 201);
+        dav_response_free(&resp);
+        CHECK(nc_req("MOVE", "/remote.php/dav/uploads/alice/empty9/.file", NULL, hm, 1, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 409);
+        dav_response_free(&resp);
+    }
+
+    /* --- COPY regenerates oc:id; MOVE preserves it --- */
+    {
+        const char *h0[] = {"Depth: 0"};
+        char id1[128] = {0}, id2[128] = {0}, id3[128] = {0};
+        CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/asm.bin", NULL, h0, 1, &resp) ==
+              DAV_OK);
+        CHECK(extract(&resp, "P0:id", id1, sizeof(id1)) ||
+              extract(&resp, "P1:id", id1, sizeof(id1)) ||
+              extract(&resp, "oc:id", id1, sizeof(id1)) ||
+              extract(&resp, "P2:id", id1, sizeof(id1)));
+        CHECK(id1[0] != '\0');
+        dav_response_free(&resp);
+        const char *hc[] = {"Destination: http://example.com/remote.php/dav/files/alice/copy.bin"};
+        CHECK(nc_req("COPY", "/remote.php/dav/files/alice/asm.bin", NULL, hc, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 201 || resp.status == 204);
+        dav_response_free(&resp);
+        CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/copy.bin", NULL, h0, 1, &resp) ==
+              DAV_OK);
+        CHECK(extract(&resp, "P0:id", id2, sizeof(id2)) ||
+              extract(&resp, "P1:id", id2, sizeof(id2)) ||
+              extract(&resp, "oc:id", id2, sizeof(id2)) ||
+              extract(&resp, "P2:id", id2, sizeof(id2)));
+        CHECK(id2[0] != '\0' && strcmp(id2, id1) != 0);
+        dav_response_free(&resp);
+        const char *hmv[] = {"Destination: http://example.com/remote.php/dav/files/alice/moved.bin",
+                             "Overwrite: T"};
+        CHECK(nc_req("MOVE", "/remote.php/dav/files/alice/copy.bin", NULL, hmv, 2, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 201 || resp.status == 204);
+        dav_response_free(&resp);
+        CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/moved.bin", NULL, h0, 1, &resp) ==
+              DAV_OK);
+        CHECK(extract(&resp, "P0:id", id3, sizeof(id3)) ||
+              extract(&resp, "P1:id", id3, sizeof(id3)) ||
+              extract(&resp, "oc:id", id3, sizeof(id3)) ||
+              extract(&resp, "P2:id", id3, sizeof(id3)));
+        CHECK(strcmp(id3, id2) == 0);
+        dav_response_free(&resp);
+    }
+
     dav_store_close(g_store);
     fprintf(stderr, "test_nextcloud: ok\n");
     return 0;
