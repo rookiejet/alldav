@@ -59,7 +59,7 @@ list (gate exclusions included, since they are also targets).
   them in agreement).
 - **Coverage goal (DESIGN Sec. 14 ratchet).** Targets: >=90% lines
   on parsers, path handling, auth, and sync logic. Measured
-  2026-12-15: 78.4% overall (11822/15076) clang source-based. Step (1) done: REPORT
+  2026-12-15: 80.3% overall (12111/15076) clang source-based. Step (1) done: REPORT
   dispatch tests (`test_report_queries`) lifted queries.c
   25.1% -> 49.8% and report.c 17.3% -> 51.1% (davcore 57.4% ->
   64.2%). Step (2) largely done 2026-12-15: REPORT surface tests
@@ -81,20 +81,34 @@ list (gate exclusions included, since they are also targets).
   sidecar escapes, vdir JSON props, nextcloud checksum/route/
   assembly edges lifted davcore-fs 62.4% -> 70.8%, vdir
   68.9% -> 78.6%, nextcloud 78.3% -> 85.4% (overall 77.6%).
-  Remaining gaps (source-based): davcore-fs 70.8%, adical
-  72.6%, lockdav 80.0%, davcore 76.9%, davappauth 77.0%,
+  Remaining gaps (source-based): davcore-fs 70.8%, lockdav 80.0%, davcore 76.9%, davappauth 77.0%,
   vdir 78.6%, davxml 92.5%, nextcloud 85.4%. Steps (3) and
   (4) done 2026-12-15: libraries crossing 90% join
   `BLOCKING_FLOORS` in `stage_coverage` (alldav-util 96.1%,
-  davxml 92.5%, davconfig 90.4% source-based; mirrored in
-  `docs/gates.md`); floors never ratchet down. davxml crossed
+  davxml 92.5%, davconfig 90.4%, adical 91.6% source-based;
+  mirrored in `docs/gates.md`); floors never ratchet down. davxml crossed
   90% on 2026-12-15 via err_pos/error-shape tests
   (82.8% -> 92.5%). Next test targets: lock.c error paths,
   ical.c remaining branches, dav.c error shapes, then
   davcore-fs lift toward 90%. Lock.c edge tranche done
   2026-12-15 (open failures, NULL guards, close/reopen
   persistence, corrupt/torn journal tolerance, compaction,
-  descendant gate): lockdav 72.5% -> 80.0%.
+  descendant gate): lockdav 72.5% -> 80.0%. Ical/vcard tranche
+  done 2026-12-15: TZID/VTIMEZONE overlaps/freebusy/expand,
+  RDATE PERIOD and zoned RDATE, EXRULE, DURATION events,
+  VTODO DUE/span/recurrence, VALARM absolute/RELATED=END,
+  expand DATE + orphan override, scheduling mutation
+  removals/DECLINED/X-form, accessor NULL guards, text-match
+  negatives, vcard LF/blank/no-colon/valueless-param edges
+  lifted adical 72.6% -> 87.5% (overall 79.9%). Second ical
+  tranche done 2026-12-15: default-zone floating/DATE reading,
+  validate/method/uid guards, bare-override and moved-
+  instance overlaps, comma/garbage multi-valued properties,
+  RDATE-override attach, expand caps/narrow windows, recurring
+  alarms, quoted/builtin TZID, duplicate/empty VTIMEZONE,
+  freebusy gates/clamping, partstat enum spellings lifted
+  adical 87.5% -> 91.6% (overall 80.3%); adical joined
+  `BLOCKING_FLOORS` at 91.6%.
 - ~~**clang-tidy widening.**~~ **done 2026-12-16 (steps 1-3)**:
   the gate now runs bugprone-branch-clone,
   bugprone-assignment-in-if-condition,
