@@ -98,9 +98,12 @@ visible in gate output, never silent):
   bugprone-implicit-widening-of-multiplication-result as
   warnings-as-errors (real sites fixed; intentional parallel
   writers and checked `sscanf` parses carry NOLINT rationale).
-  Still excluded as measured noise: signed-bitwise (138 hits on
-  flag arithmetic), reserved-identifier (37 on `_POSIX_C_SOURCE`
-  feature macros), easily-swappable-parameters (54),
+  Still excluded as measured noise (decided 2026-12-15 with fresh
+  counts): signed-bitwise (138 hits on SHA-256 round constants,
+  flag arithmetic, and hex packing), reserved-identifier (39 on
+  `_POSIX_C_SOURCE`/`_DEFAULT_SOURCE` feature macros and libical's
+  own headers), easily-swappable-parameters (54 on adjacent
+  `const char *` C-API parameters; no swapped-argument bug known),
   multi-level-implicit-pointer-conversion (49 idiomatic realloc
   growth assignments left uncast by design), and analyzer
   insecureAPI/Malloc false positives on checked-length string

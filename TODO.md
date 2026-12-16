@@ -89,10 +89,18 @@ list (gate exclusions included, since they are also targets).
   warnings-as-errors alongside the cert env/msc and analyzer
   core/deadcode subset (real hits fixed, intentional parallel
   writers and checked `sscanf` parses NOLINTed with rationale).
-  Remaining widening: signed-bitwise (138),
-  reserved-identifier (37), easily-swappable-parameters (54),
-  multi-level-implicit-pointer-conversion (49) - each needs its
-  own noise decision before joining the gate.
+  Remaining widening decided 2026-12-15 (measured on the gate
+  tidy, LLVM 23): all four families stay excluded as noise -
+  signed-bitwise (138 hits on SHA-256 round constants, flag
+  arithmetic, and hex packing; no user-data shifts), reserved-
+  identifier (39 on `_POSIX_C_SOURCE`/`_DEFAULT_SOURCE` feature
+  macros and libical's own headers), easily-swappable-parameters
+  (54 on the classic C shape of adjacent `const char *` parameters
+  such as dav_props_add's qname/ns/local triple; no swapped-argument
+  bug is known and `bugprone-swapped-arguments` itself is clean),
+  and multi-level-implicit-pointer-conversion (49 idiomatic realloc
+  growth assignments left uncast by design). Revisit only if a real
+  hit appears in one of these families.
 
 ## Deployment and Phase 6 (individually gated)
 

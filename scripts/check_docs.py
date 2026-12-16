@@ -43,7 +43,7 @@ def tracked_files():
 
 # ---- 1. banned characters -------------------------------------------------
 def check_banned():
-    pats = [("em-dash", "—"), ("section-sign", "§"), ("en-dash", "–")]
+    pats = [("em-dash", "\u2014"), ("section-sign", "\u00a7"), ("en-dash", "\u2013")]
     for rel in tracked_files():
         if "/fuzz/corpus/" in rel or rel.startswith("tests/fuzz/corpus/"):
             continue  # binary seed corpus, may legitimately contain these
