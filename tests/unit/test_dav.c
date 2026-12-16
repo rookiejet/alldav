@@ -642,6 +642,453 @@ static void test_scheduling(void) {
     printf("scheduling ok\n");
 }
 
+static void test_fs_scheduling(void) {
+    /* RFC 6638 scheduling collections + typed collections on a
+     * plain fs store (no owner id: discovery advertises the
+     * inbox/outbox URLs but no calendar-user-address-set, and
+     * local delivery stays vdir-only). */
+    char tmpl[] = "/tmp/alldav-fssched-XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    CHECK(dir != NULL);
+    dav_err_t err = DAV_OK;
+    dav_store_t *fs = dav_store_open_fs(dir, &err);
+    CHECK(fs != NULL && err == DAV_OK);
+    dav_store_t *save = g_store;
+    g_store = fs;
+    dav_response_t r;
+    const char *d0[] = {"Depth: 0"};
+    /* principal discovery lazily creates inbox/outbox */
+    CHECK(do_req("PROPFIND", "/", NULL, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(body_contains(&r, "schedule-inbox-URL"));
+    CHECK(body_contains(&r, "schedule-outbox-URL"));
+    CHECK(body_contains(&r, "free-busy-set"));
+    CHECK(body_contains(&r, "calendar-user-type"));
+    CHECK(body_contains(&r, "INDIVIDUAL"));
+    CHECK(body_contains(&r, "calendar-home-set"));
+    /* no owner on this backend: no synthesized mailto address */
+    CHECK(!body_contains(&r, "calendar-user-address-set"));
+    CHECK(!body_contains(&r, "mailto:"));
+    dav_response_free(&r);
+    CHECK(do_req("PROPFIND", "/inbox", NULL, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(body_contains(&r, "schedule-inbox"));
+    dav_response_free(&r);
+    CHECK(do_req("PROPFIND", "/outbox", NULL, &r) == DAV_OK);
+    CHECK(body_contains(&r, "schedule-outbox"));
+    dav_response_free(&r);
+    /* typed calendar via MKCALENDAR body: scalars persist */
+    const char *mkc = "<?xml version=\"1.0\"?><C:mkcalendar xmlns:D=\"DAV:\" "
+                      "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:set><D:prop>"
+                      "<D:displayname>FS Cal</D:displayname>"
+                      "<C:calendar-color>#112233</C:calendar-color>"
+                      "<C:supported-calendar-component-set>"
+                      "<C:comp name=\"VEVENT\"/></C:supported-calendar-component-set>"
+                      "</D:prop></D:set></C:mkcalendar>";
+    CHECK(do_req("MKCALENDAR", "/fscal", mkc, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    const char *pf = "<?xml version=\"1.0\"?><D:propfind xmlns:D=\"DAV:\" "
+                     "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop>"
+                     "<D:displayname/><C:calendar-color/><D:resourcetype/>"
+                     "<C:supported-calendar-component-set/><C:schedule-calendar-transp/>"
+                     "</D:prop></D:propfind>";
+    CHECK(do_req_h("PROPFIND", "/fscal", pf, d0, 1, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(body_contains(&r, "FS Cal"));
+    CHECK(body_contains(&r, "#112233"));
+    CHECK(body_contains(&r, "calendar"));
+    CHECK(body_contains(&r, "VEVENT"));
+    dav_response_free(&r);
+    /* escaped displayname round-trips through the JSON extra
+       fragment into the collinfo sidecar */
+    {
+        const char *mkesc = "<?xml version=\"1.0\"?><C:mkcalendar xmlns:D=\"DAV:\" "
+                            "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:set><D:prop>"
+                            "<D:displayname>A&quot;B\\C&#9;D&#1;E</D:displayname>"
+                            "</D:prop></D:set></C:mkcalendar>";
+        CHECK(do_req("MKCALENDAR", "/fesc", mkesc, &r) == DAV_OK);
+        CHECK(r.status == 201);
+        dav_response_free(&r);
+        const char *pfdn = "<?xml version=\"1.0\"?><D:propfind xmlns:D=\"DAV:\"><D:prop>"
+                           "<D:displayname/></D:prop></D:propfind>";
+        CHECK(do_req_h("PROPFIND", "/fesc", pfdn, d0, 1, &r) == DAV_OK);
+        CHECK(r.status == 207);
+        const char *dn = strstr(r.body.data, "<D:displayname>");
+        CHECK(dn != NULL);
+        dn += strlen("<D:displayname>");
+        const char *de = strstr(dn, "</D:displayname>");
+        CHECK(de != NULL);
+        size_t dl = (size_t)(de - dn);
+        CHECK(dl == 9); /* A " B \ C TAB D SOH E */
+        CHECK(dn[0] == 'A' && dn[1] == '"' && dn[2] == 'B' && dn[3] == '\\' && dn[4] == 'C' &&
+              dn[5] == '\t' && dn[6] == 'D' && dn[7] == 1 && dn[8] == 'E');
+        dav_response_free(&r);
+    }
+    /* PUT validation follows the tag: VEVENT ok, UID-less rejected */
+    const char *ev = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
+                     "BEGIN:VEVENT\r\nUID:fs-ev-1@test\r\nDTSTAMP:20261215T120000Z\r\n"
+                     "DTSTART:20261216T100000Z\r\nDTEND:20261216T110000Z\r\nSUMMARY:Fs\r\n"
+                     "END:VEVENT\r\nEND:VCALENDAR\r\n";
+    CHECK(do_req("PUT", "/fscal/fs-ev-1.ics", ev, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    const char *ev_nouid =
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
+        "BEGIN:VEVENT\r\nDTSTAMP:20261215T120000Z\r\n"
+        "DTSTART:20261216T100000Z\r\nSUMMARY:nouid\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    CHECK(do_req("PUT", "/fscal/nouid.ics", ev_nouid, &r) == DAV_OK);
+    CHECK(r.status == 403);
+    CHECK(body_contains(&r, "valid-calendar-object-resource"));
+    dav_response_free(&r);
+    /* outbox POST: remote recipient gets 5.3, REQUEST echoes back */
+    const char *req_body =
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nMETHOD:REQUEST\r\n"
+        "BEGIN:VEVENT\r\nUID:fs-out-1@test\r\nDTSTAMP:20261215T120000Z\r\n"
+        "DTSTART:20261216T100000Z\r\nDTEND:20261216T110000Z\r\nSUMMARY:Out\r\n"
+        "ORGANIZER:mailto:bob@example.com\r\n"
+        "ATTENDEE:mailto:carol@example.com\r\n"
+        "END:VEVENT\r\nEND:VCALENDAR\r\n";
+    CHECK(do_req("POST", "/outbox", req_body, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    bool saw53 = false;
+    for (size_t i = 0; i < r.nheaders; i++)
+        if (strcmp(r.headers[i].name, "SCHEDULE-STATUS") == 0 &&
+            strncmp(r.headers[i].value, "5.3", 3) == 0)
+            saw53 = true;
+    CHECK(saw53);
+    CHECK(body_contains(&r, "METHOD:REQUEST"));
+    dav_response_free(&r);
+    /* POST to the inbox itself stays 405 */
+    CHECK(do_req("POST", "/inbox", req_body, &r) == DAV_OK);
+    CHECK(r.status == 405);
+    dav_response_free(&r);
+    /* webcal feed over the typed collection */
+    CHECK(do_req("GET", "/fscal", NULL, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    CHECK(body_contains(&r, "UID:fs-ev-1@test"));
+    dav_response_free(&r);
+    /* calendar REPORTs run; addressbook/sync stay 501 */
+    const char *cq = "<?xml version=\"1.0\"?><C:calendar-query xmlns:D=\"DAV:\" "
+                     "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop><D:getetag/></D:prop>"
+                     "<C:filter><C:comp-filter name=\"VCALENDAR\"/></C:filter>"
+                     "</C:calendar-query>";
+    CHECK(do_req("REPORT", "/fscal", cq, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(body_contains(&r, "fs-ev-1.ics"));
+    dav_response_free(&r);
+    const char *aq = "<?xml version=\"1.0\"?><CR:addressbook-query xmlns:D=\"DAV:\" "
+                     "xmlns:CR=\"urn:ietf:params:xml:ns:carddav\"><D:prop/></CR:addressbook-query>";
+    CHECK(do_req("REPORT", "/fscal", aq, &r) == DAV_OK);
+    CHECK(r.status == 501);
+    dav_response_free(&r);
+    const char *sc = "<?xml version=\"1.0\"?><D:sync-collection xmlns:D=\"DAV:\">"
+                     "<D:sync-token/><D:prop/></D:sync-collection>";
+    CHECK(do_req("REPORT", "/fscal", sc, &r) == DAV_OK);
+    CHECK(r.status == 501);
+    dav_response_free(&r);
+    /* PROPPATCH routes collection keys into the collinfo sidecar */
+    const char *pp = "<?xml version=\"1.0\"?><D:propertyupdate xmlns:D=\"DAV:\" "
+                     "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:set><D:prop>"
+                     "<D:displayname>Renamed FS</D:displayname>"
+                     "<C:calendar-color>#445566</C:calendar-color>"
+                     "<C:schedule-calendar-transp><C:transparent/></C:schedule-calendar-transp>"
+                     "</D:prop></D:set></D:propertyupdate>";
+    CHECK(do_req("PROPPATCH", "/fscal", pp, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    dav_response_free(&r);
+    CHECK(do_req_h("PROPFIND", "/fscal", pf, d0, 1, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(body_contains(&r, "Renamed FS"));
+    CHECK(body_contains(&r, "#445566"));
+    CHECK(body_contains(&r, "transparent"));
+    dav_response_free(&r);
+    const char *pp2 = "<?xml version=\"1.0\"?><D:propertyupdate xmlns:D=\"DAV:\" "
+                      "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:set><D:prop>"
+                      "<C:calendar-timezone>America/New_York</C:calendar-timezone>"
+                      "<C:calendar-order>3</C:calendar-order>"
+                      "<C:calendar-description>Fs desc</C:calendar-description>"
+                      "<C:schedule-default-calendar-URL>/fscal</C:schedule-default-calendar-URL>"
+                      "</D:prop></D:set></D:propertyupdate>";
+    CHECK(do_req("PROPPATCH", "/fscal", pp2, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    dav_response_free(&r);
+    {
+        const char *pf2 = "<?xml version=\"1.0\"?><D:propfind xmlns:D=\"DAV:\" "
+                          "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop>"
+                          "<C:calendar-timezone/><C:calendar-order/>"
+                          "<C:calendar-description/><C:schedule-default-calendar-URL/>"
+                          "</D:prop></D:propfind>";
+        CHECK(do_req_h("PROPFIND", "/fscal", pf2, d0, 1, &r) == DAV_OK);
+        CHECK(body_contains(&r, "America/New_York"));
+        CHECK(body_contains(&r, ">3<"));
+        CHECK(body_contains(&r, "Fs desc"));
+        CHECK(body_contains(&r, "/fscal"));
+        dav_response_free(&r);
+    }
+    /* schedule-inbox resourcetype via extended MKCOL body */
+    const char *mkib =
+        "<?xml version=\"1.0\"?><D:mkcol xmlns:D=\"DAV:\" "
+        "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:set><D:prop>"
+        "<D:resourcetype><D:collection/><C:calendar/><C:schedule-inbox/></D:resourcetype>"
+        "</D:prop></D:set></D:mkcol>";
+    CHECK(do_req("MKCOL", "/custom-inbox", mkib, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    CHECK(do_req("PROPFIND", "/custom-inbox", NULL, &r) == DAV_OK);
+    CHECK(body_contains(&r, "schedule-inbox"));
+    dav_response_free(&r);
+    /* COPY/MOVE carry the typed identity (collinfo sidecar) */
+    const char *hdrs_copy[] = {"Destination: /fscal-copy", "Depth: infinity"};
+    CHECK(do_req_h("COPY", "/fscal", NULL, hdrs_copy, 2, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    CHECK(do_req_h("PROPFIND", "/fscal-copy", pf, d0, 1, &r) == DAV_OK);
+    CHECK(body_contains(&r, "Renamed FS"));
+    CHECK(body_contains(&r, "calendar"));
+    dav_response_free(&r);
+    const char *hdrs_move[] = {"Destination: /fscal-moved"};
+    CHECK(do_req_h("MOVE", "/fscal-copy", NULL, hdrs_move, 1, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    CHECK(do_req_h("PROPFIND", "/fscal-moved", pf, d0, 1, &r) == DAV_OK);
+    CHECK(body_contains(&r, "Renamed FS"));
+    dav_response_free(&r);
+    CHECK(do_req("DELETE", "/fscal-moved", NULL, &r) == DAV_OK);
+    CHECK(r.status == 204);
+    dav_response_free(&r);
+    CHECK(do_req("PROPFIND", "/fscal-moved", NULL, &r) == 207 || r.status == 404);
+    CHECK(r.status == 404);
+    dav_response_free(&r);
+    /* deleting /inbox: next principal discovery recreates it */
+    CHECK(do_req("DELETE", "/inbox", NULL, &r) == DAV_OK);
+    CHECK(r.status == 204);
+    dav_response_free(&r);
+    CHECK(do_req("PROPFIND", "/", NULL, &r) == DAV_OK);
+    CHECK(body_contains(&r, "schedule-inbox-URL"));
+    dav_response_free(&r);
+    CHECK(do_req("PROPFIND", "/inbox", NULL, &r) == DAV_OK);
+    CHECK(body_contains(&r, "schedule-inbox"));
+    dav_response_free(&r);
+    /* direct ops: untyped collection reads tag "", missing path fails */
+    {
+        CHECK(do_req("MKCOL", "/plain", NULL, &r) == DAV_OK);
+        CHECK(r.status == 201);
+        dav_response_free(&r);
+        dav_collection_info_t ci;
+        dav_collection_info_init(&ci);
+        CHECK(fs->ops->collection_info(fs, "/plain", &ci) == DAV_OK);
+        CHECK(ci.tag != NULL && ci.tag[0] == '\0' && ci.schedule_kind == 0);
+        dav_collection_info_free(&ci);
+        dav_collection_info_init(&ci);
+        CHECK(fs->ops->collection_info(fs, "/definitely-missing", &ci) != DAV_OK);
+        dav_collection_info_free(&ci);
+        /* collinfo round-trip through props_set */
+        CHECK(fs->ops->props_set(fs, "/plain", "C:calendar-color", DAV_NS_CALDAV, "calendar-color",
+                                 "#abcdef") == DAV_OK);
+        dav_collection_info_init(&ci);
+        CHECK(fs->ops->collection_info(fs, "/plain", &ci) == DAV_OK);
+        bool saw = false;
+        for (size_t i = 0; i < ci.props.nprops; i++)
+            if (strcmp(ci.props.props[i].local, "calendar-color") == 0 && ci.props.props[i].value &&
+                strcmp(ci.props.props[i].value, "#abcdef") == 0)
+                saw = true;
+        CHECK(saw);
+        dav_collection_info_free(&ci);
+        CHECK(fs->ops->props_set(fs, "/plain", "C:calendar-color", DAV_NS_CALDAV, "calendar-color",
+                                 NULL) == DAV_OK);
+        dav_collection_info_init(&ci);
+        CHECK(fs->ops->collection_info(fs, "/plain", &ci) == DAV_OK);
+        saw = false;
+        for (size_t i = 0; i < ci.props.nprops; i++)
+            if (strcmp(ci.props.props[i].local, "calendar-color") == 0)
+                saw = true;
+        CHECK(!saw);
+        dav_collection_info_free(&ci);
+    }
+    /* direct mkcol_ex fragment shapes */
+    {
+        /* malformed: missing colon between key and value */
+        CHECK(fs->ops->mkcol_ex(fs, "/fragbad1", "VCALENDAR", "\"displayname\" \"Nope\"") ==
+              DAV_OK);
+        dav_collection_info_t ci;
+        dav_collection_info_init(&ci);
+        CHECK(fs->ops->collection_info(fs, "/fragbad1", &ci) == DAV_OK);
+        CHECK(ci.tag && strcmp(ci.tag, "VCALENDAR") == 0);
+        CHECK(ci.props.nprops == 0);
+        dav_collection_info_free(&ci);
+        /* malformed: non-string value */
+        CHECK(fs->ops->mkcol_ex(fs, "/fragbad2", "VCALENDAR", "\"displayname\":5") == DAV_OK);
+        dav_collection_info_init(&ci);
+        CHECK(fs->ops->collection_info(fs, "/fragbad2", &ci) == DAV_OK);
+        CHECK(ci.props.nprops == 0);
+        dav_collection_info_free(&ci);
+        /* malformed: trailing junk after a good pair */
+        CHECK(fs->ops->mkcol_ex(fs, "/fragbad3", "VCALENDAR", "\"displayname\":\"D\",junk") ==
+              DAV_OK);
+        dav_collection_info_init(&ci);
+        CHECK(fs->ops->collection_info(fs, "/fragbad3", &ci) == DAV_OK);
+        CHECK(ci.props.nprops == 0);
+        dav_collection_info_free(&ci);
+        /* valid fragment with a JSON tab escape and schedule-kind */
+        CHECK(fs->ops->mkcol_ex(fs, "/fragok", "VCALENDAR",
+                                "\"displayname\":\"A\\tB\",\"schedule-kind\":\"inbox\"") == DAV_OK);
+        dav_collection_info_init(&ci);
+        CHECK(fs->ops->collection_info(fs, "/fragok", &ci) == DAV_OK);
+        CHECK(ci.schedule_kind == 1);
+        bool sawtab = false;
+        for (size_t i = 0; i < ci.props.nprops; i++)
+            if (strcmp(ci.props.props[i].local, "displayname") == 0 && ci.props.props[i].value &&
+                strcmp(ci.props.props[i].value, "A\tB") == 0)
+                sawtab = true;
+        CHECK(sawtab);
+        dav_collection_info_free(&ci);
+        /* file path: tag "" reads back fine */
+        CHECK(do_req("PUT", "/plain/afile.txt", "x", &r) == DAV_OK);
+        CHECK(r.status == 201);
+        dav_response_free(&r);
+        dav_collection_info_init(&ci);
+        CHECK(fs->ops->collection_info(fs, "/plain/afile.txt", &ci) == DAV_OK);
+        CHECK(ci.tag != NULL && ci.tag[0] == '\0');
+        dav_collection_info_free(&ci);
+        /* unreadable collinfo file: collection_info fails IO cleanly */
+        char cipath[1024];
+        snprintf(cipath, sizeof(cipath), "%s/.alldav.d/plain.collinfo", dir);
+        CHECK(access(cipath, F_OK) == 0);
+        CHECK(chmod(cipath, 0000) == 0);
+        dav_collection_info_init(&ci);
+        CHECK(fs->ops->collection_info(fs, "/plain", &ci) != DAV_OK);
+        dav_collection_info_free(&ci);
+        CHECK(chmod(cipath, 0644) == 0);
+    }
+    {
+        dav_collection_info_t ci;
+        /* every JSON escape arm in one value: \/ \b \f \n \r \u00e9 \u20ac */
+        CHECK(fs->ops->mkcol_ex(fs, "/esc1", "VCALENDAR",
+                                "\"displayname\":\"x\\/y\\b\\f\\n\\r\\u00e9\\u20ac\"") == DAV_OK);
+        dav_collection_info_init(&ci);
+        CHECK(fs->ops->collection_info(fs, "/esc1", &ci) == DAV_OK);
+        bool saw = false;
+        for (size_t i = 0; i < ci.props.nprops; i++)
+            if (strcmp(ci.props.props[i].local, "displayname") == 0 && ci.props.props[i].value)
+                saw = strstr(ci.props.props[i].value, "x/y") != NULL &&
+                      strstr(ci.props.props[i].value, "\303\251") != NULL &&
+                      strstr(ci.props.props[i].value, "\342\202\254") != NULL;
+        CHECK(saw);
+        dav_collection_info_free(&ci);
+        /* invalid escape: parse fails, tag only persists */
+        CHECK(fs->ops->mkcol_ex(fs, "/escbad", "VCALENDAR", "\"displayname\":\"a\\qb\"") == DAV_OK);
+        dav_collection_info_init(&ci);
+        CHECK(fs->ops->collection_info(fs, "/escbad", &ci) == DAV_OK);
+        CHECK(ci.props.nprops == 0);
+        dav_collection_info_free(&ci);
+        /* unterminated value string: parse fails, tag only */
+        CHECK(fs->ops->mkcol_ex(fs, "/escbad2", "VCALENDAR", "\"displayname\":\"abc") == DAV_OK);
+        dav_collection_info_init(&ci);
+        CHECK(fs->ops->collection_info(fs, "/escbad2", &ci) == DAV_OK);
+        CHECK(ci.props.nprops == 0);
+        dav_collection_info_free(&ci);
+        /* NULL extra fragment */
+        CHECK(fs->ops->mkcol_ex(fs, "/noextra", "VCALENDAR", NULL) == DAV_OK);
+        dav_collection_info_init(&ci);
+        CHECK(fs->ops->collection_info(fs, "/noextra", &ci) == DAV_OK);
+        CHECK(ci.tag && strcmp(ci.tag, "VCALENDAR") == 0);
+        dav_collection_info_free(&ci);
+        /* uppercase hex digits in \u escapes */
+        CHECK(fs->ops->mkcol_ex(fs, "/escup", "VCALENDAR", "\"displayname\":\"\\u00E9\\u20AC\"") ==
+              DAV_OK);
+        dav_collection_info_init(&ci);
+        CHECK(fs->ops->collection_info(fs, "/escup", &ci) == DAV_OK);
+        saw = false;
+        for (size_t i = 0; i < ci.props.nprops; i++)
+            if (strcmp(ci.props.props[i].local, "displayname") == 0 && ci.props.props[i].value &&
+                strstr(ci.props.props[i].value, "\303\251") != NULL)
+                saw = true;
+        CHECK(saw);
+        dav_collection_info_free(&ci);
+        /* trailing backslash at end of value: parse fails, tag only */
+        CHECK(fs->ops->mkcol_ex(fs, "/esctrail", "VCALENDAR", "\"displayname\":\"abc\\") == DAV_OK);
+        dav_collection_info_init(&ci);
+        CHECK(fs->ops->collection_info(fs, "/esctrail", &ci) == DAV_OK);
+        CHECK(ci.props.nprops == 0);
+        dav_collection_info_free(&ci);
+        /* bad hex digit in a \u escape: parse fails, tag only */
+        CHECK(fs->ops->mkcol_ex(fs, "/escbadhex", "VCALENDAR", "\"displayname\":\"\\u00xz\"") ==
+              DAV_OK);
+        dav_collection_info_init(&ci);
+        CHECK(fs->ops->collection_info(fs, "/escbadhex", &ci) == DAV_OK);
+        CHECK(ci.props.nprops == 0);
+        dav_collection_info_free(&ci);
+        /* clearing an absent key is a no-op success */
+        CHECK(fs->ops->props_set(fs, "/plain", "C:calendar-order", DAV_NS_CALDAV, "calendar-order",
+                                 NULL) == DAV_OK);
+        /* unreadable collinfo: props_set fails IO cleanly */
+        char cipath2[1024];
+        snprintf(cipath2, sizeof(cipath2), "%s/.alldav.d/plain.collinfo", dir);
+        CHECK(chmod(cipath2, 0000) == 0);
+        CHECK(fs->ops->props_set(fs, "/plain", "C:calendar-color", DAV_NS_CALDAV, "calendar-color",
+                                 "#000000") == DAV_ERR_IO);
+        CHECK(chmod(cipath2, 0644) == 0);
+        /* unwritable internals dir: mkcol_ex fails IO and leaves no
+           half-created collection behind */
+        char idir[1024];
+        snprintf(idir, sizeof(idir), "%s/.alldav.d", dir);
+        CHECK(chmod(idir, 0500) == 0);
+        dav_err_t be = fs->ops->mkcol_ex(fs, "/blocked", "VCALENDAR", "\"displayname\":\"B\"");
+        CHECK(be == DAV_ERR_IO);
+        CHECK(chmod(idir, 0700) == 0);
+        dav_meta_t bm;
+        dav_meta_init(&bm);
+        CHECK(fs->ops->stat(fs, "/blocked", &bm) != DAV_OK);
+        dav_meta_free(&bm);
+    }
+    /* caps-less shape: calendar REPORT/MKCALENDAR families answer
+       the 501/415 refusals again */
+    {
+        uint32_t saved_caps = fs->caps;
+        fs->caps = DAV_CAP_RANGES | DAV_CAP_DEAD_PROPS | DAV_CAP_LOCKS;
+        const char *cq2 = "<?xml version=\"1.0\"?><C:calendar-query xmlns:D=\"DAV:\" "
+                          "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop/></C:calendar-query>";
+        CHECK(do_req("REPORT", "/fscal", cq2, &r) == DAV_OK);
+        CHECK(r.status == 501);
+        dav_response_free(&r);
+        const char *fb2 = "<?xml version=\"1.0\"?><C:free-busy-query xmlns:D=\"DAV:\" "
+                          "xmlns:C=\"urn:ietf:params:xml:ns:caldav\">"
+                          "<C:time-range start=\"20261216T000000Z\" "
+                          "end=\"20261217T000000Z\"/></C:free-busy-query>";
+        CHECK(do_req("REPORT", "/fscal", fb2, &r) == DAV_OK);
+        CHECK(r.status == 501);
+        dav_response_free(&r);
+        const char *mg2 =
+            "<?xml version=\"1.0\"?><C:calendar-multiget xmlns:D=\"DAV:\" "
+            "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop/></C:calendar-multiget>";
+        CHECK(do_req("REPORT", "/fscal", mg2, &r) == DAV_OK);
+        CHECK(r.status == 501);
+        dav_response_free(&r);
+        const char *pps2 = "<?xml version=\"1.0\"?><D:principal-property-search xmlns:D=\"DAV:\">"
+                           "<D:prop/></D:principal-property-search>";
+        CHECK(do_req("REPORT", "/", pps2, &r) == DAV_OK);
+        CHECK(r.status == 501);
+        dav_response_free(&r);
+        CHECK(do_req("MKCALENDAR", "/nocaps-cal", NULL, &r) == DAV_OK);
+        CHECK(r.status == 501);
+        dav_response_free(&r);
+        const char *mkb = "<?xml version=\"1.0\"?><D:mkcol xmlns:D=\"DAV:\"><D:set><D:prop>"
+                          "<D:displayname>N</D:displayname></D:prop></D:set></D:mkcol>";
+        CHECK(do_req("MKCOL", "/nocaps-dir", mkb, &r) == DAV_OK);
+        CHECK(r.status == 415);
+        dav_response_free(&r);
+        fs->caps = saved_caps;
+    }
+    g_store = save;
+    dav_store_close(fs);
+    char cmd[512];
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
+    int rc = system(cmd);
+    (void)rc;
+    printf("fs scheduling ok\n");
+}
+
 static void test_report_queries(void) {
     /* REPORT dispatch (queries.c/report.c): calendar-multiget,
      * calendar-query (with expand), and sync-collection on a vdir
@@ -7226,6 +7673,280 @@ static void test_fs_fault_ladders(void) {
         dav_meta_free(&wm);
         sfx_restore_as(&save_as);
     }
+    /* collinfo sweeps: collection_info / props_set / mkcol_ex under
+       RLIMIT_AS must fail cleanly (NOMEM) without corrupting the
+       sidecar or leaving half-created collections behind */
+    {
+        dav_collection_info_t ci0;
+        dav_collection_info_init(&ci0);
+        CHECK(a->ops->mkcol_ex(a, "/ladcal", "VCALENDAR",
+                               "\"displayname\":\"Ladder\",\"calendar-color\":\"#010203\"") ==
+              DAV_OK);
+        dav_collection_info_init(&ci0);
+        CHECK(a->ops->collection_info(a, "/ladcal", &ci0) == DAV_OK);
+        dav_collection_info_free(&ci0);
+        const size_t cslacks[] = {0, 4096, 16384, 65536, 262144};
+        for (size_t si = 0; si < 5; si++) {
+            sfx_cap_as(cslacks[si], &save_as);
+            dav_collection_info_t ci;
+            dav_collection_info_init(&ci);
+            dav_err_t ce = a->ops->collection_info(a, "/ladcal", &ci);
+            CHECK(ce == DAV_OK || ce == DAV_ERR_NOMEM || ce == DAV_ERR_IO);
+            dav_collection_info_free(&ci);
+            dav_err_t pe = a->ops->props_set(a, "/ladcal", "C:calendar-color", DAV_NS_CALDAV,
+                                             "calendar-color", "#aabbcc");
+            CHECK(pe == DAV_OK || pe == DAV_ERR_NOMEM || pe == DAV_ERR_IO);
+            char lpath[64];
+            snprintf(lpath, sizeof(lpath), "/ladcx%zu", si);
+            dav_err_t me = a->ops->mkcol_ex(a, lpath, "VCALENDAR", "\"displayname\":\"Sweep\"");
+            CHECK(me == DAV_OK || me == DAV_ERR_NOMEM || me == DAV_ERR_IO);
+            sfx_restore_as(&save_as);
+            /* whatever the rung did, the store stays readable */
+            dav_collection_info_init(&ci);
+            CHECK(a->ops->collection_info(a, "/ladcal", &ci) == DAV_OK);
+            dav_collection_info_free(&ci);
+            if (me == DAV_OK) {
+                dav_collection_info_init(&ci);
+                CHECK(a->ops->collection_info(a, lpath, &ci) == DAV_OK);
+                CHECK(ci.tag && strcmp(ci.tag, "VCALENDAR") == 0);
+                dav_collection_info_free(&ci);
+            }
+        }
+        /* many-pair fragment: kv array growth fails under cap */
+        {
+            size_t cap = 1024 * 1024, len = 0;
+            char *frag = malloc(cap);
+            CHECK(frag != NULL);
+            for (int i = 0; i < 4000; i++) {
+                int w = snprintf(frag + len, cap - len, "%s\"k%d\":\"v%d\"", i ? "," : "", i, i);
+                CHECK(w > 0 && (size_t)w < cap - len);
+                len += (size_t)w;
+            }
+            sfx_cap_as(0, &save_as);
+            dav_err_t me = a->ops->mkcol_ex(a, "/ladpairs", "VCALENDAR", frag);
+            CHECK(me == DAV_OK || me == DAV_ERR_NOMEM || me == DAV_ERR_IO);
+            sfx_restore_as(&save_as);
+            free(frag);
+            dav_collection_info_t ci;
+            dav_collection_info_init(&ci);
+            CHECK(a->ops->collection_info(a, "/ladpairs", &ci) == DAV_OK);
+            dav_collection_info_free(&ci);
+        }
+        /* multi-huge-known-keys collinfo: per-key NOMEM arms under cap */
+        {
+            static const char *const hkeys[] = {"displayname",
+                                                "calendar-timezone",
+                                                "calendar-color",
+                                                "calendar-order",
+                                                "supported-calendar-component-set",
+                                                "schedule-default-calendar-URL",
+                                                "description",
+                                                "schedule-kind"};
+            size_t vlen = 64 * 1024;
+            char *hval = malloc(vlen + 1);
+            CHECK(hval != NULL);
+            memset(hval, 'h', vlen);
+            hval[vlen] = '\0';
+            char *tagfrag = NULL;
+            CHECK(a->ops->mkcol_ex(a, "/ladhuge", "VCALENDAR", NULL) == DAV_OK);
+            for (size_t k = 0; k < sizeof(hkeys) / sizeof(hkeys[0]); k++) {
+                const char *lk = hkeys[k];
+                const char *v = strcmp(lk, "schedule-kind") == 0 ? "inbox" : hval;
+                dav_err_t pe;
+                if (strcmp(lk, "displayname") == 0)
+                    pe =
+                        a->ops->props_set(a, "/ladhuge", "D:displayname", DAV_NS, "displayname", v);
+                else
+                    pe = a->ops->props_set(a, "/ladhuge", "C:x", DAV_NS_CALDAV, lk, v);
+                CHECK(pe == DAV_OK);
+                (void)tagfrag;
+            }
+            free(hval);
+            const size_t hslacks[] = {0, 16384, 65536, 262144, 1048576};
+            for (size_t si = 0; si < 5; si++) {
+                sfx_cap_as(hslacks[si], &save_as);
+                dav_collection_info_t ci;
+                dav_collection_info_init(&ci);
+                dav_err_t ce = a->ops->collection_info(a, "/ladhuge", &ci);
+                CHECK(ce == DAV_OK || ce == DAV_ERR_NOMEM || ce == DAV_ERR_IO);
+                dav_collection_info_free(&ci);
+                sfx_restore_as(&save_as);
+            }
+        }
+        /* collinfo NOMEM arms: state built from small sets (fixture
+           buffers freed before capping so VmSize does not mask the
+           starvation), then capped rungs over collection_info /
+           props_set / copy / move must fail cleanly */
+        {
+            size_t vl = 64 * 1024;
+            char *vbuf = malloc(vl + 1);
+            CHECK(vbuf != NULL);
+            memset(vbuf, 'h', vl);
+            vbuf[vl] = '\0';
+            CHECK(a->ops->mkcol_ex(a, "/ladhuge2", "VCALENDAR", NULL) == DAV_OK);
+            CHECK(a->ops->props_set(a, "/ladhuge2", "D:displayname", DAV_NS, "displayname", vbuf) ==
+                  DAV_OK);
+            CHECK(a->ops->props_set(a, "/ladhuge2", "C:calendar-timezone", DAV_NS_CALDAV,
+                                    "calendar-timezone", vbuf) == DAV_OK);
+            CHECK(a->ops->props_set(a, "/ladhuge2", "C:calendar-color", DAV_NS_CALDAV,
+                                    "calendar-color", vbuf) == DAV_OK);
+            CHECK(a->ops->props_set(a, "/ladhuge2", "C:calendar-order", DAV_NS_CALDAV,
+                                    "calendar-order", vbuf) == DAV_OK);
+            CHECK(a->ops->props_set(a, "/ladhuge2", "C:supported-calendar-component-set",
+                                    DAV_NS_CALDAV, "supported-calendar-component-set",
+                                    vbuf) == DAV_OK);
+            CHECK(a->ops->props_set(a, "/ladhuge2", "C:schedule-default-calendar-URL",
+                                    DAV_NS_CALDAV, "schedule-default-calendar-URL",
+                                    vbuf) == DAV_OK);
+            CHECK(a->ops->props_set(a, "/ladhuge2", "C:calendar-description", DAV_NS_CALDAV,
+                                    "calendar-description", vbuf) == DAV_OK);
+            CHECK(a->ops->props_set(a, "/ladhuge2", "C:schedule-calendar-transp", DAV_NS_CALDAV,
+                                    "schedule-calendar-transp", "transparent") == DAV_OK);
+            free(vbuf);
+            const size_t hslacks2[] = {0, 8192, 32768, 131072, 262144, 524288};
+            for (size_t si = 0; si < 6; si++) {
+                sfx_cap_as(hslacks2[si], &save_as);
+                dav_collection_info_t ci;
+                dav_collection_info_init(&ci);
+                dav_err_t ce = a->ops->collection_info(a, "/ladhuge2", &ci);
+                CHECK(ce == DAV_OK || ce == DAV_ERR_NOMEM || ce == DAV_ERR_IO);
+                dav_collection_info_free(&ci);
+                dav_err_t pe = a->ops->props_set(a, "/ladhuge2", "C:calendar-color", DAV_NS_CALDAV,
+                                                 "calendar-color", "#aabbcc");
+                CHECK(pe == DAV_OK || pe == DAV_ERR_NOMEM || pe == DAV_ERR_IO);
+                char cpath[64];
+                snprintf(cpath, sizeof(cpath), "/ladhuge-c%zu", si);
+                dav_err_t cpe = a->ops->copy(a, "/ladhuge2", cpath, false, -1);
+                CHECK(cpe == DAV_OK || cpe == DAV_ERR_NOMEM || cpe == DAV_ERR_IO ||
+                      cpe == DAV_ERR_EXISTS);
+                sfx_restore_as(&save_as);
+            }
+            dav_collection_info_t ci;
+            dav_collection_info_init(&ci);
+            CHECK(a->ops->collection_info(a, "/ladhuge2", &ci) == DAV_OK);
+            dav_collection_info_free(&ci);
+        }
+        /* big collinfo value: load/parse allocations fail under cap */
+        {
+            size_t vl = 256 * 1024;
+            char *big = malloc(vl + 64);
+            CHECK(big != NULL);
+            strcpy(big, "\"displayname\":\"");
+            memset(big + 16, 'd', vl);
+            memcpy(big + 16 + vl, "\",\"calendar-color\":\"#102030\"", 24);
+            big[16 + vl + 24] = '\0';
+            CHECK(a->ops->mkcol_ex(a, "/ladbig", "VCALENDAR", big) == DAV_OK);
+            free(big);
+            const size_t bslacks[] = {0, 4096, 16384};
+            for (size_t si = 0; si < 3; si++) {
+                sfx_cap_as(bslacks[si], &save_as);
+                dav_collection_info_t ci;
+                dav_collection_info_init(&ci);
+                dav_err_t ce = a->ops->collection_info(a, "/ladbig", &ci);
+                CHECK(ce == DAV_OK || ce == DAV_ERR_NOMEM || ce == DAV_ERR_IO);
+                dav_collection_info_free(&ci);
+                dav_err_t pe = a->ops->props_set(a, "/ladbig", "C:calendar-color", DAV_NS_CALDAV,
+                                                 "calendar-color", "#aabbcc");
+                CHECK(pe == DAV_OK || pe == DAV_ERR_NOMEM || pe == DAV_ERR_IO);
+                dav_err_t cpe = a->ops->copy(a, "/ladbig", "/ladbig-copy", false, -1);
+                CHECK(cpe == DAV_OK || cpe == DAV_ERR_NOMEM || cpe == DAV_ERR_IO ||
+                      cpe == DAV_ERR_EXISTS);
+                sfx_restore_as(&save_as);
+                dav_collection_info_init(&ci);
+                CHECK(a->ops->collection_info(a, "/ladbig", &ci) == DAV_OK);
+                dav_collection_info_free(&ci);
+            }
+        }
+        /* drained-heap sweeps: cap at VmSize+2MiB, hold 4KiB blocks
+           until malloc fails, then release blocks in fine steps so
+           the starvation point walks through each collinfo call's
+           allocation sequence (the NOMEM arms). Every rung either
+           succeeds or fails cleanly. */
+        {
+            static void *holds[16384];
+            /* large value for props_set, allocated before the drain */
+            char *bigval = malloc(65536);
+            CHECK(bigval != NULL);
+            memset(bigval, 'w', 65535);
+            bigval[65535] = '\0';
+            /* many-pair fragment for mkcol_ex, likewise pre-built */
+            char *frag = malloc(32768);
+            CHECK(frag != NULL);
+            size_t flen = 0;
+            for (int i = 0; i < 300; i++) {
+                int w =
+                    snprintf(frag + flen, 32768 - flen, "%s\"k%d\":\"v%d\"", i ? "," : "", i, i);
+                CHECK(w > 0 && (size_t)w < 32768 - flen);
+                flen += (size_t)w;
+            }
+            sfx_cap_as(2 * 1024 * 1024, &save_as);
+            size_t nh = 0;
+            while (nh < sizeof(holds) / sizeof(holds[0])) {
+                void *b = malloc(4096);
+                if (!b)
+                    break;
+                holds[nh++] = b;
+            }
+            for (size_t want = 0; want <= 384; want += 4) {
+                /* release down to `want` free-worth of blocks is
+                   implicit: holds[] stays allocated; instead free
+                   (nh - want) blocks, call, then re-drain */
+                size_t keep = want < nh ? nh - want : 0;
+                for (size_t h = keep; h < nh; h++)
+                    free(holds[h]);
+                nh = keep;
+                dav_collection_info_t ci;
+                dav_collection_info_init(&ci);
+                dav_err_t ce = a->ops->collection_info(a, "/ladhuge2", &ci);
+                CHECK(ce == DAV_OK || ce == DAV_ERR_NOMEM || ce == DAV_ERR_IO);
+                dav_collection_info_free(&ci);
+                dav_err_t pe = a->ops->props_set(a, "/ladhuge2", "D:displayname", DAV_NS,
+                                                 "displayname", bigval);
+                CHECK(pe == DAV_OK || pe == DAV_ERR_NOMEM || pe == DAV_ERR_IO);
+                char dmpath[64];
+                snprintf(dmpath, sizeof(dmpath), "/ladsw-%zu", want);
+                dav_err_t me = a->ops->mkcol_ex(a, dmpath, "VCALENDAR", frag);
+                CHECK(me == DAV_OK || me == DAV_ERR_NOMEM || me == DAV_ERR_IO);
+                char dcpath[64];
+                snprintf(dcpath, sizeof(dcpath), "/ladsw-c%zu", want);
+                dav_err_t cpe = a->ops->copy(a, "/ladhuge2", dcpath, false, -1);
+                CHECK(cpe == DAV_OK || cpe == DAV_ERR_NOMEM || cpe == DAV_ERR_IO ||
+                      cpe == DAV_ERR_EXISTS);
+                dav_err_t mve = a->ops->move(a, "/ladhuge2", "/ladhuge2-mv", false);
+                CHECK(mve == DAV_OK || mve == DAV_ERR_NOMEM || mve == DAV_ERR_IO ||
+                      mve == DAV_ERR_NOTFOUND);
+                /* restore /ladhuge2 if the move rung went through;
+                   done after re-draining would fail, so unstaged:
+                   the meta check runs under the same cap but stat
+                   is small; tolerate any outcome here */
+                {
+                    dav_meta_t mm;
+                    dav_meta_init(&mm);
+                    if (a->ops->stat(a, "/ladhuge2-mv", &mm) == DAV_OK) {
+                        dav_err_t bk = a->ops->move(a, "/ladhuge2-mv", "/ladhuge2", false);
+                        CHECK(bk == DAV_OK || bk == DAV_ERR_NOMEM || bk == DAV_ERR_IO);
+                    }
+                    dav_meta_free(&mm);
+                }
+                /* top the drain back up */
+                while (nh < sizeof(holds) / sizeof(holds[0])) {
+                    void *b = malloc(4096);
+                    if (!b)
+                        break;
+                    holds[nh++] = b;
+                }
+            }
+            for (size_t h = 0; h < nh; h++)
+                free(holds[h]);
+            sfx_restore_as(&save_as);
+            free(bigval);
+            free(frag);
+            dav_collection_info_t ci;
+            dav_collection_info_init(&ci);
+            CHECK(a->ops->collection_info(a, "/ladhuge2", &ci) == DAV_OK);
+            dav_collection_info_free(&ci);
+        }
+    }
     dav_store_close(a);
 }
 #endif
@@ -7241,6 +7962,7 @@ int main(void) {
 
     test_options();
     test_scheduling();
+    test_fs_scheduling();
     test_report_queries();
     test_report_surface2();
     test_report_surface3();
