@@ -1885,9 +1885,10 @@ static bool validate_caldav_put(dav_store_t *store, const dav_request_t *req, da
         ad_vcard_t card;
         bool ok = req->body_len > 0 && ad_vcard_parse(body, req->body_len, &card) == 0;
         const char *uid = ok ? ad_vcard_first(&card, "UID") : NULL;
+        bool have_uid = uid && uid[0] != '\0';
         if (ok)
             ad_vcard_free(&card);
-        if (!ok || !uid || !uid[0]) {
+        if (!ok || !have_uid) {
             dav_collection_info_free(&info);
             dav_err_resp(resp, 403, "CR:valid-address-object-resource");
             return false;
