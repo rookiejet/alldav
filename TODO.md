@@ -59,7 +59,7 @@ list (gate exclusions included, since they are also targets).
   them in agreement).
 - **Coverage goal (DESIGN Sec. 14 ratchet).** Targets: >=90% lines
   on parsers, path handling, auth, and sync logic. Measured
-  2026-12-15: 74.7% overall (11260/15066) clang source-based. Step (1) done: REPORT
+  2026-12-15: 77.6% overall (11698/15076) clang source-based. Step (1) done: REPORT
   dispatch tests (`test_report_queries`) lifted queries.c
   25.1% -> 49.8% and report.c 17.3% -> 51.1% (davcore 57.4% ->
   64.2%). Step (2) largely done 2026-12-15: REPORT surface tests
@@ -76,15 +76,20 @@ list (gate exclusions included, since they are also targets).
   stage switched to clang source-based measurement
   (`llvm-cov`/`llvm-profdata`) on 2026-12-15; numbers track the
   gcov ones closely (overall 74.7% source-based) and floors
-  were re-measured under the new metric. Remaining gaps
-  (source-based): davcore-fs 62.4%, vdir 68.9%, adical 72.6%,
-  davcore 76.2%, lockdav 72.4%, nextcloud 78.3%, davappauth
-  77.0%. Steps (3) and (4) done 2026-12-15: libraries crossing
-  90% join `BLOCKING_FLOORS` in `stage_coverage` (alldav-util
-  96.1%, davconfig 90.4% source-based; mirrored in
-  `docs/gates.md`); floors never ratchet down. Next test
-  targets: fs.c/vdir.c error paths, nextcloud route/checksum
-  edges, then davcore-fs and vdir lifts toward 90%.
+  were re-measured under the new metric. Store/nextcloud
+  tranche done 2026-12-15: fd-streamed PUT, recursive deletes,
+  sidecar escapes, vdir JSON props, nextcloud checksum/route/
+  assembly edges lifted davcore-fs 62.4% -> 70.8%, vdir
+  68.9% -> 78.6%, nextcloud 78.3% -> 85.4% (overall 77.6%).
+  Remaining gaps (source-based): davcore-fs 70.8%, adical
+  72.6%, lockdav 72.5%, davcore 76.9%, davappauth 77.0%,
+  vdir 78.6%, davxml 82.8%, nextcloud 85.4%. Steps (3) and
+  (4) done 2026-12-15: libraries crossing 90% join
+  `BLOCKING_FLOORS` in `stage_coverage` (alldav-util 96.1%,
+  davconfig 90.4% source-based; mirrored in `docs/gates.md`);
+  floors never ratchet down. Next test targets: lock.c error
+  paths, ical.c remaining branches, dav.c error shapes, then
+  davcore-fs lift toward 90%.
 - ~~**clang-tidy widening.**~~ **done 2026-12-16 (steps 1-3)**:
   the gate now runs bugprone-branch-clone,
   bugprone-assignment-in-if-condition,

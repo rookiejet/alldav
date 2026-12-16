@@ -93,11 +93,11 @@ visible in gate output, never silent):
   emits per-library line percentages (ctest replay over the
   clang coverage build) into the stage log and
   `$WORK/logs/coverage.txt`, which CI uploads with the gate
-  logs. Measured 2026-12-15 (source-based): 74.7% overall (11260/15066
-  lines) - davcore 76.2% (queries.c 85.1%,
-  report.c 82.1%, locking.c 85.1%), davcore-fs 62.4%, adical
-  72.6%, vdir 68.9%, lockdav 72.4%, davxml 82.8%, nextcloud
-  78.3%, davappauth 77.0%, alldav-util 96.1%, davconfig 90.4%.
+  logs. Measured 2026-12-15 (source-based): 77.6% overall (11698/15076
+  lines) - davcore 76.9% (queries.c 85.1%,
+  report.c 82.1%, locking.c 85.1%), davcore-fs 70.8%, adical
+  72.6%, vdir 78.6%, lockdav 72.5%, davxml 82.8%, nextcloud
+  85.4%, davappauth 77.0%, alldav-util 96.1%, davconfig 90.4%.
   The ratchet plan toward the Sec. 14 targets is in `TODO.md`
   (lift replay coverage first; make a library blocking only
   once it crosses 90% on the replay metric).
