@@ -73,6 +73,31 @@ target_include_directories(lockdav PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOUR
 target_link_libraries(lockdav PUBLIC alldav-util)
 alldav_harden(lockdav)
 
+# Resolve bare pkg-config library names to absolute paths. CMake's
+# pkg_check_modules puts -L flags in <mod>_LIBRARY_DIRS and bare
+# names in <mod>_LIBRARIES; consuming only the names relies on the
+# linker's default search path, which finds /usr/lib on Debian
+# but not /usr/local/lib on FreeBSD (ld: unable to find library
+# -largon2). Absolute paths link identically everywhere.
+function(alldav_resolve_pc_libs prefix)
+  set(_resolved "")
+  foreach(_lib ${${prefix}_LIBRARIES})
+    if(_lib MATCHES "^/")
+      list(APPEND _resolved ${_lib})
+    else()
+      find_library(_alldav_pc_lib NAMES ${_lib}
+                   PATHS ${${prefix}_LIBRARY_DIRS} NO_DEFAULT_PATH)
+      if(_alldav_pc_lib)
+        list(APPEND _resolved ${_alldav_pc_lib})
+      else()
+        list(APPEND _resolved ${_lib})
+      endif()
+      unset(_alldav_pc_lib CACHE)
+    endif()
+  endforeach()
+  set(${prefix}_LIBRARIES ${_resolved} PARENT_SCOPE)
+endfunction()
+
 # libical (optional but expected): backs libadical. When absent, the
 # CalDAV/CardDAV libraries are skipped and core advertises no calendar
 # capabilities.
@@ -93,6 +118,7 @@ if(ALLDAV_USE_ICAL)
     endif()
   endif()
   if(LIBICAL_FOUND)
+    alldav_resolve_pc_libs(LIBICAL)
     set(ALLDAV_HAVE_ICAL ON)
     add_library(adical STATIC
       src/ical/ical.c
@@ -187,6 +213,9 @@ if(NOT LIBARGON2_FOUND)
     set(LIBARGON2_INCLUDE_DIRS ${LIBARGON2_INCLUDE})
     set(LIBARGON2_LIBRARIES ${LIBARGON2_LIB})
   endif()
+endif()
+if(LIBARGON2_FOUND)
+  alldav_resolve_pc_libs(LIBARGON2)
 endif()
 option(ALLDAV_USE_APP_PASSWORDS "Build app-password auth (needs libargon2)" ON)
 if(ALLDAV_USE_APP_PASSWORDS AND LIBARGON2_FOUND)
