@@ -1,11 +1,16 @@
 #define _POSIX_C_SOURCE 200809L
 #define _DEFAULT_SOURCE 1
 #include "alldav/dav.h"
+#include <dirent.h>
+#include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -5115,6 +5120,1052 @@ static void test_dav_scheduling2(void) {
 /* ---------- store-ops surface (fs.c): direct ops calls and
    on-disk fixtures - symlinks, permission errors, sparse
    oversize members, sidecar formats, deep trees ---------- */
+
+static void sfx_alarm_noop(int sig) { (void)sig; }
+
+static void test_fs_edges(void) {
+    /* fs.c error paths: write failures (RLIMIT_FSIZE), fd-store
+       argument errors, list entry skips, sidecar write failures,
+       and signal-interrupted writes (EINTR retries). */
+    dav_response_t r;
+    char diskpath[1024];
+
+    /* --- RLIMIT_FSIZE: PUT write fails partway, tempfile cleaned --- */
+    {
+        struct rlimit rl, save_rl;
+        CHECK(getrlimit(RLIMIT_FSIZE, &rl) == 0);
+        save_rl = rl;
+        void (*old_sig)(int) = signal(SIGXFSZ, SIG_IGN);
+        rl.rlim_cur = 4096;
+        CHECK(setrlimit(RLIMIT_FSIZE, &rl) == 0);
+        CHECK(do_req("PUT", "/fbig.txt", "0123456789abcdef0123456789abcdef", &r) == DAV_OK);
+        CHECK(setrlimit(RLIMIT_FSIZE, &save_rl) == 0);
+        signal(SIGXFSZ, old_sig);
+        /* 32 bytes < limit: write succeeded; now a body far over it */
+        dav_response_free(&r);
+        CHECK(getrlimit(RLIMIT_FSIZE, &rl) == 0);
+        signal(SIGXFSZ, SIG_IGN);
+        rl.rlim_cur = 4096;
+        CHECK(setrlimit(RLIMIT_FSIZE, &rl) == 0);
+        static char bigbody[65536];
+        memset(bigbody, 'B', sizeof(bigbody) - 1);
+        bigbody[sizeof(bigbody) - 1] = '\0';
+        CHECK(do_req("PUT", "/fbig2.txt", bigbody, &r) == DAV_OK);
+        CHECK(setrlimit(RLIMIT_FSIZE, &save_rl) == 0);
+        signal(SIGXFSZ, old_sig);
+        CHECK(r.status != 201 && r.status != 204);
+        dav_response_free(&r);
+        /* neither the file nor a temp leftover is visible */
+        CHECK(do_req("GET", "/fbig2.txt", NULL, &r) == DAV_OK);
+        CHECK(r.status == 404);
+        dav_response_free(&r);
+        snprintf(diskpath, sizeof(diskpath), "%s/.alldav.tmp-", g_dir);
+        /* no temp files remain in the store root */
+        {
+            char cmd[1400];
+            snprintf(cmd, sizeof(cmd), "ls -a '%s' | grep -c alldav.tmp- || true", g_dir);
+            FILE *pf = popen(cmd, "r");
+            CHECK(pf != NULL);
+            char ob[64];
+            CHECK(fgets(ob, sizeof(ob), pf) != NULL);
+            CHECK(atoi(ob) == 0);
+            pclose(pf);
+        }
+    }
+
+    /* --- fd-backed PUT argument errors (direct ops) --- */
+    {
+        dav_meta_t m;
+        /* pipe fd: lseek fails */
+        int pfd[2];
+        CHECK(pipe(pfd) == 0);
+        CHECK(write(pfd[1], "abc", 3) == 3);
+        dav_meta_init(&m);
+        CHECK(g_store->ops->write_new_fd(g_store, "/fdpipe.txt", pfd[0], 3, &m) == DAV_ERR_IO);
+        dav_meta_free(&m);
+        close(pfd[0]);
+        close(pfd[1]);
+        /* directory fd: read fails */
+        int dfd = open(g_dir, O_RDONLY | O_DIRECTORY);
+        CHECK(dfd >= 0);
+        dav_meta_init(&m);
+        CHECK(g_store->ops->write_new_fd(g_store, "/fddir.txt", dfd, 10, &m) == DAV_ERR_IO);
+        dav_meta_free(&m);
+        close(dfd);
+        /* short spool: claimed length beyond the fd content */
+        char tmpl[] = "/tmp/alldav-fdshort-XXXXXX";
+        int sfd = mkstemp(tmpl);
+        CHECK(sfd >= 0);
+        CHECK(write(sfd, "abc", 3) == 3);
+        dav_meta_init(&m);
+        CHECK(g_store->ops->write_new_fd(g_store, "/fdshort.txt", sfd, 100, &m) == DAV_ERR_IO);
+        dav_meta_free(&m);
+        close(sfd);
+        unlink(tmpl);
+        /* memory write with NULL meta_out (write_finish DAV_OK tail) */
+        CHECK(g_store->ops->write_new(g_store, "/fdnull.txt", "zz", 2, NULL) == DAV_OK);
+        dav_meta_free(&m);
+    }
+
+    /* --- resolve/stat/list error shapes --- */
+    {
+        dav_meta_t m;
+        /* PUT under a file -> parent resolution fails */
+        put("/plainfile.txt", "x", 201);
+        CHECK(do_req("PUT", "/plainfile.txt/sub.txt", "x", &r) == DAV_OK);
+        CHECK(r.status == 409 || r.status == 405);
+        dav_response_free(&r);
+        /* stat through a chmod-000 directory -> IO */
+        mkcol("/nopermdir");
+        put("/nopermdir/f.txt", "x", 201);
+        snprintf(diskpath, sizeof(diskpath), "%s/nopermdir", g_dir);
+        CHECK(chmod(diskpath, 0) == 0);
+        dav_meta_init(&m);
+        dav_err_t se = g_store->ops->stat(g_store, "/nopermdir/f.txt", &m);
+        dav_meta_free(&m);
+        CHECK(se == DAV_ERR_IO);
+        /* list on a file -> NOTFOUND (resolve_dir ENOTDIR) */
+        dav_meta_t *kids = NULL;
+        size_t nk = 0;
+        CHECK(g_store->ops->list(g_store, "/plainfile.txt", &kids, &nk) == DAV_ERR_NOTFOUND);
+        /* list with a trailing slash joins correctly */
+        CHECK(g_store->ops->list(g_store, "/litmus/", &kids, &nk) == DAV_OK);
+        for (size_t i = 0; i < nk; i++)
+            dav_meta_free(&kids[i]);
+        free(kids);
+        kids = NULL;
+        CHECK(chmod(diskpath, 0700) == 0);
+        /* remove under a missing parent */
+        CHECK(g_store->ops->remove(g_store, "/nope/x.txt") == DAV_ERR_NOTFOUND);
+        /* write_new under missing parent / invalid path */
+        dav_meta_init(&m);
+        CHECK(g_store->ops->write_new(g_store, "/nope/x.txt", "x", 1, &m) == DAV_ERR_NOTFOUND);
+        dav_meta_free(&m);
+        dav_meta_init(&m);
+        CHECK(g_store->ops->write_new(g_store, "relative", "x", 1, &m) == DAV_ERR_INVALID);
+        dav_meta_free(&m);
+    }
+
+    /* --- list skips: symlinks (valid + dangling) and invalid names --- */
+    {
+        mkcol("/skipdir");
+        put("/skipdir/real.txt", "x", 201);
+        char target[1024];
+        snprintf(target, sizeof(target), "%s/skipdir/real.txt", g_dir);
+        char link1[1024];
+        snprintf(link1, sizeof(link1), "%s/skipdir/link.txt", g_dir);
+        CHECK(symlink(target, link1) == 0);
+        char link2[1024];
+        snprintf(link2, sizeof(link2), "%s/skipdir/dangling.txt", g_dir);
+        CHECK(symlink("/nonexistent-target-xyz", link2) == 0);
+        char badname[1024];
+        snprintf(badname, sizeof(badname), "%s/skipdir/bad\x01name", g_dir);
+        int bfd = open(badname, O_WRONLY | O_CREAT, 0644);
+        CHECK(bfd >= 0);
+        close(bfd);
+        dav_meta_t *kids = NULL;
+        size_t nk = 0;
+        CHECK(g_store->ops->list(g_store, "/skipdir", &kids, &nk) == DAV_OK);
+        CHECK(nk == 1);
+        CHECK(kids && strstr(kids[0].path, "real.txt") != NULL);
+        for (size_t i = 0; i < nk; i++)
+            dav_meta_free(&kids[i]);
+        free(kids);
+        /* direct stat of a symlink -> FORBIDDEN */
+        dav_meta_t m;
+        dav_meta_init(&m);
+        CHECK(g_store->ops->stat(g_store, "/skipdir/link.txt", &m) == DAV_ERR_FORBIDDEN);
+        dav_meta_free(&m);
+    }
+
+    /* --- dead-prop sidecar write failure (read-only .alldav.d) --- */
+    {
+        put("/propfail.txt", "x", 201);
+        const char *pp1 = "<?xml version=\"1.0\"?><D:propertyupdate xmlns:D=\"DAV:\">"
+                          "<D:set><D:prop><X:a xmlns:X=\"urn:x\">1</X:a></D:prop></D:set>"
+                          "</D:propertyupdate>";
+        CHECK(do_req("PROPPATCH", "/propfail.txt", pp1, &r) == DAV_OK);
+        CHECK(r.status == 207);
+        dav_response_free(&r);
+        snprintf(diskpath, sizeof(diskpath), "%s/.alldav.d/propfail.txt.props", g_dir);
+        CHECK(access(diskpath, F_OK) == 0);
+        CHECK(chmod(diskpath, 0400) == 0);
+        const char *pp2 = "<?xml version=\"1.0\"?><D:propertyupdate xmlns:D=\"DAV:\">"
+                          "<D:set><D:prop><X:b xmlns:X=\"urn:x\">2</X:b></D:prop></D:set>"
+                          "</D:propertyupdate>";
+        CHECK(do_req("PROPPATCH", "/propfail.txt", pp2, &r) == DAV_OK);
+        /* per-prop failure surfaces as 500 inside the 207, and the
+           new prop was not persisted */
+        CHECK(r.status == 207);
+        CHECK(body_contains(&r, "500 Internal Server Error"));
+        {
+            dav_prop_list_t pl2;
+            dav_props_init(&pl2);
+            CHECK(g_store->ops->props_get_all(g_store, "/propfail.txt", &pl2) == DAV_OK);
+            bool has_b = false;
+            for (size_t i = 0; i < pl2.nprops; i++)
+                if (strcmp(pl2.props[i].local, "b") == 0)
+                    has_b = true;
+            CHECK(!has_b);
+            dav_props_free(&pl2);
+        }
+        dav_response_free(&r);
+        CHECK(chmod(diskpath, 0644) == 0);
+        /* props_set with an empty value exercises the empty-escape path */
+        CHECK(g_store->ops->props_set(g_store, "/propfail.txt", "X:e", "urn:x", "e", "") == DAV_OK);
+        /* unreadable sidecar: props_get_all reports IO, PROPFIND
+           still answers (dead props treated as absent) */
+        snprintf(diskpath, sizeof(diskpath), "%s/.alldav.d/propfail.txt.props", g_dir);
+        CHECK(access(diskpath, F_OK) == 0);
+        CHECK(chmod(diskpath, 0) == 0);
+        dav_prop_list_t pl;
+        dav_props_init(&pl);
+        CHECK(g_store->ops->props_get_all(g_store, "/propfail.txt", &pl) == DAV_ERR_IO);
+        dav_props_free(&pl);
+        CHECK(chmod(diskpath, 0644) == 0);
+    }
+}
+
+static void test_fs_edges2(void) {
+    /* fs.c copy/move error shapes, vdir map_err surfaces, store
+       open failures, journal-keep on a non-vdir store, collection
+       info on a tag-less collection, and EINTR-stormed writes. */
+    dav_response_t r;
+    char diskpath[1024];
+    dav_meta_t m;
+
+    /* --- direct ops copy/move error shapes --- */
+    {
+        /* invalid (relative) destination -> INVALID from split_path */
+        CHECK(g_store->ops->copy(g_store, "/litmus", "relative", false, -1) == DAV_ERR_INVALID);
+        CHECK(g_store->ops->move(g_store, "/litmus", "relative", false) == DAV_ERR_INVALID);
+        /* destination parent missing -> resolve error */
+        CHECK(g_store->ops->copy(g_store, "/litmus", "/nope/x", false, -1) == DAV_ERR_NOTFOUND);
+        /* copy a collection onto an existing file: EXISTS up front */
+        put("/copyblocker.txt", "x", 201);
+        CHECK(g_store->ops->copy(g_store, "/litmus", "/copyblocker.txt", false, -1) ==
+              DAV_ERR_EXISTS);
+        /* mkdirat failure inside copy_tree: destination parent is
+           read-only */
+        mkcol("/dro2");
+        {
+            char dp[1024];
+            int wn = snprintf(dp, sizeof(dp), "%s/dro2", g_dir);
+            CHECK(wn >= 0 && wn < (int)sizeof(dp));
+            CHECK(chmod(dp, 0500) == 0);
+            CHECK(g_store->ops->copy(g_store, "/litmus", "/dro2/newdir", false, -1) == DAV_ERR_IO);
+            CHECK(chmod(dp, 0700) == 0);
+        }
+        /* copy_tree list failure: source collection unreadable */
+        mkcol("/srccd");
+        put("/srccd/f.txt", "x", 201);
+        snprintf(diskpath, sizeof(diskpath), "%s/srccd", g_dir);
+        CHECK(chmod(diskpath, 0) == 0);
+        CHECK(g_store->ops->copy(g_store, "/srccd", "/srcdst", false, -1) == DAV_ERR_IO);
+        CHECK(chmod(diskpath, 0700) == 0);
+        /* COPY file to a read-only destination directory */
+        mkcol("/dro");
+        put("/dro-src.txt", "hello", 201);
+        snprintf(diskpath, sizeof(diskpath), "%s/dro", g_dir);
+        CHECK(chmod(diskpath, 0500) == 0);
+        CHECK(g_store->ops->copy(g_store, "/dro-src.txt", "/dro/x.txt", false, -1) == DAV_ERR_IO);
+        CHECK(chmod(diskpath, 0700) == 0);
+        /* COPY unreadable source file (copy_file_fd read fail) */
+        put("/unread.txt", "hello", 201);
+        snprintf(diskpath, sizeof(diskpath), "%s/unread.txt", g_dir);
+        CHECK(chmod(diskpath, 0) == 0);
+        CHECK(g_store->ops->copy(g_store, "/unread.txt", "/unread-copy.txt", false, -1) ==
+              DAV_ERR_IO);
+        CHECK(chmod(diskpath, 0644) == 0);
+        /* COPY of a file with no dead props (sidecar_copy early path):
+           destination gets no sidecar either */
+        CHECK(g_store->ops->copy(g_store, "/dro-src.txt", "/dro-copy.txt", false, -1) == DAV_OK);
+        dav_meta_init(&m);
+        CHECK(g_store->ops->stat(g_store, "/dro-copy.txt", &m) == DAV_OK);
+        dav_meta_free(&m);
+    }
+
+    /* --- journal keep on a plain fs store is a no-op --- */
+    dav_store_set_journal_keep(g_store, 5);
+
+    /* --- vdir store: collection_info tag default, map_err shapes,
+       member hash read failure --- */
+    {
+        char tmpl[] = "/tmp/alldav-fsedgesv-XXXXXX";
+        char *dir = mkdtemp(tmpl);
+        CHECK(dir != NULL);
+        dav_err_t err = DAV_OK;
+        dav_store_t *vs = dav_store_open_vdir(dir, "alice", &err);
+        CHECK(vs != NULL && err == DAV_OK);
+        dav_store_t *save = g_store;
+        g_store = vs;
+        CHECK(do_req("MKCALENDAR", "/vcal", NULL, &r) == DAV_OK);
+        CHECK(r.status == 201);
+        dav_response_free(&r);
+        /* collection_info on a collection without a sync tag yields
+           the empty-string tag default (a plain MKCOL collection,
+           unlike a tagged MKCALENDAR one) */
+        CHECK(do_req("MKCOL", "/plain", NULL, &r) == DAV_OK);
+        dav_response_free(&r);
+        dav_collection_info_t info;
+        dav_collection_info_init(&info);
+        CHECK(vs->ops->collection_info(vs, "/plain", &info) == DAV_OK);
+        CHECK(info.tag != NULL && info.tag[0] == '\0');
+        dav_collection_info_free(&info);
+        dav_store_set_journal_keep(vs, 7);
+        /* map_err EXISTs: re-create the same collection via ops */
+        CHECK(vs->ops->mkcol(vs, "/vcal") == DAV_ERR_EXISTS);
+        /* member with unreadable content: stat falls back cleanly,
+           hash etag read fails without erroring the stat */
+        const char *ev = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//t//EN\r\n"
+                         "BEGIN:VEVENT\r\nUID:v1@t\r\nDTSTAMP:20261215T120000Z\r\n"
+                         "DTSTART:20261216T100000Z\r\nDTEND:20261216T110000Z\r\n"
+                         "END:VEVENT\r\nEND:VCALENDAR\r\n";
+        CHECK(do_req("PUT", "/vcal/ev.ics", ev, &r) == DAV_OK);
+        dav_response_free(&r);
+        snprintf(diskpath, sizeof(diskpath), "%s/collection-root/alice/vcal/ev.ics", dir);
+        CHECK(access(diskpath, F_OK) == 0);
+        CHECK(chmod(diskpath, 0) == 0);
+        dav_meta_init(&m);
+        CHECK(vs->ops->stat(vs, "/vcal/ev.ics", &m) == DAV_OK);
+        CHECK(m.kind == DAV_RES_FILE);
+        /* hashing the unreadable member fails (bad) but the stat
+           falls back to the identity etag without failing */
+        dav_meta_free(&m);
+        CHECK(chmod(diskpath, 0644) == 0);
+        g_store = save;
+        dav_store_close(vs);
+        char cmd[512];
+        snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
+        int rc = system(cmd);
+        (void)rc;
+    }
+
+    /* --- store open failures --- */
+    {
+        /* root is an existing file: mkdir_p_global/open fails */
+        char fpath[512];
+        snprintf(fpath, sizeof(fpath), "%s/openfile", g_dir);
+        int fd = open(fpath, O_WRONLY | O_CREAT, 0644);
+        CHECK(fd >= 0);
+        close(fd);
+        dav_err_t err = DAV_OK;
+        CHECK(dav_store_open_fs(fpath, &err) == NULL);
+        CHECK(err == DAV_ERR_IO);
+        /* vdir store under a file root */
+        err = DAV_OK;
+        CHECK(dav_store_open_vdir(fpath, "alice", &err) == NULL);
+        /* vdir store with an over-long derived user root */
+        static char longroot[4200];
+        snprintf(longroot, sizeof(longroot), "/tmp/%s", g_dir + 5);
+        /* pad to just under the 4096 user-root cap overflow */
+        {
+            size_t len = strlen(longroot);
+            while (len < 4080) {
+                CHECK(len + 3 < sizeof(longroot));
+                strcat(longroot, "/aa");
+                len += 3;
+            }
+        }
+        err = DAV_OK;
+        dav_store_t *lv = dav_store_open_vdir(longroot, "alice", &err);
+        /* either the derived path overflows (INVALID) or the deep
+           mkdir fails first (IO); both are clean NULL returns */
+        CHECK(lv == NULL);
+        CHECK(err == DAV_ERR_INVALID || err == DAV_ERR_IO);
+        if (lv)
+            dav_store_close(lv);
+    }
+
+    /* --- EINTR storms during large writes/copies (handler without
+       SA_RESTART + a fast interval timer; assertions only require
+       eventual success, the retries are what get exercised) --- */
+    {
+        /* 24 MiB fd-backed spool */
+        char tmpl[] = "/tmp/alldav-fsstorm-XXXXXX";
+        int sfd = mkstemp(tmpl);
+        CHECK(sfd >= 0);
+        size_t biglen = 24 * 1024 * 1024;
+        char *bigbuf = malloc(biglen);
+        CHECK(bigbuf != NULL);
+        memset(bigbuf, 'S', biglen);
+        CHECK(write(sfd, bigbuf, biglen) == (ssize_t)biglen);
+        free(bigbuf);
+
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = sfx_alarm_noop;
+        sa.sa_flags = 0;
+        struct sigaction oldsa;
+        CHECK(sigaction(SIGALRM, &sa, &oldsa) == 0);
+        struct itimerval it;
+        memset(&it, 0, sizeof(it));
+        it.it_interval.tv_usec = 100;
+        it.it_value.tv_usec = 100;
+        CHECK(setitimer(ITIMER_REAL, &it, NULL) == 0);
+
+        dav_meta_init(&m);
+        dav_err_t we = g_store->ops->write_new_fd(g_store, "/storm.txt", sfd, biglen, &m);
+        dav_meta_free(&m);
+        /* copy the stormed file (copy_file_fd read/write loops) */
+        dav_err_t ce2 = DAV_OK;
+        if (we == DAV_OK)
+            ce2 = g_store->ops->copy(g_store, "/storm.txt", "/storm-copy.txt", false, -1);
+
+        struct itimerval off;
+        memset(&off, 0, sizeof(off));
+        CHECK(setitimer(ITIMER_REAL, &off, NULL) == 0);
+        CHECK(sigaction(SIGALRM, &oldsa, NULL) == 0);
+        CHECK(we == DAV_OK);
+        CHECK(ce2 == DAV_OK);
+        close(sfd);
+        unlink(tmpl);
+        dav_meta_init(&m);
+        CHECK(g_store->ops->stat(g_store, "/storm.txt", &m) == DAV_OK);
+        CHECK(m.size == biglen);
+        dav_meta_free(&m);
+    }
+
+    printf("fs edges ok\n");
+}
+
+static size_t sfx_count_open_fds(void) {
+    /* count entries in /proc/self/fd (excluding the scan fd itself) */
+    size_t n = 0;
+    int dfd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY);
+    if (dfd < 0)
+        return 0;
+    DIR *d = fdopendir(dfd);
+    if (!d)
+        return 0;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL)
+        if (de->d_name[0] != '.')
+            n++;
+    closedir(d);
+    return n;
+}
+
+static void test_fs_edges3(void) {
+    /* fs.c round 2: rename failures, NOFILE dup failures,
+       open_read errors, copy sidecar failures, vdir map routes,
+       and store-open branches. */
+    dav_response_t r;
+    char diskpath[1024];
+    dav_meta_t m;
+
+    /* --- write_new onto an existing collection: renameat fails --- */
+    dav_meta_init(&m);
+    CHECK(g_store->ops->write_new(g_store, "/litmus", "x", 1, &m) == DAV_ERR_IO);
+    dav_meta_free(&m);
+    /* trailing-slash path reaches the split_path end-of-string break */
+    dav_meta_init(&m);
+    CHECK(g_store->ops->write_new(g_store, "/trail.txt/", "x", 1, &m) == DAV_OK);
+    dav_meta_free(&m);
+
+    /* --- write_new_fd argument errors --- */
+    {
+        int tfd = open("/dev/null", O_RDONLY);
+        CHECK(tfd >= 0);
+        dav_meta_init(&m);
+        CHECK(g_store->ops->write_new_fd(g_store, "relative", tfd, 0, &m) == DAV_ERR_INVALID);
+        dav_meta_free(&m);
+        dav_meta_init(&m);
+        CHECK(g_store->ops->write_new_fd(g_store, "/nope/x.txt", tfd, 0, &m) == DAV_ERR_NOTFOUND);
+        dav_meta_free(&m);
+        close(tfd);
+        /* tmp-open failure: destination dir read-only */
+        mkcol("/fdro");
+        snprintf(diskpath, sizeof(diskpath), "%s/fdro", g_dir);
+        CHECK(chmod(diskpath, 0500) == 0);
+        char tmpl[] = "/tmp/alldav-fdro-XXXXXX";
+        int sfd = mkstemp(tmpl);
+        CHECK(sfd >= 0);
+        CHECK(write(sfd, "abc", 3) == 3);
+        dav_meta_init(&m);
+        CHECK(g_store->ops->write_new_fd(g_store, "/fdro/x.txt", sfd, 3, &m) == DAV_ERR_IO);
+        dav_meta_free(&m);
+        close(sfd);
+        unlink(tmpl);
+        CHECK(chmod(diskpath, 0700) == 0);
+    }
+
+    /* --- open_read error shapes --- */
+    {
+        int fd = -1;
+        dav_err_t oe = DAV_OK;
+        dav_meta_init(&m);
+        CHECK(g_store->ops->open_read(g_store, "/nope/x.txt", &fd, &m, &oe) == -1);
+        CHECK(oe == DAV_ERR_NOTFOUND);
+        dav_meta_free(&m);
+        dav_meta_init(&m);
+        oe = DAV_OK;
+        CHECK(g_store->ops->open_read(g_store, "/missing-xyz.txt", &fd, &m, &oe) == -1);
+        CHECK(oe == DAV_ERR_NOTFOUND);
+        dav_meta_free(&m);
+        /* a collection path is readable as a dir fd is NOT ok:
+           open_read refuses non-regular files */
+        dav_meta_init(&m);
+        oe = DAV_OK;
+        CHECK(g_store->ops->open_read(g_store, "/litmus", &fd, &m, &oe) == -1);
+        dav_meta_free(&m);
+        if (fd >= 0)
+            close(fd);
+    }
+
+    /* --- NOFILE: dup() in resolve_parent and openat in resolve_dir --- */
+    {
+        struct rlimit rl, save_rl;
+        CHECK(getrlimit(RLIMIT_NOFILE, &rl) == 0);
+        save_rl = rl;
+        size_t nopen = sfx_count_open_fds();
+        /* the scan fd itself is closed by now, so the live count is
+           nopen-1; capping there makes the next dup/open fail */
+        rl.rlim_cur = (rlim_t)(nopen - 1);
+        CHECK(setrlimit(RLIMIT_NOFILE, &rl) == 0);
+        dav_meta_init(&m);
+        dav_err_t se = g_store->ops->stat(g_store, "/litmus", &m);
+        dav_meta_free(&m);
+        dav_meta_t *kids = NULL;
+        size_t nk = 0;
+        dav_err_t le = g_store->ops->list(g_store, "/", &kids, &nk);
+        CHECK(setrlimit(RLIMIT_NOFILE, &save_rl) == 0);
+        CHECK(se == DAV_ERR_IO);
+        CHECK(le == DAV_ERR_IO);
+        free(kids);
+    }
+
+    /* --- resolve_dir parent failure (list through unreadable dir) --- */
+    {
+        mkcol("/np2");
+        mkcol("/np2/sub");
+        snprintf(diskpath, sizeof(diskpath), "%s/np2", g_dir);
+        CHECK(chmod(diskpath, 0) == 0);
+        dav_meta_t *kids = NULL;
+        size_t nk = 0;
+        CHECK(g_store->ops->list(g_store, "/np2/sub", &kids, &nk) == DAV_ERR_IO);
+        free(kids);
+        CHECK(chmod(diskpath, 0700) == 0);
+    }
+
+    /* --- copy_tree depth-0 mkdir failure + collection sidecar failure --- */
+    {
+        /* depth==0 copy of a collection onto a path whose parent is
+           read-only: mkdirat fails */
+        {
+            char dp[1024];
+            int wn = snprintf(dp, sizeof(dp), "%s/fdro", g_dir);
+            CHECK(wn >= 0 && wn < (int)sizeof(dp));
+            CHECK(chmod(dp, 0500) == 0);
+            CHECK(g_store->ops->copy(g_store, "/litmus", "/fdro/newdir0", false, 0) == DAV_ERR_IO);
+            CHECK(chmod(dp, 0700) == 0);
+        }
+        /* collection sidecar_copy failure: destination .alldav.d is
+           read-only, source collection carries a dead prop */
+        mkcol("/cpsrc");
+        const char *pp = "<?xml version=\"1.0\"?><D:propertyupdate xmlns:D=\"DAV:\">"
+                         "<D:set><D:prop><X:a xmlns:X=\"urn:x\">1</X:a></D:prop></D:set>"
+                         "</D:propertyupdate>";
+        CHECK(do_req("PROPPATCH", "/cpsrc", pp, &r) == DAV_OK);
+        dav_response_free(&r);
+        mkcol("/cpdst");
+        put("/cpdst/seed.txt", "x", 201);
+        const char *pp2 = "<?xml version=\"1.0\"?><D:propertyupdate xmlns:D=\"DAV:\">"
+                          "<D:set><D:prop><X:a xmlns:X=\"urn:x\">1</X:a></D:prop></D:set>"
+                          "</D:propertyupdate>";
+        CHECK(do_req("PROPPATCH", "/cpdst/seed.txt", pp2, &r) == DAV_OK);
+        dav_response_free(&r);
+        snprintf(diskpath, sizeof(diskpath), "%s/cpdst/.alldav.d", g_dir);
+        CHECK(chmod(diskpath, 0500) == 0);
+        CHECK(g_store->ops->copy(g_store, "/cpsrc", "/cpdst/newdir", false, -1) == DAV_ERR_IO);
+        CHECK(chmod(diskpath, 0700) == 0);
+        /* copy_tree child failure: second member unreadable, the
+           remaining-kids cleanup runs */
+        mkcol("/cptree");
+        put("/cptree/a.txt", "a", 201);
+        put("/cptree/b.txt", "b", 201);
+        put("/cptree/c.txt", "c", 201);
+        snprintf(diskpath, sizeof(diskpath), "%s/cptree/b.txt", g_dir);
+        CHECK(chmod(diskpath, 0) == 0);
+        CHECK(g_store->ops->copy(g_store, "/cptree", "/cptree-dst", false, -1) == DAV_ERR_IO);
+        CHECK(chmod(diskpath, 0644) == 0);
+    }
+
+    /* --- move: source parent resolution failure --- */
+    CHECK(g_store->ops->move(g_store, "/nope/x.txt", "/y.txt", false) == DAV_ERR_NOTFOUND);
+
+    /* --- props_path_for NULL on invalid paths --- */
+    {
+        dav_prop_list_t pl;
+        dav_props_init(&pl);
+        CHECK(g_store->ops->props_get_all(g_store, "relative", &pl) == DAV_ERR_NOMEM);
+        dav_props_free(&pl);
+        CHECK(g_store->ops->props_set(g_store, "relative", "X:a", "urn:x", "a", "1") ==
+              DAV_ERR_NOMEM);
+    }
+
+    /* --- vdir routes: write IO map, null-meta write, spool read
+       fail, props_set depth>=2 funnel, tag-less collection_info --- */
+    {
+        char tmpl[] = "/tmp/alldav-fsedges3v-XXXXXX";
+        char *dir = mkdtemp(tmpl);
+        CHECK(dir != NULL);
+        dav_err_t err = DAV_OK;
+        dav_store_t *vs = dav_store_open_vdir(dir, "alice", &err);
+        CHECK(vs != NULL && err == DAV_OK);
+        dav_store_t *save = g_store;
+        g_store = vs;
+        CHECK(do_req("MKCALENDAR", "/vcal", NULL, &r) == DAV_OK);
+        dav_response_free(&r);
+        /* member write with NULL meta_out */
+        CHECK(vs->ops->write_new(vs, "/vcal/nullmeta.ics", "x", 1, NULL) == DAV_OK);
+        /* sync_token_current at depth 2 -> INVALID map */
+        {
+            char *tok = NULL;
+            CHECK(vs->ops->sync_token_current(vs, "/a/b", &tok) == DAV_ERR_INVALID);
+            free(tok);
+        }
+        /* write into a read-only collection -> IO (map default) */
+        snprintf(diskpath, sizeof(diskpath), "%s/collection-root/alice/vcal", dir);
+        CHECK(chmod(diskpath, 0500) == 0);
+        dav_meta_init(&m);
+        CHECK(vs->ops->write_new(vs, "/vcal/ro.ics", "x", 1, &m) == DAV_ERR_IO);
+        dav_meta_free(&m);
+        CHECK(chmod(diskpath, 0700) == 0);
+        /* vdir spool read failure: directory fd as the source */
+        {
+            int dfd = open(g_dir, O_RDONLY | O_DIRECTORY);
+            CHECK(dfd >= 0);
+            dav_meta_init(&m);
+            CHECK(vs->ops->write_new_fd(vs, "/vcal/spool.ics", dfd, 10, &m) == DAV_ERR_IO);
+            dav_meta_free(&m);
+            close(dfd);
+        }
+        /* collection-prop key at member depth funnels to fs props */
+        {
+            const char *pp = "<?xml version=\"1.0\"?><D:propertyupdate xmlns:D=\"DAV:\" "
+                             "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:set><D:prop>"
+                             "<C:calendar-timezone>Europe/Berlin</C:calendar-timezone>"
+                             "</D:prop></D:set></D:propertyupdate>";
+            CHECK(do_req("PUT", "/vcal/member.ics",
+                         "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:m@t\r\n"
+                         "DTSTAMP:20261215T120000Z\r\nDTSTART:20261216T100000Z\r\n"
+                         "DTEND:20261216T110000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+                         &r) == DAV_OK);
+            dav_response_free(&r);
+            CHECK(do_req("PROPPATCH", "/vcal/member.ics", pp, &r) == DAV_OK);
+            dav_response_free(&r);
+        }
+        /* collection_info default tag: props file without a tag entry */
+        CHECK(do_req("MKCOL", "/plain3", NULL, &r) == DAV_OK);
+        dav_response_free(&r);
+        {
+            char pf[1024];
+            int wn =
+                snprintf(pf, sizeof(pf), "%s/collection-root/alice/plain3/.Radicale.props", dir);
+            CHECK(wn >= 0 && wn < (int)sizeof(pf));
+            FILE *f = fopen(pf, "w");
+            CHECK(f != NULL);
+            fputs("{}", f);
+            fclose(f);
+            dav_collection_info_t info;
+            dav_collection_info_init(&info);
+            CHECK(vs->ops->collection_info(vs, "/plain3", &info) == DAV_OK);
+            CHECK(info.tag != NULL && info.tag[0] == '\0');
+            dav_collection_info_free(&info);
+        }
+        g_store = save;
+        dav_store_close(vs);
+        char cmd[512];
+        snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
+        int rc = system(cmd);
+        (void)rc;
+    }
+
+    /* --- open_vdir branch errors --- */
+    {
+        /* derived user root overflows 4096 -> INVALID */
+        static char longroot[4200];
+        snprintf(longroot, sizeof(longroot), "/tmp/alldav-fslong-%ld", (long)getpid());
+        /* land the root length in [4074, 4076]: the derived user
+           root (root + "/collection-root/alice", 22 chars) then
+           reaches the 4096 cap while the vdir open itself still
+           succeeds */
+        while (strlen(longroot) < 4074)
+            strcat(longroot, "/aa");
+        dav_err_t err = DAV_OK;
+        CHECK(dav_store_open_vdir(longroot, "alice", &err) == NULL);
+        CHECK(err == DAV_ERR_INVALID);
+        /* collection-root/alice as a file: uroot mkdir/open fails */
+        char tmpl[] = "/tmp/alldav-fsov-XXXXXX";
+        char *dir = mkdtemp(tmpl);
+        CHECK(dir != NULL);
+        snprintf(diskpath, sizeof(diskpath), "%s/collection-root", dir);
+        CHECK(mkdir(diskpath, 0700) == 0);
+        snprintf(diskpath, sizeof(diskpath), "%s/collection-root/alice", dir);
+        int fd = open(diskpath, O_WRONLY | O_CREAT, 0644);
+        CHECK(fd >= 0);
+        close(fd);
+        err = DAV_OK;
+        CHECK(dav_store_open_vdir(dir, "alice", &err) == NULL);
+        CHECK(err == DAV_ERR_IO);
+        /* collection-root itself as a file */
+        char tmpl2[] = "/tmp/alldav-fsov2-XXXXXX";
+        char *dir2 = mkdtemp(tmpl2);
+        CHECK(dir2 != NULL);
+        snprintf(diskpath, sizeof(diskpath), "%s/collection-root", dir2);
+        fd = open(diskpath, O_WRONLY | O_CREAT, 0644);
+        CHECK(fd >= 0);
+        close(fd);
+        err = DAV_OK;
+        CHECK(dav_store_open_vdir(dir2, "alice", &err) == NULL);
+        CHECK(err == DAV_ERR_IO);
+        char cmd[1024];
+        snprintf(cmd, sizeof(cmd), "rm -rf '%s' '%s'", tmpl, tmpl2);
+        int rc = system(cmd);
+        (void)rc;
+    }
+
+    printf("fs edges3 ok\n");
+}
+
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#include <malloc.h>
+/* Cap RLIMIT_AS at current VmSize + slack (arena trimmed first so the
+ * sweep actually starves fresh allocations). */
+static void sfx_cap_as(size_t slack, struct rlimit *save) {
+    malloc_trim(0);
+    FILE *sf = fopen("/proc/self/status", "r");
+    CHECK(sf != NULL);
+    unsigned long vm = 0;
+    char sline[256];
+    while (fgets(sline, sizeof(sline), sf))
+        if (sscanf(sline, "VmSize: %lu kB", &vm) == 1)
+            break;
+    fclose(sf);
+    CHECK(vm > 0);
+    CHECK(getrlimit(RLIMIT_AS, save) == 0);
+    struct rlimit rl = *save;
+    rl.rlim_cur = (rlim_t)(vm * 1024UL + slack);
+    CHECK(setrlimit(RLIMIT_AS, &rl) == 0);
+}
+
+static void sfx_restore_as(struct rlimit *save) { CHECK(setrlimit(RLIMIT_AS, save) == 0); }
+#endif
+
+static void test_fs_edges4(void) {
+    /* fs.c round 3: open_read NULL-meta branches, copy_file_path
+       sidecar-copy failures, RLIMIT_FSIZE copy/fd-put write
+       failures, rm_tree purge failure, and (glibc non-sanitizer
+       builds) RLIMIT_AS allocation-failure sweeps. */
+    dav_response_t r;
+    char diskpath[1024];
+    dav_meta_t m;
+
+    /* --- open_read with NULL meta_out reaches resolve/openat --- */
+    {
+        int fd = -1;
+        dav_err_t oe = DAV_OK;
+        CHECK(g_store->ops->open_read(g_store, "/nope/x.txt", &fd, NULL, &oe) == -1);
+        CHECK(oe == DAV_ERR_NOTFOUND);
+        oe = DAV_OK;
+        CHECK(g_store->ops->open_read(g_store, "/missing-xyz.txt", &fd, NULL, &oe) == -1);
+        CHECK(oe == DAV_ERR_NOTFOUND);
+        if (fd >= 0)
+            close(fd);
+    }
+
+    /* --- copy_tree file-branch destination split failure --- */
+    CHECK(g_store->ops->copy(g_store, "/plainfile.txt", "relative", false, -1) == DAV_ERR_INVALID);
+
+    /* --- sidecar_copy failures travel up as IO --- */
+    {
+        /* source sidecar unreadable: copy_file_path read fails */
+        put("/scsrc.txt", "hello", 201);
+        const char *pp = "<?xml version=\"1.0\"?><D:propertyupdate xmlns:D=\"DAV:\">"
+                         "<D:set><D:prop><X:a xmlns:X=\"urn:x\">1</X:a></D:prop></D:set>"
+                         "</D:propertyupdate>";
+        CHECK(do_req("PROPPATCH", "/scsrc.txt", pp, &r) == DAV_OK);
+        dav_response_free(&r);
+        snprintf(diskpath, sizeof(diskpath), "%s/.alldav.d/scsrc.txt.props", g_dir);
+        CHECK(access(diskpath, F_OK) == 0);
+        CHECK(chmod(diskpath, 0) == 0);
+        CHECK(g_store->ops->copy(g_store, "/scsrc.txt", "/scdst.txt", false, -1) == DAV_ERR_IO);
+        CHECK(chmod(diskpath, 0644) == 0);
+        /* destination sidecar dir read-only: copy_file_path write fails */
+        snprintf(diskpath, sizeof(diskpath), "%s/.alldav.d", g_dir);
+        CHECK(chmod(diskpath, 0500) == 0);
+        CHECK(g_store->ops->copy(g_store, "/scsrc.txt", "/scdst3.txt", false, -1) == DAV_ERR_IO);
+        CHECK(chmod(diskpath, 0700) == 0);
+    }
+
+    /* --- RLIMIT_FSIZE during COPY and fd-PUT (write loops) --- */
+    {
+        put("/bigcopy-src.txt", "x", 201);
+        char tmpl[] = "/tmp/alldav-fsbig-XXXXXX";
+        int sfd = mkstemp(tmpl);
+        CHECK(sfd >= 0);
+        size_t biglen = 8 * 1024 * 1024;
+        char *bigbuf = malloc(biglen);
+        CHECK(bigbuf != NULL);
+        memset(bigbuf, 'B', biglen);
+        CHECK(write(sfd, bigbuf, biglen) == (ssize_t)biglen);
+        dav_meta_init(&m);
+        CHECK(g_store->ops->write_new_fd(g_store, "/bigcopy-src.txt", sfd, biglen, &m) == DAV_OK);
+        dav_meta_free(&m);
+
+        struct rlimit rl, save_rl;
+        CHECK(getrlimit(RLIMIT_FSIZE, &rl) == 0);
+        save_rl = rl;
+        void (*old_sig)(int) = signal(SIGXFSZ, SIG_IGN);
+        rl.rlim_cur = 3 * 1024 * 1024;
+        CHECK(setrlimit(RLIMIT_FSIZE, &rl) == 0);
+        /* fd PUT write loop fails (temp file capped) */
+        dav_meta_init(&m);
+        dav_err_t we = g_store->ops->write_new_fd(g_store, "/bigcopy-dst.txt", sfd, biglen, &m);
+        dav_meta_free(&m);
+        /* COPY write loop fails */
+        dav_err_t ce =
+            g_store->ops->copy(g_store, "/bigcopy-src.txt", "/bigcopy-cp.txt", false, -1);
+        CHECK(setrlimit(RLIMIT_FSIZE, &save_rl) == 0);
+        signal(SIGXFSZ, old_sig);
+        CHECK(we == DAV_ERR_IO);
+        CHECK(ce == DAV_ERR_IO);
+        free(bigbuf);
+        close(sfd);
+        unlink(tmpl);
+    }
+
+    /* --- rm_tree purge failure: .Radicale.cache with a read-only
+       subdirectory makes the vdir collection DELETE fail --- */
+    {
+        char tmpl[] = "/tmp/alldav-fsrmtree-XXXXXX";
+        char *dir = mkdtemp(tmpl);
+        CHECK(dir != NULL);
+        dav_err_t err = DAV_OK;
+        dav_store_t *vs = dav_store_open_vdir(dir, "alice", &err);
+        CHECK(vs != NULL && err == DAV_OK);
+        dav_store_t *save = g_store;
+        g_store = vs;
+        CHECK(do_req("MKCALENDAR", "/purge", NULL, &r) == DAV_OK);
+        dav_response_free(&r);
+
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+        /* vdir fd-PUT spool append failure under RLIMIT_AS */
+        {
+            char stmpl[] = "/tmp/alldav-vspool-XXXXXX";
+            int sfd = mkstemp(stmpl);
+            CHECK(sfd >= 0);
+            size_t slen = 8 * 1024 * 1024;
+            char *sbuf = malloc(slen);
+            CHECK(sbuf != NULL);
+            memset(sbuf, 'S', slen);
+            CHECK(write(sfd, sbuf, slen) == (ssize_t)slen);
+            free(sbuf);
+            struct rlimit save_as;
+            dav_meta_init(&m);
+            sfx_cap_as(1024 * 1024, &save_as);
+            dav_err_t se = vs->ops->write_new_fd(vs, "/purge/ev.ics", sfd, slen, &m);
+            sfx_restore_as(&save_as);
+            CHECK(se == DAV_ERR_NOMEM || se == DAV_ERR_IO);
+            dav_meta_free(&m);
+            close(sfd);
+            unlink(stmpl);
+        }
+        /* sync_since change-array allocation failure under RLIMIT_AS */
+        {
+            for (int i = 0; i < 300; i++) {
+                char pth[48];
+                snprintf(pth, sizeof(pth), "/purge/ev%03d.ics", i);
+                dav_meta_init(&m);
+                CHECK(vs->ops->write_new(vs, pth, "x", 1, &m) == DAV_OK);
+                dav_meta_free(&m);
+            }
+            dav_sync_changes_t sc;
+            memset(&sc, 0, sizeof(sc));
+            struct rlimit save_as;
+            sfx_cap_as(8 * 1024, &save_as);
+            dav_err_t se = vs->ops->sync_since(vs, "/purge", "", 0, &sc);
+            sfx_restore_as(&save_as);
+            CHECK(se == DAV_ERR_NOMEM || se == DAV_OK);
+            dav_sync_changes_free(&sc);
+        }
+#endif
+
+        {
+            char cmd[1400];
+            snprintf(cmd, sizeof(cmd),
+                     "mkdir -p %s/collection-root/alice/purge/.Radicale.cache/sub && "
+                     "touch %s/collection-root/alice/purge/.Radicale.cache/sub/f && chmod 0500 "
+                     "%s/collection-root/alice/purge/.Radicale.cache/sub",
+                     dir, dir, dir);
+            CHECK(system(cmd) == 0);
+        }
+        CHECK(do_req("DELETE", "/purge", NULL, &r) == DAV_OK);
+        CHECK(r.status != 204);
+        dav_response_free(&r);
+        {
+            char cmd[1400];
+            snprintf(cmd, sizeof(cmd),
+                     "chmod -R u+w %s/collection-root/alice/purge 2>/dev/null; true", dir);
+            int rc = system(cmd);
+            (void)rc;
+        }
+        g_store = save;
+        dav_store_close(vs);
+        char cmd[512];
+        snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
+        int rc = system(cmd);
+        (void)rc;
+    }
+
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+    /* --- RLIMIT_AS sweeps over the fs.c allocation-failure paths --- */
+    {
+        struct rlimit save;
+        /* split_path strdup of a huge path */
+        {
+            size_t plen = 1024 * 1024;
+            char *hp = malloc(plen + 2);
+            CHECK(hp != NULL);
+            hp[0] = '/';
+            memset(hp + 1, 'a', plen);
+            hp[plen + 1] = '\0';
+            dav_meta_init(&m);
+            sfx_cap_as(64 * 1024, &save);
+            dav_err_t se = g_store->ops->stat(g_store, hp, &m);
+            sfx_restore_as(&save);
+            CHECK(se == DAV_ERR_NOMEM);
+            dav_meta_free(&m);
+            /* split_path segment-array growth (many segments) */
+            char *mp = malloc(300000);
+            CHECK(mp != NULL);
+            size_t off = 0;
+            while (off + 2 < 299998) {
+                mp[off++] = '/';
+                mp[off++] = 'a';
+            }
+            mp[off] = '\0';
+            dav_meta_init(&m);
+            sfx_cap_as(64 * 1024, &save);
+            se = g_store->ops->stat(g_store, mp, &m);
+            sfx_restore_as(&save);
+            CHECK(se == DAV_ERR_NOMEM || se == DAV_ERR_NOTFOUND);
+            dav_meta_free(&m);
+            free(mp);
+            free(hp);
+        }
+        /* read_all buffer growth on a large file */
+        {
+            size_t biglen = 16 * 1024 * 1024;
+            char *bigbuf = malloc(biglen);
+            CHECK(bigbuf != NULL);
+            memset(bigbuf, 'R', biglen);
+            dav_meta_init(&m);
+            CHECK(g_store->ops->write_new(g_store, "/bigread.txt", bigbuf, biglen, &m) == DAV_OK);
+            dav_meta_free(&m);
+            ad_buf_t out;
+            ad_buf_init(&out);
+            dav_meta_init(&m);
+            sfx_cap_as(1024 * 1024, &save);
+            dav_err_t re = g_store->ops->read_all(g_store, "/bigread.txt", &out, &m);
+            sfx_restore_as(&save);
+            CHECK(re == DAV_ERR_NOMEM);
+            ad_buf_free(&out);
+            dav_meta_free(&m);
+            /* successful read restores state */
+            ad_buf_init(&out);
+            dav_meta_init(&m);
+            CHECK(g_store->ops->read_all(g_store, "/bigread.txt", &out, &m) == DAV_OK);
+            CHECK(out.len == biglen);
+            ad_buf_free(&out);
+            dav_meta_free(&m);
+            free(bigbuf);
+        }
+        /* list over a large directory: names/arr allocations */
+        {
+            mkcol("/manyfiles");
+            for (int i = 0; i < 4000; i++) {
+                char pth[64];
+                snprintf(pth, sizeof(pth), "/manyfiles/f%04d.txt", i);
+                dav_meta_init(&m);
+                CHECK(g_store->ops->write_new(g_store, pth, "x", 1, &m) == DAV_OK);
+                dav_meta_free(&m);
+            }
+            dav_meta_t *kids = NULL;
+            size_t nk = 0;
+            sfx_cap_as(32 * 1024, &save);
+            dav_err_t le = g_store->ops->list(g_store, "/manyfiles", &kids, &nk);
+            sfx_restore_as(&save);
+            CHECK(le == DAV_ERR_NOMEM || le == DAV_OK);
+            for (size_t i = 0; i < nk; i++)
+                dav_meta_free(&kids[i]);
+            free(kids);
+        }
+        /* props sidecar with very many lines: read_lines growth,
+           props_set append realloc failure */
+        {
+            put("/manyprops.txt", "x", 201);
+            char pf[1024];
+            snprintf(pf, sizeof(pf), "%s/.alldav.d/manyprops.txt.props", g_dir);
+            {
+                char dbuf[1024];
+                int wn = snprintf(dbuf, sizeof(dbuf), "%s/.alldav.d", g_dir);
+                CHECK(wn >= 0 && wn < (int)sizeof(dbuf));
+                CHECK(mkdir(dbuf, 0700) == 0 || errno == EEXIST);
+            }
+            FILE *f = fopen(pf, "w");
+            CHECK(f != NULL);
+            for (int i = 0; i < 100000; i++)
+                fprintf(f, "urn:x\tX:p%d\tv\n", i);
+            fclose(f);
+            dav_prop_list_t pl;
+            dav_props_init(&pl);
+            sfx_cap_as(64 * 1024, &save);
+            dav_err_t pe = g_store->ops->props_get_all(g_store, "/manyprops.txt", &pl);
+            sfx_restore_as(&save);
+            CHECK(pe == DAV_ERR_NOMEM || pe == DAV_ERR_IO);
+            dav_props_free(&pl);
+            /* append a new prop: lines realloc (or the read) fails tight */
+            sfx_cap_as(64 * 1024, &save);
+            pe = g_store->ops->props_set(g_store, "/manyprops.txt", "X:new", "urn:x", "new", "v");
+            sfx_restore_as(&save);
+            CHECK(pe == DAV_ERR_NOMEM || pe == DAV_ERR_IO || pe == DAV_OK);
+            /* replace an existing prop with a huge value: escape fails */
+            {
+                size_t vl = 8 * 1024 * 1024;
+                char *vv = malloc(vl + 1);
+                CHECK(vv != NULL);
+                memset(vv, 'v', vl);
+                vv[vl] = '\0';
+                sfx_cap_as(1024 * 1024, &save);
+                pe = g_store->ops->props_set(g_store, "/manyprops.txt", "X:p0", "urn:x", "p0", vv);
+                sfx_restore_as(&save);
+                CHECK(pe == DAV_ERR_NOMEM || pe == DAV_ERR_IO || pe == DAV_OK);
+                free(vv);
+            }
+        }
+        /* store open allocation failures (best effort sweeps) */
+        {
+            sfx_cap_as(0, &save);
+            dav_store_t *os = dav_store_open_fs("/tmp/alldav-fsopen-nomem", NULL);
+            sfx_restore_as(&save);
+            if (os)
+                dav_store_close(os);
+            sfx_cap_as(0, &save);
+            os = dav_store_open_vdir("/tmp/alldav-fsopen-nomem-v", "alice", NULL);
+            sfx_restore_as(&save);
+            if (os)
+                dav_store_close(os);
+            int rc = system("rm -rf /tmp/alldav-fsopen-nomem /tmp/alldav-fsopen-nomem-v");
+            (void)rc;
+        }
+    }
+#endif
+
+    printf("fs edges4 ok\n");
+}
+
 static void test_store_ops(void) {
     dav_response_t r;
     char pathbuf[1024];
@@ -5799,6 +6850,10 @@ int main(void) {
     test_dav_scheduling2();
     test_store_ops();
     test_store_ops_vdir();
+    test_fs_edges();
+    test_fs_edges2();
+    test_fs_edges3();
+    test_fs_edges4();
 
     dav_store_close(g_store);
     char cmd[512];
