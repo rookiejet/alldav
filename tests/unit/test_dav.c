@@ -9,6 +9,11 @@
 
 /* If-header parser fuzz/test surface (src/core/internal.h). */
 int dav_if_header_wellformed(const char *v);
+/* XML response writer wrappers (src/core/internal.h). */
+int davw_open(ad_xmlw_t *w, const char *q);
+int davw_close(ad_xmlw_t *w, const char *q);
+int davw_empty(ad_xmlw_t *w, const char *q);
+int davw_text_elem(ad_xmlw_t *w, const char *q, const char *text);
 
 #define CHECK(x)                                                                                   \
     do {                                                                                           \
@@ -2152,6 +2157,1407 @@ static void test_vdir_dispatch(void) {
     printf("vdir dispatch ok\n");
 }
 
+/* ---------- error-shape tranche: conditionals, ranges, method
+   argument shapes, PROPFIND/PROPPATCH error paths ---------- */
+static void test_dav_shapes(void) {
+    dav_response_t r;
+    put("/shapes.txt", "0123456789", 201);
+    /* capture the etag for conditional requests */
+    CHECK(do_req("GET", "/shapes.txt", NULL, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    const char *etag = dav_response_header(&r, "ETag");
+    CHECK(etag != NULL && etag[0] == '"');
+    char etag_copy[128];
+    snprintf(etag_copy, sizeof(etag_copy), "%s", etag);
+    dav_response_free(&r);
+
+    /* If-Match: exact, weak form, list, mismatch */
+    {
+        char line[256];
+        const char *hdrs[] = {line};
+        snprintf(line, sizeof(line), "If-Match: %s", etag_copy);
+        CHECK(do_req_h("GET", "/shapes.txt", NULL, hdrs, 1, &r) == DAV_OK);
+        CHECK(r.status == 200);
+        dav_response_free(&r);
+        snprintf(line, sizeof(line), "If-Match: W/%s", etag_copy);
+        CHECK(do_req_h("GET", "/shapes.txt", NULL, hdrs, 1, &r) == DAV_OK);
+        CHECK(r.status == 200);
+        dav_response_free(&r);
+        snprintf(line, sizeof(line), "If-Match: \"bogus\", %s", etag_copy);
+        CHECK(do_req_h("GET", "/shapes.txt", NULL, hdrs, 1, &r) == DAV_OK);
+        CHECK(r.status == 200);
+        dav_response_free(&r);
+        snprintf(line, sizeof(line), "If-Match: \"bogus\"");
+        CHECK(do_req_h("GET", "/shapes.txt", NULL, hdrs, 1, &r) == DAV_OK);
+        CHECK(r.status == 412);
+        dav_response_free(&r);
+        snprintf(line, sizeof(line), "If-Match: *");
+        CHECK(do_req_h("GET", "/shapes.txt", NULL, hdrs, 1, &r) == DAV_OK);
+        CHECK(r.status == 200);
+        dav_response_free(&r);
+    }
+    /* PUT preconditions: If-Match on missing resource, If-None-Match */
+    {
+        const char *hdrs[] = {"If-Match: *"};
+        CHECK(do_req_h("PUT", "/shapes-new.txt", "x", hdrs, 1, &r) == DAV_OK);
+        CHECK(r.status == 412); /* If-Match requires existence */
+        dav_response_free(&r);
+        const char *hdrs2[] = {"If-None-Match: *"};
+        CHECK(do_req_h("PUT", "/shapes.txt", "y", hdrs2, 1, &r) == DAV_OK);
+        CHECK(r.status == 412); /* * matches the existing resource */
+        dav_response_free(&r);
+        CHECK(do_req_h("PUT", "/shapes-new.txt", "y", hdrs2, 1, &r) == DAV_OK);
+        CHECK(r.status == 201);
+        dav_response_free(&r);
+        CHECK(do_req("DELETE", "/shapes-new.txt", NULL, &r) == DAV_OK);
+        CHECK(r.status == 204);
+        dav_response_free(&r);
+    }
+    /* DELETE precondition + missing target */
+    {
+        const char *hdrs[] = {"If-Match: \"nope\""};
+        CHECK(do_req_h("DELETE", "/shapes.txt", NULL, hdrs, 1, &r) == DAV_OK);
+        CHECK(r.status == 412);
+        dav_response_free(&r);
+        CHECK(do_req("DELETE", "/shapes-missing.txt", NULL, &r) == DAV_OK);
+        CHECK(r.status == 404);
+        dav_response_free(&r);
+    }
+    /* GET/HEAD on a plain (non-calendar) collection -> 403 */
+    CHECK(do_req("MKCOL", "/shapesdir", NULL, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    CHECK(do_req("GET", "/shapesdir", NULL, &r) == DAV_OK);
+    CHECK(r.status == 403);
+    dav_response_free(&r);
+    CHECK(do_req("HEAD", "/shapesdir", NULL, &r) == DAV_OK);
+    CHECK(r.status == 403);
+    dav_response_free(&r);
+
+    /* Range shapes: open-ended, suffix, overshoot clamping */
+    {
+        const char *hdrs[] = {"Range: bytes=8-"};
+        CHECK(do_req_h("GET", "/shapes.txt", NULL, hdrs, 1, &r) == DAV_OK);
+        CHECK(r.status == 206);
+        const char *cr = dav_response_header(&r, "Content-Range");
+        CHECK(cr && strcmp(cr, "bytes 8-9/10") == 0);
+        dav_response_free(&r);
+        const char *hdrs2[] = {"Range: bytes=-3"};
+        CHECK(do_req_h("GET", "/shapes.txt", NULL, hdrs2, 1, &r) == DAV_OK);
+        CHECK(r.status == 206);
+        cr = dav_response_header(&r, "Content-Range");
+        CHECK(cr && strcmp(cr, "bytes 7-9/10") == 0);
+        dav_response_free(&r);
+        const char *hdrs3[] = {"Range: bytes=-99"};
+        CHECK(do_req_h("GET", "/shapes.txt", NULL, hdrs3, 1, &r) == DAV_OK);
+        CHECK(r.status == 206);
+        cr = dav_response_header(&r, "Content-Range");
+        CHECK(cr && strcmp(cr, "bytes 0-9/10") == 0);
+        dav_response_free(&r);
+        const char *hdrs4[] = {"Range: bytes=9-999"};
+        CHECK(do_req_h("GET", "/shapes.txt", NULL, hdrs4, 1, &r) == DAV_OK);
+        CHECK(r.status == 206);
+        cr = dav_response_header(&r, "Content-Range");
+        CHECK(cr && strcmp(cr, "bytes 9-9/10") == 0);
+        dav_response_free(&r);
+        /* HEAD with a range: sliced Content-Length, no body */
+        const char *hdrs5[] = {"Range: bytes=2-4"};
+        CHECK(do_req_h("HEAD", "/shapes.txt", NULL, hdrs5, 1, &r) == DAV_OK);
+        CHECK(r.status == 206);
+        const char *cl = dav_response_header(&r, "Content-Length");
+        CHECK(cl && strcmp(cl, "3") == 0);
+        dav_response_free(&r);
+    }
+    /* Range failures -> 416 D:invalid-range */
+    {
+        const char *bad[] = {"Range: bytes=10-",     "Range: bytes=5-3",
+                             "Range: bytes=0-1,3-4", "Range: bytes=abc",
+                             "Range: bytes=-0",      "Range: bytes=99999999999999999999-"};
+        for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+            const char *hdrs[] = {bad[i]};
+            CHECK(do_req_h("GET", "/shapes.txt", NULL, hdrs, 1, &r) == DAV_OK);
+            if (r.status != 416)
+                fprintf(stderr, "bad range %s -> %d (want 416)\n", bad[i], r.status);
+            CHECK(r.status == 416);
+            CHECK(body_contains(&r, "invalid-range"));
+            dav_response_free(&r);
+        }
+        /* range on an empty file */
+        put("/shapes-empty.txt", "", 201);
+        const char *hdrs[] = {"Range: bytes=0-0"};
+        CHECK(do_req_h("GET", "/shapes-empty.txt", NULL, hdrs, 1, &r) == DAV_OK);
+        CHECK(r.status == 416);
+        dav_response_free(&r);
+    }
+    /* PUT under a file parent -> 409 D:parent-not-found */
+    CHECK(do_req("PUT", "/shapes.txt/child", "x", &r) == DAV_OK);
+    CHECK(r.status == 409);
+    CHECK(body_contains(&r, "parent-not-found"));
+    dav_response_free(&r);
+    /* MKCOL under a missing parent -> 409 */
+    CHECK(do_req("MKCOL", "/no-parent-xyz/sub", NULL, &r) == DAV_OK);
+    CHECK(r.status == 409);
+    CHECK(body_contains(&r, "parent-not-found"));
+    dav_response_free(&r);
+
+    /* COPY/MOVE argument shapes */
+    {
+        /* no Destination -> 400 */
+        CHECK(do_req("COPY", "/shapes.txt", NULL, &r) == DAV_OK);
+        CHECK(r.status == 400);
+        dav_response_free(&r);
+        /* Destination: absolute URL without a path -> 400 */
+        const char *h1[] = {"Destination: http://example.com"};
+        CHECK(do_req_h("COPY", "/shapes.txt", NULL, h1, 1, &r) == DAV_OK);
+        CHECK(r.status == 400);
+        dav_response_free(&r);
+        /* destination == source -> 403 */
+        const char *h2[] = {"Destination: /dav/shapes.txt"};
+        CHECK(do_req_h("COPY", "/shapes.txt", NULL, h2, 1, &r) == DAV_OK);
+        CHECK(r.status == 403);
+        dav_response_free(&r);
+        /* missing source -> 404 */
+        const char *h3[] = {"Destination: /dav/shapes-copy.txt"};
+        CHECK(do_req_h("COPY", "/shapes-missing.txt", NULL, h3, 1, &r) == DAV_OK);
+        CHECK(r.status == 404);
+        dav_response_free(&r);
+        /* destination parent missing -> 409 */
+        const char *h4[] = {"Destination: /dav/no-dir-xyz/dst.txt"};
+        CHECK(do_req_h("COPY", "/shapes.txt", NULL, h4, 1, &r) == DAV_OK);
+        CHECK(r.status == 409);
+        CHECK(body_contains(&r, "parent-not-found"));
+        dav_response_free(&r);
+        /* MOVE Overwrite: F onto existing -> 412 */
+        put("/shapes-dst.txt", "dst", 201);
+        const char *h5[] = {"Destination: /dav/shapes-dst.txt", "Overwrite: F"};
+        CHECK(do_req_h("MOVE", "/shapes.txt", NULL, h5, 2, &r) == DAV_OK);
+        CHECK(r.status == 412);
+        dav_response_free(&r);
+        /* COPY of a collection into its own subtree -> 403 */
+        const char *h6[] = {"Destination: /dav/shapesdir/sub"};
+        CHECK(do_req_h("COPY", "/shapesdir", NULL, h6, 1, &r) == DAV_OK);
+        CHECK(r.status == 403);
+        dav_response_free(&r);
+        /* COPY with Depth: infinity still copies the tree */
+        put("/shapesdir/inner.txt", "in", 201);
+        const char *h7[] = {"Destination: /dav/shapesdir-copy", "Depth: infinity"};
+        CHECK(do_req_h("COPY", "/shapesdir", NULL, h7, 2, &r) == DAV_OK);
+        CHECK(r.status == 201);
+        dav_response_free(&r);
+        CHECK(do_req("GET", "/shapesdir-copy/inner.txt", NULL, &r) == DAV_OK);
+        CHECK(r.status == 200);
+        dav_response_free(&r);
+        /* bogus Depth value falls back to depth 1 (copy works) */
+        const char *h8[] = {"Destination: /dav/shapesdir-copy2", "Depth: banana"};
+        CHECK(do_req_h("COPY", "/shapesdir", NULL, h8, 2, &r) == DAV_OK);
+        CHECK(r.status == 201);
+        dav_response_free(&r);
+    }
+
+    /* PROPFIND error shapes */
+    {
+        const char *dinf[] = {"Depth: infinity"};
+        CHECK(do_req_h("PROPFIND", "/shapesdir", NULL, dinf, 1, &r) == DAV_OK);
+        CHECK(r.status == 403);
+        dav_response_free(&r);
+        const char *d2[] = {"Depth: 2"};
+        CHECK(do_req_h("PROPFIND", "/shapesdir", NULL, d2, 1, &r) == DAV_OK);
+        CHECK(r.status == 400);
+        dav_response_free(&r);
+        /* malformed XML body */
+        CHECK(do_req("PROPFIND", "/shapesdir", "<D:propfind", &r) == DAV_OK);
+        CHECK(r.status == 400);
+        dav_response_free(&r);
+        /* wrong root element */
+        CHECK(do_req("PROPFIND", "/shapesdir", "<?xml version=\"1.0\"?><D:other xmlns:D=\"DAV:\"/>",
+                     &r) == DAV_OK);
+        CHECK(r.status == 400);
+        dav_response_free(&r);
+        /* propname: names only, empty elements */
+        const char *pn = "<?xml version=\"1.0\"?><D:propfind xmlns:D=\"DAV:\">"
+                         "<D:propname/></D:propfind>";
+        CHECK(do_req("PROPFIND", "/shapes.txt", pn, &r) == DAV_OK);
+        CHECK(r.status == 207);
+        CHECK(body_contains(&r, "<D:getetag/>"));
+        CHECK(!body_contains(&r, etag_copy));
+        dav_response_free(&r);
+        /* explicit <allprop/> behaves like the empty body */
+        const char *ap = "<?xml version=\"1.0\"?><D:propfind xmlns:D=\"DAV:\">"
+                         "<D:allprop/></D:propfind>";
+        CHECK(do_req("PROPFIND", "/shapes.txt", ap, &r) == DAV_OK);
+        CHECK(r.status == 207);
+        CHECK(body_contains(&r, etag_copy));
+        dav_response_free(&r);
+        /* <propfind/> with no children -> allprop default */
+        const char *ep = "<?xml version=\"1.0\"?><D:propfind xmlns:D=\"DAV:\"/>";
+        CHECK(do_req("PROPFIND", "/shapes.txt", ep, &r) == DAV_OK);
+        CHECK(r.status == 207);
+        CHECK(body_contains(&r, etag_copy));
+        dav_response_free(&r);
+        /* named missing prop in a custom namespace: 404 propstat
+           with a generated Pn: prefix */
+        char pf[700];
+        snprintf(pf, sizeof(pf),
+                 "<?xml version=\"1.0\"?><D:propfind xmlns:D=\"DAV:\" "
+                 "xmlns:Z=\"urn:test:missing\"><D:prop><Z:nosuchprop/><D:getetag/>"
+                 "</D:prop></D:propfind>");
+        CHECK(do_req("PROPFIND", "/shapes.txt", pf, &r) == DAV_OK);
+        CHECK(r.status == 207);
+        CHECK(body_contains(&r, "404"));
+        CHECK(body_contains(&r, "P0:nosuchprop"));
+        CHECK(body_contains(&r, "urn:test:missing"));
+        dav_response_free(&r);
+        /* more than 16 namespaces: slot overflow still answers 207 */
+        {
+            char big[4096];
+            ad_buf_t bb;
+            ad_buf_init(&bb);
+            ad_buf_append_str(&bb, "<?xml version=\"1.0\"?><D:propfind xmlns:D=\"DAV:\"");
+            for (int i = 0; i < 18; i++) {
+                char ns[64];
+                snprintf(ns, sizeof(ns), " xmlns:N%d=\"urn:test:n%d\"", i, i);
+                ad_buf_append_str(&bb, ns);
+            }
+            ad_buf_append_str(&bb, "><D:prop>");
+            for (int i = 0; i < 18; i++) {
+                char el[64];
+                snprintf(el, sizeof(el), "<N%d:p%d/>", i, i);
+                ad_buf_append_str(&bb, el);
+            }
+            ad_buf_append_str(&bb, "</D:prop></D:propfind>");
+            snprintf(big, sizeof(big), "%s", bb.data ? bb.data : "");
+            ad_buf_free(&bb);
+            CHECK(do_req("PROPFIND", "/shapes.txt", big, &r) == DAV_OK);
+            CHECK(r.status == 207);
+            CHECK(body_contains(&r, "404"));
+            dav_response_free(&r);
+        }
+    }
+
+    /* PROPPATCH error shapes */
+    {
+        CHECK(do_req("PROPPATCH", "/shapes.txt", NULL, &r) == DAV_OK);
+        CHECK(r.status == 400); /* no body */
+        dav_response_free(&r);
+        CHECK(do_req("PROPPATCH", "/shapes.txt", "<D:propertyupdate", &r) == DAV_OK);
+        CHECK(r.status == 400);
+        dav_response_free(&r);
+        CHECK(do_req("PROPPATCH", "/shapes.txt",
+                     "<?xml version=\"1.0\"?><D:other xmlns:D=\"DAV:\"/>", &r) == DAV_OK);
+        CHECK(r.status == 400);
+        dav_response_free(&r);
+        const char *pp = "<?xml version=\"1.0\"?><D:propertyupdate xmlns:D=\"DAV:\">"
+                         "<D:set><D:prop><Z:x xmlns:Z=\"urn:test:z\">v</Z:x></D:prop></D:set>"
+                         "</D:propertyupdate>";
+        CHECK(do_req("PROPPATCH", "/shapes-missing.txt", pp, &r) == DAV_OK);
+        CHECK(r.status == 404);
+        dav_response_free(&r);
+        /* nested fragment value round-trips (child + grandchild) */
+        const char *nested =
+            "<?xml version=\"1.0\"?><D:propertyupdate xmlns:D=\"DAV:\" "
+            "xmlns:Z=\"urn:test:z\"><D:set><D:prop><Z:outer><Z:inner>deep</Z:inner></Z:outer>"
+            "</D:prop></D:set></D:propertyupdate>";
+        CHECK(do_req("PROPPATCH", "/shapes.txt", nested, &r) == DAV_OK);
+        CHECK(r.status == 207);
+        CHECK(body_contains(&r, "200"));
+        CHECK(body_contains(&r, "P0:outer"));
+        dav_response_free(&r);
+        const char *pfn = "<?xml version=\"1.0\"?><D:propfind xmlns:D=\"DAV:\">"
+                          "<D:prop><Z:outer xmlns:Z=\"urn:test:z\"/></D:prop></D:propfind>";
+        CHECK(do_req("PROPFIND", "/shapes.txt", pfn, &r) == DAV_OK);
+        CHECK(r.status == 207);
+        CHECK(body_contains(&r, "deep"));
+        dav_response_free(&r);
+        /* unknown op element and set-without-prop are skipped */
+        const char *odd = "<?xml version=\"1.0\"?><D:propertyupdate xmlns:D=\"DAV:\">"
+                          "<D:other><D:prop><Z:x xmlns:Z=\"urn:test:z\">v</Z:x></D:prop></D:other>"
+                          "<D:set></D:set></D:propertyupdate>";
+        CHECK(do_req("PROPPATCH", "/shapes.txt", odd, &r) == DAV_OK);
+        CHECK(r.status == 207);
+        dav_response_free(&r);
+        /* remove of a never-set prop is a per-prop 200 */
+        const char *rm = "<?xml version=\"1.0\"?><D:propertyupdate xmlns:D=\"DAV:\">"
+                         "<D:remove><D:prop><Z:never xmlns:Z=\"urn:test:z\"/></D:prop></D:remove>"
+                         "</D:propertyupdate>";
+        CHECK(do_req("PROPPATCH", "/shapes.txt", rm, &r) == DAV_OK);
+        CHECK(r.status == 207);
+        CHECK(body_contains(&r, "200"));
+        dav_response_free(&r);
+    }
+
+    /* unknown method -> 405; MKCALENDAR on a non-caldav store -> 501 */
+    CHECK(do_req("FOOBAR", "/shapes.txt", NULL, &r) == DAV_OK);
+    CHECK(r.status == 405);
+    dav_response_free(&r);
+    CHECK(do_req("MKCALENDAR", "/shapes-cal", NULL, &r) == DAV_OK);
+    CHECK(r.status == 501);
+    dav_response_free(&r);
+    printf("dav shapes ok\n");
+}
+
+/* ---------- direct API surface: props, headers, reasons,
+   path/href normalization, dispatch guards ---------- */
+static void test_dav_api(void) {
+    /* prop list */
+    {
+        dav_prop_list_t l;
+        dav_props_init(&l);
+        char *v1 = strdup("one");
+        CHECK(v1 != NULL);
+        CHECK(dav_props_add(NULL, "D:x", "DAV:", "x", v1) == -1);
+        CHECK(dav_props_add(&l, NULL, "DAV:", "x", v1) == -1);
+        CHECK(dav_props_add(&l, "D:x", "DAV:", "x", NULL) == -1);
+        CHECK(l.nprops == 0);
+        CHECK(dav_props_add(&l, "D:x", "DAV:", "x", v1) == 0);
+        CHECK(l.nprops == 1);
+        CHECK(strcmp(l.props[0].value, "one") == 0);
+        /* set existing replaces in place */
+        CHECK(dav_props_set(&l, "D:x", "DAV:", "x", "two") == 0);
+        CHECK(l.nprops == 1);
+        CHECK(strcmp(l.props[0].value, "two") == 0);
+        /* set new appends; NULL value stored as "" */
+        CHECK(dav_props_set(&l, "Z:y", "urn:z", "y", NULL) == 0);
+        CHECK(l.nprops == 2);
+        CHECK(l.props[1].value != NULL && l.props[1].value[0] == '\0');
+        /* NULL ns defaults to "", NULL local defaults to qname */
+        CHECK(dav_props_set(&l, "plain", NULL, NULL, "v") == 0);
+        CHECK(l.nprops == 3);
+        CHECK(strcmp(l.props[2].ns_uri, "") == 0);
+        CHECK(strcmp(l.props[2].local, "plain") == 0);
+        dav_props_free(&l);
+        CHECK(l.nprops == 0 && l.props == NULL);
+        dav_props_free(NULL);
+        /* capacity: DAV_MAX_PROPS entries fit, the next fails */
+        dav_prop_list_t big;
+        dav_props_init(&big);
+        for (int i = 0; i < DAV_MAX_PROPS; i++) {
+            char *v = strdup("v");
+            CHECK(v != NULL);
+            CHECK(dav_props_add(&big, "D:p", "DAV:", "p", v) == 0);
+        }
+        char *over = strdup("v");
+        CHECK(over != NULL);
+        CHECK(dav_props_add(&big, "D:p", "DAV:", "p", over) == -1);
+        free(over);
+        dav_props_free(&big);
+    }
+    /* request/response headers */
+    {
+        dav_request_t rq;
+        dav_request_init(&rq);
+        CHECK(rq.body_fd == -1);
+        CHECK(dav_request_set_header(&rq, "X-A", "1") == 0);
+        CHECK(dav_request_set_header(&rq, "x-a", "2") == 0); /* replace */
+        CHECK(rq.nheaders == 1);
+        const char *hv = dav_request_header(&rq, "X-A");
+        CHECK(hv && strcmp(hv, "2") == 0);
+        CHECK(dav_request_header(&rq, "X-Missing") == NULL);
+        CHECK(dav_request_header(&rq, NULL) == NULL);
+        CHECK(dav_request_header(NULL, "X-A") == NULL);
+        dav_request_free(&rq);
+        dav_request_free(NULL);
+
+        dav_response_t rs;
+        dav_response_init(&rs);
+        CHECK(rs.file_fd == -1);
+        CHECK(dav_response_set_header(&rs, "ETag", "\"1\"") == 0);
+        CHECK(dav_response_set_header(&rs, "etag", "\"2\"") == 0);
+        CHECK(rs.nheaders == 1);
+        CHECK(dav_response_add_header(&rs, "ETag", "\"3\"") == 0);
+        CHECK(rs.nheaders == 2);
+        const char *ev = dav_response_header(&rs, "ETag");
+        CHECK(ev && strcmp(ev, "\"2\"") == 0);
+        CHECK(dav_response_header(&rs, NULL) == NULL);
+        CHECK(dav_response_header(NULL, "ETag") == NULL);
+        dav_response_free(&rs);
+        dav_response_free(NULL);
+    }
+    /* wrappers over the XML writer */
+    {
+        dav_response_t rs;
+        dav_response_init(&rs);
+        ad_xmlw_t w;
+        ad_xmlw_init(&w, &rs.body);
+        CHECK(davw_open(&w, "D:root") == 0);
+        CHECK(davw_text_elem(&w, "D:a", "text") == 0);
+        CHECK(davw_empty(&w, "D:b") == 0);
+        CHECK(davw_close(&w, "D:root") == 0);
+        CHECK(ad_xmlw_done(&w) == 0);
+        CHECK(body_contains(&rs, "<D:a>text</D:a>"));
+        dav_response_free(&rs);
+    }
+    /* reason phrases + err->status mapping */
+    {
+        static const struct {
+            int code;
+            const char *reason;
+        } reasons[] = {{100, "Continue"},
+                       {200, "OK"},
+                       {201, "Created"},
+                       {204, "No Content"},
+                       {206, "Partial Content"},
+                       {207, "Multi-Status"},
+                       {301, "Moved Permanently"},
+                       {302, "Found"},
+                       {304, "Not Modified"},
+                       {400, "Bad Request"},
+                       {401, "Unauthorized"},
+                       {403, "Forbidden"},
+                       {404, "Not Found"},
+                       {405, "Method Not Allowed"},
+                       {409, "Conflict"},
+                       {412, "Precondition Failed"},
+                       {413, "Content Too Large"},
+                       {415, "Unsupported Media Type"},
+                       {416, "Range Not Satisfiable"},
+                       {423, "Locked"},
+                       {429, "Too Many Requests"},
+                       {500, "Internal Server Error"},
+                       {501, "Not Implemented"},
+                       {502, "Bad Gateway"},
+                       {503, "Service Unavailable"},
+                       {507, "Insufficient Storage"},
+                       {999, "Unknown"},
+                       {0, "Unknown"}};
+        for (size_t i = 0; i < sizeof(reasons) / sizeof(reasons[0]); i++)
+            CHECK(strcmp(dav_reason_for_status(reasons[i].code), reasons[i].reason) == 0);
+        CHECK(dav_status_for_err(DAV_OK) == 200);
+        CHECK(dav_status_for_err(DAV_ERR_INVALID) == 400);
+        CHECK(dav_status_for_err(DAV_ERR_NOTFOUND) == 404);
+        CHECK(dav_status_for_err(DAV_ERR_EXISTS) == 403);
+        CHECK(dav_status_for_err(DAV_ERR_FORBIDDEN) == 403);
+        CHECK(dav_status_for_err(DAV_ERR_NOTALLOWED) == 405);
+        CHECK(dav_status_for_err(DAV_ERR_CONFLICT) == 409);
+        CHECK(dav_status_for_err(DAV_ERR_RANGE) == 416);
+        CHECK(dav_status_for_err(DAV_ERR_TOO_LARGE) == 413);
+        CHECK(dav_status_for_err(DAV_ERR_IO) == 500);
+        CHECK(dav_status_for_err(DAV_ERR_NOMEM) == 500);
+        CHECK(dav_status_for_err(DAV_ERR_NOSUPP) == 501);
+        CHECK(dav_status_for_err(DAV_ERR_BADTOKEN) == 403);
+        CHECK(dav_status_for_err(DAV_ERR_LOCKED) == 423);
+        CHECK(dav_status_for_err((dav_err_t)999) == 500);
+    }
+    /* path normalization */
+    {
+        char out[DAV_MAX_PATH];
+        static const struct {
+            const char *in;
+            const char *want;
+        } cases[] = {{"/a/b/../c", "/a/c"},
+                     {"relative/path", "/relative/path"},
+                     {"", "/"},
+                     {"/x?y=1", "/x"},
+                     {"/x#frag", "/x"},
+                     {"/a%20b", "/a b"},
+                     {"/a%2fb", "/a/b"},
+                     {"/..", "/"},
+                     {"/./x", "/x"},
+                     {"//double", "/double"},
+                     {"/a/", "/a/"},
+                     {"/a//b///c", "/a/b/c"}};
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            CHECK(dav_normalize_path(cases[i].in, out, sizeof(out)) == 0);
+            if (strcmp(out, cases[i].want) != 0)
+                fprintf(stderr, "normalize(%s) = %s want %s\n", cases[i].in, out, cases[i].want);
+            CHECK(strcmp(out, cases[i].want) == 0);
+        }
+        CHECK(dav_normalize_path(NULL, out, sizeof(out)) == -1);
+        CHECK(dav_normalize_path("/a", NULL, 10) == -1);
+        char tiny[4];
+        CHECK(dav_normalize_path("/abcdef", tiny, sizeof(tiny)) == -1);
+        CHECK(dav_normalize_path("/a", tiny, 1) == -1);
+        static char longp[DAV_MAX_PATH + 64];
+        longp[0] = '/';
+        memset(longp + 1, 'a', sizeof(longp) - 2);
+        longp[sizeof(longp) - 1] = '\0';
+        CHECK(dav_normalize_path(longp, out, sizeof(out)) == -1);
+    }
+    /* href construction */
+    {
+        struct {
+            const char *mount;
+            const char *path;
+            bool coll;
+            const char *want;
+        } cases[] = {{NULL, "/x.txt", false, "/x.txt"},
+                     {"", "/x.txt", false, "/x.txt"},
+                     {"/dav", "/x.txt", false, "/dav/x.txt"},
+                     {"/dav///", "/x.txt", false, "/dav/x.txt"},
+                     {"/dav", "rel.txt", false, "/dav/rel.txt"},
+                     {"/dav", "/", true, "/dav/"},
+                     {NULL, "/", true, "/"},
+                     {"/dav", "/dir", true, "/dav/dir/"},
+                     {"/dav", "/dir/", true, "/dav/dir/"},
+                     {"/dav", "/a b@c#d?e%f.txt", false, "/dav/a%20b%40c%23d%3Fe%25f.txt"},
+                     {"/dav",
+                      "/a\tb\x01"
+                      "c.txt",
+                      false, "/dav/a%09b%01c.txt"}};
+        for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+            char *h = dav_href_for(cases[i].mount, cases[i].path, cases[i].coll);
+            CHECK(h != NULL);
+            if (strcmp(h, cases[i].want) != 0)
+                fprintf(stderr, "href(%s,%s) = %s want %s\n", cases[i].mount ? cases[i].mount : "",
+                        cases[i].path, h, cases[i].want);
+            CHECK(strcmp(h, cases[i].want) == 0);
+            free(h);
+        }
+    }
+    /* managed names */
+    CHECK(dav_store_is_managed_name(".hidden"));
+    CHECK(dav_store_is_managed_name("."));
+    CHECK(!dav_store_is_managed_name("visible"));
+    CHECK(!dav_store_is_managed_name(""));
+    CHECK(!dav_store_is_managed_name(NULL));
+    /* meta / collection-info / sync-changes lifecycles */
+    {
+        dav_meta_t m;
+        dav_meta_init(&m);
+        dav_meta_free(&m);
+        dav_meta_free(NULL);
+        dav_collection_info_t ci;
+        dav_collection_info_init(&ci);
+        dav_collection_info_free(&ci);
+        dav_collection_info_free(NULL);
+        dav_sync_changes_t sc;
+        memset(&sc, 0, sizeof(sc));
+        sc.items = calloc(1, sizeof(*sc.items));
+        CHECK(sc.items != NULL);
+        sc.items[0].href = strdup("/x");
+        sc.items[0].etag = strdup("\"e\"");
+        sc.count = 1;
+        sc.token = strdup("t");
+        dav_sync_changes_free(&sc);
+        CHECK(sc.items == NULL && sc.token == NULL && sc.count == 0);
+        dav_sync_changes_free(NULL);
+    }
+    /* dispatch argument guards */
+    {
+        dav_request_t rq;
+        dav_request_init(&rq);
+        dav_response_t rs;
+        dav_response_init(&rs);
+        CHECK(dav_dispatch(NULL, &rq, NULL, &rs) == DAV_ERR_INVALID);
+        CHECK(dav_dispatch(g_store, NULL, NULL, &rs) == DAV_ERR_INVALID);
+        CHECK(dav_dispatch(g_store, &rq, NULL, NULL) == DAV_ERR_INVALID);
+        rq.method = "GET";
+        rq.path = strdup("/shapes.txt");
+        CHECK(dav_dispatch(g_store, &rq, NULL, NULL) == DAV_ERR_INVALID);
+        rq.method = NULL;
+        CHECK(dav_dispatch(g_store, &rq, NULL, &rs) == DAV_ERR_INVALID);
+        rq.method = "GET";
+        free(rq.path);
+        rq.path = NULL;
+        CHECK(dav_dispatch(g_store, &rq, NULL, &rs) == DAV_ERR_INVALID);
+        dav_request_free(&rq);
+        dav_response_free(&rs);
+    }
+    /* quota accessors tolerate NULL */
+    dav_store_set_quota(NULL, 100);
+    CHECK(dav_store_quota(NULL) == 0);
+    printf("dav api ok\n");
+}
+
+/* ---------- PUT validation on a vdir store: typed collections,
+   component-set restrictions, duplicate UID, size cap, streamed
+   bodies ---------- */
+static void test_dav_put_validation(void) {
+    char tmpl[] = "/tmp/alldav-valtest-XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    CHECK(dir != NULL);
+    dav_err_t err = DAV_OK;
+    dav_store_t *vs = dav_store_open_vdir(dir, "alice", &err);
+    CHECK(vs != NULL && err == DAV_OK);
+    dav_store_t *save = g_store;
+    g_store = vs;
+    dav_response_t r;
+
+    /* calendar restricted to VEVENT+VTODO via MKCALENDAR body */
+    const char *mkc = "<?xml version=\"1.0\"?><C:mkcalendar xmlns:D=\"DAV:\" "
+                      "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:set><D:prop>"
+                      "<C:supported-calendar-component-set>"
+                      "<C:comp name=\"VEVENT\"/><C:comp name=\"VTODO\"/>"
+                      "</C:supported-calendar-component-set>"
+                      "</D:prop></D:set></C:mkcalendar>";
+    CHECK(do_req("MKCALENDAR", "/vc", mkc, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    const char *evname = "<?xml version=\"1.0\"?><D:propfind xmlns:D=\"DAV:\" "
+                         "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop>"
+                         "<C:supported-calendar-component-set/></D:prop></D:propfind>";
+    const char *d0[] = {"Depth: 0"};
+    CHECK(do_req_h("PROPFIND", "/vc", evname, d0, 1, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(body_contains(&r, "VEVENT"));
+    CHECK(body_contains(&r, "VTODO"));
+    CHECK(!body_contains(&r, "VJOURNAL"));
+    dav_response_free(&r);
+
+    const char *ev_ok = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
+                        "BEGIN:VEVENT\r\nUID:val-1@test\r\nDTSTAMP:20261215T120000Z\r\n"
+                        "DTSTART:20261216T100000Z\r\nDTEND:20261216T110000Z\r\nSUMMARY:ok\r\n"
+                        "END:VEVENT\r\nEND:VCALENDAR\r\n";
+    const char *todo_ok = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
+                          "BEGIN:VTODO\r\nUID:val-2@test\r\nDTSTAMP:20261215T120000Z\r\n"
+                          "DTSTART:20261216T100000Z\r\nDUE:20261216T110000Z\r\nSUMMARY:task\r\n"
+                          "END:VTODO\r\nEND:VCALENDAR\r\n";
+    const char *journal = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
+                          "BEGIN:VJOURNAL\r\nUID:val-3@test\r\nDTSTAMP:20261215T120000Z\r\n"
+                          "DTSTART:20261216T100000Z\r\nSUMMARY:journal\r\n"
+                          "END:VJOURNAL\r\nEND:VCALENDAR\r\n";
+    CHECK(do_req("PUT", "/vc/a.ics", ev_ok, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    CHECK(do_req("PUT", "/vc/b.ics", todo_ok, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    /* VJOURNAL is outside the advertised component set */
+    CHECK(do_req("PUT", "/vc/c.ics", journal, &r) == DAV_OK);
+    CHECK(r.status == 403);
+    CHECK(body_contains(&r, "valid-calendar-object-resource"));
+    dav_response_free(&r);
+    /* garbage and empty bodies are not calendar objects */
+    CHECK(do_req("PUT", "/vc/d.ics", "not ical at all", &r) == DAV_OK);
+    CHECK(r.status == 403);
+    CHECK(body_contains(&r, "valid-calendar-object-resource"));
+    dav_response_free(&r);
+    CHECK(do_req("PUT", "/vc/e.ics", "", &r) == DAV_OK);
+    CHECK(r.status == 403);
+    dav_response_free(&r);
+    /* VEVENT without UID */
+    const char *ev_nouid =
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
+        "BEGIN:VEVENT\r\nDTSTAMP:20261215T120000Z\r\n"
+        "DTSTART:20261216T100000Z\r\nSUMMARY:nouid\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    CHECK(do_req("PUT", "/vc/f.ics", ev_nouid, &r) == DAV_OK);
+    CHECK(r.status == 403);
+    dav_response_free(&r);
+    /* duplicate UID at a different path in the same collection */
+    CHECK(do_req("PUT", "/vc/g.ics", ev_ok, &r) == DAV_OK);
+    CHECK(r.status == 403);
+    CHECK(body_contains(&r, "unique-scheduling-object-resource"));
+    CHECK(body_contains(&r, "/vc/a.ics"));
+    dav_response_free(&r);
+    /* re-PUT at the same path is fine */
+    CHECK(do_req("PUT", "/vc/a.ics", ev_ok, &r) == DAV_OK);
+    CHECK(r.status == 204);
+    dav_response_free(&r);
+
+    /* addressbook collection: vCard validation */
+    const char *mkab =
+        "<?xml version=\"1.0\"?><D:mkcol xmlns:D=\"DAV:\" "
+        "xmlns:CR=\"urn:ietf:params:xml:ns:carddav\">"
+        "<D:set><D:prop><D:resourcetype><D:collection/><CR:addressbook/></D:resourcetype>"
+        "</D:prop></D:set></D:mkcol>";
+    CHECK(do_req("MKCOL", "/ab", mkab, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    const char *vc_ok = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Bob Example\r\n"
+                        "UID:bob-1@test\r\nEND:VCARD\r\n";
+    const char *vc_nouid = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:No Uid\r\nEND:VCARD\r\n";
+    CHECK(do_req("PUT", "/ab/bob.vcf", vc_ok, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    CHECK(do_req("PUT", "/ab/nouid.vcf", vc_nouid, &r) == DAV_OK);
+    CHECK(r.status == 403);
+    CHECK(body_contains(&r, "valid-address-object-resource"));
+    dav_response_free(&r);
+    CHECK(do_req("PUT", "/ab/ev.ics", ev_ok, &r) == DAV_OK);
+    CHECK(r.status == 403);
+    CHECK(body_contains(&r, "valid-address-object-resource"));
+    dav_response_free(&r);
+    CHECK(do_req("PUT", "/ab/junk.vcf", "junk", &r) == DAV_OK);
+    CHECK(r.status == 403);
+    dav_response_free(&r);
+
+    /* untyped collection: payload sniffing still validates vCards */
+    CHECK(do_req("MKCOL", "/sniff", NULL, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    CHECK(do_req("PUT", "/sniff/nouid.vcf", vc_nouid, &r) == DAV_OK);
+    CHECK(r.status == 403);
+    CHECK(body_contains(&r, "valid-address-object-resource"));
+    dav_response_free(&r);
+    CHECK(do_req("PUT", "/sniff/bob.vcf", vc_ok, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    /* ... and plain files pass through the sniffer untouched */
+    CHECK(do_req("PUT", "/sniff/readme.txt", "hello", &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+
+    /* max-resource-size: over the cap -> 413; at the cap -> validation */
+    {
+        size_t cap = 10485760;
+        char *big = malloc(cap + 2);
+        CHECK(big != NULL);
+        memset(big, 'x', cap + 1);
+        big[cap + 1] = '\0';
+        /* exactly at the cap: not a size rejection, so 403 shape */
+        big[cap] = '\0';
+        CHECK(do_req("PUT", "/vc/big1.ics", big, &r) == DAV_OK);
+        CHECK(r.status == 403);
+        dav_response_free(&r);
+        /* one byte over: 413 with the precondition name */
+        big[cap] = 'x';
+        CHECK(do_req("PUT", "/vc/big2.ics", big, &r) == DAV_OK);
+        CHECK(r.status == 413);
+        CHECK(body_contains(&r, "max-resource-size-exceeded"));
+        dav_response_free(&r);
+        free(big);
+    }
+    /* streamed (fd) PUT into a calendar collection: body validation
+       is skipped for fd bodies (no in-memory bytes); the object is
+       stored as sent and still gets a schedule-tag by re-read. */
+    {
+        const char *ev_org =
+            "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
+            "BEGIN:VEVENT\r\nUID:fd-1@test\r\nDTSTAMP:20261215T120000Z\r\n"
+            "DTSTART:20261216T100000Z\r\nDTEND:20261216T110000Z\r\nSUMMARY:Streamed\r\n"
+            "ORGANIZER:mailto:alice@localhost\r\n"
+            "ATTENDEE:mailto:bob@example.com\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        CHECK(do_req_fd("PUT", "/vc/fd1.ics", ev_org, &r) == DAV_OK);
+        CHECK(r.status == 201);
+        const char *fdtag = dav_response_header(&r, "Schedule-Tag");
+        CHECK(fdtag != NULL && fdtag[0] == '"');
+        dav_response_free(&r);
+        CHECK(do_req("GET", "/vc/fd1.ics", NULL, &r) == DAV_OK);
+        CHECK(r.status == 200);
+        CHECK(body_contains(&r, "fd-1@test"));
+        dav_response_free(&r);
+    }
+    g_store = save;
+    dav_store_close(vs);
+    char cmd[512];
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
+    int rc = system(cmd);
+    (void)rc;
+    printf("put validation ok\n");
+}
+
+/* ---------- MKCOL/MKCALENDAR body shapes on a vdir store ---------- */
+static void test_dav_mkcol_bodies(void) {
+    char tmpl[] = "/tmp/alldav-mkcoltest-XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    CHECK(dir != NULL);
+    dav_err_t err = DAV_OK;
+    dav_store_t *vs = dav_store_open_vdir(dir, "alice", &err);
+    CHECK(vs != NULL && err == DAV_OK);
+    dav_store_t *save = g_store;
+    g_store = vs;
+    dav_response_t r;
+    const char *d0[] = {"Depth: 0"};
+
+    /* full property body: scalars persist and read back; the
+       displayname carries characters that need JSON escaping in
+       .Radicale.props (quote, backslash, tab, control char) */
+    const char *full = "<?xml version=\"1.0\"?><D:mkcol xmlns:D=\"DAV:\" "
+                       "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:set><D:prop>"
+                       "<D:displayname>A&quot;B\\C&#9;D&#1;E</D:displayname>"
+                       "<C:calendar-timezone>Europe/Berlin</C:calendar-timezone>"
+                       "<C:calendar-color>#a1b2c3</C:calendar-color>"
+                       "<C:calendar-order>7</C:calendar-order>"
+                       "<C:calendar-description>Team &amp; events</C:calendar-description>"
+                       "<D:resourcetype><D:collection/><C:calendar/></D:resourcetype>"
+                       "</D:prop></D:set></D:mkcol>";
+    CHECK(do_req("MKCOL", "/typed", full, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    const char *pf = "<?xml version=\"1.0\"?><D:propfind xmlns:D=\"DAV:\" "
+                     "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop>"
+                     "<D:displayname/><C:calendar-timezone/><C:calendar-color/>"
+                     "<C:calendar-order/><C:calendar-description/><D:resourcetype/>"
+                     "</D:prop></D:propfind>";
+    CHECK(do_req_h("PROPFIND", "/typed", pf, d0, 1, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(body_contains(&r, "Europe/Berlin"));
+    CHECK(body_contains(&r, "#a1b2c3"));
+    CHECK(body_contains(&r, ">7<"));
+    CHECK(body_contains(&r, "calendar"));
+    /* the escaping round-trips: parsed value holds the raw chars */
+    {
+        const char *dn = strstr(r.body.data, "<D:displayname>");
+        CHECK(dn != NULL);
+        dn += strlen("<D:displayname>");
+        const char *de = strstr(dn, "</D:displayname>");
+        CHECK(de != NULL);
+        size_t dl = (size_t)(de - dn);
+        CHECK(dl == 9); /* A " B \ C TAB D SOH E */
+        CHECK(dn[0] == 'A' && dn[1] == '"' && dn[2] == 'B' && dn[3] == '\\' && dn[4] == 'C' &&
+              dn[5] == '\t' && dn[6] == 'D' && dn[7] == 1 && dn[8] == 'E');
+    }
+    dav_response_free(&r);
+
+    /* invalid component name in the set -> 403 */
+    const char *badcomp = "<?xml version=\"1.0\"?><C:mkcalendar xmlns:D=\"DAV:\" "
+                          "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:set><D:prop>"
+                          "<C:supported-calendar-component-set><C:comp name=\"VBOGUS\"/>"
+                          "</C:supported-calendar-component-set></D:prop></D:set></C:mkcalendar>";
+    CHECK(do_req("MKCALENDAR", "/badcomp", badcomp, &r) == DAV_OK);
+    CHECK(r.status == 403);
+    CHECK(body_contains(&r, "valid-calendar-object-resource"));
+    dav_response_free(&r);
+    /* a comp element without a name attribute is ignored, not invalid */
+    const char *noname = "<?xml version=\"1.0\"?><C:mkcalendar xmlns:D=\"DAV:\" "
+                         "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:set><D:prop>"
+                         "<C:supported-calendar-component-set><C:comp/><C:comp name=\"VEVENT\"/>"
+                         "</C:supported-calendar-component-set></D:prop></D:set></C:mkcalendar>";
+    CHECK(do_req("MKCALENDAR", "/noname", noname, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+
+    /* bare <D:prop> as the body root */
+    const char *bareprop = "<?xml version=\"1.0\"?><D:prop xmlns:D=\"DAV:\" "
+                           "xmlns:C=\"urn:ietf:params:xml:ns:caldav\">"
+                           "<D:resourcetype><C:calendar/></D:resourcetype></D:prop>";
+    CHECK(do_req("MKCOL", "/bareprop", bareprop, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    /* <D:prop> directly under the mkcol root (no <set>) */
+    const char *directprop = "<?xml version=\"1.0\"?><D:mkcol xmlns:D=\"DAV:\" "
+                             "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop>"
+                             "<D:resourcetype><C:calendar/></D:resourcetype></D:prop></D:mkcol>";
+    CHECK(do_req("MKCOL", "/directprop", directprop, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+
+    /* displayname-only body (no resourcetype): recognisable but
+       aimed at an unoffered feature shape -> 403 */
+    const char *dnonly = "<?xml version=\"1.0\"?><D:mkcol xmlns:D=\"DAV:\"><D:set><D:prop>"
+                         "<D:displayname>Just A Name</D:displayname></D:prop></D:set></D:mkcol>";
+    CHECK(do_req("MKCOL", "/dnonly", dnonly, &r) == DAV_OK);
+    CHECK(r.status == 403);
+    dav_response_free(&r);
+    /* body with only unrecognised properties -> 415 */
+    const char *unk = "<?xml version=\"1.0\"?><D:mkcol xmlns:D=\"DAV:\"><D:set><D:prop>"
+                      "<Z:unknown xmlns:Z=\"urn:test:z\">v</Z:unknown></D:prop></D:set></D:mkcol>";
+    CHECK(do_req("MKCOL", "/unknowndir", unk, &r) == DAV_OK);
+    CHECK(r.status == 415);
+    dav_response_free(&r);
+    /* malformed XML: MKCOL 415, MKCALENDAR 400 */
+    CHECK(do_req("MKCOL", "/broken", "<D:mkcol><D:set>", &r) == DAV_OK);
+    CHECK(r.status == 415);
+    dav_response_free(&r);
+    CHECK(do_req("MKCALENDAR", "/broken2", "<C:mkcalendar><set>", &r) == DAV_OK);
+    CHECK(r.status == 400);
+    dav_response_free(&r);
+    /* typed creation under a missing parent -> 409 */
+    CHECK(do_req("MKCALENDAR", "/no-parent/sub", NULL, &r) == DAV_OK);
+    CHECK(r.status == 409);
+    CHECK(body_contains(&r, "parent-not-found"));
+    dav_response_free(&r);
+
+    /* schedule-inbox resourcetype through an extended MKCOL body */
+    const char *mkib =
+        "<?xml version=\"1.0\"?><D:mkcol xmlns:D=\"DAV:\" "
+        "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:set><D:prop>"
+        "<D:resourcetype><D:collection/><C:calendar/><C:schedule-inbox/></D:resourcetype>"
+        "</D:prop></D:set></D:mkcol>";
+    CHECK(do_req("MKCOL", "/ibin", mkib, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    CHECK(do_req_h("PROPFIND", "/ibin", pf, d0, 1, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(body_contains(&r, "schedule-inbox"));
+    dav_response_free(&r);
+    /* the same body re-declaring the collection -> 405 */
+    CHECK(do_req("MKCOL", "/ibin", mkib, &r) == DAV_OK);
+    CHECK(r.status == 405);
+    dav_response_free(&r);
+
+    g_store = save;
+    dav_store_close(vs);
+    char cmd[512];
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
+    int rc = system(cmd);
+    (void)rc;
+    printf("mkcol bodies ok\n");
+}
+
+/* ---------- scheduling corners on a fresh vdir store: no-calendar
+   delivery, declared default calendar, consequential-tag rules,
+   implicit stamps, tag merge, freebusy zones/transparency,
+   implicit delete handling, webcal conditionals ---------- */
+static void test_dav_scheduling2(void) {
+    char tmpl[] = "/tmp/alldav-sched2test-XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    CHECK(dir != NULL);
+    dav_err_t err = DAV_OK;
+    dav_store_t *vs = dav_store_open_vdir(dir, "alice", &err);
+    CHECK(vs != NULL && err == DAV_OK);
+    dav_store_t *save = g_store;
+    g_store = vs;
+    dav_response_t r;
+    CHECK(do_req("PROPFIND", "/", NULL, &r) == DAV_OK); /* creates inbox/outbox */
+    dav_response_free(&r);
+
+    const char *req_me =
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nMETHOD:REQUEST\r\n"
+        "BEGIN:VEVENT\r\nUID:%s\r\nDTSTAMP:20261215T120000Z\r\n"
+        "DTSTART:20261216T100000Z\r\nDTEND:20261216T110000Z\r\nSUMMARY:For me\r\n"
+        "ORGANIZER:mailto:bob@example.com\r\n"
+        "ATTENDEE:mailto:alice@localhost\r\n"
+        "END:VEVENT\r\nEND:VCALENDAR\r\n";
+    char reqbuf[1024];
+
+    /* no calendar collection yet: 5.3 "No calendar for attendee",
+       but the message is still filed in the inbox */
+    snprintf(reqbuf, sizeof(reqbuf), req_me, "nc-1@test");
+    CHECK(do_req("POST", "/outbox", reqbuf, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    {
+        const char *ss = dav_response_header(&r, "SCHEDULE-STATUS");
+        CHECK(ss != NULL && strstr(ss, "5.3") != NULL);
+    }
+    dav_response_free(&r);
+    CHECK(do_req("GET", "/inbox/sched-nc-1-test.ics", NULL, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    dav_response_free(&r);
+
+    CHECK(do_req("MKCALENDAR", "/calA", NULL, &r) == DAV_OK);
+    CHECK(do_req("MKCALENDAR", "/calB", NULL, &r) == DAV_OK);
+    dav_response_free(&r);
+    /* first calendar wins by default */
+    snprintf(reqbuf, sizeof(reqbuf), req_me, "fc-1@test");
+    CHECK(do_req("POST", "/outbox", reqbuf, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    dav_response_free(&r);
+    CHECK(do_req("GET", "/calA/sched-fc-1-test.ics", NULL, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    dav_response_free(&r);
+
+    /* declared default calendar (href fragment form) wins over the
+       first calendar */
+    const char *pp_def = "<?xml version=\"1.0\"?><D:propertyupdate xmlns:D=\"DAV:\" "
+                         "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:set><D:prop>"
+                         "<C:schedule-default-calendar-URL><D:href>/calB/</D:href>"
+                         "</C:schedule-default-calendar-URL></D:prop></D:set></D:propertyupdate>";
+    CHECK(do_req("PROPPATCH", "/inbox", pp_def, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(body_contains(&r, "200"));
+    dav_response_free(&r);
+    snprintf(reqbuf, sizeof(reqbuf), req_me, "dc-1@test");
+    CHECK(do_req("POST", "/outbox", reqbuf, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    dav_response_free(&r);
+    CHECK(do_req("GET", "/calB/sched-dc-1-test.ics", NULL, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    dav_response_free(&r);
+    CHECK(do_req("GET", "/calA/sched-dc-1-test.ics", NULL, &r) == DAV_OK);
+    CHECK(r.status == 404);
+    dav_response_free(&r);
+    /* bare store-path form */
+    const char *pp_def2 = "<?xml version=\"1.0\"?><D:propertyupdate xmlns:D=\"DAV:\" "
+                          "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:set><D:prop>"
+                          "<C:schedule-default-calendar-URL>/calA</C:schedule-default-calendar-URL>"
+                          "</D:prop></D:set></D:propertyupdate>";
+    CHECK(do_req("PROPPATCH", "/inbox", pp_def2, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    dav_response_free(&r);
+    snprintf(reqbuf, sizeof(reqbuf), req_me, "dc-2@test");
+    CHECK(do_req("POST", "/outbox", reqbuf, &r) == DAV_OK);
+    dav_response_free(&r);
+    CHECK(do_req("GET", "/calA/sched-dc-2-test.ics", NULL, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    dav_response_free(&r);
+    /* declared default that is not a calendar falls back to first */
+    CHECK(do_req("MKCOL", "/plaincol", NULL, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    const char *pp_def3 = "<?xml version=\"1.0\"?><D:propertyupdate xmlns:D=\"DAV:\" "
+                          "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:set><D:prop>"
+                          "<C:schedule-default-calendar-URL><D:href>/plaincol/</D:href>"
+                          "</C:schedule-default-calendar-URL></D:prop></D:set></D:propertyupdate>";
+    CHECK(do_req("PROPPATCH", "/inbox", pp_def3, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    dav_response_free(&r);
+    snprintf(reqbuf, sizeof(reqbuf), req_me, "dc-3@test");
+    CHECK(do_req("POST", "/outbox", reqbuf, &r) == DAV_OK);
+    dav_response_free(&r);
+    CHECK(do_req("GET", "/calA/sched-dc-3-test.ics", NULL, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    dav_response_free(&r);
+
+    /* consequential-change rule: partstat-only re-delivery keeps
+       the schedule-tag; a SUMMARY change moves it */
+    const char *req_v1 =
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nMETHOD:REQUEST\r\n"
+        "BEGIN:VEVENT\r\nUID:cons-1@test\r\nDTSTAMP:20261215T120000Z\r\n"
+        "DTSTART:20261216T100000Z\r\nDTEND:20261216T110000Z\r\nSUMMARY:Version one\r\n"
+        "ORGANIZER;SCHEDULE-STATUS=\"2.0\":mailto:bob@example.com\r\n"
+        "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:alice@localhost\r\n"
+        "END:VEVENT\r\nEND:VCALENDAR\r\n";
+    const char *req_v2 =
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nMETHOD:REQUEST\r\n"
+        "BEGIN:VEVENT\r\nUID:cons-1@test\r\nDTSTAMP:20261215T120000Z\r\n"
+        "DTSTART:20261216T100000Z\r\nDTEND:20261216T110000Z\r\nSUMMARY:Version one\r\n"
+        "ORGANIZER;SCHEDULE-STATUS=\"5.3\":mailto:bob@example.com\r\n"
+        "ATTENDEE;PARTSTAT=ACCEPTED:mailto:alice@localhost\r\n"
+        "END:VEVENT\r\nEND:VCALENDAR\r\n";
+    const char *req_v3 =
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nMETHOD:REQUEST\r\n"
+        "BEGIN:VEVENT\r\nUID:cons-1@test\r\nDTSTAMP:20261215T120000Z\r\n"
+        "DTSTART:20261216T100000Z\r\nDTEND:20261216T110000Z\r\nSUMMARY:Version two\r\n"
+        "ORGANIZER;SCHEDULE-STATUS=\"5.3\":mailto:bob@example.com\r\n"
+        "ATTENDEE;PARTSTAT=ACCEPTED:mailto:alice@localhost\r\n"
+        "END:VEVENT\r\nEND:VCALENDAR\r\n";
+    CHECK(do_req("POST", "/outbox", req_v1, &r) == DAV_OK);
+    dav_response_free(&r);
+    CHECK(do_req("GET", "/calA/sched-cons-1-test.ics", NULL, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    const char *ct1 = dav_response_header(&r, "Schedule-Tag");
+    CHECK(ct1 != NULL);
+    char ct1_copy[256];
+    snprintf(ct1_copy, sizeof(ct1_copy), "%s", ct1);
+    dav_response_free(&r);
+    CHECK(do_req("POST", "/outbox", req_v2, &r) == DAV_OK);
+    dav_response_free(&r);
+    CHECK(do_req("GET", "/calA/sched-cons-1-test.ics", NULL, &r) == DAV_OK);
+    const char *ct2 = dav_response_header(&r, "Schedule-Tag");
+    CHECK(ct2 && strcmp(ct2, ct1_copy) == 0); /* partstat-only: tag kept */
+    dav_response_free(&r);
+    CHECK(do_req("POST", "/outbox", req_v3, &r) == DAV_OK);
+    dav_response_free(&r);
+    CHECK(do_req("GET", "/calA/sched-cons-1-test.ics", NULL, &r) == DAV_OK);
+    const char *ct3 = dav_response_header(&r, "Schedule-Tag");
+    CHECK(ct3 && strcmp(ct3, ct1_copy) != 0); /* summary moved: tag moved */
+    dav_response_free(&r);
+
+    /* CANCEL for a UID with no local copy still answers 2.0 */
+    const char *cxl = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nMETHOD:CANCEL\r\n"
+                      "BEGIN:VEVENT\r\nUID:ghost-9@test\r\nDTSTAMP:20261215T120000Z\r\n"
+                      "DTSTART:20261216T100000Z\r\nDTEND:20261216T110000Z\r\nSUMMARY:gone\r\n"
+                      "ORGANIZER:mailto:bob@example.com\r\n"
+                      "ATTENDEE:mailto:alice@localhost\r\nSTATUS:CANCELLED\r\n"
+                      "END:VEVENT\r\nEND:VCALENDAR\r\n";
+    CHECK(do_req("POST", "/outbox", cxl, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    {
+        const char *ss = dav_response_header(&r, "SCHEDULE-STATUS");
+        CHECK(ss != NULL && strncmp(ss, "2.0", 3) == 0);
+    }
+    dav_response_free(&r);
+
+    /* REQUEST addressed to somebody else: remote 5.3, not filed */
+    const char *req_other =
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nMETHOD:REQUEST\r\n"
+        "BEGIN:VEVENT\r\nUID:other-1@test\r\nDTSTAMP:20261215T120000Z\r\n"
+        "DTSTART:20261216T100000Z\r\nDTEND:20261216T110000Z\r\nSUMMARY:Not mine\r\n"
+        "ORGANIZER:mailto:bob@example.com\r\n"
+        "ATTENDEE:mailto:carol@example.com\r\n"
+        "END:VEVENT\r\nEND:VCALENDAR\r\n";
+    CHECK(do_req("POST", "/outbox", req_other, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    {
+        const char *ss = dav_response_header(&r, "SCHEDULE-STATUS");
+        CHECK(ss != NULL && strstr(ss, "5.3") != NULL);
+    }
+    dav_response_free(&r);
+    CHECK(do_req("GET", "/inbox/sched-other-1-test.ics", NULL, &r) == DAV_OK);
+    CHECK(r.status == 404);
+    dav_response_free(&r);
+
+    /* REPLY with no organizer copy: filed, 2.0. REPLY to a remote
+       organizer: 5.3 no-transport for the organizer address. */
+    const char *reply_nocopy =
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nMETHOD:REPLY\r\n"
+        "BEGIN:VEVENT\r\nUID:reply-ghost@test\r\nDTSTAMP:20261215T120000Z\r\n"
+        "DTSTART:20261216T100000Z\r\nDTEND:20261216T110000Z\r\nSUMMARY:Reply\r\n"
+        "ORGANIZER:mailto:alice@localhost\r\n"
+        "ATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@example.com\r\n"
+        "END:VEVENT\r\nEND:VCALENDAR\r\n";
+    CHECK(do_req("POST", "/outbox", reply_nocopy, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    {
+        const char *ss = dav_response_header(&r, "SCHEDULE-STATUS");
+        CHECK(ss != NULL && strncmp(ss, "2.0", 3) == 0);
+    }
+    dav_response_free(&r);
+    CHECK(do_req("GET", "/inbox/sched-reply-ghost-test.ics", NULL, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    dav_response_free(&r);
+    const char *reply_remote =
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nMETHOD:REPLY\r\n"
+        "BEGIN:VEVENT\r\nUID:reply-rem@test\r\nDTSTAMP:20261215T120000Z\r\n"
+        "DTSTART:20261216T100000Z\r\nDTEND:20261216T110000Z\r\nSUMMARY:Reply\r\n"
+        "ORGANIZER:mailto:mallory@example.com\r\n"
+        "ATTENDEE;PARTSTAT=ACCEPTED:mailto:alice@localhost\r\n"
+        "END:VEVENT\r\nEND:VCALENDAR\r\n";
+    CHECK(do_req("POST", "/outbox", reply_remote, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    {
+        const char *ss = dav_response_header(&r, "SCHEDULE-STATUS");
+        CHECK(ss != NULL && strstr(ss, "5.3") != NULL);
+        CHECK(strstr(ss, "mallory@example.com") != NULL);
+    }
+    dav_response_free(&r);
+
+    /* POST shape errors */
+    CHECK(do_req("POST", "/calA", req_v1, &r) == DAV_OK);
+    CHECK(r.status == 405); /* not an outbox */
+    dav_response_free(&r);
+    CHECK(do_req("POST", "/outbox", "", &r) == DAV_OK);
+    CHECK(r.status == 400);
+    dav_response_free(&r);
+    CHECK(do_req("POST", "/outbox", "not ical", &r) == DAV_OK);
+    CHECK(r.status == 400);
+    dav_response_free(&r);
+    /* unknown METHOD: accepted, no scheduling headers, no body echo */
+    const char *pub = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nMETHOD:PUBLISH\r\n"
+                      "BEGIN:VEVENT\r\nUID:pub-1@test\r\nDTSTAMP:20261215T120000Z\r\n"
+                      "DTSTART:20261216T100000Z\r\nDTEND:20261216T110000Z\r\nSUMMARY:Pub\r\n"
+                      "ORGANIZER:mailto:bob@example.com\r\n"
+                      "ATTENDEE:mailto:alice@localhost\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    CHECK(do_req("POST", "/outbox", pub, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    CHECK(r.body.len == 0);
+    CHECK(dav_response_header(&r, "SCHEDULE-STATUS") == NULL);
+    dav_response_free(&r);
+    CHECK(do_req("GET", "/inbox/sched-pub-1-test.ics", NULL, &r) == DAV_OK);
+    CHECK(r.status == 404);
+    dav_response_free(&r);
+
+    /* VFREEBUSY shape errors: inverted range -> 400; no organizer
+       -> 403 valid-organizer */
+    const char *fb_badrange =
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nMETHOD:REQUEST\r\n"
+        "BEGIN:VFREEBUSY\r\nUID:fb-bad@test\r\nDTSTAMP:20261215T120000Z\r\n"
+        "DTSTART:20261217T000000Z\r\nDTEND:20261216T000000Z\r\n"
+        "ORGANIZER:mailto:alice@localhost\r\n"
+        "ATTENDEE:mailto:alice@localhost\r\nEND:VFREEBUSY\r\nEND:VCALENDAR\r\n";
+    CHECK(do_req("POST", "/outbox", fb_badrange, &r) == DAV_OK);
+    CHECK(r.status == 400);
+    CHECK(body_contains(&r, "valid-scheduling-message"));
+    dav_response_free(&r);
+    const char *fb_noorg =
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nMETHOD:REQUEST\r\n"
+        "BEGIN:VFREEBUSY\r\nUID:fb-noorg@test\r\nDTSTAMP:20261215T120000Z\r\n"
+        "DTSTART:20261216T000000Z\r\nDTEND:20261217T000000Z\r\n"
+        "ATTENDEE:mailto:alice@localhost\r\nEND:VFREEBUSY\r\nEND:VCALENDAR\r\n";
+    CHECK(do_req("POST", "/outbox", fb_noorg, &r) == DAV_OK);
+    CHECK(r.status == 403);
+    CHECK(body_contains(&r, "valid-organizer"));
+    dav_response_free(&r);
+
+    /* implicit stamp on PUT, organizer side: remote attendee gets
+       the 5.3 no-transport status; a CLIENT-agent row is untouched */
+    const char *ev_org = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
+                         "BEGIN:VEVENT\r\nUID:imp-1@test\r\nDTSTAMP:20261215T120000Z\r\n"
+                         "DTSTART:20261216T100000Z\r\nDTEND:20261216T110000Z\r\nSUMMARY:Imp\r\n"
+                         "ORGANIZER:mailto:alice@localhost\r\n"
+                         "ATTENDEE:mailto:carol@example.com\r\n"
+                         "ATTENDEE;SCHEDULE-AGENT=CLIENT:mailto:dave@example.com\r\n"
+                         "END:VEVENT\r\nEND:VCALENDAR\r\n";
+    CHECK(do_req("PUT", "/calA/imp1.ics", ev_org, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    CHECK(do_req("GET", "/calA/imp1.ics", NULL, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    CHECK(body_contains(&r, "5.3;No scheduling transport"));
+    CHECK(body_contains(&r, "mailto:carol@example.com"));
+    {
+        /* exactly one SCHEDULE-STATUS (carol's row); dave's
+           CLIENT-agent row is on its own untouched line */
+        int nss = 0;
+        for (const char *q = r.body.data; (q = strstr(q, "SCHEDULE-STATUS")) != NULL; q += 16)
+            nss++;
+        CHECK(nss == 1);
+        const char *dave = strstr(r.body.data, "mailto:dave@example.com");
+        CHECK(dave != NULL);
+        const char *ls = dave;
+        while (ls > r.body.data && ls[-1] != '\n')
+            ls--;
+        const char *le = strchr(dave, '\n');
+        CHECK(le != NULL);
+        size_t ll = (size_t)(le - ls);
+        CHECK(strstr(ls, "SCHEDULE-STATUS") == NULL ||
+              (size_t)(strstr(ls, "SCHEDULE-STATUS") - ls) >= ll);
+        CHECK(body_contains(&r, "SCHEDULE-AGENT=CLIENT"));
+    }
+    dav_response_free(&r);
+    /* implicit stamp on PUT, attendee side: organizer row gets 2.0 */
+    const char *ev_att = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
+                         "BEGIN:VEVENT\r\nUID:imp-2@test\r\nDTSTAMP:20261215T120000Z\r\n"
+                         "DTSTART:20261216T100000Z\r\nDTEND:20261216T110000Z\r\nSUMMARY:Imp2\r\n"
+                         "ORGANIZER:mailto:bob@example.com\r\n"
+                         "ATTENDEE:mailto:alice@localhost\r\n"
+                         "ATTENDEE:mailto:carol@example.com\r\n"
+                         "END:VEVENT\r\nEND:VCALENDAR\r\n";
+    CHECK(do_req("PUT", "/calA/imp2.ics", ev_att, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    CHECK(do_req("GET", "/calA/imp2.ics", NULL, &r) == DAV_OK);
+    CHECK(body_contains(&r, "ORGANIZER;SCHEDULE-STATUS"));
+    dav_response_free(&r);
+    /* organizer SCHEDULE-AGENT=NONE: no stamping at all */
+    const char *ev_att2 = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
+                          "BEGIN:VEVENT\r\nUID:imp-3@test\r\nDTSTAMP:20261215T120000Z\r\n"
+                          "DTSTART:20261216T100000Z\r\nDTEND:20261216T110000Z\r\nSUMMARY:Imp3\r\n"
+                          "ORGANIZER;SCHEDULE-AGENT=NONE:mailto:bob@example.com\r\n"
+                          "ATTENDEE:mailto:alice@localhost\r\n"
+                          "END:VEVENT\r\nEND:VCALENDAR\r\n";
+    CHECK(do_req("PUT", "/calA/imp3.ics", ev_att2, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    CHECK(do_req("GET", "/calA/imp3.ics", NULL, &r) == DAV_OK);
+    CHECK(!body_contains(&r, "SCHEDULE-STATUS"));
+    dav_response_free(&r);
+
+    /* schedule-tag merge on PUT: stored attendee PARTSTATs (except
+       the owner's row) merge into an incoming object sent with a
+       matching If-Schedule-Tag-Match */
+    const char *mg1 = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
+                      "BEGIN:VEVENT\r\nUID:mg-1@test\r\nDTSTAMP:20261215T120000Z\r\n"
+                      "DTSTART:20261216T100000Z\r\nDTEND:20261216T110000Z\r\nSUMMARY:Merge v1\r\n"
+                      "ORGANIZER:mailto:alice@localhost\r\n"
+                      "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:alice@localhost\r\n"
+                      "ATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@example.com\r\n"
+                      "END:VEVENT\r\nEND:VCALENDAR\r\n";
+    CHECK(do_req("PUT", "/calA/mg.ics", mg1, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    const char *mtag = dav_response_header(&r, "Schedule-Tag");
+    CHECK(mtag != NULL);
+    char mtag_copy[256];
+    snprintf(mtag_copy, sizeof(mtag_copy), "%s", mtag);
+    dav_response_free(&r);
+    const char *mg2 = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
+                      "BEGIN:VEVENT\r\nUID:mg-1@test\r\nDTSTAMP:20261215T120000Z\r\n"
+                      "DTSTART:20261216T100000Z\r\nDTEND:20261216T110000Z\r\nSUMMARY:Merge v2\r\n"
+                      "ORGANIZER:mailto:alice@localhost\r\n"
+                      "ATTENDEE;PARTSTAT=DECLINED:mailto:alice@localhost\r\n"
+                      "ATTENDEE:mailto:bob@example.com\r\n"
+                      "END:VEVENT\r\nEND:VCALENDAR\r\n";
+    char mline[512];
+    snprintf(mline, sizeof(mline), "If-Schedule-Tag-Match: %s", mtag_copy);
+    const char *mhdrs[] = {mline};
+    CHECK(do_req_h("PUT", "/calA/mg.ics", mg2, mhdrs, 1, &r) == DAV_OK);
+    CHECK(r.status == 204);
+    dav_response_free(&r);
+    CHECK(do_req("GET", "/calA/mg.ics", NULL, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    CHECK(body_contains(&r, "SUMMARY:Merge v2"));
+    CHECK(body_contains(&r,
+                        "PARTSTAT=DECLINED:mailto:alice@localhost")); /* owner row: incoming wins */
+    CHECK(body_contains(
+        &r, "PARTSTAT=ACCEPTED;SCHEDULE-STATUS")); /* bob: partstat merged back, then stamped */
+    dav_response_free(&r);
+
+    /* freebusy over a floating event in a zoned calendar: the
+       collection timezone (bare form, then TZID:-prefixed form)
+       converts the floating busy period to UTC */
+    CHECK(do_req("MKCALENDAR", "/tzcal", NULL, &r) == DAV_OK);
+    dav_response_free(&r);
+    const char *tz_ev = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
+                        "BEGIN:VEVENT\r\nUID:tz-1@test\r\nDTSTAMP:20261215T120000Z\r\n"
+                        "DTSTART:20261216T100000\r\nDTEND:20261216T110000\r\nSUMMARY:Floating\r\n"
+                        "END:VEVENT\r\nEND:VCALENDAR\r\n";
+    CHECK(do_req("PUT", "/tzcal/tz.ics", tz_ev, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    const char *fb_req =
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nMETHOD:REQUEST\r\n"
+        "BEGIN:VFREEBUSY\r\nUID:fb-tz@test\r\nDTSTAMP:20261215T120000Z\r\n"
+        "DTSTART:20261216T000000Z\r\nDTEND:20261217T000000Z\r\n"
+        "ORGANIZER:mailto:alice@localhost\r\n"
+        "ATTENDEE:mailto:alice@localhost\r\nEND:VFREEBUSY\r\nEND:VCALENDAR\r\n";
+    const char *pp_tz = "<?xml version=\"1.0\"?><D:propertyupdate xmlns:D=\"DAV:\" "
+                        "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:set><D:prop>"
+                        "<C:calendar-timezone>Europe/Berlin</C:calendar-timezone>"
+                        "</D:prop></D:set></D:propertyupdate>";
+    CHECK(do_req("PROPPATCH", "/tzcal", pp_tz, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    dav_response_free(&r);
+    CHECK(do_req("POST", "/outbox", fb_req, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    CHECK(body_contains(&r, "20261216T090000Z/20261216T100000Z"));
+    dav_response_free(&r);
+    /* TZID:-prefixed stored form (Radicale-style VTIMEZONE text) */
+    const char *pp_tz2 =
+        "<?xml version=\"1.0\"?><D:propertyupdate xmlns:D=\"DAV:\" "
+        "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:set><D:prop>"
+        "<C:calendar-timezone>BEGIN:VCALENDAR\r\nBEGIN:VTIMEZONE\r\nTZID:Europe/Berlin\r\n"
+        "END:VTIMEZONE\r\nEND:VCALENDAR</C:calendar-timezone>"
+        "</D:prop></D:set></D:propertyupdate>";
+    CHECK(do_req("PROPPATCH", "/tzcal", pp_tz2, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    dav_response_free(&r);
+    CHECK(do_req("POST", "/outbox", fb_req, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    CHECK(body_contains(&r, "20261216T090000Z/20261216T100000Z"));
+    dav_response_free(&r);
+
+    /* implicit delete handling: counterpart copy removed and the
+       deleted object filed in /inbox; Schedule-Reply: FALSE
+       suppresses both */
+    const char *del_ev = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
+                         "BEGIN:VEVENT\r\nUID:del-1@test\r\nDTSTAMP:20261215T120000Z\r\n"
+                         "DTSTART:20261216T100000Z\r\nDTEND:20261216T110000Z\r\nSUMMARY:Del\r\n"
+                         "ORGANIZER:mailto:alice@localhost\r\n"
+                         "ATTENDEE:mailto:bob@example.com\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    CHECK(do_req("PUT", "/calA/del.ics", del_ev, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    CHECK(do_req("PUT", "/calB/del.ics", del_ev, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    CHECK(do_req("DELETE", "/calA/del.ics", NULL, &r) == DAV_OK);
+    CHECK(r.status == 204);
+    dav_response_free(&r);
+    CHECK(do_req("GET", "/calB/del.ics", NULL, &r) == DAV_OK);
+    CHECK(r.status == 404); /* counterpart removed */
+    dav_response_free(&r);
+    CHECK(do_req("GET", "/inbox/sched-del-1-test.ics", NULL, &r) == DAV_OK);
+    CHECK(r.status == 200); /* deleted object filed */
+    dav_response_free(&r);
+    /* suppressed variant */
+    CHECK(do_req("PUT", "/calA/del.ics", del_ev, &r) == DAV_OK);
+    dav_response_free(&r);
+    CHECK(do_req("PUT", "/calB/del.ics", del_ev, &r) == DAV_OK);
+    dav_response_free(&r);
+    const char *sr[] = {"Schedule-Reply: FALSE"};
+    CHECK(do_req_h("DELETE", "/calA/del.ics", NULL, sr, 1, &r) == DAV_OK);
+    CHECK(r.status == 204);
+    dav_response_free(&r);
+    CHECK(do_req("GET", "/calB/del.ics", NULL, &r) == DAV_OK);
+    CHECK(r.status == 200); /* counterpart kept */
+    dav_response_free(&r);
+    CHECK(do_req("DELETE", "/calB/del.ics", NULL, &r) == DAV_OK);
+    dav_response_free(&r);
+
+    /* webcal feed conditionals: If-None-Match 304, HEAD empty */
+    CHECK(do_req("GET", "/calA", NULL, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    const char *wetag = dav_response_header(&r, "ETag");
+    CHECK(wetag != NULL && strncmp(wetag, "\"webcal-", 8) == 0);
+    char wetag_copy[128];
+    snprintf(wetag_copy, sizeof(wetag_copy), "%s", wetag);
+    dav_response_free(&r);
+    char wline[256];
+    snprintf(wline, sizeof(wline), "If-None-Match: %s", wetag_copy);
+    const char *wh[] = {wline};
+    CHECK(do_req_h("GET", "/calA", NULL, wh, 1, &r) == DAV_OK);
+    CHECK(r.status == 304);
+    dav_response_free(&r);
+    CHECK(do_req("HEAD", "/calA", NULL, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    CHECK(r.body.len == 0);
+    dav_response_free(&r);
+    /* GET on a plain collection stays 403 */
+    CHECK(do_req("MKCOL", "/plaincol", NULL, &r) == DAV_OK);
+    dav_response_free(&r);
+    CHECK(do_req("GET", "/plaincol", NULL, &r) == DAV_OK);
+    CHECK(r.status == 403);
+    dav_response_free(&r);
+
+    g_store = save;
+    dav_store_close(vs);
+    char cmd[512];
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
+    int rc = system(cmd);
+    (void)rc;
+    printf("scheduling2 ok\n");
+}
+
 int main(void) {
     char tmpl[] = "/tmp/alldav-davtest-XXXXXX";
     char *dir = mkdtemp(tmpl);
@@ -2177,7 +3583,12 @@ int main(void) {
     test_if_header_parser();
     test_locking_surface();
     test_fs_surface();
+    test_dav_shapes();
+    test_dav_api();
     test_vdir_dispatch();
+    test_dav_put_validation();
+    test_dav_mkcol_bodies();
+    test_dav_scheduling2();
 
     dav_store_close(g_store);
     char cmd[512];
