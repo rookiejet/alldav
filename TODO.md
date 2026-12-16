@@ -1,6 +1,6 @@
 # TODO - remaining work and non-goals
 
-Recorded 2026-12-15. Items are ordered by suggested sequence within
+Recorded 2026-12-15. Local commits through `4b87438` pushed to `github/main` 2026-12-15. Items are ordered by suggested sequence within
 each group, not by difficulty. `docs/gates.md` remains the authority
 for the gate's known exclusions; this file is the wider remaining-work
 list (gate exclusions included, since they are also targets).
@@ -53,12 +53,21 @@ list (gate exclusions included, since they are also targets).
 - ~~**Coverage reporting.**~~ **done 2026-12-16**: `stage_coverage`
   now emits per-library line percentages (ctest replay, gcc Debug
   build) into the gate log and `$WORK/logs/coverage.txt` (uploaded
-  by CI with the gate logs). Measured: 65.3% overall (7949/12168);
-  caps are davcore 57.4% (queries.c 25.1%, report.c 17.3% - those
-  paths are exercised by litmus/tester, not ctest), davcore-fs
-  61.8%, adical 65.4%. Remaining: ratchet areas to blocking as
-  each crosses its DESIGN Sec. 14 threshold (>=90% lines on
-  parsers/path/auth/sync), once replay coverage matches them.
+  by CI with the gate logs). Measured: 65.4% overall (7946/12155).
+- **Coverage goal (DESIGN Sec. 14 ratchet).** Targets: >=90% lines
+  on parsers, path handling, auth, and sync logic. Current replay
+  gaps: davcore 57.4% (queries.c 25.1%, report.c 17.3% - exercised
+  by litmus/tester, not ctest), davcore-fs 61.8%, adical 65.4%,
+  davxml 70.5%, lockdav 72.6%, davappauth 77.5%, nextcloud 77.5%,
+  davconfig 79.9%, alldav-util 81.1%. Ratchet plan, in order:
+  (1) lift ctest-replay coverage on `queries.c`/`report.c` with
+  dispatch-level unit tests so replay numbers approach litmus/
+  tester reach; (2) add unit tests for parser/path/auth/sync
+  holes (uri, xml, ldap/apppw, vdir sync); (3) once a library
+  crosses 90% on the replay metric, make that library blocking
+  in `stage_coverage` (fail below threshold, never below the
+  measured floor); (4) track floors in `docs/gates.md` so a
+  regression fails loudly instead of silently eroding.
 - ~~**clang-tidy widening.**~~ **done 2026-12-16 (first step)**:
   the gate now runs bugprone-branch-clone,
   bugprone-assignment-in-if-condition,

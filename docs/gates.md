@@ -79,10 +79,13 @@ visible in gate output, never silent):
   not fail the gate. The coverage stage emits per-library line
   percentages (ctest replay over the gcc Debug build) into the
   stage log and `$WORK/logs/coverage.txt`, which CI uploads with
-  the gate logs. Measured 2026-12-16: 65.3% overall (7949/12168
+  the gate logs. Measured 2026-12-16: 65.4% overall (7946/12155
   lines) - davcore-fs 61.8%, davcore 57.4%, adical 65.4%, vdir
-  67.5%, lockdav 72.6%, davxml 70.5%, nextcloud 77.3%,
-  davappauth 77.5%, alldav-util 81.1%, davconfig 79.9%.
+  67.5%, lockdav 72.6%, davxml 70.5%, nextcloud 77.5%,
+  davappauth 77.5%, alldav-util 81.1%, davconfig 79.9%. The
+  ratchet plan toward the Sec. 14 targets is in `TODO.md`
+  (lift replay coverage first; make a library blocking only
+  once it crosses 90% on the replay metric).
 - **clang-tidy scope** is narrowed from the full bugprone/cert
   families named in DESIGN Sec. 14. Measured (2026-12-16): the
   gate now also runs bugprone-branch-clone,
