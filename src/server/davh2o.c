@@ -2037,7 +2037,9 @@ static int proxy_try_parse(const unsigned char *buf, size_t len, proxy_state_t *
         tmp[hlen] = '\0';
         char proto[16], src[64], dst[64];
         int sport = 0, dport = 0;
-        if (sscanf(tmp, "PROXY %15s %63s %63s %d %d", proto, src, dst, &sport, &dport) < 3)
+        /* NOLINTNEXTLINE(bugprone-unchecked-string-to-number-conversion) count checked */
+        int nparsed = sscanf(tmp, "PROXY %15s %63s %63s %d %d", proto, src, dst, &sport, &dport);
+        if (nparsed < 3)
             return -1;
         if (strcmp(proto, "UNKNOWN") == 0) {
             st->family = AF_UNSPEC;

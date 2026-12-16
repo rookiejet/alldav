@@ -197,17 +197,19 @@ stage_tidy() {
     # core/deadcode families - and treats the rest as tracked debt,
     # recorded in docs/gates.md. Widen deliberately as debt clears.
     # bugprone widening (2026-12-16): branch-clone,
-    # assignment-in-if-condition, suspicious-string-compare and
-    # not-null-terminated-result now run as errors (sites fixed or
-    # NOLINTed with rationale). Still excluded as measured noise:
-    # signed-bitwise (138 hits on flag arithmetic), reserved-
-    # identifier (37 on _POSIX_C_SOURCE feature macros),
-    # easily-swappable-parameters (54), implicit-widening-of-
-    # multiplication-result (21, length-checked casts),
-    # unchecked-string-to-number-conversion (9, checked sscanf),
-    # and multi-level-implicit-pointer-conversion (49 idiomatic
+    # assignment-in-if-condition, suspicious-string-compare,
+    # not-null-terminated-result and
+    # unchecked-string-to-number-conversion now run as errors
+    # (sites fixed or NOLINTed with rationale; the atoi/atol env
+    # knobs in the test adapter became strtol). Still excluded
+    # as measured noise: signed-bitwise (138 hits on flag
+    # arithmetic), reserved-identifier (37 on _POSIX_C_SOURCE
+    # feature macros), easily-swappable-parameters (54),
+    # implicit-widening-of-multiplication-result (21,
+    # length-checked casts), and
+    # multi-level-implicit-pointer-conversion (49 idiomatic
     # realloc growth assignments left uncast by design).
-    checks='cert-env33-c,cert-msc30-c,cert-msc51-cpp,clang-analyzer-core.*,clang-analyzer-deadcode.*,bugprone-branch-clone,bugprone-assignment-in-if-condition,bugprone-suspicious-string-compare,bugprone-not-null-terminated-result'
+    checks='cert-env33-c,cert-msc30-c,cert-msc51-cpp,clang-analyzer-core.*,clang-analyzer-deadcode.*,bugprone-branch-clone,bugprone-assignment-in-if-condition,bugprone-suspicious-string-compare,bugprone-not-null-terminated-result,bugprone-unchecked-string-to-number-conversion'
     # shellcheck disable=SC2086
     clang-tidy -p build-clang -checks="$checks" -warnings-as-errors="$checks" \
         --header-filter='^((?!deps/).)*$' $files

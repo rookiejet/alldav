@@ -63,14 +63,20 @@ int main(int argc, char **argv) {
        would mean DAVLOG_ERROR and silence it). */
     opts.log_level = DAVLOG_INFO;
     const char *nw = getenv("ALLDAV_WORKERS");
-    if (nw && nw[0])
-        opts.workers = atoi(nw);
+    if (nw && nw[0]) {
+        long v = strtol(nw, NULL, 10);
+        opts.workers = v > 0 ? (int)v : 1;
+    }
     const char *njw = getenv("ALLDAV_JOB_WORKERS");
-    if (njw && njw[0])
-        opts.job_workers = atoi(njw);
+    if (njw && njw[0]) {
+        long v = strtol(njw, NULL, 10);
+        opts.job_workers = v > 0 ? (int)v : 1;
+    }
     const char *nqc = getenv("ALLDAV_JOB_QUEUE_CAPACITY");
-    if (nqc && nqc[0])
-        opts.job_queue_capacity = atol(nqc);
+    if (nqc && nqc[0]) {
+        long v = strtol(nqc, NULL, 10);
+        opts.job_queue_capacity = v > 0 ? v : 1;
+    }
     const char *nmb = getenv("ALLDAV_MAX_BODY");
     if (nmb && nmb[0]) {
         char *end = NULL;

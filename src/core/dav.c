@@ -1676,16 +1676,26 @@ static dav_err_t handle_get_head(dav_store_t *store, const dav_request_t *req, b
         }
         long long a = -1, b = -1;
         bool ok = false;
-        if (sscanf(spec, "%lld-%lld", &a, &b) == 2) {
+        /* NOLINTNEXTLINE(bugprone-unchecked-string-to-number-conversion) count checked */
+        int matched = sscanf(spec, "%lld-%lld", &a, &b);
+        if (matched == 2) {
             ok = true;
-        } else if (sscanf(spec, "%lld-", &a) == 1) {
-            ok = true;
-            b = (long long)(meta.size ? meta.size - 1 : 0);
-        } else if (sscanf(spec, "-%lld", &b) == 1 && b > 0) {
-            ok = true;
-            a = (long long)meta.size - b;
-            if (a < 0)
-                a = 0;
+        } else {
+            /* NOLINTNEXTLINE(bugprone-unchecked-string-to-number-conversion) count checked */
+            matched = sscanf(spec, "%lld-", &a);
+            if (matched == 1) {
+                ok = true;
+                b = (long long)(meta.size ? meta.size - 1 : 0);
+            } else {
+                /* NOLINTNEXTLINE(bugprone-unchecked-string-to-number-conversion) count checked */
+                matched = sscanf(spec, "-%lld", &b);
+                if (matched == 1 && b > 0) {
+                    ok = true;
+                    a = (long long)meta.size - b;
+                    if (a < 0)
+                        a = 0;
+                }
+            }
         }
         if (!ok || a < 0 || (uint64_t)a >= meta.size || b < a) {
             dav_meta_free(&meta);

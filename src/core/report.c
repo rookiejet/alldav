@@ -86,6 +86,7 @@ static bool parse_ical_time(const char *s, time_t *out) {
     if (!s)
         return false;
     int y, mo, d, h = 0, mi = 0, se = 0;
+    /* NOLINTNEXTLINE(bugprone-unchecked-string-to-number-conversion) count checked below */
     int n = sscanf(s, "%4d%2d%2dT%2d%2d%2d", &y, &mo, &d, &h, &mi, &se);
     if (n < 3)
         return false;
