@@ -751,6 +751,12 @@ static dav_err_t fs_mkcol(dav_store_t *s, const char *path) {
     return DAV_OK;
 }
 
+/* Sidecar cleanup helpers (defined below with the props code):
+   fs_remove uses them so a collection whose members carried dead
+   props can be rmdir'd after the members are gone. */
+static void sidecar_remove(fs_impl_t *im, const char *path);
+static int rm_tree_path(const char *dirpath, int depth);
+
 static dav_err_t fs_remove(dav_store_t *s, const char *path) {
     fs_impl_t *im = (fs_impl_t *)s->impl;
     char **segs = NULL;
@@ -775,15 +781,33 @@ static dav_err_t fs_remove(dav_store_t *s, const char *path) {
         return e == ENOENT ? DAV_ERR_NOTFOUND : DAV_ERR_IO;
     }
     int urc;
-    if (S_ISDIR(st.st_mode))
+    if (S_ISDIR(st.st_mode)) {
         urc = unlinkat(pfd, segs[n - 1], AT_REMOVEDIR);
-    else
+        if (urc != 0 && errno == ENOTEMPTY) {
+            /* The members are gone but their dead-prop sidecars
+               remain in <path>/.alldav.d (hidden from listings);
+               purge that internals tree and retry the rmdir. A
+               genuinely non-empty directory still fails. */
+            ad_buf_t pb;
+            ad_buf_init(&pb);
+            ad_buf_append_str(&pb, im->root);
+            ad_buf_append_str(&pb, path);
+            ad_buf_append_str(&pb, "/.alldav.d");
+            if (pb.data)
+                (void)rm_tree_path(pb.data, 0);
+            ad_buf_free(&pb);
+            urc = unlinkat(pfd, segs[n - 1], AT_REMOVEDIR);
+        }
+    } else {
         urc = unlinkat(pfd, segs[n - 1], 0);
+    }
     int e = errno;
     close(pfd);
     free_split(segs, copy);
     if (urc != 0)
         return e == ENOENT ? DAV_ERR_NOTFOUND : DAV_ERR_IO;
+    /* drop the removed resource's own dead-prop sidecar */
+    sidecar_remove(im, path);
     return DAV_OK;
 }
 
