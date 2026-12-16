@@ -768,6 +768,7 @@ dav_err_t dav_handle_lock(dav_store_t *store, const dav_request_t *req, dav_resp
         dav_meta_free(&pm);
         if (pe != DAV_OK) {
             free(owner);
+            dav_meta_free(&meta);
             return dav_err_resp(resp, 409, "D:parent-not-found");
         }
         dav_meta_t wm;
