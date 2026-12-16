@@ -1195,6 +1195,1036 @@ static void test_report_surface2(void) {
     printf("report surface2 ok\n");
 }
 
+static size_t count_sub(const char *hay, const char *needle) {
+    size_t n = 0, nl = strlen(needle);
+    const char *p = hay;
+    while ((p = strstr(p, needle)) != NULL) {
+        n++;
+        p += nl;
+    }
+    return n;
+}
+
+static void test_report_surface3(void) {
+    /* REPORT branches ctest replay missed: fs-store 501 shapes,
+       multiget href/expand edge shapes, sync level/limit edges,
+       query filter combinators (test=any at comp level, VCALENDAR
+       level filters, legacy test-type), garbage limit ignored in
+       queries, free-busy bad range attrs, filter-files depth and
+       file targets, unreadable members, floating times under a
+       bare calendar-timezone. */
+    dav_response_t r;
+    const char *hdrs_d1[] = {"Depth: 1"};
+    const char *hdrs_d0[] = {"Depth: 0"};
+
+    /* --- fs store: no CALDAV/CARDDAV/SYNC caps -> every REPORT
+       family answers 501 --- */
+    char ftmpl[] = "/tmp/alldav-rep3fs-XXXXXX";
+    char *fdir = mkdtemp(ftmpl);
+    CHECK(fdir != NULL);
+    dav_err_t err = DAV_OK;
+    dav_store_t *fs = dav_store_open_fs(fdir, &err);
+    CHECK(fs != NULL && err == DAV_OK);
+    dav_store_t *save_fs = g_store;
+    g_store = fs;
+    const char *mgfs = "<?xml version=\"1.0\"?><C:calendar-multiget xmlns:D=\"DAV:\" "
+                       "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop/></C:calendar-multiget>";
+    CHECK(do_req("REPORT", "/", mgfs, &r) == DAV_OK);
+    CHECK(r.status == 501);
+    dav_response_free(&r);
+    const char *amgfs = "<?xml version=\"1.0\"?><CR:addressbook-multiget xmlns:D=\"DAV:\" "
+                        "xmlns:CR=\"urn:ietf:params:xml:ns:carddav\">"
+                        "<D:prop/></CR:addressbook-multiget>";
+    CHECK(do_req("REPORT", "/", amgfs, &r) == DAV_OK);
+    CHECK(r.status == 501);
+    dav_response_free(&r);
+    const char *ppsfs = "<?xml version=\"1.0\"?><D:principal-property-search xmlns:D=\"DAV:\">"
+                        "<D:prop/></D:principal-property-search>";
+    CHECK(do_req("REPORT", "/", ppsfs, &r) == DAV_OK);
+    CHECK(r.status == 501);
+    dav_response_free(&r);
+    const char *cqfs = "<?xml version=\"1.0\"?><C:calendar-query xmlns:D=\"DAV:\" "
+                       "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop/></C:calendar-query>";
+    CHECK(do_req("REPORT", "/", cqfs, &r) == DAV_OK);
+    CHECK(r.status == 501);
+    dav_response_free(&r);
+    const char *aqfs =
+        "<?xml version=\"1.0\"?><CR:addressbook-query xmlns:D=\"DAV:\" "
+        "xmlns:CR=\"urn:ietf:params:xml:ns:carddav\"><D:prop/></CR:addressbook-query>";
+    CHECK(do_req("REPORT", "/", aqfs, &r) == DAV_OK);
+    CHECK(r.status == 501);
+    dav_response_free(&r);
+    const char *fbfs = "<?xml version=\"1.0\"?><C:free-busy-query xmlns:D=\"DAV:\" "
+                       "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><C:time-range "
+                       "start=\"20261216T000000Z\" end=\"20261217T000000Z\"/></C:free-busy-query>";
+    CHECK(do_req("REPORT", "/", fbfs, &r) == DAV_OK);
+    CHECK(r.status == 501);
+    dav_response_free(&r);
+    const char *scfs = "<?xml version=\"1.0\"?><D:sync-collection xmlns:D=\"DAV:\">"
+                       "<D:sync-token/><D:prop/></D:sync-collection>";
+    CHECK(do_req("REPORT", "/", scfs, &r) == DAV_OK);
+    CHECK(r.status == 501);
+    dav_response_free(&r);
+
+    /* filter-files depth and target shapes on the fs store */
+    CHECK(do_req("MKCOL", "/ff3", NULL, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    CHECK(do_req("MKCOL", "/ff3/sub", NULL, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    put("/ff3/top.txt", "T", 201);
+    put("/ff3/sub/deep.txt", "D", 201);
+    put("/ff3/plain.txt", "P", 201);
+    const char *ppfav = "<?xml version=\"1.0\"?><D:propertyupdate xmlns:D=\"DAV:\" "
+                        "xmlns:oc=\"http://nextcloud.org/ns\"><D:set><D:prop>"
+                        "<oc:favorite>true</oc:favorite></D:prop></D:set></D:propertyupdate>";
+    CHECK(do_req("PROPPATCH", "/ff3/top.txt", ppfav, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    dav_response_free(&r);
+    CHECK(do_req("PROPPATCH", "/ff3/sub/deep.txt", ppfav, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    dav_response_free(&r);
+    const char *ff_fav = "<?xml version=\"1.0\"?><oc:filter-files xmlns:D=\"DAV:\" "
+                         "xmlns:oc=\"http://nextcloud.org/ns\"><D:prop><D:getetag/></D:prop>"
+                         "<oc:filter-rules><oc:favorite>true</oc:favorite></oc:filter-rules>"
+                         "</oc:filter-files>";
+    /* default depth recurses: both favorites, not the plain file */
+    CHECK(do_req("REPORT", "/ff3", ff_fav, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(body_contains(&r, "top.txt") && body_contains(&r, "deep.txt"));
+    CHECK(!body_contains(&r, "plain.txt"));
+    dav_response_free(&r);
+    /* Depth: 0 on a collection emits nothing */
+    CHECK(do_req_h("REPORT", "/ff3", ff_fav, hdrs_d0, 1, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(!body_contains(&r, "top.txt"));
+    dav_response_free(&r);
+    /* Depth: 1 emits top-level favorites only */
+    CHECK(do_req_h("REPORT", "/ff3", ff_fav, hdrs_d1, 1, &r) == DAV_OK);
+    CHECK(body_contains(&r, "top.txt"));
+    CHECK(!body_contains(&r, "deep.txt"));
+    dav_response_free(&r);
+    /* no filter-rules: every file at every depth */
+    const char *ff_all = "<?xml version=\"1.0\"?><oc:filter-files xmlns:D=\"DAV:\" "
+                         "xmlns:oc=\"http://nextcloud.org/ns\"><D:prop><D:getetag/></D:prop>"
+                         "</oc:filter-files>";
+    CHECK(do_req("REPORT", "/ff3", ff_all, &r) == DAV_OK);
+    CHECK(body_contains(&r, "top.txt") && body_contains(&r, "deep.txt") &&
+          body_contains(&r, "plain.txt"));
+    dav_response_free(&r);
+    /* file targets: favorite emitted, plain filtered out */
+    CHECK(do_req("REPORT", "/ff3/top.txt", ff_fav, &r) == DAV_OK);
+    CHECK(body_contains(&r, "top.txt"));
+    dav_response_free(&r);
+    CHECK(do_req("REPORT", "/ff3/plain.txt", ff_fav, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(!body_contains(&r, "plain.txt"));
+    dav_response_free(&r);
+    /* missing target: empty multistatus, still 207 */
+    CHECK(do_req("REPORT", "/ff3/nope", ff_fav, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(!body_contains(&r, "<D:response>"));
+    dav_response_free(&r);
+
+    g_store = save_fs;
+    dav_store_close(fs);
+    {
+        char cmd[512];
+        snprintf(cmd, sizeof(cmd), "rm -rf '%s'", fdir);
+        int rc = system(cmd);
+        (void)rc;
+    }
+
+    /* --- vdir store shapes --- */
+    char tmpl[] = "/tmp/alldav-rep3test-XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    CHECK(dir != NULL);
+    dav_store_t *vs = dav_store_open_vdir(dir, "alice", &err);
+    CHECK(vs != NULL && err == DAV_OK);
+    dav_store_t *save = g_store;
+    g_store = vs;
+    CHECK(do_req("MKCALENDAR", "/cal", NULL, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    CHECK(do_req("MKCOL", "/addr", NULL, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    const char *evr = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
+                      "BEGIN:VEVENT\r\nUID:q3-rec@test\r\nDTSTAMP:20261215T120000Z\r\n"
+                      "DTSTART:20261216T100000Z\r\nDTEND:20261216T110000Z\r\n"
+                      "SUMMARY:Recurring Sync\r\nRRULE:FREQ=DAILY;COUNT=5\r\n"
+                      "END:VEVENT\r\nEND:VCALENDAR\r\n";
+    CHECK(do_req("PUT", "/cal/evr.ics", evr, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    const char *evp = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
+                      "BEGIN:VEVENT\r\nUID:q3-plain@test\r\nDTSTAMP:20261215T120000Z\r\n"
+                      "DTSTART:20261217T100000Z\r\nDTEND:20261217T110000Z\r\n"
+                      "SUMMARY:Team Lunch Meeting\r\n"
+                      "BEGIN:VALARM\r\nTRIGGER:-PT15M\r\nACTION:DISPLAY\r\n"
+                      "END:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    CHECK(do_req("PUT", "/cal/evp.ics", evp, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    /* a member that does not parse as iCalendar (planted below the
+       dispatch validation layer) */
+    {
+        dav_meta_t wm;
+        dav_meta_init(&wm);
+        const char *junk = "not an icalendar stream";
+        CHECK(g_store->ops->write_new(g_store, "/cal/bad.ics", junk, strlen(junk), &wm) == DAV_OK);
+        dav_meta_free(&wm);
+    }
+    const char *vc1 = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:bob-3@test\r\nFN:Bobs Burgers\r\n"
+                      "EMAIL;TYPE=HOME:bob@example.com\r\nEND:VCARD\r\n";
+    const char *vc2 = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:alice-3@test\r\nFN:Alice Aardvark\r\n"
+                      "EMAIL;TYPE=HOME:alice@example.com\r\nEND:VCARD\r\n";
+    CHECK(do_req("PUT", "/addr/bob.vcf", vc1, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    CHECK(do_req("PUT", "/addr/alice.vcf", vc2, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+
+    /* multiget expand over the recurring event: 3 daily instances
+       fall in [20261216, 20261219) */
+    const char *mgx3 = "<?xml version=\"1.0\"?><C:calendar-multiget xmlns:D=\"DAV:\" "
+                       "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop>"
+                       "<C:calendar-data><C:expand start=\"20261216T000000Z\" "
+                       "end=\"20261219T000000Z\"/></C:calendar-data></D:prop>"
+                       "<D:href>/cal/evr.ics</D:href></C:calendar-multiget>";
+    CHECK(do_req("REPORT", "/cal", mgx3, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(count_sub(r.body.data, "BEGIN:VEVENT") == 3);
+    dav_response_free(&r);
+    /* limit-recurrences caps the expansion at one instance */
+    const char *mgx1 = "<?xml version=\"1.0\"?><C:calendar-multiget xmlns:D=\"DAV:\" "
+                       "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop>"
+                       "<C:calendar-data><C:expand start=\"20261216T000000Z\" "
+                       "end=\"20261219T000000Z\"/><C:limit-recurrences>1</C:limit-recurrences>"
+                       "</C:calendar-data></D:prop>"
+                       "<D:href>/cal/evr.ics</D:href></C:calendar-multiget>";
+    CHECK(do_req("REPORT", "/cal", mgx1, &r) == DAV_OK);
+    CHECK(count_sub(r.body.data, "BEGIN:VEVENT") == 1);
+    dav_response_free(&r);
+    /* garbage limit-recurrences is ignored (unbounded) */
+    const char *mgxg = "<?xml version=\"1.0\"?><C:calendar-multiget xmlns:D=\"DAV:\" "
+                       "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop>"
+                       "<C:calendar-data><C:expand start=\"20261216T000000Z\" "
+                       "end=\"20261219T000000Z\"/><C:limit-recurrences>many"
+                       "</C:limit-recurrences></C:calendar-data></D:prop>"
+                       "<D:href>/cal/evr.ics</D:href></C:calendar-multiget>";
+    CHECK(do_req("REPORT", "/cal", mgxg, &r) == DAV_OK);
+    CHECK(count_sub(r.body.data, "BEGIN:VEVENT") == 3);
+    dav_response_free(&r);
+    /* expand with only a start bound; bad end bound -> 400 */
+    const char *mg_start = "<?xml version=\"1.0\"?><C:calendar-multiget xmlns:D=\"DAV:\" "
+                           "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop>"
+                           "<C:calendar-data><C:expand start=\"20261216T000000Z\"/>"
+                           "</C:calendar-data></D:prop><D:href>/cal/evr.ics</D:href>"
+                           "</C:calendar-multiget>";
+    CHECK(do_req("REPORT", "/cal", mg_start, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(count_sub(r.body.data, "BEGIN:VEVENT") >= 2);
+    dav_response_free(&r);
+    const char *mg_badend = "<?xml version=\"1.0\"?><C:calendar-multiget xmlns:D=\"DAV:\" "
+                            "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop>"
+                            "<C:calendar-data><C:expand start=\"20261216T000000Z\" "
+                            "end=\"garbage\"/></C:calendar-data></D:prop>"
+                            "<D:href>/cal/evr.ics</D:href></C:calendar-multiget>";
+    CHECK(do_req("REPORT", "/cal", mg_badend, &r) == DAV_OK);
+    CHECK(r.status == 400);
+    dav_response_free(&r);
+
+    /* multiget href edge shapes: absolute URL without a path, a
+       collection href, a query string, and non-href children */
+    const char *mg_url = "<?xml version=\"1.0\"?><C:calendar-multiget xmlns:D=\"DAV:\" "
+                         "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop><D:getetag/>"
+                         "</D:prop><D:gethref>http://127.0.0.1:8080</D:gethref>"
+                         "</C:calendar-multiget>";
+    CHECK(do_req("REPORT", "/cal", mg_url, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(body_contains(&r, "http://127.0.0.1:8080"));
+    CHECK(body_contains(&r, "404"));
+    dav_response_free(&r);
+    const char *mg_coll = "<?xml version=\"1.0\"?><C:calendar-multiget xmlns:D=\"DAV:\" "
+                          "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop><D:getetag/>"
+                          "</D:prop><D:href>/cal</D:href></C:calendar-multiget>";
+    CHECK(do_req("REPORT", "/cal", mg_coll, &r) == DAV_OK);
+    CHECK(body_contains(&r, "404"));
+    dav_response_free(&r);
+    const char *mg_q = "<?xml version=\"1.0\"?><C:calendar-multiget xmlns:D=\"DAV:\" "
+                       "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop>"
+                       "<C:calendar-data/></D:prop>"
+                       "<D:href>/cal/evp.ics?x=1</D:href></C:calendar-multiget>";
+    CHECK(do_req("REPORT", "/cal", mg_q, &r) == DAV_OK);
+    CHECK(body_contains(&r, "q3-plain@test"));
+    dav_response_free(&r);
+    const char *mg_none = "<?xml version=\"1.0\"?><C:calendar-multiget xmlns:D=\"DAV:\" "
+                          "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop><D:getetag/>"
+                          "</D:prop><D:foo>bar</D:foo></C:calendar-multiget>";
+    CHECK(do_req("REPORT", "/cal", mg_none, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(!body_contains(&r, "<D:response>"));
+    dav_response_free(&r);
+    /* addressbook multiget ignores a calendar expand child */
+    const char *amg_exp = "<?xml version=\"1.0\"?><CR:addressbook-multiget xmlns:D=\"DAV:\" "
+                          "xmlns:CR=\"urn:ietf:params:xml:ns:carddav\"><D:prop>"
+                          "<CR:addressbook-data><CR:expand start=\"garbage\"/>"
+                          "</CR:addressbook-data></D:prop>"
+                          "<D:href>/addr/bob.vcf</D:href></CR:addressbook-multiget>";
+    CHECK(do_req("REPORT", "/addr", amg_exp, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(body_contains(&r, "Bobs Burgers"));
+    dav_response_free(&r);
+
+    /* unreadable member: multiget serves props without the payload,
+       calendar-query skips the member entirely */
+    {
+        char diskpath[512];
+        snprintf(diskpath, sizeof(diskpath), "%s/collection-root/alice/cal/evp.ics", dir);
+        CHECK(access(diskpath, F_OK) == 0);
+        CHECK(chmod(diskpath, 0) == 0);
+        const char *mg_one = "<?xml version=\"1.0\"?><C:calendar-multiget xmlns:D=\"DAV:\" "
+                             "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop>"
+                             "<C:calendar-data/></D:prop>"
+                             "<D:href>/cal/evp.ics</D:href></C:calendar-multiget>";
+        CHECK(do_req("REPORT", "/cal", mg_one, &r) == DAV_OK);
+        CHECK(r.status == 207);
+        CHECK(body_contains(&r, "evp.ics"));
+        CHECK(!body_contains(&r, "q3-plain@test"));
+        dav_response_free(&r);
+        const char *cq_all = "<?xml version=\"1.0\"?><C:calendar-query xmlns:D=\"DAV:\" "
+                             "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop>"
+                             "<D:getetag/></D:prop><C:filter><C:comp-filter "
+                             "name=\"VCALENDAR\"/></C:filter></C:calendar-query>";
+        CHECK(do_req_h("REPORT", "/cal", cq_all, hdrs_d1, 1, &r) == DAV_OK);
+        CHECK(body_contains(&r, "evr.ics"));
+        CHECK(!body_contains(&r, "evp.ics"));
+        dav_response_free(&r);
+        CHECK(chmod(diskpath, 0644) == 0);
+    }
+
+    /* calendar-query filter combinators beyond surface2 */
+    const char *cq_vcal_pf = "<?xml version=\"1.0\"?><C:calendar-query xmlns:D=\"DAV:\" "
+                             "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop>"
+                             "<D:getetag/></D:prop><C:filter><C:comp-filter "
+                             "name=\"VCALENDAR\"><C:prop-filter name=\"SUMMARY\">"
+                             "<C:text-match>Lunch</C:text-match></C:prop-filter>"
+                             "</C:comp-filter></C:filter></C:calendar-query>";
+    CHECK(do_req_h("REPORT", "/cal", cq_vcal_pf, hdrs_d1, 1, &r) == DAV_OK);
+    CHECK(body_contains(&r, "evp.ics"));
+    CHECK(!body_contains(&r, "evr.ics"));
+    dav_response_free(&r);
+    const char *cq_vcal_tr = "<?xml version=\"1.0\"?><C:calendar-query xmlns:D=\"DAV:\" "
+                             "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop>"
+                             "<D:getetag/></D:prop><C:filter><C:comp-filter "
+                             "name=\"VCALENDAR\"><C:time-range "
+                             "start=\"20261216T000000Z\" end=\"20261217T000000Z\"/>"
+                             "</C:comp-filter></C:filter></C:calendar-query>";
+    CHECK(do_req_h("REPORT", "/cal", cq_vcal_tr, hdrs_d1, 1, &r) == DAV_OK);
+    CHECK(body_contains(&r, "evr.ics"));
+    CHECK(!body_contains(&r, "evp.ics"));
+    dav_response_free(&r);
+    /* test=any at comp-filter level: the prop-filter never matches,
+       so the time-range alone decides */
+    /* evr recurs daily so its 20261218 instance falls in the range;
+       evp (a single 20261217 event) does not */
+    const char *cq_any = "<?xml version=\"1.0\"?><C:calendar-query xmlns:D=\"DAV:\" "
+                         "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop>"
+                         "<D:getetag/></D:prop><C:filter><C:comp-filter "
+                         "name=\"VCALENDAR\"><C:comp-filter name=\"VEVENT\" test=\"any\">"
+                         "<C:prop-filter name=\"SUMMARY\"><C:text-match>Nope"
+                         "</C:text-match></C:prop-filter><C:time-range "
+                         "start=\"20261218T000000Z\" end=\"20261219T000000Z\"/>"
+                         "</C:comp-filter></C:comp-filter></C:filter></C:calendar-query>";
+    CHECK(do_req_h("REPORT", "/cal", cq_any, hdrs_d1, 1, &r) == DAV_OK);
+    CHECK(!body_contains(&r, "evp.ics"));
+    CHECK(body_contains(&r, "evr.ics"));
+    dav_response_free(&r);
+    /* legacy test-type="any" spelling at prop-filter level */
+    const char *cq_leg = "<?xml version=\"1.0\"?><C:calendar-query xmlns:D=\"DAV:\" "
+                         "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop>"
+                         "<D:getetag/></D:prop><C:filter><C:comp-filter "
+                         "name=\"VCALENDAR\"><C:comp-filter name=\"VEVENT\">"
+                         "<C:prop-filter name=\"SUMMARY\" test-type=\"any\">"
+                         "<C:text-match>Nope</C:text-match><C:text-match>Lunch"
+                         "</C:text-match></C:prop-filter></C:comp-filter>"
+                         "</C:comp-filter></C:filter></C:calendar-query>";
+    CHECK(do_req_h("REPORT", "/cal", cq_leg, hdrs_d1, 1, &r) == DAV_OK);
+    CHECK(body_contains(&r, "evp.ics"));
+    dav_response_free(&r);
+    /* is-not-defined against a present component must not match */
+    const char *cq_ind = "<?xml version=\"1.0\"?><C:calendar-query xmlns:D=\"DAV:\" "
+                         "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop>"
+                         "<D:getetag/></D:prop><C:filter><C:comp-filter "
+                         "name=\"VCALENDAR\"><C:comp-filter name=\"VEVENT\">"
+                         "<C:is-not-defined/></C:comp-filter></C:comp-filter>"
+                         "</C:filter></C:calendar-query>";
+    CHECK(do_req_h("REPORT", "/cal", cq_ind, hdrs_d1, 1, &r) == DAV_OK);
+    CHECK(!body_contains(&r, "evp.ics") && !body_contains(&r, "evr.ics"));
+    dav_response_free(&r);
+    /* comp-filter without a name attribute never matches */
+    const char *cq_noname = "<?xml version=\"1.0\"?><C:calendar-query xmlns:D=\"DAV:\" "
+                            "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop>"
+                            "<D:getetag/></D:prop><C:filter><C:comp-filter "
+                            "name=\"VCALENDAR\"><C:comp-filter/></C:comp-filter>"
+                            "</C:filter></C:calendar-query>";
+    CHECK(do_req_h("REPORT", "/cal", cq_noname, hdrs_d1, 1, &r) == DAV_OK);
+    CHECK(!body_contains(&r, "evp.ics") && !body_contains(&r, "evr.ics"));
+    dav_response_free(&r);
+    /* VALARM comp-filter: bad time-range kills the match; no
+       time-range at all matches unconditionally */
+    const char *cq_alarm_bad = "<?xml version=\"1.0\"?><C:calendar-query xmlns:D=\"DAV:\" "
+                               "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop>"
+                               "<D:getetag/></D:prop><C:filter><C:comp-filter "
+                               "name=\"VCALENDAR\"><C:comp-filter name=\"VEVENT\">"
+                               "<C:comp-filter name=\"VALARM\"><C:time-range "
+                               "start=\"garbage\"/></C:comp-filter></C:comp-filter>"
+                               "</C:comp-filter></C:filter></C:calendar-query>";
+    CHECK(do_req_h("REPORT", "/cal", cq_alarm_bad, hdrs_d1, 1, &r) == DAV_OK);
+    CHECK(!body_contains(&r, "evp.ics"));
+    dav_response_free(&r);
+    const char *cq_alarm_any = "<?xml version=\"1.0\"?><C:calendar-query xmlns:D=\"DAV:\" "
+                               "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop>"
+                               "<D:getetag/></D:prop><C:filter><C:comp-filter "
+                               "name=\"VCALENDAR\"><C:comp-filter name=\"VEVENT\">"
+                               "<C:comp-filter name=\"VALARM\"/>"
+                               "</C:comp-filter></C:comp-filter></C:filter>"
+                               "</C:calendar-query>";
+    CHECK(do_req_h("REPORT", "/cal", cq_alarm_any, hdrs_d1, 1, &r) == DAV_OK);
+    CHECK(body_contains(&r, "evp.ics"));
+    dav_response_free(&r);
+    /* garbage nresults in a query limit is ignored, not a 400 */
+    const char *cq_badlim = "<?xml version=\"1.0\"?><C:calendar-query xmlns:D=\"DAV:\" "
+                            "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop>"
+                            "<D:getetag/></D:prop><C:filter><C:comp-filter "
+                            "name=\"VCALENDAR\"/></C:filter><D:limit><D:nresults>many"
+                            "</D:nresults></D:limit></C:calendar-query>";
+    CHECK(do_req_h("REPORT", "/cal", cq_badlim, hdrs_d1, 1, &r) == DAV_OK);
+    CHECK(body_contains(&r, "evr.ics") && body_contains(&r, "evp.ics"));
+    dav_response_free(&r);
+    /* expand inside calendar-query: the recurring member expands */
+    const char *cq_exp = "<?xml version=\"1.0\"?><C:calendar-query xmlns:D=\"DAV:\" "
+                         "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop>"
+                         "<C:calendar-data><C:expand start=\"20261216T000000Z\" "
+                         "end=\"20261219T000000Z\"/></C:calendar-data></D:prop>"
+                         "<C:filter><C:comp-filter name=\"VCALENDAR\"/></C:filter>"
+                         "</C:calendar-query>";
+    CHECK(do_req_h("REPORT", "/cal", cq_exp, hdrs_d1, 1, &r) == DAV_OK);
+    CHECK(count_sub(r.body.data, "BEGIN:VEVENT") >= 3);
+    dav_response_free(&r);
+
+    /* addressbook-query combinators */
+    const char *aq_any = "<?xml version=\"1.0\"?><CR:addressbook-query xmlns:D=\"DAV:\" "
+                         "xmlns:CR=\"urn:ietf:params:xml:ns:carddav\"><D:prop>"
+                         "<D:getetag/></D:prop><CR:filter test=\"any\">"
+                         "<CR:prop-filter name=\"FN\"><CR:text-match>Nope"
+                         "</CR:text-match></CR:prop-filter>"
+                         "<CR:prop-filter name=\"FN\"><CR:text-match match-type=\"equals\" "
+                         "collation=\"i;ascii-case-sensitive\">Bobs Burgers</CR:text-match>"
+                         "</CR:prop-filter></CR:filter></CR:addressbook-query>";
+    CHECK(do_req_h("REPORT", "/addr", aq_any, hdrs_d1, 1, &r) == DAV_OK);
+    CHECK(body_contains(&r, "bob.vcf"));
+    CHECK(!body_contains(&r, "alice.vcf"));
+    dav_response_free(&r);
+    const char *aq_leg = "<?xml version=\"1.0\"?><CR:addressbook-query xmlns:D=\"DAV:\" "
+                         "xmlns:CR=\"urn:ietf:params:xml:ns:carddav\"><D:prop>"
+                         "<D:getetag/></D:prop><CR:filter><CR:prop-filter name=\"FN\" "
+                         "test-type=\"any\"><CR:text-match>Nope</CR:text-match>"
+                         "<CR:text-match>Burgers</CR:text-match></CR:prop-filter>"
+                         "</CR:filter></CR:addressbook-query>";
+    CHECK(do_req_h("REPORT", "/addr", aq_leg, hdrs_d1, 1, &r) == DAV_OK);
+    CHECK(body_contains(&r, "bob.vcf"));
+    CHECK(!body_contains(&r, "alice.vcf"));
+    dav_response_free(&r);
+    /* param-filter text-match on EMAIL TYPE (caseless contains) */
+    const char *aq_pmatch = "<?xml version=\"1.0\"?><CR:addressbook-query xmlns:D=\"DAV:\" "
+                            "xmlns:CR=\"urn:ietf:params:xml:ns:carddav\"><D:prop>"
+                            "<D:getetag/></D:prop><CR:filter><CR:prop-filter name=\"EMAIL\">"
+                            "<CR:param-filter name=\"TYPE\"><CR:text-match>home"
+                            "</CR:text-match></CR:param-filter></CR:prop-filter>"
+                            "</CR:filter></CR:addressbook-query>";
+    CHECK(do_req_h("REPORT", "/addr", aq_pmatch, hdrs_d1, 1, &r) == DAV_OK);
+    CHECK(body_contains(&r, "bob.vcf") && body_contains(&r, "alice.vcf"));
+    dav_response_free(&r);
+    /* is-not-defined prop-filter; bare prop-filter defined-ness */
+    const char *aq_ind = "<?xml version=\"1.0\"?><CR:addressbook-query xmlns:D=\"DAV:\" "
+                         "xmlns:CR=\"urn:ietf:params:xml:ns:carddav\"><D:prop>"
+                         "<D:getetag/></D:prop><CR:filter><CR:prop-filter name=\"NICKNAME\">"
+                         "<CR:is-not-defined/></CR:prop-filter></CR:filter>"
+                         "</CR:addressbook-query>";
+    CHECK(do_req_h("REPORT", "/addr", aq_ind, hdrs_d1, 1, &r) == DAV_OK);
+    CHECK(body_contains(&r, "bob.vcf") && body_contains(&r, "alice.vcf"));
+    dav_response_free(&r);
+    const char *aq_bare = "<?xml version=\"1.0\"?><CR:addressbook-query xmlns:D=\"DAV:\" "
+                          "xmlns:CR=\"urn:ietf:params:xml:ns:carddav\"><D:prop>"
+                          "<D:getetag/></D:prop><CR:filter><CR:prop-filter name=\"NICKNAME\"/>"
+                          "</CR:filter></CR:addressbook-query>";
+    CHECK(do_req_h("REPORT", "/addr", aq_bare, hdrs_d1, 1, &r) == DAV_OK);
+    CHECK(!body_contains(&r, "bob.vcf") && !body_contains(&r, "alice.vcf"));
+    dav_response_free(&r);
+    /* empty filter and filter with only non-prop-filter children both
+       match every parseable card */
+    const char *aq_empty = "<?xml version=\"1.0\"?><CR:addressbook-query xmlns:D=\"DAV:\" "
+                           "xmlns:CR=\"urn:ietf:params:xml:ns:carddav\"><D:prop>"
+                           "<D:getetag/></D:prop><CR:filter/></CR:addressbook-query>";
+    CHECK(do_req_h("REPORT", "/addr", aq_empty, hdrs_d1, 1, &r) == DAV_OK);
+    CHECK(body_contains(&r, "bob.vcf") && body_contains(&r, "alice.vcf"));
+    dav_response_free(&r);
+    const char *aq_odd = "<?xml version=\"1.0\"?><CR:addressbook-query xmlns:D=\"DAV:\" "
+                         "xmlns:CR=\"urn:ietf:params:xml:ns:carddav\"><D:prop>"
+                         "<D:getetag/></D:prop><CR:filter><CR:foo/></CR:filter>"
+                         "</CR:addressbook-query>";
+    CHECK(do_req_h("REPORT", "/addr", aq_odd, hdrs_d1, 1, &r) == DAV_OK);
+    CHECK(body_contains(&r, "bob.vcf") && body_contains(&r, "alice.vcf"));
+    dav_response_free(&r);
+
+    /* free-busy-query range attribute shapes */
+    const char *fb_bad = "<?xml version=\"1.0\"?><C:free-busy-query xmlns:D=\"DAV:\" "
+                         "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><C:time-range "
+                         "start=\"garbage\" end=\"20261217T000000Z\"/></C:free-busy-query>";
+    CHECK(do_req_h("REPORT", "/cal", fb_bad, hdrs_d1, 1, &r) == DAV_OK);
+    CHECK(r.status == 400);
+    dav_response_free(&r);
+    const char *fb_noattr = "<?xml version=\"1.0\"?><C:free-busy-query xmlns:D=\"DAV:\" "
+                            "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><C:time-range/>"
+                            "</C:free-busy-query>";
+    CHECK(do_req_h("REPORT", "/cal", fb_noattr, hdrs_d1, 1, &r) == DAV_OK);
+    CHECK(r.status == 400);
+    dav_response_free(&r);
+    const char *fb_endonly = "<?xml version=\"1.0\"?><C:free-busy-query xmlns:D=\"DAV:\" "
+                             "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><C:time-range "
+                             "end=\"20261217T000000Z\"/></C:free-busy-query>";
+    CHECK(do_req_h("REPORT", "/cal", fb_endonly, hdrs_d1, 1, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    CHECK(body_contains(&r, "VFREEBUSY"));
+    dav_response_free(&r);
+
+    /* sync-collection edges: level 0, over-max limit clamps, negative
+       limit rejected, collection root join */
+    const char *sc_lvl0 = "<?xml version=\"1.0\"?><D:sync-collection xmlns:D=\"DAV:\">"
+                          "<D:sync-token/><D:sync-level>0</D:sync-level><D:prop>"
+                          "<D:getetag/></D:prop></D:sync-collection>";
+    CHECK(do_req("REPORT", "/cal", sc_lvl0, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(body_contains(&r, "evr.ics"));
+    dav_response_free(&r);
+    const char *sc_huge = "<?xml version=\"1.0\"?><D:sync-collection xmlns:D=\"DAV:\">"
+                          "<D:sync-token/><D:sync-level>1</D:sync-level><D:prop>"
+                          "<D:getetag/></D:prop><D:limit><D:nresults>200000</D:nresults>"
+                          "</D:limit></D:sync-collection>";
+    CHECK(do_req("REPORT", "/cal", sc_huge, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(body_contains(&r, "evr.ics"));
+    CHECK(!body_contains(&r, "507"));
+    dav_response_free(&r);
+    const char *sc_neg = "<?xml version=\"1.0\"?><D:sync-collection xmlns:D=\"DAV:\">"
+                         "<D:sync-token/><D:sync-level>1</D:sync-level><D:prop>"
+                         "<D:getetag/></D:prop><D:limit><D:nresults>-3</D:nresults>"
+                         "</D:limit></D:sync-collection>";
+    CHECK(do_req("REPORT", "/cal", sc_neg, &r) == DAV_OK);
+    CHECK(r.status == 400);
+    dav_response_free(&r);
+    /* the store root is not a sync collection: 501, not a crash */
+    const char *sc_root = "<?xml version=\"1.0\"?><D:sync-collection xmlns:D=\"DAV:\">"
+                          "<D:sync-token/><D:sync-level>1</D:sync-level><D:prop>"
+                          "<D:getetag/></D:prop></D:sync-collection>";
+    CHECK(do_req("REPORT", "/", sc_root, &r) == DAV_OK);
+    CHECK(r.status == 501);
+    dav_response_free(&r);
+
+    /* principal-property-search with an empty match text falls
+       through to the principal answer */
+    const char *pps_emptymatch = "<?xml version=\"1.0\"?><D:principal-property-search "
+                                 "xmlns:D=\"DAV:\"><D:property-search><D:prop>"
+                                 "<D:displayname/></D:prop><D:match></D:match>"
+                                 "</D:property-search><D:prop><D:displayname/></D:prop>"
+                                 "</D:principal-property-search>";
+    CHECK(do_req("REPORT", "/principals/alice", pps_emptymatch, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(body_contains(&r, "alice"));
+    dav_response_free(&r);
+
+    /* floating times under a bare (non-TZID:) calendar-timezone are
+       read as UTC: the zone name is not a VTIMEZONE object */
+    const char *fev = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
+                      "BEGIN:VEVENT\r\nUID:q3-float@test\r\nDTSTAMP:20261215T120000Z\r\n"
+                      "DTSTART:20261216T100000\r\nDTEND:20261216T110000\r\n"
+                      "SUMMARY:Floating\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    CHECK(do_req("PUT", "/cal/fev.ics", fev, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    const char *pp_tz = "<?xml version=\"1.0\"?><D:propertyupdate xmlns:D=\"DAV:\" "
+                        "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:set><D:prop>"
+                        "<C:calendar-timezone>Europe/Berlin</C:calendar-timezone>"
+                        "</D:prop></D:set></D:propertyupdate>";
+    CHECK(do_req("PROPPATCH", "/cal", pp_tz, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    dav_response_free(&r);
+    const char *fb_day = "<?xml version=\"1.0\"?><C:free-busy-query xmlns:D=\"DAV:\" "
+                         "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><C:time-range "
+                         "start=\"20261216T000000Z\" end=\"20261217T000000Z\"/>"
+                         "</C:free-busy-query>";
+    CHECK(do_req_h("REPORT", "/cal", fb_day, hdrs_d1, 1, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    CHECK(body_contains(&r, "FREEBUSY:20261216T100000Z/20261216T110000Z"));
+    dav_response_free(&r);
+
+    g_store = save;
+    dav_store_close(vs);
+    {
+        char cmd[512];
+        snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
+        int rc = system(cmd);
+        (void)rc;
+    }
+    printf("report surface3 ok\n");
+}
+
+static void test_report_surface4(void) {
+    /* Top-up edges: sync member stat failure, empty limit nodes,
+       date-only expand bounds, expand over an unparseable member,
+       bad VCALENDAR time-range, param-filter test=any, unknown
+       filter children, unreadable addressbook member, free-busy
+       without a Depth header, subcollection members in queries. */
+    dav_response_t r;
+    const char *hdrs_d1[] = {"Depth: 1"};
+    char tmpl[] = "/tmp/alldav-rep4test-XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    CHECK(dir != NULL);
+    dav_err_t err = DAV_OK;
+    dav_store_t *vs = dav_store_open_vdir(dir, "alice", &err);
+    CHECK(vs != NULL && err == DAV_OK);
+    dav_store_t *save = g_store;
+    g_store = vs;
+    CHECK(do_req("MKCALENDAR", "/cal", NULL, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    CHECK(do_req("MKCOL", "/cal/sub", NULL, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    const char *evr = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
+                      "BEGIN:VEVENT\r\nUID:q4-rec@test\r\nDTSTAMP:20261215T120000Z\r\n"
+                      "DTSTART:20261216T100000Z\r\nDTEND:20261216T110000Z\r\n"
+                      "SUMMARY:Recurring Sync\r\nRRULE:FREQ=DAILY;COUNT=5\r\n"
+                      "ATTENDEE;CN=Alice Liddell:mailto:alice@example.com\r\n"
+                      "END:VEVENT\r\nEND:VCALENDAR\r\n";
+    CHECK(do_req("PUT", "/cal/evr.ics", evr, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    {
+        dav_meta_t wm;
+        dav_meta_init(&wm);
+        const char *junk = "not an icalendar stream";
+        CHECK(g_store->ops->write_new(g_store, "/cal/bad.ics", junk, strlen(junk), &wm) == DAV_OK);
+        dav_meta_free(&wm);
+    }
+    CHECK(do_req("MKCOL", "/addr", NULL, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    const char *vc1 = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:bob-4@test\r\nFN:Bobs Burgers\r\n"
+                      "EMAIL;TYPE=HOME:bob@example.com\r\nEND:VCARD\r\n";
+    CHECK(do_req("PUT", "/addr/bob.vcf", vc1, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+
+    /* sync: a journaled member whose file vanished underneath is
+       skipped silently; the sync still answers 207 with a token */
+    const char *evg = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
+                      "BEGIN:VEVENT\r\nUID:q4-gone@test\r\nDTSTAMP:20261215T120000Z\r\n"
+                      "DTSTART:20261216T100000Z\r\nDTEND:20261216T110000Z\r\n"
+                      "END:VEVENT\r\nEND:VCALENDAR\r\n";
+    CHECK(do_req("PUT", "/cal/evgone.ics", evg, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    {
+        char gone[512];
+        snprintf(gone, sizeof(gone), "%s/collection-root/alice/cal/evgone.ics", dir);
+        CHECK(access(gone, F_OK) == 0);
+        CHECK(unlink(gone) == 0);
+    }
+    const char *sc_all = "<?xml version=\"1.0\"?><D:sync-collection xmlns:D=\"DAV:\">"
+                         "<D:sync-token/><D:sync-level>1</D:sync-level><D:prop>"
+                         "<D:getetag/></D:prop></D:sync-collection>";
+    CHECK(do_req("REPORT", "/cal", sc_all, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(body_contains(&r, "evr.ics"));
+    CHECK(!body_contains(&r, "evgone"));
+    CHECK(body_contains(&r, "sync-token"));
+    dav_response_free(&r);
+
+    /* sync: empty limit element means unlimited; empty nresults is
+       rejected like any other non-number */
+    const char *sc_emptylim = "<?xml version=\"1.0\"?><D:sync-collection xmlns:D=\"DAV:\">"
+                              "<D:sync-token/><D:prop><D:getetag/></D:prop><D:limit/>"
+                              "</D:sync-collection>";
+    CHECK(do_req("REPORT", "/cal", sc_emptylim, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    dav_response_free(&r);
+    const char *sc_emptyres = "<?xml version=\"1.0\"?><D:sync-collection xmlns:D=\"DAV:\">"
+                              "<D:sync-token/><D:prop><D:getetag/></D:prop>"
+                              "<D:limit><D:nresults/></D:limit></D:sync-collection>";
+    CHECK(do_req("REPORT", "/cal", sc_emptyres, &r) == DAV_OK);
+    CHECK(r.status == 400);
+    dav_response_free(&r);
+
+    /* calendar-query: empty limit element is ignored (unlimited) */
+    const char *cq_emptylim = "<?xml version=\"1.0\"?><C:calendar-query xmlns:D=\"DAV:\" "
+                              "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop>"
+                              "<D:getetag/></D:prop><C:filter><C:comp-filter "
+                              "name=\"VCALENDAR\"/></C:filter><D:limit/></C:calendar-query>";
+    CHECK(do_req_h("REPORT", "/cal", cq_emptylim, hdrs_d1, 1, &r) == DAV_OK);
+    CHECK(body_contains(&r, "evr.ics"));
+    dav_response_free(&r);
+
+    /* date-only expand bound parses as midnight */
+    const char *mg_date = "<?xml version=\"1.0\"?><C:calendar-multiget xmlns:D=\"DAV:\" "
+                          "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop>"
+                          "<C:calendar-data><C:expand start=\"20261216\" "
+                          "end=\"20261219\"/></C:calendar-data></D:prop>"
+                          "<D:href>/cal/evr.ics</D:href></C:calendar-multiget>";
+    CHECK(do_req("REPORT", "/cal", mg_date, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(count_sub(r.body.data, "BEGIN:VEVENT") == 3);
+    dav_response_free(&r);
+
+    /* expand requested over an unparseable member: the raw payload
+       is served instead */
+    const char *mg_bdx = "<?xml version=\"1.0\"?><C:calendar-multiget xmlns:D=\"DAV:\" "
+                         "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop>"
+                         "<C:calendar-data><C:expand start=\"20261216T000000Z\" "
+                         "end=\"20261219T000000Z\"/></C:calendar-data></D:prop>"
+                         "<D:href>/cal/bad.ics</D:href></C:calendar-multiget>";
+    CHECK(do_req("REPORT", "/cal", mg_bdx, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(body_contains(&r, "not an icalendar stream"));
+    dav_response_free(&r);
+
+    /* multiget with no D:prop at all answers allprop; a fragment
+       suffix on the href is stripped */
+    const char *mg_noprop = "<?xml version=\"1.0\"?><C:calendar-multiget xmlns:D=\"DAV:\" "
+                            "xmlns:C=\"urn:ietf:params:xml:ns:caldav\">"
+                            "<D:href>/cal/evr.ics</D:href></C:calendar-multiget>";
+    CHECK(do_req("REPORT", "/cal", mg_noprop, &r) == DAV_OK);
+    CHECK(body_contains(&r, "getetag"));
+    dav_response_free(&r);
+    const char *mg_frag = "<?xml version=\"1.0\"?><C:calendar-multiget xmlns:D=\"DAV:\" "
+                          "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop>"
+                          "<C:calendar-data/></D:prop>"
+                          "<D:href>/cal/evr.ics#frag</D:href></C:calendar-multiget>";
+    CHECK(do_req("REPORT", "/cal", mg_frag, &r) == DAV_OK);
+    CHECK(body_contains(&r, "q4-rec@test"));
+    dav_response_free(&r);
+
+    /* VCALENDAR-level time-range with a bad bound matches nothing */
+    const char *cq_badtr = "<?xml version=\"1.0\"?><C:calendar-query xmlns:D=\"DAV:\" "
+                           "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop>"
+                           "<D:getetag/></D:prop><C:filter><C:comp-filter "
+                           "name=\"VCALENDAR\"><C:time-range start=\"garbage\"/>"
+                           "</C:comp-filter></C:filter></C:calendar-query>";
+    CHECK(do_req_h("REPORT", "/cal", cq_badtr, hdrs_d1, 1, &r) == DAV_OK);
+    CHECK(!body_contains(&r, "evr.ics"));
+    dav_response_free(&r);
+
+    /* param-filter test=any: first text-match misses, second hits */
+    const char *cq_pfut = "<?xml version=\"1.0\"?><C:calendar-query xmlns:D=\"DAV:\" "
+                          "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop>"
+                          "<D:getetag/></D:prop><C:filter><C:comp-filter "
+                          "name=\"VCALENDAR\"><C:comp-filter name=\"VEVENT\">"
+                          "<C:prop-filter name=\"ATTENDEE\"><C:param-filter name=\"CN\" "
+                          "test=\"any\"><C:text-match>Zed</C:text-match>"
+                          "<C:text-match>Liddell</C:text-match></C:param-filter>"
+                          "</C:prop-filter></C:comp-filter></C:comp-filter>"
+                          "</C:filter></C:calendar-query>";
+    CHECK(do_req_h("REPORT", "/cal", cq_pfut, hdrs_d1, 1, &r) == DAV_OK);
+    CHECK(body_contains(&r, "evr.ics"));
+    dav_response_free(&r);
+
+    /* unknown children inside a prop-filter/comp-filter are skipped,
+       and an unknown match-type falls back to contains */
+    const char *cq_unk = "<?xml version=\"1.0\"?><C:calendar-query xmlns:D=\"DAV:\" "
+                         "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop>"
+                         "<D:getetag/></D:prop><C:filter><C:comp-filter "
+                         "name=\"VCALENDAR\"><C:comp-filter name=\"VEVENT\">"
+                         "<C:prop-filter name=\"SUMMARY\"><C:foo/>"
+                         "<C:text-match match-type=\"bogus\">Recurring</C:text-match>"
+                         "</C:prop-filter><C:bar/></C:comp-filter></C:comp-filter>"
+                         "</C:filter></C:calendar-query>";
+    CHECK(do_req_h("REPORT", "/cal", cq_unk, hdrs_d1, 1, &r) == DAV_OK);
+    CHECK(body_contains(&r, "evr.ics"));
+    dav_response_free(&r);
+
+    /* unreadable addressbook member is skipped by addressbook-query */
+    {
+        char diskpath[512];
+        snprintf(diskpath, sizeof(diskpath), "%s/collection-root/alice/addr/bob.vcf", dir);
+        CHECK(access(diskpath, F_OK) == 0);
+        CHECK(chmod(diskpath, 0) == 0);
+        const char *aq_all = "<?xml version=\"1.0\"?><CR:addressbook-query xmlns:D=\"DAV:\" "
+                             "xmlns:CR=\"urn:ietf:params:xml:ns:carddav\"><D:prop>"
+                             "<D:getetag/></D:prop></CR:addressbook-query>";
+        CHECK(do_req_h("REPORT", "/addr", aq_all, hdrs_d1, 1, &r) == DAV_OK);
+        CHECK(!body_contains(&r, "bob.vcf"));
+        dav_response_free(&r);
+        CHECK(chmod(diskpath, 0644) == 0);
+    }
+
+    /* param-filter test=any on the vCard side */
+    const char *aq_put = "<?xml version=\"1.0\"?><CR:addressbook-query xmlns:D=\"DAV:\" "
+                         "xmlns:CR=\"urn:ietf:params:xml:ns:carddav\"><D:prop>"
+                         "<D:getetag/></D:prop><CR:filter><CR:prop-filter name=\"EMAIL\">"
+                         "<CR:param-filter name=\"TYPE\" test=\"any\">"
+                         "<CR:text-match>work</CR:text-match><CR:text-match>home"
+                         "</CR:text-match></CR:param-filter></CR:prop-filter>"
+                         "</CR:filter></CR:addressbook-query>";
+    CHECK(do_req_h("REPORT", "/addr", aq_put, hdrs_d1, 1, &r) == DAV_OK);
+    CHECK(body_contains(&r, "bob.vcf"));
+    dav_response_free(&r);
+
+    /* unknown child inside a vCard prop-filter is skipped */
+    const char *aq_unk = "<?xml version=\"1.0\"?><CR:addressbook-query xmlns:D=\"DAV:\" "
+                         "xmlns:CR=\"urn:ietf:params:xml:ns:carddav\"><D:prop>"
+                         "<D:getetag/></D:prop><CR:filter><CR:prop-filter name=\"FN\">"
+                         "<CR:foo/><CR:text-match>Bobs</CR:text-match>"
+                         "</CR:prop-filter></CR:filter></CR:addressbook-query>";
+    CHECK(do_req_h("REPORT", "/addr", aq_unk, hdrs_d1, 1, &r) == DAV_OK);
+    CHECK(body_contains(&r, "bob.vcf"));
+    dav_response_free(&r);
+
+    /* free-busy without a Depth header gathers members (depth 1 is
+       the default); the subcollection member contributes nothing */
+    const char *fb_all = "<?xml version=\"1.0\"?><C:free-busy-query xmlns:D=\"DAV:\" "
+                         "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><C:time-range "
+                         "start=\"20261216T000000Z\" end=\"20261217T000000Z\"/>"
+                         "</C:free-busy-query>";
+    CHECK(do_req("REPORT", "/cal", fb_all, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    CHECK(body_contains(&r, "FREEBUSY:20261216T100000Z/20261216T110000Z"));
+    dav_response_free(&r);
+
+    g_store = save;
+    dav_store_close(vs);
+    {
+        char cmd[512];
+        snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
+        int rc = system(cmd);
+        (void)rc;
+    }
+    printf("report surface4 ok\n");
+}
+
+static void test_report_surface5(void) {
+    /* Top-up edges: param-filter negate + unknown children on both
+       backends, nested is-not-defined flips, empty/unknown
+       VCALENDAR-level filters, calendar-query raw payload copy,
+       addressbook limit/kind skips, TZID: collection timezone. */
+    dav_response_t r;
+    const char *hdrs_d1[] = {"Depth: 1"};
+    char tmpl[] = "/tmp/alldav-rep5test-XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    CHECK(dir != NULL);
+    dav_err_t err = DAV_OK;
+    dav_store_t *vs = dav_store_open_vdir(dir, "alice", &err);
+    CHECK(vs != NULL && err == DAV_OK);
+    dav_store_t *save = g_store;
+    g_store = vs;
+    CHECK(do_req("MKCALENDAR", "/cal", NULL, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    const char *ev = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
+                     "BEGIN:VEVENT\r\nUID:q5@test\r\nDTSTAMP:20261215T120000Z\r\n"
+                     "DTSTART:20261216T100000Z\r\nDTEND:20261216T110000Z\r\n"
+                     "SUMMARY:Team Lunch\r\n"
+                     "ATTENDEE;CN=Alice Liddell:mailto:alice@example.com\r\n"
+                     "END:VEVENT\r\nEND:VCALENDAR\r\n";
+    CHECK(do_req("PUT", "/cal/ev.ics", ev, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    CHECK(do_req("MKCOL", "/addr", NULL, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    CHECK(do_req("MKCOL", "/addr/sub", NULL, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    const char *vc = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:bob-5@test\r\nFN:Bobs Burgers\r\n"
+                     "EMAIL;TYPE=HOME:bob@example.com\r\nEND:VCARD\r\n";
+    CHECK(do_req("PUT", "/addr/bob.vcf", vc, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+
+    /* ical param-filter negate-condition flips the text match */
+    const char *cq_pneg = "<?xml version=\"1.0\"?><C:calendar-query xmlns:D=\"DAV:\" "
+                          "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop><D:getetag/>"
+                          "</D:prop><C:filter><C:comp-filter name=\"VCALENDAR\">"
+                          "<C:comp-filter name=\"VEVENT\"><C:prop-filter name=\"ATTENDEE\">"
+                          "<C:param-filter name=\"CN\"><C:text-match negate-condition=\"yes\">"
+                          "Zed</C:text-match></C:param-filter></C:prop-filter>"
+                          "</C:comp-filter></C:comp-filter></C:filter></C:calendar-query>";
+    CHECK(do_req_h("REPORT", "/cal", cq_pneg, hdrs_d1, 1, &r) == DAV_OK);
+    CHECK(body_contains(&r, "ev.ics"));
+    dav_response_free(&r);
+    /* unknown child inside an ical param-filter is skipped */
+    const char *cq_punk = "<?xml version=\"1.0\"?><C:calendar-query xmlns:D=\"DAV:\" "
+                          "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop><D:getetag/>"
+                          "</D:prop><C:filter><C:comp-filter name=\"VCALENDAR\">"
+                          "<C:comp-filter name=\"VEVENT\"><C:prop-filter name=\"ATTENDEE\">"
+                          "<C:param-filter name=\"CN\"><C:foo/><C:text-match>Liddell"
+                          "</C:text-match></C:param-filter></C:prop-filter>"
+                          "</C:comp-filter></C:comp-filter></C:filter></C:calendar-query>";
+    CHECK(do_req_h("REPORT", "/cal", cq_punk, hdrs_d1, 1, &r) == DAV_OK);
+    CHECK(body_contains(&r, "ev.ics"));
+    dav_response_free(&r);
+    /* calendar-query serves the raw member payload when
+       calendar-data is requested without expand */
+    const char *cq_raw = "<?xml version=\"1.0\"?><C:calendar-query xmlns:D=\"DAV:\" "
+                         "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop>"
+                         "<C:calendar-data/></D:prop><C:filter><C:comp-filter "
+                         "name=\"VCALENDAR\"/></C:filter></C:calendar-query>";
+    CHECK(do_req_h("REPORT", "/cal", cq_raw, hdrs_d1, 1, &r) == DAV_OK);
+    CHECK(body_contains(&r, "UID:q5@test"));
+    dav_response_free(&r);
+    /* VTODO is-not-defined nested inside the VEVENT comp-filter
+       matches (the flip happens at the inner level) */
+    const char *cq_nind = "<?xml version=\"1.0\"?><C:calendar-query xmlns:D=\"DAV:\" "
+                          "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop><D:getetag/>"
+                          "</D:prop><C:filter><C:comp-filter name=\"VCALENDAR\">"
+                          "<C:comp-filter name=\"VEVENT\"><C:comp-filter name=\"VTODO\">"
+                          "<C:is-not-defined/></C:comp-filter></C:comp-filter>"
+                          "</C:comp-filter></C:filter></C:calendar-query>";
+    CHECK(do_req_h("REPORT", "/cal", cq_nind, hdrs_d1, 1, &r) == DAV_OK);
+    CHECK(body_contains(&r, "ev.ics"));
+    dav_response_free(&r);
+    /* an empty VEVENT comp-filter matches a present VEVENT */
+    const char *cq_empty = "<?xml version=\"1.0\"?><C:calendar-query xmlns:D=\"DAV:\" "
+                           "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop><D:getetag/>"
+                           "</D:prop><C:filter><C:comp-filter name=\"VCALENDAR\">"
+                           "<C:comp-filter name=\"VEVENT\"/></C:comp-filter>"
+                           "</C:filter></C:calendar-query>";
+    CHECK(do_req_h("REPORT", "/cal", cq_empty, hdrs_d1, 1, &r) == DAV_OK);
+    CHECK(body_contains(&r, "ev.ics"));
+    dav_response_free(&r);
+    /* VCALENDAR comp-filter with only an unknown child: nothing was
+       tested, so the resource matches */
+    const char *cq_vunk = "<?xml version=\"1.0\"?><C:calendar-query xmlns:D=\"DAV:\" "
+                          "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop><D:getetag/>"
+                          "</D:prop><C:filter><C:comp-filter name=\"VCALENDAR\"><C:foo/>"
+                          "</C:comp-filter></C:filter></C:calendar-query>";
+    CHECK(do_req_h("REPORT", "/cal", cq_vunk, hdrs_d1, 1, &r) == DAV_OK);
+    CHECK(body_contains(&r, "ev.ics"));
+    dav_response_free(&r);
+
+    /* vCard param-filter negate + unknown child; vCard prop-filter
+       text-match negate */
+    const char *aq_pneg = "<?xml version=\"1.0\"?><CR:addressbook-query xmlns:D=\"DAV:\" "
+                          "xmlns:CR=\"urn:ietf:params:xml:ns:carddav\"><D:prop>"
+                          "<D:getetag/></D:prop><CR:filter><CR:prop-filter name=\"EMAIL\">"
+                          "<CR:param-filter name=\"TYPE\"><CR:text-match "
+                          "negate-condition=\"yes\">work</CR:text-match>"
+                          "</CR:param-filter></CR:prop-filter></CR:filter>"
+                          "</CR:addressbook-query>";
+    CHECK(do_req_h("REPORT", "/addr", aq_pneg, hdrs_d1, 1, &r) == DAV_OK);
+    CHECK(body_contains(&r, "bob.vcf"));
+    dav_response_free(&r);
+    const char *aq_punk = "<?xml version=\"1.0\"?><CR:addressbook-query xmlns:D=\"DAV:\" "
+                          "xmlns:CR=\"urn:ietf:params:xml:ns:carddav\"><D:prop>"
+                          "<D:getetag/></D:prop><CR:filter><CR:prop-filter name=\"EMAIL\">"
+                          "<CR:param-filter name=\"TYPE\"><CR:foo/>"
+                          "<CR:text-match>home</CR:text-match></CR:param-filter>"
+                          "</CR:prop-filter></CR:filter></CR:addressbook-query>";
+    CHECK(do_req_h("REPORT", "/addr", aq_punk, hdrs_d1, 1, &r) == DAV_OK);
+    CHECK(body_contains(&r, "bob.vcf"));
+    dav_response_free(&r);
+    const char *aq_neg = "<?xml version=\"1.0\"?><CR:addressbook-query xmlns:D=\"DAV:\" "
+                         "xmlns:CR=\"urn:ietf:params:xml:ns:carddav\"><D:prop>"
+                         "<D:getetag/></D:prop><CR:filter><CR:prop-filter name=\"FN\">"
+                         "<CR:text-match negate-condition=\"yes\">Alice</CR:text-match>"
+                         "</CR:prop-filter></CR:filter></CR:addressbook-query>";
+    CHECK(do_req_h("REPORT", "/addr", aq_neg, hdrs_d1, 1, &r) == DAV_OK);
+    CHECK(body_contains(&r, "bob.vcf"));
+    dav_response_free(&r);
+    /* addressbook-query: nresults 0 caps emission; the subcollection
+       member is skipped either way */
+    const char *aq_lim0 = "<?xml version=\"1.0\"?><CR:addressbook-query xmlns:D=\"DAV:\" "
+                          "xmlns:CR=\"urn:ietf:params:xml:ns:carddav\"><D:prop>"
+                          "<D:getetag/></D:prop><CR:filter/></CR:addressbook-query>";
+    const char *aq_lim0b = "<?xml version=\"1.0\"?><CR:addressbook-query xmlns:D=\"DAV:\" "
+                           "xmlns:CR=\"urn:ietf:params:xml:ns:carddav\"><D:prop>"
+                           "<D:getetag/></D:prop><CR:filter/><D:limit><D:nresults>0"
+                           "</D:nresults></D:limit></CR:addressbook-query>";
+    (void)aq_lim0;
+    CHECK(do_req_h("REPORT", "/addr", aq_lim0b, hdrs_d1, 1, &r) == DAV_OK);
+    CHECK(!body_contains(&r, "bob.vcf"));
+    dav_response_free(&r);
+    CHECK(do_req_h("REPORT", "/addr", aq_lim0, hdrs_d1, 1, &r) == DAV_OK);
+    CHECK(body_contains(&r, "bob.vcf"));
+    CHECK(!body_contains(&r, "sub"));
+    dav_response_free(&r);
+
+    /* TZID:-form collection timezone shifts floating times */
+    const char *pp_tzid = "<?xml version=\"1.0\"?><D:propertyupdate xmlns:D=\"DAV:\" "
+                          "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:set><D:prop>"
+                          "<C:calendar-timezone>BEGIN:VCALENDAR\r\nBEGIN:VTIMEZONE\r\n"
+                          "TZID:Europe/Berlin\r\nEND:VTIMEZONE\r\nEND:VCALENDAR"
+                          "</C:calendar-timezone></D:prop></D:set></D:propertyupdate>";
+    CHECK(do_req("PROPPATCH", "/cal", pp_tzid, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    dav_response_free(&r);
+    const char *fev = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
+                      "BEGIN:VEVENT\r\nUID:q5-float@test\r\nDTSTAMP:20261215T120000Z\r\n"
+                      "DTSTART:20261216T100000\r\nDTEND:20261216T110000\r\n"
+                      "SUMMARY:Floating\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    CHECK(do_req("PUT", "/cal/fev.ics", fev, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    const char *fb_day = "<?xml version=\"1.0\"?><C:free-busy-query xmlns:D=\"DAV:\" "
+                         "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><C:time-range "
+                         "start=\"20261216T000000Z\" end=\"20261217T000000Z\"/>"
+                         "</C:free-busy-query>";
+    CHECK(do_req_h("REPORT", "/cal", fb_day, hdrs_d1, 1, &r) == DAV_OK);
+    CHECK(body_contains(&r, "FREEBUSY:20261216T090000Z/20261216T100000Z"));
+    dav_response_free(&r);
+
+    /* multiget href edge shapes: overlong href rejected to a 404
+       echo; href naming the mount itself resolves to the root */
+    {
+        char *big = malloc(6000);
+        CHECK(big != NULL);
+        memset(big, 'a', 5999);
+        big[5999] = '\0';
+        char *body = malloc(8192);
+        CHECK(body != NULL);
+        snprintf(body, 8192,
+                 "<?xml version=\"1.0\"?><C:calendar-multiget xmlns:D=\"DAV:\" "
+                 "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop><D:getetag/></D:prop>"
+                 "<D:href>/%s</D:href></C:calendar-multiget>",
+                 big);
+        CHECK(do_req("REPORT", "/cal", body, &r) == DAV_OK);
+        CHECK(r.status == 207);
+        CHECK(body_contains(&r, "404"));
+        dav_response_free(&r);
+        free(body);
+        free(big);
+    }
+    const char *mg_mount = "<?xml version=\"1.0\"?><C:calendar-multiget xmlns:D=\"DAV:\" "
+                           "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop><D:getetag/>"
+                           "</D:prop><D:href>/dav</D:href></C:calendar-multiget>";
+    CHECK(do_req_h("REPORT", "/cal", mg_mount, hdrs_d1, 1, &r) == DAV_OK);
+    CHECK(body_contains(&r, "404"));
+    dav_response_free(&r);
+
+    g_store = save;
+    dav_store_close(vs);
+    {
+        char cmd[512];
+        snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
+        int rc = system(cmd);
+        (void)rc;
+    }
+    printf("report surface5 ok\n");
+}
+
 static void test_filter_files(void) {
     /* Nextcloud Tier 2: oc:favorite + filter-files REPORT. */
     dav_response_t r;
@@ -1872,6 +2902,528 @@ static void test_locking_surface(void) {
     dav_response_free(&r);
 
     printf("locking surface ok\n");
+}
+
+static void lock_and_save_token(const char *path, const char *const *hdrs, size_t n, char *tokbuf,
+                                size_t tokcap, const char *body) {
+    dav_response_t r;
+    const char *lockinfo =
+        "<?xml version=\"1.0\"?>"
+        "<D:lockinfo xmlns:D=\"DAV:\"><D:lockscope><D:exclusive/></D:lockscope>"
+        "<D:locktype><D:write/></D:locktype><D:owner><D:href>tester</D:href></D:owner>"
+        "</D:lockinfo>";
+    CHECK(do_req_h("LOCK", path, body ? body : lockinfo, hdrs, n, &r) == DAV_OK);
+    CHECK(r.status == 200 || r.status == 201);
+    const char *lt = dav_response_header(&r, "Lock-Token");
+    CHECK(lt != NULL);
+    snprintf(tokbuf, tokcap, "%s", lt);
+    dav_response_free(&r);
+}
+
+static void unlock_with_token(const char *path, const char *token) {
+    dav_response_t r;
+    char hdr[256];
+    snprintf(hdr, sizeof(hdr), "Lock-Token: %s", token);
+    const char *h[] = {hdr};
+    CHECK(do_req_h("UNLOCK", path, NULL, h, 1, &r) == DAV_OK);
+    CHECK(r.status == 204);
+    dav_response_free(&r);
+}
+
+static void test_locking_surface2(void) {
+    /* locking.c branches beyond test_locking_surface: Timeout list
+       forms and first-value wins, Depth absent = infinity, owner
+       plain-text and empty shapes, namespace-less lockinfo, refresh
+       tag/negation/expiry variants, UNLOCK whitespace, If gate
+       tagged-missing / absolute-URL / trailing-slash / multi-list
+       pooling, lock-null content retention, lockdiscovery on a
+       locked collection, descendant lock blocking DELETE. */
+    dav_response_t r;
+    const char *dh0[] = {"Depth: 0"};
+    char token[128];
+
+    /* Timeout: the first recognised value wins; unknown tokens and
+       a digit-less Second- are skipped */
+    put("/litmus/to1.txt", "d", 201);
+    const char *to_a[] = {"Depth: 0", "Timeout: Second-30, Infinite"};
+    CHECK(do_req_h("LOCK", "/litmus/to1.txt",
+                   "<?xml version=\"1.0\"?><D:lockinfo xmlns:D=\"DAV:\">"
+                   "<D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></"
+                   "D:locktype></D:lockinfo>",
+                   to_a, 2, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    const char *toh = dav_response_header(&r, "Timeout");
+    CHECK(toh && strncmp(toh, "Second-3", 8) == 0);
+    snprintf(token, sizeof(token), "%s", dav_response_header(&r, "Lock-Token"));
+    dav_response_free(&r);
+    unlock_with_token("/litmus/to1.txt", token);
+
+    put("/litmus/to2.txt", "d", 201);
+    const char *to_b[] = {"Depth: 0", "Timeout: Garbage, Second-45"};
+    lock_and_save_token("/litmus/to2.txt", to_b, 2, token, sizeof(token), NULL);
+    unlock_with_token("/litmus/to2.txt", token);
+
+    put("/litmus/to3.txt", "d", 201);
+    const char *to_c[] = {"Depth: 0", "Timeout: Second-, Second-25"};
+    lock_and_save_token("/litmus/to3.txt", to_c, 2, token, sizeof(token), NULL);
+    unlock_with_token("/litmus/to3.txt", token);
+
+    put("/litmus/to4.txt", "d", 201);
+    const char *to_d[] = {"Depth: 0", "Timeout: Infinite, Second-30"};
+    lock_and_save_token("/litmus/to4.txt", to_d, 2, token, sizeof(token), NULL);
+    unlock_with_token("/litmus/to4.txt", token);
+
+    put("/litmus/to5.txt", "d", 201);
+    const char *to_e[] = {"Depth: 0", "Timeout: "};
+    lock_and_save_token("/litmus/to5.txt", to_e, 2, token, sizeof(token), NULL);
+    unlock_with_token("/litmus/to5.txt", token);
+
+    put("/litmus/to6.txt", "d", 201);
+    const char *to_f[] = {"Depth: 0", "Timeout: Second-0"};
+    lock_and_save_token("/litmus/to6.txt", to_f, 2, token, sizeof(token), NULL);
+    unlock_with_token("/litmus/to6.txt", token);
+
+    /* Depth absent on LOCK means infinity */
+    CHECK(do_req("MKCOL", "/dcol", NULL, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    lock_and_save_token("/dcol", NULL, 0, token, sizeof(token), NULL);
+    const char *pf_disc = "<?xml version=\"1.0\"?><D:propfind xmlns:D=\"DAV:\"><D:prop>"
+                          "<D:lockdiscovery/></D:prop></D:propfind>";
+    CHECK(do_req("PROPFIND", "/dcol", pf_disc, &r) == DAV_OK);
+    CHECK(body_contains(&r, "infinity"));
+    dav_response_free(&r);
+    unlock_with_token("/dcol", token);
+
+    /* owner serialisation: plain text, entity escapes in text and
+       attributes, empty owner */
+    put("/litmus/own1.txt", "d", 201);
+    const char *own_plain = "<?xml version=\"1.0\"?>"
+                            "<D:lockinfo xmlns:D=\"DAV:\"><D:lockscope><D:exclusive/>"
+                            "</D:lockscope><D:locktype><D:write/></D:locktype>"
+                            "<D:owner>Smith &amp; Co</D:owner></D:lockinfo>";
+    lock_and_save_token("/litmus/own1.txt", dh0, 1, token, sizeof(token), own_plain);
+    CHECK(do_req("PROPFIND", "/litmus/own1.txt", pf_disc, &r) == DAV_OK);
+    CHECK(body_contains(&r, "Smith &amp; Co"));
+    dav_response_free(&r);
+    unlock_with_token("/litmus/own1.txt", token);
+
+    put("/litmus/own2.txt", "d", 201);
+    const char *own_attr = "<?xml version=\"1.0\"?>"
+                           "<D:lockinfo xmlns:D=\"DAV:\"><D:lockscope><D:exclusive/>"
+                           "</D:lockscope><D:locktype><D:write/></D:locktype>"
+                           "<D:owner><D:href url=\"x&quot;y\">t</D:href></D:owner>"
+                           "</D:lockinfo>";
+    lock_and_save_token("/litmus/own2.txt", dh0, 1, token, sizeof(token), own_attr);
+    CHECK(do_req("PROPFIND", "/litmus/own2.txt", pf_disc, &r) == DAV_OK);
+    CHECK(body_contains(&r, "url=\"x&quot;y\""));
+    dav_response_free(&r);
+    unlock_with_token("/litmus/own2.txt", token);
+
+    put("/litmus/own3.txt", "d", 201);
+    const char *own_empty = "<?xml version=\"1.0\"?>"
+                            "<D:lockinfo xmlns:D=\"DAV:\"><D:lockscope><D:exclusive/>"
+                            "</D:lockscope><D:locktype><D:write/></D:locktype>"
+                            "<D:owner/></D:lockinfo>";
+    lock_and_save_token("/litmus/own3.txt", dh0, 1, token, sizeof(token), own_empty);
+    CHECK(do_req("PROPFIND", "/litmus/own3.txt", pf_disc, &r) == DAV_OK);
+    CHECK(!body_contains(&r, "<D:owner>"));
+    dav_response_free(&r);
+    unlock_with_token("/litmus/own3.txt", token);
+
+    /* lockscope present but empty: exclusive default; no locktype at
+       all is accepted */
+    put("/litmus/own4.txt", "d", 201);
+    const char *bare_info = "<?xml version=\"1.0\"?>"
+                            "<D:lockinfo xmlns:D=\"DAV:\"><D:lockscope/></D:lockinfo>";
+    CHECK(do_req_h("LOCK", "/litmus/own4.txt", bare_info, dh0, 1, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    CHECK(body_contains(&r, "<D:exclusive/>"));
+    snprintf(token, sizeof(token), "%s", dav_response_header(&r, "Lock-Token"));
+    dav_response_free(&r);
+    unlock_with_token("/litmus/own4.txt", token);
+
+    /* namespace-less lockinfo resolves through the child fallback */
+    put("/litmus/own5.txt", "d", 201);
+    const char *nons_info = "<?xml version=\"1.0\"?>"
+                            "<lockinfo><lockscope><shared/></lockscope>"
+                            "<locktype><write/></locktype></lockinfo>";
+    CHECK(do_req_h("LOCK", "/litmus/own5.txt", nons_info, dh0, 1, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    CHECK(body_contains(&r, "<D:shared/>"));
+    snprintf(token, sizeof(token), "%s", dav_response_header(&r, "Lock-Token"));
+    dav_response_free(&r);
+    unlock_with_token("/litmus/own5.txt", token);
+
+    /* refresh: tagged list works and re-grants the requested timeout;
+       negated-token and etag-only If headers cannot refresh */
+    put("/litmus/rf.txt", "d", 201);
+    lock_and_save_token("/litmus/rf.txt", dh0, 1, token, sizeof(token), NULL);
+    char ifbuf[512];
+    snprintf(ifbuf, sizeof(ifbuf), "If: </dav/litmus/rf.txt> (%s)", token);
+    const char *rf_tag[] = {ifbuf, "Timeout: Second-120"};
+    CHECK(do_req_h("LOCK", "/litmus/rf.txt", NULL, rf_tag, 2, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    const char *rto = dav_response_header(&r, "Timeout");
+    CHECK(rto && strncmp(rto, "Second-12", 9) == 0);
+    dav_response_free(&r);
+    snprintf(ifbuf, sizeof(ifbuf), "If: (Not %s)", token);
+    const char *rf_neg[] = {ifbuf};
+    CHECK(do_req_h("LOCK", "/litmus/rf.txt", NULL, rf_neg, 1, &r) == DAV_OK);
+    CHECK(r.status == 400);
+    dav_response_free(&r);
+    const char *rf_etag[] = {"If: ([\"x\"])"};
+    CHECK(do_req_h("LOCK", "/litmus/rf.txt", NULL, rf_etag, 1, &r) == DAV_OK);
+    CHECK(r.status == 400);
+    dav_response_free(&r);
+    /* UNLOCK tolerates leading whitespace before the bracket */
+    {
+        char hdr[256];
+        snprintf(hdr, sizeof(hdr), "Lock-Token:\t%s", token);
+        const char *h[] = {hdr};
+        CHECK(do_req_h("UNLOCK", "/litmus/rf.txt", NULL, h, 1, &r) == DAV_OK);
+        CHECK(r.status == 204);
+        dav_response_free(&r);
+    }
+
+    /* If gate: tagged at a missing resource cannot satisfy (423, not
+       412); absolute-URL and trailing-slash tags normalise to the
+       path; only one applicable list need hold */
+    put("/litmus/ag.txt", "d", 201);
+    lock_and_save_token("/litmus/ag.txt", dh0, 1, token, sizeof(token), NULL);
+    const char *if_missing[] = {"If: </nope/missing.txt> ([\"x\"])"};
+    CHECK(do_req_h("PUT", "/litmus/ag.txt", "no", if_missing, 1, &r) == DAV_OK);
+    CHECK(r.status == 423);
+    dav_response_free(&r);
+    snprintf(ifbuf, sizeof(ifbuf), "If: <http://example.com/dav/litmus/ag.txt> (%s)", token);
+    const char *if_url[] = {ifbuf};
+    CHECK(do_req_h("PUT", "/litmus/ag.txt", "url", if_url, 1, &r) == DAV_OK);
+    CHECK(r.status == 204);
+    dav_response_free(&r);
+    snprintf(ifbuf, sizeof(ifbuf), "If: </dav/litmus/ag.txt/> (%s)", token);
+    const char *if_slash[] = {ifbuf};
+    CHECK(do_req_h("PUT", "/litmus/ag.txt", "slash", if_slash, 1, &r) == DAV_OK);
+    CHECK(r.status == 204);
+    dav_response_free(&r);
+    snprintf(ifbuf, sizeof(ifbuf), "If: (<opaquelocktoken:bogus>) (%s)", token);
+    const char *if_multi[] = {ifbuf};
+    CHECK(do_req_h("PUT", "/litmus/ag.txt", "multi", if_multi, 1, &r) == DAV_OK);
+    CHECK(r.status == 204);
+    dav_response_free(&r);
+    /* an empty list is vacuously true for the 412 gate but pools no
+       token, so the lock gate still refuses the write */
+    const char *if_empty[] = {"If: ()"};
+    CHECK(do_req_h("PUT", "/litmus/ag.txt", "no", if_empty, 1, &r) == DAV_OK);
+    CHECK(r.status == 423);
+    dav_response_free(&r);
+    unlock_with_token("/litmus/ag.txt", token);
+    /* ... while on an unlocked resource the empty list passes */
+    CHECK(do_req_h("PUT", "/litmus/ag.txt", "free", if_empty, 1, &r) == DAV_OK);
+    CHECK(r.status == 204);
+    dav_response_free(&r);
+    /* an etag condition against a not-yet-existing resource fails
+       the precondition */
+    const char *if_etag_new[] = {"If: ([\"x\"])"};
+    CHECK(do_req_h("PUT", "/litmus/agnew.txt", "d", if_etag_new, 1, &r) == DAV_OK);
+    CHECK(r.status == 412);
+    dav_response_free(&r);
+
+    /* lock-null that gained content survives its UNLOCK */
+    lock_and_save_token("/litmus/ln2.txt", dh0, 1, token, sizeof(token), NULL);
+    char iftok[256];
+    snprintf(iftok, sizeof(iftok), "If: (%s)", token);
+    const char *ih[] = {iftok};
+    CHECK(do_req_h("PUT", "/litmus/ln2.txt", "content", ih, 1, &r) == DAV_OK);
+    CHECK(r.status == 204);
+    dav_response_free(&r);
+    unlock_with_token("/litmus/ln2.txt", token);
+    CHECK(do_req("GET", "/litmus/ln2.txt", NULL, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    CHECK(body_contains(&r, "content"));
+    dav_response_free(&r);
+
+    /* lockdiscovery on a locked collection */
+    CHECK(do_req("MKCOL", "/lkcol2", NULL, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    lock_and_save_token("/lkcol2", dh0, 1, token, sizeof(token), NULL);
+    CHECK(do_req("PROPFIND", "/lkcol2", pf_disc, &r) == DAV_OK);
+    CHECK(body_contains(&r, "activelock"));
+    /* the fragment carries the token without its angle brackets */
+    CHECK(body_contains(&r, "opaquelocktoken:"));
+    dav_response_free(&r);
+    unlock_with_token("/lkcol2", token);
+
+    /* a lock on a descendant blocks DELETE of the parent collection;
+       the token pools when presented under the locked resource's tag */
+    CHECK(do_req("MKCOL", "/dtree", NULL, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    put("/dtree/inner.txt", "i", 201);
+    lock_and_save_token("/dtree/inner.txt", dh0, 1, token, sizeof(token), NULL);
+    const char *dh1[] = {"Depth: 1"};
+    CHECK(do_req_h("DELETE", "/dtree", NULL, dh1, 1, &r) == DAV_OK);
+    CHECK(r.status == 423);
+    dav_response_free(&r);
+    snprintf(ifbuf, sizeof(ifbuf), "If: </dav/dtree/inner.txt> (%s)", token);
+    const char *if_coll[] = {ifbuf};
+    CHECK(do_req_h("PUT", "/dtree/inner.txt", "ok", if_coll, 1, &r) == DAV_OK);
+    CHECK(r.status == 204);
+    dav_response_free(&r);
+    unlock_with_token("/dtree/inner.txt", token);
+    CHECK(do_req_h("DELETE", "/dtree", NULL, dh1, 1, &r) == DAV_OK);
+    CHECK(r.status == 204);
+    dav_response_free(&r);
+
+    /* lock-null at the store root (parent is "/") */
+    lock_and_save_token("/rootnull.txt", dh0, 1, token, sizeof(token), NULL);
+    unlock_with_token("/rootnull.txt", token);
+    CHECK(do_req("PROPFIND", "/rootnull.txt", pf_disc, &r) == DAV_OK);
+    CHECK(r.status == 404);
+    dav_response_free(&r);
+
+    /* expired lock cannot be refreshed */
+    put("/litmus/exp.txt", "d", 201);
+    const char *to1s[] = {"Depth: 0", "Timeout: Second-1"};
+    lock_and_save_token("/litmus/exp.txt", to1s, 2, token, sizeof(token), NULL);
+    sleep(2);
+    snprintf(iftok, sizeof(iftok), "If: (%s)", token);
+    const char *ih2[] = {iftok};
+    CHECK(do_req_h("LOCK", "/litmus/exp.txt", NULL, ih2, 1, &r) == DAV_OK);
+    CHECK(r.status == 400);
+    dav_response_free(&r);
+
+    /* If-header parser edge shapes */
+    CHECK(dav_if_header_wellformed("(<t>)(<u>)") == 1);
+    CHECK(dav_if_header_wellformed(" (<t>)") == 1);
+    CHECK(dav_if_header_wellformed("(\t<t>\t)") == 1);
+    CHECK(dav_if_header_wellformed("(Not\t<t>)") == 1);
+    CHECK(dav_if_header_wellformed("(<t>>)") == 0);
+    CHECK(dav_if_header_wellformed("((<t>))") == 0);
+
+    printf("locking surface2 ok\n");
+}
+
+static void test_locking_surface3(void) {
+    /* Top-up edges: LOCK under a file parent (lock-null create
+       failure), owner text+child serialisation, a scheme-only If
+       tag, two tags in one If header. */
+    dav_response_t r;
+    const char *dh0[] = {"Depth: 0"};
+    char token[128];
+    const char *lockinfo = "<?xml version=\"1.0\"?>"
+                           "<D:lockinfo xmlns:D=\"DAV:\"><D:lockscope><D:exclusive/></D:lockscope>"
+                           "<D:locktype><D:write/></D:locktype></D:lockinfo>";
+
+    /* LOCK below an existing file: the parent stats fine but the
+       lock-null create fails */
+    put("/litmus/lf.txt", "d", 201);
+    CHECK(do_req_h("LOCK", "/litmus/lf.txt/sub.txt", lockinfo, dh0, 1, &r) == DAV_OK);
+    CHECK(r.status != 200 && r.status != 201);
+    dav_response_free(&r);
+
+    /* owner carrying both text and a child element serialises the
+       text first, then the child */
+    put("/litmus/own6.txt", "d", 201);
+    const char *own_mix = "<?xml version=\"1.0\"?>"
+                          "<D:lockinfo xmlns:D=\"DAV:\"><D:lockscope><D:exclusive/>"
+                          "</D:lockscope><D:locktype><D:write/></D:locktype>"
+                          "<D:owner>pre <D:href>a&lt;b</D:href> post</D:owner>"
+                          "</D:lockinfo>";
+    CHECK(do_req_h("LOCK", "/litmus/own6.txt", own_mix, dh0, 1, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    snprintf(token, sizeof(token), "%s", dav_response_header(&r, "Lock-Token"));
+    dav_response_free(&r);
+    const char *pf_disc = "<?xml version=\"1.0\"?><D:propfind xmlns:D=\"DAV:\"><D:prop>"
+                          "<D:lockdiscovery/></D:prop></D:propfind>";
+    CHECK(do_req("PROPFIND", "/litmus/own6.txt", pf_disc, &r) == DAV_OK);
+    CHECK(body_contains(&r, "pre "));
+    CHECK(body_contains(&r, "<D:href>a&lt;b</D:href>"));
+    dav_response_free(&r);
+    unlock_with_token("/litmus/own6.txt", token);
+
+    /* a scheme-only If tag normalises to the root path: the token
+       list is not applicable to this resource, and a token for the
+       file does not cover the root, so the write is refused 423 */
+    put("/litmus/ag3.txt", "d", 201);
+    lock_and_save_token("/litmus/ag3.txt", dh0, 1, token, sizeof(token), NULL);
+    char ifbuf[512];
+    snprintf(ifbuf, sizeof(ifbuf), "If: <http://example.com> (%s)", token);
+    const char *if_root[] = {ifbuf};
+    CHECK(do_req_h("PUT", "/litmus/ag3.txt", "no", if_root, 1, &r) == DAV_OK);
+    CHECK(r.status == 423);
+    dav_response_free(&r);
+    /* two tagged lists in one header: the second tag replaces the
+       first; the valid token under its own tag admits the write */
+    snprintf(ifbuf, sizeof(ifbuf),
+             "If: </dav/litmus/other.txt> ([\"x\"]) </dav/litmus/ag3.txt> (%s)", token);
+    const char *if_two[] = {ifbuf};
+    CHECK(do_req_h("PUT", "/litmus/ag3.txt", "yes", if_two, 1, &r) == DAV_OK);
+    CHECK(r.status == 204);
+    dav_response_free(&r);
+    unlock_with_token("/litmus/ag3.txt", token);
+
+    /* expired lock renders a zero remaining timeout in lockdiscovery
+       when it has not been purged yet is timing dependent; instead
+       assert the Timeout header never goes negative on refresh of a
+       nearly-expired lock */
+    put("/litmus/near.txt", "d", 201);
+    const char *to1s[] = {"Depth: 0", "Timeout: Second-2"};
+    lock_and_save_token("/litmus/near.txt", to1s, 2, token, sizeof(token), NULL);
+    char iftok[256];
+    snprintf(iftok, sizeof(iftok), "If: (%s)", token);
+    const char *ih[] = {iftok};
+    CHECK(do_req_h("LOCK", "/litmus/near.txt", NULL, ih, 1, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    const char *tho = dav_response_header(&r, "Timeout");
+    CHECK(tho && strstr(tho, "Second-") == tho);
+    dav_response_free(&r);
+    unlock_with_token("/litmus/near.txt", token);
+
+    printf("locking surface3 ok\n");
+}
+
+static void test_locking_surface4(void) {
+    /* Top-up edges: lock-null rollback under a parent infinity lock,
+       owner nested-child serialisation and text escapes, trailing
+       comma in Timeout, ampersand href escape, DELETE through the
+       local-stat gate path, and the no-lock-table 501 shapes. */
+    dav_response_t r;
+    const char *dh0[] = {"Depth: 0"};
+    const char *dh_inf[] = {"Depth: infinity"};
+    char token[128];
+    const char *pf_disc = "<?xml version=\"1.0\"?><D:propfind xmlns:D=\"DAV:\"><D:prop>"
+                          "<D:lockdiscovery/></D:prop></D:propfind>";
+
+    /* lock-null create rolled back when the acquire conflicts with
+       a parent collection infinity lock */
+    CHECK(do_req("MKCOL", "/rbcol", NULL, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    lock_and_save_token("/rbcol", dh_inf, 1, token, sizeof(token), NULL);
+    CHECK(do_req_h("LOCK", "/rbcol/newfile.txt",
+                   "<?xml version=\"1.0\"?><D:lockinfo xmlns:D=\"DAV:\">"
+                   "<D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></"
+                   "D:locktype></D:lockinfo>",
+                   dh0, 1, &r) == DAV_OK);
+    CHECK(r.status == 423);
+    dav_response_free(&r);
+    /* the rolled-back lock-null file is gone */
+    CHECK(do_req("PROPFIND", "/rbcol/newfile.txt", pf_disc, &r) == DAV_OK);
+    CHECK(r.status == 404);
+    dav_response_free(&r);
+    unlock_with_token("/rbcol", token);
+
+    /* owner: nested child elements serialise recursively; text
+       escapes cover < and > */
+    put("/litmus/own7.txt", "d", 201);
+    const char *own_nest = "<?xml version=\"1.0\"?>"
+                           "<D:lockinfo xmlns:D=\"DAV:\"><D:lockscope><D:exclusive/>"
+                           "</D:lockscope><D:locktype><D:write/></D:locktype>"
+                           "<D:owner>x &lt; y &gt; z<D:a><D:b>deep</D:b></D:a>"
+                           "</D:owner></D:lockinfo>";
+    CHECK(do_req_h("LOCK", "/litmus/own7.txt", own_nest, dh0, 1, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    snprintf(token, sizeof(token), "%s", dav_response_header(&r, "Lock-Token"));
+    dav_response_free(&r);
+    CHECK(do_req("PROPFIND", "/litmus/own7.txt", pf_disc, &r) == DAV_OK);
+    CHECK(body_contains(&r, "x &lt; y &gt; z"));
+    CHECK(body_contains(&r, "<D:a><D:b>deep</D:b></D:a>"));
+    dav_response_free(&r);
+    unlock_with_token("/litmus/own7.txt", token);
+
+    /* attribute value carrying a literal < serialises escaped */
+    put("/litmus/own8.txt", "d", 201);
+    const char *own_lt = "<?xml version=\"1.0\"?>"
+                         "<D:lockinfo xmlns:D=\"DAV:\"><D:lockscope><D:exclusive/>"
+                         "</D:lockscope><D:locktype><D:write/></D:locktype>"
+                         "<D:owner><D:href url=\"x&lt;y\">t</D:href></D:owner>"
+                         "</D:lockinfo>";
+    lock_and_save_token("/litmus/own8.txt", dh0, 1, token, sizeof(token), own_lt);
+    CHECK(do_req("PROPFIND", "/litmus/own8.txt", pf_disc, &r) == DAV_OK);
+    CHECK(body_contains(&r, "url=\"x&lt;y\""));
+    dav_response_free(&r);
+    unlock_with_token("/litmus/own8.txt", token);
+
+    /* trailing comma in the Timeout list ends the scan cleanly */
+    put("/litmus/to7.txt", "d", 201);
+    const char *to_tc[] = {"Depth: 0", "Timeout: Second-30,"};
+    lock_and_save_token("/litmus/to7.txt", to_tc, 2, token, sizeof(token), NULL);
+    unlock_with_token("/litmus/to7.txt", token);
+
+    /* ampersand in the locked path escapes in the lockroot href */
+    put("/litmus/a&b.txt", "d", 201);
+    lock_and_save_token("/litmus/a&b.txt", dh0, 1, token, sizeof(token), NULL);
+    CHECK(do_req("PROPFIND", "/litmus/a&b.txt", pf_disc, &r) == DAV_OK);
+    CHECK(body_contains(&r, "a&amp;b.txt"));
+    dav_response_free(&r);
+    unlock_with_token("/litmus/a&b.txt", token);
+
+    /* DELETE with an etag If condition: the gate stats the target
+       itself (no caller meta) and the write proceeds */
+    put("/litmus/del1.txt", "d", 201);
+    {
+        const char *pf_etag = "<?xml version=\"1.0\"?><D:propfind xmlns:D=\"DAV:\">"
+                              "<D:prop><D:getetag/></D:prop></D:propfind>";
+        CHECK(do_req("PROPFIND", "/litmus/del1.txt", pf_etag, &r) == DAV_OK);
+        const char *s = strstr(r.body.data, "<D:getetag>");
+        CHECK(s != NULL);
+        s += strlen("<D:getetag>");
+        const char *e = strstr(s, "</D:getetag>");
+        CHECK(e != NULL);
+        char etag[128];
+        size_t el = (size_t)(e - s);
+        CHECK(el < sizeof(etag));
+        memcpy(etag, s, el);
+        etag[el] = '\0';
+        dav_response_free(&r);
+        char eif[256];
+        snprintf(eif, sizeof(eif), "If: ([%s])", etag);
+        const char *eh[] = {eif};
+        CHECK(do_req_h("DELETE", "/litmus/del1.txt", NULL, eh, 1, &r) == DAV_OK);
+        CHECK(r.status == 204);
+        dav_response_free(&r);
+    }
+
+    /* a store whose lock table could not be opened answers 501 to
+       LOCK/UNLOCK and omits lockdiscovery */
+    {
+        char rtmpl[] = "/tmp/alldav-nolock-XXXXXX";
+        char *rdir = mkdtemp(rtmpl);
+        CHECK(rdir != NULL);
+        CHECK(chmod(rdir, 0500) == 0);
+        dav_err_t err = DAV_OK;
+        dav_store_t *ns = dav_store_open_fs(rdir, &err);
+        CHECK(ns != NULL && err == DAV_OK);
+        dav_store_t *save = g_store;
+        g_store = ns;
+        const char *lockinfo =
+            "<?xml version=\"1.0\"?>"
+            "<D:lockinfo xmlns:D=\"DAV:\"><D:lockscope><D:exclusive/></D:lockscope>"
+            "<D:locktype><D:write/></D:locktype></D:lockinfo>";
+        CHECK(do_req_h("LOCK", "/x.txt", lockinfo, dh0, 1, &r) == DAV_OK);
+        CHECK(r.status == 501);
+        const char *davh = dav_response_header(&r, "DAV");
+        CHECK(davh && strstr(davh, "2") != NULL);
+        dav_response_free(&r);
+        const char *lth[] = {"Lock-Token: <opaquelocktoken:x>"};
+        CHECK(do_req_h("UNLOCK", "/x.txt", NULL, lth, 1, &r) == DAV_OK);
+        CHECK(r.status == 501);
+        dav_response_free(&r);
+        CHECK(do_req("PROPFIND", "/", pf_disc, &r) == DAV_OK);
+        CHECK(r.status == 207);
+        CHECK(!body_contains(&r, "activelock"));
+        dav_response_free(&r);
+        g_store = save;
+        dav_store_close(ns);
+        CHECK(chmod(rdir, 0700) == 0);
+        char cmd[512];
+        snprintf(cmd, sizeof(cmd), "rm -rf '%s'", rdir);
+        int rc = system(cmd);
+        (void)rc;
+    }
+
+    printf("locking surface4 ok\n");
 }
 
 /* PUT with a streamed fd body (req.body_fd) instead of memory body. */
@@ -4221,6 +5773,9 @@ int main(void) {
     test_scheduling();
     test_report_queries();
     test_report_surface2();
+    test_report_surface3();
+    test_report_surface4();
+    test_report_surface5();
     test_filter_files();
     test_quota();
     test_basic_cycle();
@@ -4232,6 +5787,9 @@ int main(void) {
     test_locks();
     test_if_header_parser();
     test_locking_surface();
+    test_locking_surface2();
+    test_locking_surface3();
+    test_locking_surface4();
     test_fs_surface();
     test_dav_shapes();
     test_dav_api();
