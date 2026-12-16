@@ -1676,24 +1676,30 @@ static dav_err_t handle_get_head(dav_store_t *store, const dav_request_t *req, b
         }
         long long a = -1, b = -1;
         bool ok = false;
-        /* NOLINTNEXTLINE(bugprone-unchecked-string-to-number-conversion) count checked */
-        int matched = sscanf(spec, "%lld-%lld", &a, &b);
-        if (matched == 2) {
-            ok = true;
+        if (spec[0] == '-') {
+            /* suffix range "-N": the last N bytes. This form must be
+               tried first - "%lld" would consume "-N" as a negative
+               start in the forms below and wrongly 416. */
+            /* NOLINTNEXTLINE(bugprone-unchecked-string-to-number-conversion) count checked */
+            int matched = sscanf(spec, "-%lld", &b);
+            if (matched == 1 && b > 0) {
+                ok = true;
+                a = (long long)meta.size - b;
+                if (a < 0)
+                    a = 0;
+                b = (long long)(meta.size ? meta.size - 1 : 0);
+            }
         } else {
             /* NOLINTNEXTLINE(bugprone-unchecked-string-to-number-conversion) count checked */
-            matched = sscanf(spec, "%lld-", &a);
-            if (matched == 1) {
+            int matched = sscanf(spec, "%lld-%lld", &a, &b);
+            if (matched == 2) {
                 ok = true;
-                b = (long long)(meta.size ? meta.size - 1 : 0);
             } else {
                 /* NOLINTNEXTLINE(bugprone-unchecked-string-to-number-conversion) count checked */
-                matched = sscanf(spec, "-%lld", &b);
-                if (matched == 1 && b > 0) {
+                matched = sscanf(spec, "%lld-", &a);
+                if (matched == 1 && spec[strlen(spec) - 1] == '-') {
                     ok = true;
-                    a = (long long)meta.size - b;
-                    if (a < 0)
-                        a = 0;
+                    b = (long long)(meta.size ? meta.size - 1 : 0);
                 }
             }
         }
