@@ -149,6 +149,19 @@ configure() {
 }
 build() { cmake --build "$1" -j"$JOBS"; }
 
+# Server stages (litmus/tester/interop/nc-matrix) exec the built
+# daemons. They used to read ./build/ - the manual dev tree - which
+# no stage creates, so --only runs (and the nightly, which selects
+# litmus,tester alone) failed instantly on a clean checkout with
+# "missing binary". Build the gate-owned clang tree lazily instead:
+# configure only when absent, then an incremental build (a no-op
+# right after stage_build_clang in a full gate).
+ensure_server_build() {
+    [ -x build-clang/alldavd-standalone ] || configure clang build-clang || return 1
+    build build-clang || return 1
+    [ -x build-clang/alldavd-standalone ] && [ -x build-clang/alldavd-h2o ] && [ -x build-clang/alldavd ]
+}
+
 # ---------------- stages ----------------
 stage_format() {
     files=$(git ls-files -- '*.c' '*.h' | grep -v '^deps/')
@@ -262,22 +275,24 @@ litmus_run() {
 }
 
 stage_litmus() {
+    ensure_server_build || return 1
     rc=0
-    litmus_run h2o ./build/alldavd-h2o 18766 basic http copymove props locks || rc=1
-    litmus_run standalone ./build/alldavd-standalone 18765 basic http copymove props locks || rc=1
+    litmus_run h2o ./build-clang/alldavd-h2o 18766 basic http copymove props locks || rc=1
+    litmus_run standalone ./build-clang/alldavd-standalone 18765 basic http copymove props locks || rc=1
     if [ "$EXTENDED" = 1 ]; then
-        litmus_run h2o ./build/alldavd-h2o 18766 lockbomb largefile || rc=1
-        litmus_run standalone ./build/alldavd-standalone 18765 lockbomb || rc=1
+        litmus_run h2o ./build-clang/alldavd-h2o 18766 lockbomb largefile || rc=1
+        litmus_run standalone ./build-clang/alldavd-standalone 18765 lockbomb || rc=1
     fi
     return $rc
 }
 
 stage_tester() {
+    ensure_server_build || return 1
     tester="$TESTER_VENV/bin/caldav-server-tester"
     [ -x "$tester" ] || { echo "missing tester venv: $TESTER_VENV (see docs/deps.md)"; return 1; }
     rm -rf "$WORK/vdir-tester"; mkdir -p "$WORK/vdir-tester"
     ALLDAV_UID=alice ALLDAV_BASIC_USER=alice ALLDAV_BASIC_PASS=secret \
-        setsid ./build/alldavd-standalone "$WORK/vdir-tester" 18765 /dav \
+        setsid ./build-clang/alldavd-standalone "$WORK/vdir-tester" 18765 /dav \
         > "$WORK/logs/tester-server.log" 2>&1 &
     srv=$!
     sleep 1
@@ -321,6 +336,7 @@ ALLOW
 }
 
 stage_interop() {
+    ensure_server_build || return 1
     [ -x "$RADICALE_VENV/bin/python" ] || { echo "missing radicale venv: $RADICALE_VENV"; return 1; }
     python3 tests/interop/radicale_roundtrip.py
 }
@@ -335,6 +351,7 @@ stage_docs_sync() {
 }
 
 stage_nc_matrix() {
+    ensure_server_build || return 1
     python3 tests/interop/nextcloud_matrix.py
 }
 

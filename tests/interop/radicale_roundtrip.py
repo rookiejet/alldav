@@ -42,7 +42,19 @@ def _find_venv_python(name):
 
 
 RADICALE_PY, _RADICALE_VENV = _find_venv_python("radicale-venv")
-ALLDAVD = os.path.join(ROOT, "build", "alldavd-standalone")
+
+
+def _find_alldavd():
+    # Gate runs use the build-clang tree (see gate.sh); manual dev
+    # setups keep the plain build/ tree.
+    for base in ("build-clang", "build"):
+        cand = os.path.join(ROOT, base, "alldavd-standalone")
+        if os.path.exists(cand):
+            return cand
+    return os.path.join(ROOT, "build-clang", "alldavd-standalone")
+
+
+ALLDAVD = _find_alldavd()
 RADICALE_PORT = 18781
 ALLDAVD_PORT = 18782
 
@@ -136,7 +148,7 @@ def calendar_query_uids(port, path):
 
 def main():
     if not (os.path.exists(RADICALE_PY) and os.path.exists(ALLDAVD)):
-        print("missing build/radicale-venv or build/alldavd-standalone; build first", file=sys.stderr)
+        print("missing radicale venv or alldavd-standalone (build-clang/ or build/); build first", file=sys.stderr)
         return 2
     work = tempfile.mkdtemp(prefix="alldav-interop-")
     storage = os.path.join(work, "storage")

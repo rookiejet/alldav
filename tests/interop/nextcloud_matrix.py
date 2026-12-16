@@ -186,11 +186,15 @@ def run_adapter(label, binary, port, workdir):
 
 
 def main():
-    standalone = os.path.join(ROOT, "build", "alldavd-standalone")
+    # Gate runs use the build-clang tree (see gate.sh); manual dev
+    # setups keep the plain build/ tree.
+    bindir = "build-clang" if os.path.exists(
+        os.path.join(ROOT, "build-clang", "alldavd-standalone")) else "build"
+    standalone = os.path.join(ROOT, bindir, "alldavd-standalone")
     # alldavd-h2o is the argv-style harness binary (root/port args);
     # the production config-driven daemon (nextcloud section) is
-    # build/alldavd.
-    h2o_bin = os.path.join(ROOT, "build", "alldavd")
+    # the sibling alldavd binary.
+    h2o_bin = os.path.join(ROOT, bindir, "alldavd")
     for b in (standalone, h2o_bin):
         if not os.path.exists(b):
             print(f"missing {b}; build first", file=sys.stderr)
