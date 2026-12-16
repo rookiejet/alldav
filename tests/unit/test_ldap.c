@@ -58,6 +58,36 @@ static int spawn_fixture(const char *script, int *port_out) {
     return (int)pid;
 }
 
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#include <fcntl.h>
+#include <malloc.h>
+#include <sys/resource.h>
+/* Cap RLIMIT_AS at current VmSize + slack (arena trimmed first;
+ * VmSize read with raw syscalls so the helper allocates nothing
+ * after the trim). */
+static void sfx_cap_as(size_t slack, struct rlimit *save) {
+    malloc_trim(0);
+    int sfd = open("/proc/self/status", O_RDONLY);
+    CHECK(sfd >= 0);
+    char sbuf[4096];
+    ssize_t sn = read(sfd, sbuf, sizeof(sbuf) - 1);
+    close(sfd);
+    CHECK(sn > 0);
+    sbuf[sn] = '\0';
+    unsigned long vm = 0;
+    const char *hit = strstr(sbuf, "VmSize:");
+    CHECK(hit != NULL);
+    CHECK(sscanf(hit, "VmSize: %lu kB", &vm) == 1);
+    CHECK(vm > 0);
+    CHECK(getrlimit(RLIMIT_AS, save) == 0);
+    struct rlimit rl = *save;
+    rl.rlim_cur = (rlim_t)(vm * 1024UL + slack);
+    CHECK(setrlimit(RLIMIT_AS, &rl) == 0);
+}
+
+static void sfx_restore_as(struct rlimit *save) { CHECK(setrlimit(RLIMIT_AS, save) == 0); }
+#endif
+
 int main(void) {
     char principal[256];
 
@@ -115,6 +145,70 @@ int main(void) {
     plain.base_dn = "dc=example,dc=org";
     CHECK(ad_ldap_open(&plain, &bad) == AD_LDAP_ERR_INVALID && bad == NULL);
 
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+    /* ad_ldap_open allocation failures: the backend calloc (cache
+       array included) is mmap-sized; with room for it, the field
+       strdups fail against a drained heap */
+    {
+        ad_ldap_config_t ocfg = {0};
+        ocfg.uri = "ldap://127.0.0.1:389";
+        ocfg.allow_plaintext = true;
+        ocfg.base_dn = "dc=example,dc=org";
+        ocfg.bind_dn = "cn=svc,dc=example,dc=org";
+        ocfg.bind_password = "secret";
+        struct rlimit save_as;
+        ad_ldap_t *ol = NULL;
+        /* drain first so even the heap fallback for the calloc (and
+           the strdups) has no chunk to land in */
+        enum { MAXBLK = 400000 };
+        void **blks = malloc(MAXBLK * sizeof(*blks));
+        CHECK(blks != NULL);
+        mallopt(M_MMAP_THRESHOLD, 32 * 1024 * 1024);
+        char *filler = malloc(4 * 1024 * 1024);
+        CHECK(filler != NULL);
+        sfx_cap_as(64 * 1024, &save_as);
+        /* drain every size class (tcache bins included): allocating
+           a request size until failure, ascending, leaves no bin
+           chunk and only a sliver of heap top */
+        size_t nblk = 0;
+        for (size_t sz = 16; sz <= 4096 && nblk < (size_t)MAXBLK; sz += 16) {
+            void *q;
+            while (nblk < (size_t)MAXBLK && (q = malloc(sz)) != NULL)
+                blks[nblk++] = q;
+        }
+        CHECK(nblk > 0 && nblk < (size_t)MAXBLK);
+        sfx_restore_as(&save_as);
+        sfx_cap_as(0, &save_as);
+        mallopt(M_MMAP_THRESHOLD, 4096);
+        CHECK(ad_ldap_open(&ocfg, &ol) == AD_LDAP_ERR_NOMEM && ol == NULL);
+        sfx_restore_as(&save_as);
+        /* long uri: its strdup is mmap-sized and cannot fit in the
+           slack left after the backend calloc; the heap fallback
+           finds no chunk either (drained above) */
+        {
+            char *longuri = malloc(100001);
+            CHECK(longuri != NULL);
+            memcpy(longuri, "ldap://127.0.0.1:389", 20);
+            memset(longuri + 20, 'a', 100000 - 20);
+            longuri[100000] = '\0';
+            ocfg.uri = longuri;
+            sfx_cap_as(192 * 1024, &save_as);
+            mallopt(M_MMAP_THRESHOLD, 4096);
+            ad_ldap_err_t rr = ad_ldap_open(&ocfg, &ol);
+            CHECK(rr == AD_LDAP_ERR_NOMEM && ol == NULL);
+            sfx_restore_as(&save_as);
+            free(longuri);
+            ocfg.uri = "ldap://127.0.0.1:389";
+        }
+        sfx_restore_as(&save_as);
+        for (size_t i = 0; i < nblk; i++)
+            free(blks[i]);
+        free(blks);
+        free(filler);
+        mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+    }
+#endif
+
     int port = 0;
     int pid = spawn_fixture("tests/fuzz/ldap_fixture.py", &port);
     if (pid < 0) {
@@ -159,6 +253,80 @@ int main(void) {
         CHECK(strcmp(principal, "alice") == 0);
         ad_ldap_close(lm);
     }
+    /* filter-building allocation failures: escape of a huge login
+       (also fails the cache MAC) and a huge filter template. A
+       drained heap is held across both capped verifies: freed
+       fixture chunks coalesce into fallback-sized free blocks that
+       would otherwise satisfy the starved allocations. */
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+    {
+        enum { MAXBLK = 400000 };
+        void **blks = malloc(MAXBLK * sizeof(*blks));
+        CHECK(blks != NULL);
+        mallopt(M_MMAP_THRESHOLD, 32 * 1024 * 1024);
+        char *filler = malloc(4 * 1024 * 1024);
+        CHECK(filler != NULL);
+        struct rlimit save_as;
+        sfx_cap_as(64 * 1024, &save_as);
+        size_t nblk = 0;
+        for (size_t sz = 16; sz <= 4096 && nblk < (size_t)MAXBLK; sz += 16) {
+            void *q;
+            while (nblk < (size_t)MAXBLK && (q = malloc(sz)) != NULL)
+                blks[nblk++] = q;
+        }
+        CHECK(nblk > 0 && nblk < (size_t)MAXBLK);
+        sfx_restore_as(&save_as);
+
+        char *biguser = malloc(100001);
+        CHECK(biguser != NULL);
+        memset(biguser, 'u', 100000);
+        biguser[100000] = '\0';
+        sfx_cap_as(0, &save_as);
+        mallopt(M_MMAP_THRESHOLD, 4096);
+        ad_ldap_err_t rr =
+            ad_ldap_verify(ldap, biguser, "wonderland", principal, sizeof(principal));
+        sfx_restore_as(&save_as);
+        free(biguser);
+        CHECK(rr == AD_LDAP_ERR_NOMEM);
+
+        /* long template: an uncapped verify establishes the service
+           connection (and is denied), the capped retry then fails
+           allocating the substituted filter */
+        char *longfilter = malloc(100001);
+        CHECK(longfilter != NULL);
+        /* valid LDAP filter shape with a very long second branch, so
+           libldap encodes it and the fixture substring-matches the
+           substituted uid */
+        {
+            const char *pre = "(&(uid={user})(|(mail=";
+            size_t prelen = strlen(pre);
+            memcpy(longfilter, pre, prelen);
+            memset(longfilter + prelen, 'x', 100000 - prelen - 3);
+            memcpy(longfilter + 100000 - 3, ")))", 3);
+            longfilter[100000] = '\0';
+        }
+        ad_ldap_config_t lcfg = cfg;
+        lcfg.user_filter = longfilter;
+        ad_ldap_t *ll = NULL;
+        CHECK(ad_ldap_open(&lcfg, &ll) == AD_LDAP_OK && ll != NULL);
+        CHECK(ad_ldap_verify(ll, "alice", "wonderland2", principal, sizeof(principal)) ==
+              AD_LDAP_DENIED);
+        sfx_cap_as(0, &save_as);
+        mallopt(M_MMAP_THRESHOLD, 4096);
+        rr = ad_ldap_verify(ll, "alice", "wonderland2", principal, sizeof(principal));
+        sfx_restore_as(&save_as);
+        CHECK(rr == AD_LDAP_ERR_NOMEM);
+        ad_ldap_close(ll);
+        free(longfilter);
+
+        for (size_t i = 0; i < nblk; i++)
+            free(blks[i]);
+        free(blks);
+        free(filler);
+        mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+    }
+#endif
+
     /* RFC 4515 escaping: *, (, ) and backslash in the login are
        hex-escaped before they reach the filter, so these names do
        not match the directory entry (and take the unknown-user

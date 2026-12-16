@@ -17,6 +17,36 @@
         }                                                                                          \
     } while (0)
 
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#include <fcntl.h>
+#include <malloc.h>
+/* Cap RLIMIT_AS at current VmSize + slack (arena trimmed first). */
+static void sfx_cap_as(size_t slack, struct rlimit *save) {
+    malloc_trim(0);
+    /* Read VmSize with raw syscalls and a stack buffer: allocating
+       here (e.g. a stdio buffer) after the trim would leave a fresh
+       top chunk for the capped call to satisfy small requests from. */
+    int sfd = open("/proc/self/status", O_RDONLY);
+    CHECK(sfd >= 0);
+    char sbuf[4096];
+    ssize_t sn = read(sfd, sbuf, sizeof(sbuf) - 1);
+    close(sfd);
+    CHECK(sn > 0);
+    sbuf[sn] = '\0';
+    unsigned long vm = 0;
+    const char *hit = strstr(sbuf, "VmSize:");
+    CHECK(hit != NULL);
+    CHECK(sscanf(hit, "VmSize: %lu kB", &vm) == 1);
+    CHECK(vm > 0);
+    CHECK(getrlimit(RLIMIT_AS, save) == 0);
+    struct rlimit rl = *save;
+    rl.rlim_cur = (rlim_t)(vm * 1024UL + slack);
+    CHECK(setrlimit(RLIMIT_AS, &rl) == 0);
+}
+
+static void sfx_restore_as(struct rlimit *save) { CHECK(setrlimit(RLIMIT_AS, save) == 0); }
+#endif
+
 int main(void) {
     char dir[] = "/tmp/alldav-apppw-test-XXXXXX";
     CHECK(mkdtemp(dir) != NULL);
@@ -321,6 +351,218 @@ int main(void) {
             CHECK(ad_apppw_add(longstore, "ivan", "x", pw1, &idx2) == AD_AUTH_ERR_IO);
         }
     }
+
+    /* ---- apppw edge tranche: malformed store lines, save-failure
+       paths, rename failure, argon2 OOM, list calloc failure,
+       user_path allocation failures ---- */
+    {
+        char edir[] = "/tmp/alldav-apppw-edges-XXXXXX";
+        CHECK(mkdtemp(edir) != NULL);
+        char epath[1200];
+        int wn;
+        ad_auth_err_t r;
+
+        /* malformed lines (missing fields) are skipped on load */
+        {
+            wn = snprintf(epath, sizeof(epath), "%s/carol.apppw", edir);
+            CHECK(wn >= 0 && wn < (int)sizeof(epath));
+            FILE *f = fopen(epath, "w");
+            CHECK(f != NULL);
+            fputs("no-tabs-here\n", f);
+            fputs("id1\tonlytwo\n", f);
+            fputs("id2\tlabel2\tonlythree\n", f);
+            fputs("\n", f);
+            fputs("goodid\tGood\t$argon2id$v=19$m=65536,t=3,p=4$c2FsdA$"
+                  "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\t111\t222\n",
+                  f);
+            fclose(f);
+            ad_apppw_entry_t *ents = NULL;
+            size_t ne = 0;
+            CHECK(ad_apppw_list(edir, "carol", &ents, &ne) == AD_AUTH_OK);
+            CHECK(ne == 1 && strcmp(ents[0].id, "goodid") == 0 && ents[0].created == 111 &&
+                  ents[0].last_used == 222);
+            ad_apppw_entries_free(ents, ne);
+        }
+        /* store epath is an empty directory: load sees zero entries,
+           the atomic rename onto it then fails */
+        {
+            char cmd[1400];
+            wn = snprintf(cmd, sizeof(cmd), "mkdir '%s/dave.apppw'", edir);
+            CHECK(wn >= 0 && wn < (int)sizeof(cmd));
+            CHECK(system(cmd) == 0);
+            char *id = NULL;
+            CHECK(ad_apppw_add(edir, "dave", "lbl", "password-password", &id) == AD_AUTH_ERR_IO);
+            CHECK(id == NULL);
+        }
+        /* save failures under RLIMIT_FSIZE: fflush epath (small file)
+           and fprintf epath (file larger than the stdio buffer) */
+        {
+            struct rlimit rl, save_rl;
+            CHECK(getrlimit(RLIMIT_FSIZE, &rl) == 0);
+            save_rl = rl;
+            void (*old_sig)(int) = signal(SIGXFSZ, SIG_IGN);
+            /* two entries; revoking one leaves one buffered line whose
+               flush at fflush() hits the cap */
+            wn = snprintf(epath, sizeof(epath), "%s/gina.apppw", edir);
+            CHECK(wn >= 0 && wn < (int)sizeof(epath));
+            {
+                FILE *f = fopen(epath, "w");
+                CHECK(f != NULL);
+                fputs("g1\tL\t$argon2id$v=19$m=65536,t=3,p=4$c2FsdA$"
+                      "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\t1\t0\n",
+                      f);
+                fputs("g2\tL\t$argon2id$v=19$m=65536,t=3,p=4$c2FsdA$"
+                      "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\t1\t0\n",
+                      f);
+                fclose(f);
+            }
+            rl.rlim_cur = 10;
+            CHECK(setrlimit(RLIMIT_FSIZE, &rl) == 0);
+            r = ad_apppw_revoke(edir, "gina", "g1");
+            CHECK(r == AD_AUTH_ERR_IO);
+            CHECK(setrlimit(RLIMIT_FSIZE, &save_rl) == 0);
+            /* many entries: the fprintf loop itself flushes */
+            wn = snprintf(epath, sizeof(epath), "%s/frank.apppw", edir);
+            CHECK(wn >= 0 && wn < (int)sizeof(epath));
+            {
+                FILE *f = fopen(epath, "w");
+                CHECK(f != NULL);
+                for (int i = 0; i < 300; i++)
+                    fprintf(f,
+                            "id%04d\tLabel %d\t$argon2id$v=19$m=65536,t=3,p=4$c2FsdA$"
+                            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\t1\t0\n",
+                            i, i);
+                fclose(f);
+            }
+            rl.rlim_cur = 1024;
+            CHECK(setrlimit(RLIMIT_FSIZE, &rl) == 0);
+            r = ad_apppw_revoke(edir, "frank", "id0000");
+            CHECK(setrlimit(RLIMIT_FSIZE, &save_rl) == 0);
+            signal(SIGXFSZ, old_sig);
+            CHECK(r == AD_AUTH_ERR_IO);
+        }
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+        /* argon2 OOM inside add surfaces as INVALID (hash failure) */
+        {
+            wn = snprintf(epath, sizeof(epath), "%s/heidi.apppw", edir);
+            CHECK(wn >= 0 && wn < (int)sizeof(epath));
+            {
+                FILE *f = fopen(epath, "w");
+                CHECK(f != NULL);
+                fputs("h1\tL\t$argon2id$v=19$m=65536,t=3,p=4$c2FsdA$"
+                      "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\t1\t0\n",
+                      f);
+                fclose(f);
+            }
+            struct rlimit save_as;
+            char *id = NULL;
+            sfx_cap_as(0, &save_as);
+            r = ad_apppw_add(edir, "heidi", "lbl", "some-password", &id);
+            sfx_restore_as(&save_as);
+            CHECK(r == AD_AUTH_ERR_INVALID || r == AD_AUTH_ERR_IO || r == AD_AUTH_ERR_NOMEM);
+            free(id);
+        }
+        /* list: public-array calloc fails after the store loaded */
+        {
+            wn = snprintf(epath, sizeof(epath), "%s/hank.apppw", edir);
+            CHECK(wn >= 0 && wn < (int)sizeof(epath));
+            FILE *f = fopen(epath, "w");
+            CHECK(f != NULL);
+            for (int i = 0; i < 1500000; i++)
+                fprintf(f, "i%07d\tl\th\t1\t0\n", i);
+            fclose(f);
+            struct rlimit save_as;
+            ad_apppw_entry_t *ents = NULL;
+            size_t ne = 0;
+            sfx_cap_as(210 * 1024 * 1024, &save_as);
+            r = ad_apppw_list(edir, "hank", &ents, &ne);
+            sfx_restore_as(&save_as);
+            CHECK(r == AD_AUTH_ERR_NOMEM || r == AD_AUTH_ERR_IO);
+            if (ents)
+                ad_apppw_entries_free(ents, ne);
+            CHECK(unlink(epath) == 0);
+        }
+        /* user_path allocation failures across add/revoke/list/verify */
+        {
+            char deepstore[4100];
+            wn = snprintf(deepstore, sizeof(deepstore), "%s", edir);
+            CHECK(wn >= 0 && wn < (int)sizeof(deepstore));
+            while (strlen(deepstore) < 4000)
+                strcat(deepstore, "/aa");
+            char cmd[4300];
+            wn = snprintf(cmd, sizeof(cmd), "mkdir -p '%s'", deepstore);
+            CHECK(wn >= 0 && wn < (int)sizeof(cmd));
+            CHECK(system(cmd) == 0);
+
+            /* Drain every bin/top chunk of at least 512 bytes: under
+               a small cap, keep allocating until failure so the
+               capped calls below cannot be satisfied from leftover
+               bin chunks or heap top. Blocks stay held across the
+               calls. */
+            enum { MAXBLK = 4000000 };
+            void **blks = malloc(MAXBLK * sizeof(*blks));
+            CHECK(blks != NULL);
+            mallopt(M_MMAP_THRESHOLD, 32 * 1024 * 1024);
+            char *filler = malloc(4 * 1024 * 1024);
+            CHECK(filler != NULL);
+            struct rlimit save_as;
+            sfx_cap_as(64 * 1024, &save_as);
+            size_t nblk = 0;
+            while (nblk < (size_t)MAXBLK && (blks[nblk] = malloc(512)) != NULL)
+                nblk++;
+            CHECK(nblk > 0 && nblk < (size_t)MAXBLK);
+            sfx_restore_as(&save_as);
+            char *id = NULL;
+            sfx_cap_as(0, &save_as);
+            mallopt(M_MMAP_THRESHOLD, 4096);
+            r = ad_apppw_add(deepstore, "ivan2", "x", "pw", &id);
+            sfx_restore_as(&save_as);
+            CHECK(r == AD_AUTH_ERR_NOMEM);
+            free(id);
+            /* revoke/list/verify have no ensure_dir constraint: a
+               100000-char store dir makes the user_path malloc
+               mmap-sized and deterministically starved */
+            char *hugestore = malloc(100001);
+            CHECK(hugestore != NULL);
+            wn = snprintf(hugestore, 100001, "%s", edir);
+            CHECK(wn >= 0 && wn < 100001);
+            memset(hugestore + wn, 'a', (size_t)(100000 - wn));
+            hugestore[100000] = '\0';
+            sfx_cap_as(0, &save_as);
+            mallopt(M_MMAP_THRESHOLD, 4096);
+            r = ad_apppw_revoke(hugestore, "ivan2", "someid");
+            sfx_restore_as(&save_as);
+            CHECK(r == AD_AUTH_ERR_NOMEM);
+            ad_apppw_entry_t *ents = NULL;
+            size_t ne = 0;
+            sfx_cap_as(0, &save_as);
+            mallopt(M_MMAP_THRESHOLD, 4096);
+            r = ad_apppw_list(hugestore, "ivan2", &ents, &ne);
+            sfx_restore_as(&save_as);
+            CHECK(r == AD_AUTH_ERR_NOMEM);
+            sfx_cap_as(0, &save_as);
+            mallopt(M_MMAP_THRESHOLD, 4096);
+            r = ad_apppw_verify_user(hugestore, "ivan2", "pw");
+            sfx_restore_as(&save_as);
+            CHECK(r == AD_AUTH_ERR_NOMEM);
+            free(hugestore);
+            for (size_t i = 0; i < nblk; i++)
+                free(blks[i]);
+            free(blks);
+            free(filler);
+            mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+        }
+#endif
+        {
+            char cmd[1400];
+            wn = snprintf(cmd, sizeof(cmd), "chmod -R u+w '%s' 2>/dev/null; rm -rf '%s'", edir,
+                          edir);
+            CHECK(wn >= 0 && wn < (int)sizeof(cmd));
+            int rc = system(cmd);
+            (void)rc;
+        }
+    }
+    printf("apppw edges ok\n");
 
     free(id1);
     free(id2);
