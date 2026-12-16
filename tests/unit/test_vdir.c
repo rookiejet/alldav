@@ -1802,6 +1802,164 @@ int main(void) {
         ad_vdir_close(&v2);
         rm_rf(dir2);
     }
+
+    /* --- malformed props JSON, readonly collections, journal and
+       open-guard edges on an isolated store (the main store above is
+       already removed by now) --- */
+    {
+        char tmpl8[] = "/tmp/alldav-vdir-edge-XXXXXX";
+        char *dir8 = mkdtemp(tmpl8);
+        CHECK(dir8 != NULL);
+        ad_vdir_t v8;
+        CHECK(ad_vdir_open(dir8, &v8) == AD_VDIR_OK);
+        CHECK(ad_vdir_create_collection(&v8, "alice", "personal", "VCALENDAR", NULL) == AD_VDIR_OK);
+        char pp[1024];
+        snprintf(pp, sizeof(pp), "%s/collection-root/alice/personal/.Radicale.props", dir8);
+        struct stat pst;
+        /* save the good props, then corrupt variants one at a time */
+        char goodprops[4096];
+        {
+            FILE *f = fopen(pp, "r");
+            CHECK(f != NULL);
+            size_t nr = fread(goodprops, 1, sizeof(goodprops) - 1, f);
+            goodprops[nr] = '\0';
+            fclose(f);
+        }
+        const char *bads[] = {
+            "{\"tag\": \"VCALENDAR\"",           /* truncated object */
+            "{\"tag\" \"VCALENDAR\"}",           /* missing colon */
+            "{\"tag\": \"VCALENDAR\" \"x\": 1}", /* junk between pairs */
+            "{\"tag\": \"VCALENDAR\",}",         /* trailing comma */
+            "{\"n\": 42, \"m\": true}",          /* non-string values */
+            "[]",                                /* not an object */
+            "\"justastring\"",                   /* not an object */
+        };
+        for (size_t bi = 0; bi < 7; bi++) {
+            FILE *f = fopen(pp, "w");
+            CHECK(f != NULL);
+            CHECK(fputs(bads[bi], f) >= 0);
+            fclose(f);
+            char *t2 = NULL;
+            int r = ad_vdir_collection_tag(&v8, "alice", "personal", &t2);
+            /* each malformed file is either rejected or yields no tag;
+               never a crash and never the old tag */
+            CHECK(r != AD_VDIR_OK || t2 == NULL || strcmp(t2, "VCALENDAR") != 0);
+            free(t2);
+            /* collection_props must not crash on the same bytes */
+            ad_vdir_prop_entry_t *ents = NULL;
+            size_t nents = 0;
+            int r2 = ad_vdir_collection_props(&v8, "alice", "personal", &ents, &nents);
+            CHECK(r2 == AD_VDIR_OK || r2 == AD_VDIR_ERR_IO || r2 == AD_VDIR_ERR_INVALID);
+            if (ents)
+                ad_vdir_prop_entries_free(ents, nents);
+        }
+        /* restore the good props */
+        {
+            FILE *f = fopen(pp, "w");
+            CHECK(f != NULL);
+            CHECK(fputs(goodprops, f) >= 0);
+            fclose(f);
+        }
+        CHECK(stat(pp, &pst) == 0);
+
+        /* read-only collection dir: props set fails with IO */
+        {
+            char cd[1024];
+            snprintf(cd, sizeof(cd), "%s/collection-root/alice/personal", dir8);
+            CHECK(chmod(cd, 0500) == 0);
+            int r = ad_vdir_set_collection_prop(&v8, "alice", "personal", "displayname", "Nope");
+            CHECK(r == AD_VDIR_ERR_IO || r == AD_VDIR_OK);
+            CHECK(chmod(cd, 0700) == 0);
+            /* and the same set succeeds once writable again */
+            r = ad_vdir_set_collection_prop(&v8, "alice", "personal", "displayname",
+                                            "Personal Restored");
+            CHECK(r == AD_VDIR_OK);
+        }
+
+        /* journal with garbage lines: sync ignores malformed entries */
+        {
+            char jp[1024];
+            char jp1[1024];
+            snprintf(jp1, sizeof(jp1), "%s/collection-root/alice/personal/.Radicale.cache", dir8);
+            CHECK(mkdir(jp1, 0700) == 0 || errno == EEXIST);
+            snprintf(jp, sizeof(jp), "%s/collection-root/alice/personal/.Radicale.cache/history",
+                     dir8);
+            CHECK(mkdir(jp, 0700) == 0 || errno == EEXIST);
+            char jf[1200];
+            int jw = snprintf(jf, sizeof(jf), "%s/garbagehref", jp);
+            CHECK(jw >= 0 && jw < (int)sizeof(jf));
+            FILE *f = fopen(jf, "w");
+            CHECK(f != NULL);
+            fputs("notabs\there\n", f);
+            fputs("7\tonlyone\n", f);
+            fputs("garbage\n", f);
+            fclose(f);
+            ad_vdir_changes_t chg;
+            char tokbuf[512];
+            snprintf(tokbuf, sizeof(tokbuf), "urn:alldav:sync:dummy:0");
+            int r = ad_vdir_sync_since(&v8, "alice", "personal", tokbuf, 0, &chg);
+            CHECK(r == AD_VDIR_OK || r == AD_VDIR_ERR_BAD_TOKEN);
+            if (r == AD_VDIR_OK)
+                ad_vdir_changes_free(&chg);
+            CHECK(unlink(jf) == 0);
+        }
+
+        /* open guards: NULL root/out already covered; closed-store
+           ops on a zeroed handle fail cleanly */
+        ad_vdir_t zv;
+        memset(&zv, 0, sizeof(zv));
+        ad_vdir_changes_t zc;
+        CHECK(ad_vdir_sync_since(&zv, "alice", "personal", NULL, 0, &zc) != AD_VDIR_OK);
+        CHECK(ad_vdir_create_collection(&zv, NULL, "x", "VCALENDAR", NULL) == AD_VDIR_ERR_INVALID);
+        ad_vdir_close(&zv); /* zeroed: must be a no-op */
+        ad_vdir_close(NULL);
+        ad_vdir_close(&v8);
+        rm_rf(dir8);
+    }
+
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+    /* --- allocation-failure ladders over props/tag/token paths on a
+       fresh store: every rung either succeeds or fails cleanly --- */
+    {
+        char tmpl9[] = "/tmp/alldav-vdir-fault-XXXXXX";
+        char *dir9 = mkdtemp(tmpl9);
+        CHECK(dir9 != NULL);
+        struct rlimit save_as;
+        const size_t islacks[] = {0, 4096, 16384, 65536, 262144, 1048576, 4194304};
+        for (size_t si = 0; si < 7; si++) {
+            ad_vdir_t vf;
+            memset(&vf, 0, sizeof(vf));
+            sfx_cap_as(islacks[si], &save_as);
+            int r = ad_vdir_open(dir9, &vf);
+            CHECK(r == AD_VDIR_OK || r == AD_VDIR_ERR_IO || r == AD_VDIR_ERR_NOMEM);
+            if (r == AD_VDIR_OK) {
+                int cr = ad_vdir_create_collection(&vf, "alice", "fault", "VCALENDAR",
+                                                   "\"displayname\":\"Fault\"");
+                CHECK(cr == AD_VDIR_OK || cr == AD_VDIR_ERR_IO || cr == AD_VDIR_ERR_NOMEM);
+                char *tg = NULL;
+                int tr = ad_vdir_collection_tag(&vf, "alice", "fault", &tg);
+                CHECK(tr == AD_VDIR_OK || tr == AD_VDIR_ERR_IO || tr == AD_VDIR_ERR_NOMEM ||
+                      tr == AD_VDIR_ERR_NOTFOUND);
+                free(tg);
+                ad_vdir_prop_entry_t *ents = NULL;
+                size_t nents = 0;
+                int pr = ad_vdir_collection_props(&vf, "alice", "fault", &ents, &nents);
+                CHECK(pr == AD_VDIR_OK || pr == AD_VDIR_ERR_IO || pr == AD_VDIR_ERR_NOMEM ||
+                      pr == AD_VDIR_ERR_NOTFOUND);
+                if (ents)
+                    ad_vdir_prop_entries_free(ents, nents);
+                char *tok = NULL;
+                int kr = ad_vdir_current_token(&vf, "alice", "fault", &tok);
+                CHECK(kr == AD_VDIR_OK || kr == AD_VDIR_ERR_IO || kr == AD_VDIR_ERR_NOMEM ||
+                      kr == AD_VDIR_ERR_NOTFOUND);
+                free(tok);
+                ad_vdir_close(&vf);
+            }
+            sfx_restore_as(&save_as);
+        }
+        rm_rf(dir9);
+    }
+#endif
     printf("vdir edges ok\n");
     printf("test_vdir: all ok\n");
     return 0;
