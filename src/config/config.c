@@ -144,6 +144,8 @@ static cfg_entry_t *cfg_find(ad_config_t *cfg, const char *section, const char *
     return NULL;
 }
 
+/* Takes ownership of `value` on success only; on failure the
+ * caller still owns it and must free it. */
 static int cfg_add(ad_config_t *cfg, const char *section, const char *key, char *value,
                    bool from_secret) {
     if (cfg->n == cfg->cap) {
@@ -162,7 +164,6 @@ static int cfg_add(ad_config_t *cfg, const char *section, const char *key, char 
     if (!e->section || !e->key) {
         free(e->section);
         free(e->key);
-        free(value);
         return -1;
     }
     cfg->n++;
@@ -482,6 +483,7 @@ ad_cfg_err_t ad_config_load(const char *path, ad_config_t **out, char *errbuf, s
         }
         if (cfg_add(cfg, section, key, stored, from_secret) != 0) {
             free(key);
+            free(stored);
             err = AD_CFG_ERR_NOMEM;
             break;
         }
