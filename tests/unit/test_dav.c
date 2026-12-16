@@ -2257,12 +2257,45 @@ static void test_filter_files(void) {
 }
 
 static void test_options(void) {
+    /* plain fs store: no CalDAV/card caps, so the feature tokens and
+     * MKCALENDAR/REPORT must stay absent from DAV/Allow. */
     dav_response_t r;
     CHECK(do_req("OPTIONS", "/", NULL, &r) == DAV_OK);
     CHECK(r.status == 200);
     const char *dav = dav_response_header(&r, "DAV");
-    CHECK(dav != NULL && strstr(dav, "1") != NULL);
+    CHECK(dav != NULL && strstr(dav, "1, 2, 3") != NULL);
+    CHECK(strstr(dav, "sync-token") == NULL && strstr(dav, "calendar-access") == NULL);
+    CHECK(strstr(dav, "calendar-auto-schedule") == NULL && strstr(dav, "addressbook") == NULL);
+    const char *allow = dav_response_header(&r, "Allow");
+    CHECK(allow != NULL && strstr(allow, "REPORT") == NULL);
+    CHECK(strstr(allow, "MKCALENDAR") == NULL);
+    CHECK(dav_response_header(&r, "MS-Author-Via") != NULL);
     dav_response_free(&r);
+    /* vdir store: CalDAV+CardDAV caps turn on calendar-access,
+     * calendar-auto-schedule, addressbook, MKCALENDAR and REPORT. */
+    {
+        char tmpl[] = "/tmp/alldav-optest-XXXXXX";
+        char *dir = mkdtemp(tmpl);
+        CHECK(dir != NULL);
+        dav_err_t err = DAV_OK;
+        dav_store_t *vs = dav_store_open_vdir(dir, "alice", &err);
+        CHECK(vs != NULL && err == DAV_OK);
+        dav_store_t *save = g_store;
+        g_store = vs;
+        CHECK(do_req("OPTIONS", "/", NULL, &r) == DAV_OK);
+        CHECK(r.status == 200);
+        dav = dav_response_header(&r, "DAV");
+        CHECK(dav != NULL && strstr(dav, "sync-token") != NULL);
+        CHECK(strstr(dav, "calendar-access") != NULL);
+        CHECK(strstr(dav, "calendar-auto-schedule") != NULL);
+        CHECK(strstr(dav, "addressbook") != NULL);
+        allow = dav_response_header(&r, "Allow");
+        CHECK(allow != NULL && strstr(allow, "MKCALENDAR") != NULL);
+        CHECK(strstr(allow, "REPORT") != NULL);
+        dav_response_free(&r);
+        g_store = save;
+        dav_store_close(vs);
+    }
     printf("options ok\n");
 }
 
