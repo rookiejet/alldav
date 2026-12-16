@@ -15,6 +15,37 @@
         }                                                                                          \
     } while (0)
 
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#include <fcntl.h>
+#include <malloc.h>
+#include <sys/resource.h>
+#include <unistd.h>
+/* Cap RLIMIT_AS at current VmSize + slack (arena trimmed first;
+ * VmSize read with raw syscalls so the helper allocates nothing
+ * after the trim). */
+static void sfx_cap_as(size_t slack, struct rlimit *save) {
+    malloc_trim(0);
+    int sfd = open("/proc/self/status", O_RDONLY);
+    CHECK(sfd >= 0);
+    char sbuf[4096];
+    ssize_t sn = read(sfd, sbuf, sizeof(sbuf) - 1);
+    close(sfd);
+    CHECK(sn > 0);
+    sbuf[sn] = '\0';
+    unsigned long vm = 0;
+    const char *hit = strstr(sbuf, "VmSize:");
+    CHECK(hit != NULL);
+    CHECK(sscanf(hit, "VmSize: %lu kB", &vm) == 1);
+    CHECK(vm > 0);
+    CHECK(getrlimit(RLIMIT_AS, save) == 0);
+    struct rlimit rl = *save;
+    rl.rlim_cur = (rlim_t)(vm * 1024UL + slack);
+    CHECK(setrlimit(RLIMIT_AS, &rl) == 0);
+}
+
+static void sfx_restore_as(struct rlimit *save) { CHECK(setrlimit(RLIMIT_AS, save) == 0); }
+#endif
+
 static void test_sha256(void) {
     char hex[65];
     ad_sha256_hex("", 0, hex);
@@ -283,6 +314,76 @@ static void test_segments(void) {
     printf("segments ok\n");
 }
 
+static void test_buf_faults(void) {
+    ad_buf_t b;
+    ad_buf_init(&b);
+    /* reserve growth overflow: doubling crosses SIZE_MAX/2 and the
+       clamp-to-need break fires; the huge realloc then fails.
+       (ASan aborts on the absurd allocation size instead of
+       returning NULL, so this one check is non-ASan only.) */
+#ifndef __SANITIZE_ADDRESS__
+    CHECK(ad_buf_reserve(&b, SIZE_MAX / 2 + 100) == -1);
+    CHECK(b.data == NULL && b.len == 0);
+#endif
+    /* vsnprintf size-probe failure on a bare conversion */
+    CHECK(ad_buf_append_printf(&b, "%") == -1);
+    CHECK(b.data == NULL && b.len == 0);
+    /* buffer still usable afterwards */
+    CHECK(ad_buf_append_str(&b, "ok") == 0);
+    CHECK(strcmp(ad_buf_cstr(&b), "ok") == 0);
+    ad_buf_free(&b);
+
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+    {
+        struct rlimit save_as;
+        /* append_printf reserve failure: the formatted size needs a
+           128 MiB reservation the capped allocator cannot give */
+        ad_buf_init(&b);
+        sfx_cap_as(0, &save_as);
+        mallopt(M_MMAP_THRESHOLD, 4096);
+        CHECK(ad_buf_append_printf(&b, "%100000000s", "") == -1);
+        sfx_restore_as(&save_as);
+        CHECK(b.data == NULL && b.len == 0);
+        /* xstrndup allocation failure */
+        sfx_cap_as(0, &save_as);
+        mallopt(M_MMAP_THRESHOLD, 4096);
+        CHECK(ad_xstrndup("abcdef", 64 * 1024 * 1024) == NULL);
+        sfx_restore_as(&save_as);
+        /* ad_buf_cstr reserve failure: poke len so the reserve must
+           grow to 128 MiB; the allocation fails under cap and the
+           original block is left intact */
+        b.data = malloc(64);
+        CHECK(b.data != NULL);
+        b.len = 64 * 1024 * 1024;
+        b.cap = 64;
+        sfx_cap_as(0, &save_as);
+        mallopt(M_MMAP_THRESHOLD, 4096);
+        CHECK(ad_buf_cstr(&b) == NULL);
+        sfx_restore_as(&save_as);
+        ad_buf_free(&b);
+    }
+#endif
+    printf("buf faults ok\n");
+}
+
+static void test_path_limits(void) {
+    char out[64];
+    /* 257+ segments overflow the component stack */
+    {
+        static char many[1024];
+        static char bigout[8192];
+        many[0] = '\0';
+        for (int i = 0; i < 300; i++)
+            strcat(many, "/a");
+        CHECK(ad_path_normalize(many, bigout, sizeof(bigout), true) == -2);
+    }
+    /* separator write overflow: "/aa/bb" into a 4-byte output */
+    CHECK(ad_path_normalize("/aa/bb", out, 4, true) == -2);
+    /* segment copy overflow: "/abcd" into a 3-byte output */
+    CHECK(ad_path_normalize("/abcd", out, 3, true) == -2);
+    printf("path limits ok\n");
+}
+
 int main(void) {
     test_sha256();
     test_buf();
@@ -294,6 +395,8 @@ int main(void) {
     test_path_edges();
     test_hex();
     test_buf_edges();
+    test_buf_faults();
+    test_path_limits();
     printf("test_util: all ok\n");
     return 0;
 }
