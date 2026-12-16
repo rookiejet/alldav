@@ -3,9 +3,14 @@
 #include "alldav/dav.h"
 #include "alldav/nextcloud.h"
 #include <errno.h>
+#include <fcntl.h>
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#include <malloc.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
@@ -23,6 +28,72 @@ static dav_store_t *g_store;
 static char g_dir[256];
 
 static const dav_nextcloud_options_t g_nc = {"/remote.php/dav", "alice", 0};
+
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+/* Fault injection under an RLIMIT_AS cap: trim the arena, read the
+   raw VmSize (no stdio allocation after the trim), cap at
+   VmSize + slack, then sweep-drain every bin class so only the
+   leave-N held blocks remain available. */
+static void sfx_cap_as(size_t slack, struct rlimit *save) {
+    malloc_trim(0);
+    int fd = open("/proc/self/status", O_RDONLY);
+    CHECK(fd >= 0);
+    char buf[4096];
+    ssize_t nr = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    CHECK(nr > 0);
+    buf[nr] = '\0';
+    unsigned long vm = 0;
+    const char *p = strstr(buf, "VmSize:");
+    CHECK(p != NULL);
+    CHECK(sscanf(p, "VmSize: %lu kB", &vm) == 1);
+    CHECK(vm > 0);
+    CHECK(getrlimit(RLIMIT_AS, save) == 0);
+    struct rlimit rl = *save;
+    rl.rlim_cur = (rlim_t)(vm * 1024UL + slack);
+    CHECK(setrlimit(RLIMIT_AS, &rl) == 0);
+}
+
+static void sfx_restore_as(struct rlimit *save) { CHECK(setrlimit(RLIMIT_AS, save) == 0); }
+
+static void **sx_blks;
+static size_t sx_nblk;
+static void *sx_holds[64];
+static size_t sx_nholds;
+
+static void sx_hold(size_t req, int count) {
+    for (int i = 0; i < count; i++) {
+        CHECK(sx_nholds < 64);
+        sx_holds[sx_nholds] = malloc(req);
+        CHECK(sx_holds[sx_nholds] != NULL);
+        sx_nholds++;
+    }
+}
+
+static void sx_release_holds(void) {
+    for (size_t i = 0; i < sx_nholds; i++)
+        free(sx_holds[i]);
+    sx_nholds = 0;
+}
+
+static void sx_sweep_all(void) {
+    for (int pass = 0; pass < 2; pass++) {
+        for (size_t sz = 16; sz <= 300000; sz += 16) {
+            void *q;
+            while ((q = malloc(sz)) != NULL) {
+                CHECK(sx_nblk < 1000000);
+                sx_blks[sx_nblk++] = q;
+            }
+        }
+    }
+}
+
+static void sx_undrain(void) {
+    for (size_t i = 0; i < sx_nblk; i++)
+        free(sx_blks[i]);
+    sx_nblk = 0;
+}
+#endif
 
 static dav_err_t nc_req(const char *method, const char *path, const char *body,
                         const char *const *hdrs, size_t nhdrs, dav_response_t *resp) {
@@ -124,6 +195,34 @@ int main(void) {
     /* --- wrong user is not ours --- */
     CHECK(nc_req("PROPFIND", "/remote.php/dav/files/bob/", NULL, NULL, 0, &resp) == DAV_ERR_NOSUPP);
     dav_response_free(&resp);
+
+    /* --- oc:id mint with the fd table exhausted: the /dev/urandom
+       seed read fails and the time+pid fallback seeds the sequence --- */
+    {
+        struct rlimit rl0;
+        CHECK(getrlimit(RLIMIT_NOFILE, &rl0) == 0);
+        struct rlimit rl = rl0;
+        rl.rlim_cur = 64;
+        CHECK(setrlimit(RLIMIT_NOFILE, &rl) == 0);
+        int fds[64];
+        int nfds = 0;
+        int fd;
+        while (nfds < 63 && (fd = open("/dev/null", O_RDONLY)) >= 0)
+            fds[nfds++] = fd;
+        const char *h0[] = {"Depth: 0"};
+        CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/", NULL, h0, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 207);
+        char eid[128] = {0};
+        CHECK(extract(&resp, "P0:id", eid, sizeof(eid)) ||
+              extract(&resp, "oc:id", eid, sizeof(eid)) ||
+              extract(&resp, "P1:id", eid, sizeof(eid)) ||
+              extract(&resp, "P2:id", eid, sizeof(eid)));
+        CHECK(eid[0] != '\0');
+        dav_response_free(&resp);
+        for (int i = 0; i < nfds; i++)
+            close(fds[i]);
+        CHECK(setrlimit(RLIMIT_NOFILE, &rl0) == 0);
+    }
 
     /* --- PROPFIND user root: oc:quota, oc:permissions, oc:id --- */
     {
@@ -1188,6 +1287,385 @@ int main(void) {
         CHECK(cs && strcmp(cs, "md5:5d41402abc4b2a76b9719d911017c592") == 0);
         dav_response_free(&resp);
     }
+
+    /* --- edge shapes: PROPFIND errors, header parsing, MOVE/chunk
+       rejection paths --- */
+    {
+        const char *body = "<propfind/>";
+        /* PROPFIND of a missing resource with a body: 404 */
+        CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/nope.txt", body, NULL, 0, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 404);
+        dav_response_free(&resp);
+        /* Depth: infinity with a body: 403; an unknown depth: 400 */
+        const char *hinf[] = {"Depth: infinity"};
+        CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/", body, hinf, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 403);
+        dav_response_free(&resp);
+        const char *hbad[] = {"Depth: sideways"};
+        CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/", body, hbad, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 400);
+        dav_response_free(&resp);
+
+        /* OC-Total-Length parse variants on MKCOL: surrounding
+           whitespace, whitespace-only, overflow, trailing junk --
+           every variant is tolerated and the session is created */
+        const char *tlvals[] = {" 42", " ", "99999999999999999999999", "42x"};
+        char tlbuf[64];
+        for (size_t i = 0; i < 4; i++) {
+            snprintf(tlbuf, sizeof(tlbuf), "sessTL%zu", i);
+            char pathbuf[512];
+            snprintf(pathbuf, sizeof(pathbuf), "/remote.php/dav/uploads/alice/%s", tlbuf);
+            char hdrbuf[128];
+            snprintf(hdrbuf, sizeof(hdrbuf), "OC-Total-Length:%s", tlvals[i]);
+            /* the harness strips one space after the colon, so the
+               " 42" value arrives with its leading space intact */
+            const char *hm[] = {"Destination: http://example.com/remote.php/dav/files/alice/x.bin",
+                                hdrbuf};
+            CHECK(nc_req("MKCOL", pathbuf, NULL, hm, 2, &resp) == DAV_OK);
+            CHECK(resp.status == 201);
+            dav_response_free(&resp);
+            CHECK(nc_req("DELETE", pathbuf, NULL, NULL, 0, &resp) == DAV_OK);
+            dav_response_free(&resp);
+        }
+
+        /* OC-Checksum with a leading space in the value matches */
+        const char *hlw[] = {"OC-Checksum:  md5:5d41402abc4b2a76b9719d911017c592"};
+        CHECK(nc_req("PUT", "/remote.php/dav/files/alice/leadws.txt", "hello", hlw, 1, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 201 || resp.status == 204);
+        dav_response_free(&resp);
+        /* unknown algorithm name (too long to ever validate): 400 */
+        const char *hla[] = {"OC-Checksum: verylongalgorithmname:abc"};
+        CHECK(nc_req("PUT", "/remote.php/dav/files/alice/longalg.txt", "hello", hla, 1, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 400);
+        dav_response_free(&resp);
+        /* hex digest longer than the parse buffer: 400 */
+        char longhex[320];
+        strcpy(longhex, "OC-Checksum: md5:");
+        memset(longhex + 17, 'a', 300);
+        longhex[317] = '\0';
+        const char *hll[] = {longhex};
+        CHECK(nc_req("PUT", "/remote.php/dav/files/alice/longhex.txt", "hello", hll, 1, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 400);
+        dav_response_free(&resp);
+
+        /* AutoMkcol PUT at the files root (no parent to create) */
+        const char *ham[] = {"X-NC-WebDAV-AutoMkcol: 1"};
+        CHECK(nc_req("PUT", "/remote.php/dav/files/alice/rootput.txt", "x", ham, 1, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 201 || resp.status == 204);
+        dav_response_free(&resp);
+
+        /* a container session for the MOVE/chunk rejection paths
+           below (the TL sessions above were deleted right away) */
+        const char *hmc[] = {"Destination: http://example.com/remote.php/dav/files/alice/c.bin"};
+        CHECK(nc_req("MKCOL", "/remote.php/dav/uploads/alice/sessC", NULL, hmc, 1, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 201);
+        dav_response_free(&resp);
+
+        /* chunk PUT with an over-long basename is rejected */
+        char longname[160];
+        strcpy(longname, "/remote.php/dav/uploads/alice/sessC/");
+        size_t lnl = strlen(longname);
+        memset(longname + lnl, '7', 70);
+        longname[lnl + 70] = '\0';
+        CHECK(nc_req("PUT", longname, "x", NULL, 0, &resp) == DAV_OK);
+        CHECK(resp.status == 400);
+        dav_response_free(&resp);
+
+        /* MOVE of an uploads session with a wrong final segment: 400 */
+        const char *hmvd[] = {
+            "Destination: http://example.com/remote.php/dav/files/alice/wrong.bin"};
+        CHECK(nc_req("MOVE", "/remote.php/dav/uploads/alice/sessC/notfile", NULL, hmvd, 1, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 400);
+        dav_response_free(&resp);
+        /* MOVE .file of a missing session: 404 */
+        CHECK(nc_req("MOVE", "/remote.php/dav/uploads/alice/nosess99/.file", NULL, hmvd, 1,
+                     &resp) == DAV_OK);
+        CHECK(resp.status == 404);
+        dav_response_free(&resp);
+        /* MOVE .file with a destination outside the files area: 400 */
+        const char *hmub[] = {
+            "Destination: http://example.com/remote.php/dav/uploads/alice/sessC/.file"};
+        CHECK(nc_req("MOVE", "/remote.php/dav/uploads/alice/sessC/.file", NULL, hmub, 1, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 400);
+        dav_response_free(&resp);
+    }
+
+    /* --- assembly skips non-chunk junk; a session path that is a
+       regular file makes the assemble list fail --- */
+    {
+        const char *hm[] = {"Destination: http://example.com/remote.php/dav/files/alice/junk.bin"};
+        CHECK(nc_req("MKCOL", "/remote.php/dav/uploads/alice/sessJ", NULL, hm, 1, &resp) == DAV_OK);
+        dav_response_free(&resp);
+        CHECK(nc_req("PUT", "/remote.php/dav/uploads/alice/sessJ/1", "ab", NULL, 0, &resp) ==
+              DAV_OK);
+        dav_response_free(&resp);
+        CHECK(nc_req("PUT", "/remote.php/dav/uploads/alice/sessJ/2", "cd", NULL, 0, &resp) ==
+              DAV_OK);
+        dav_response_free(&resp);
+        char junkp[512];
+        snprintf(junkp, sizeof(junkp), "%s/.alldav.d/uploads/alice/sessJ/%s", g_dir,
+                 "junkjunkjunkjunkjunkjunkjunkjunkjunk"); /* 36 chars */
+        FILE *jf = fopen(junkp, "w");
+        CHECK(jf != NULL);
+        CHECK(fputs("zz", jf) >= 0);
+        CHECK(fclose(jf) == 0);
+        CHECK(nc_req("MOVE", "/remote.php/dav/uploads/alice/sessJ/.file", NULL, hm, 1, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 201 || resp.status == 204);
+        dav_response_free(&resp);
+        CHECK(nc_req("GET", "/remote.php/dav/files/alice/junk.bin", NULL, NULL, 0, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 200);
+        CHECK(resp.body.len == 4);
+        dav_response_free(&resp);
+
+        /* session path replaced by a regular file: listing fails */
+        char sessp[512];
+        snprintf(sessp, sizeof(sessp), "%s/.alldav.d/uploads/alice/sessF", g_dir);
+        CHECK(mkdir(sessp, 0700) == 0);
+        CHECK(rmdir(sessp) == 0);
+        FILE *sf = fopen(sessp, "w");
+        CHECK(sf != NULL);
+        CHECK(fputs("x", sf) >= 0);
+        fclose(sf);
+        const char *hmf[] = {
+            "Destination: http://example.com/remote.php/dav/files/alice/sessF.bin"};
+        CHECK(nc_req("MOVE", "/remote.php/dav/uploads/alice/sessF/.file", NULL, hmf, 1, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 409);
+        dav_response_free(&resp);
+        CHECK(unlink(sessp) == 0);
+    }
+
+    /* --- isolated sweep store: read-only and unreadable sessions
+       survive the sweep while an expired writable one is removed --- */
+    {
+        char dir2[256];
+        strcpy(dir2, "/tmp/alldav-nc-sweep-XXXXXX");
+        CHECK(mkdtemp(dir2) != NULL);
+        dav_err_t e2 = DAV_OK;
+        dav_store_t *store2 = dav_store_open_fs(dir2, &e2);
+        CHECK(store2 != NULL);
+        const dav_nextcloud_options_t sopt = {"/remote.php/dav", "alice", 60};
+        /* layout <root>/.alldav.d/uploads/{user}/{session} */
+        char cmd[1024];
+        snprintf(cmd, sizeof(cmd), "mkdir -p %s/.alldav.d/uploads/alice/goodsess", dir2);
+        CHECK(system(cmd) == 0);
+        snprintf(cmd, sizeof(cmd), "mkdir -p %s/.alldav.d/uploads/alice/oldsess/sub", dir2);
+        CHECK(system(cmd) == 0);
+        snprintf(cmd, sizeof(cmd), "mkdir -p %s/.alldav.d/uploads/alice/zerosess", dir2);
+        CHECK(system(cmd) == 0);
+        char f1[1024], f2[1024], f3[1024];
+        snprintf(f1, sizeof(f1), "%s/.alldav.d/uploads/alice/goodsess/1", dir2);
+        snprintf(f2, sizeof(f2), "%s/.alldav.d/uploads/alice/oldsess/sub/1", dir2);
+        snprintf(f3, sizeof(f3), "%s/.alldav.d/uploads/alice/zerosess/1", dir2);
+        FILE *gf;
+        gf = fopen(f1, "w");
+        CHECK(gf != NULL);
+        fputs("g", gf);
+        fclose(gf);
+        gf = fopen(f2, "w");
+        CHECK(gf != NULL);
+        fputs("o", gf);
+        fclose(gf);
+        gf = fopen(f3, "w");
+        CHECK(gf != NULL);
+        fputs("z", gf);
+        fclose(gf);
+        /* age everything by a day */
+        struct utimbuf old;
+        old.actime = old.modtime = time(NULL) - 86400;
+        char dpath[1024];
+        snprintf(dpath, sizeof(dpath), "%s/.alldav.d/uploads/alice/oldsess", dir2);
+        CHECK(utime(dpath, &old) == 0);
+        CHECK(utime(f2, &old) == 0);
+        snprintf(dpath, sizeof(dpath), "%s/.alldav.d/uploads/alice/oldsess/sub", dir2);
+        CHECK(utime(dpath, &old) == 0);
+        snprintf(dpath, sizeof(dpath), "%s/.alldav.d/uploads/alice/goodsess", dir2);
+        CHECK(utime(dpath, &old) == 0);
+        CHECK(utime(f1, &old) == 0);
+        snprintf(dpath, sizeof(dpath), "%s/.alldav.d/uploads/alice/zerosess", dir2);
+        CHECK(utime(dpath, &old) == 0);
+        CHECK(utime(f3, &old) == 0);
+        /* read-only subtree: children remove fine, the rmdir fails */
+        snprintf(dpath, sizeof(dpath), "%s/.alldav.d/uploads/alice/oldsess/sub", dir2);
+        CHECK(chmod(dpath, 0500) == 0);
+        /* unreadable session: listing it fails, so it cannot age out */
+        snprintf(dpath, sizeof(dpath), "%s/.alldav.d/uploads/alice/zerosess", dir2);
+        CHECK(chmod(dpath, 0000) == 0);
+        int removed = dav_nextcloud_sweep_uploads(store2, &sopt);
+        CHECK(removed == 1);
+        char chk[1024];
+        snprintf(chk, sizeof(chk), "%s/.alldav.d/uploads/alice/goodsess", dir2);
+        CHECK(access(chk, F_OK) != 0);
+        snprintf(chk, sizeof(chk), "%s/.alldav.d/uploads/alice/oldsess", dir2);
+        CHECK(access(chk, F_OK) == 0);
+        snprintf(chk, sizeof(chk), "%s/.alldav.d/uploads/alice/zerosess", dir2);
+        CHECK(access(chk, F_OK) == 0);
+        /* a regular file where the uploads tree belongs: nothing to
+           sweep, and no crash */
+        snprintf(cmd, sizeof(cmd),
+                 "chmod 0700 %s/.alldav.d/uploads/alice/oldsess/sub "
+                 "%s/.alldav.d/uploads/alice/zerosess; "
+                 "rm -rf %s/.alldav.d/uploads; printf x > %s/.alldav.d/uploads",
+                 dir2, dir2, dir2, dir2);
+        CHECK(system(cmd) == 0);
+        int r3 = dav_nextcloud_sweep_uploads(store2, &sopt);
+        CHECK(r3 == 0 || r3 == -1);
+        dav_store_close(store2);
+        snprintf(cmd, sizeof(cmd), "rm -rf %s", dir2);
+        CHECK(system(cmd) == 0);
+    }
+
+    /* --- fabricated stores: no impl means no upload store --- */
+    {
+        dav_store_t fake;
+        memset(&fake, 0, sizeof(fake));
+        CHECK(dav_nextcloud_sweep_uploads(&fake, &g_nc) == -1);
+        /* uploads dispatch against a store without an fs root: 501 */
+        dav_request_t req;
+        dav_request_init(&req);
+        req.method = "MKCOL";
+        req.path = strdup("/remote.php/dav/uploads/alice/sessX");
+        CHECK(req.path != NULL);
+        CHECK(dav_request_set_header(&req, "Destination",
+                                     "http://example.com/remote.php/dav/files/alice/x.bin") == 0);
+        dav_response_t fres;
+        dav_response_init(&fres);
+        CHECK(dav_nextcloud_dispatch(&fake, &req, &g_nc, &fres) == DAV_OK);
+        CHECK(fres.status == 501);
+        dav_response_free(&fres);
+        dav_request_free(&req);
+    }
+
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+    /* --- allocation-failure fixtures: dispatch path copy, MOVE
+       header-copy allocation, and slack ladders over PROPFIND and
+       assembly --- */
+    {
+        sx_blks = malloc(1000000 * sizeof(void *));
+        CHECK(sx_blks != NULL);
+        struct rlimit save;
+        dav_request_t freq;
+        dav_response_t fresp;
+        dav_err_t fe;
+
+        /* dispatch: the shallow-copy xstrdup of the translated path
+           is the first allocation; with the heap drained it fails */
+        dav_request_init(&freq);
+        freq.method = "GET";
+        freq.path = strdup("/remote.php/dav/files/alice/moved.txt");
+        CHECK(freq.path != NULL);
+        dav_response_init(&fresp);
+        sfx_cap_as(0, &save);
+        sx_sweep_all();
+        fe = dav_nextcloud_dispatch(g_store, &freq, &g_nc, &fresp);
+        CHECK(fe == DAV_ERR_NOMEM);
+        sfx_restore_as(&save);
+        sx_undrain();
+        dav_response_free(&fresp);
+        dav_request_free(&freq);
+
+        /* MOVE: the destination-header copy allocation fails with
+           only the translated-path block left in its bin */
+        dav_request_init(&freq);
+        freq.method = "MOVE";
+        freq.path = strdup("/remote.php/dav/files/alice/moved.txt");
+        CHECK(freq.path != NULL);
+        CHECK(dav_request_set_header(&freq, "Destination",
+                                     "http://example.com/remote.php/dav/files/alice/mv2.txt") == 0);
+        dav_response_init(&fresp);
+        sx_hold(16, 1); /* translated path "/moved.txt" (chunk 32) */
+        sfx_cap_as(0, &save);
+        sx_sweep_all();
+        sx_release_holds();
+        fe = dav_nextcloud_dispatch(g_store, &freq, &g_nc, &fresp);
+        CHECK(fe == DAV_ERR_NOMEM);
+        sfx_restore_as(&save);
+        sx_undrain();
+        dav_response_free(&fresp);
+        dav_request_free(&freq);
+
+        /* PROPFIND slack ladder: every rung either renders the
+           multistatus or degrades to a 500 */
+        dav_request_init(&freq);
+        freq.method = "PROPFIND";
+        freq.path = strdup("/remote.php/dav/files/alice/moved.txt");
+        CHECK(freq.path != NULL);
+        CHECK(dav_request_set_header(&freq, "Depth", "0") == 0);
+        const size_t pslacks[] = {0, 4096, 16384, 65536, 262144, 1048576};
+        for (size_t si = 0; si < 6; si++) {
+            dav_response_init(&fresp);
+            void *saved = NULL;
+            if (si > 0)
+                saved = sx_holds[0];
+            sfx_cap_as(pslacks[si], &save);
+            if (si == 0)
+                sx_sweep_all();
+            fe = dav_nextcloud_dispatch(g_store, &freq, &g_nc, &fresp);
+            CHECK(fe == DAV_ERR_NOMEM || fresp.status == 207 || fresp.status == 500 ||
+                  fresp.status == 404);
+            sfx_restore_as(&save);
+            dav_response_free(&fresp);
+            (void)saved;
+        }
+        dav_request_free(&freq);
+        sx_undrain();
+
+        /* assembly slack ladder over a 40-chunk session: each rung
+           either assembles or fails cleanly; a consumed session is
+           recreated before the next rung */
+        for (size_t rep = 0; rep < 7; rep++) {
+            char spath[256];
+            snprintf(spath, sizeof(spath), "/remote.php/dav/uploads/alice/ladd%zu", rep);
+            const char *hm[] = {
+                "Destination: http://example.com/remote.php/dav/files/alice/ladd.bin"};
+            CHECK(nc_req("MKCOL", spath, NULL, hm, 1, &resp) == DAV_OK);
+            dav_response_free(&resp);
+            for (int ci = 1; ci <= 40; ci++) {
+                char cpath[320];
+                snprintf(cpath, sizeof(cpath), "%s/%d", spath, ci);
+                CHECK(nc_req("PUT", cpath, "x", NULL, 0, &resp) == DAV_OK);
+                dav_response_free(&resp);
+            }
+            char mpath[320];
+            snprintf(mpath, sizeof(mpath), "%s/.file", spath);
+            const char *hdl[] = {
+                "Destination: http://example.com/remote.php/dav/files/alice/ladd.bin"};
+            dav_request_init(&freq);
+            freq.method = "MOVE";
+            freq.path = strdup(mpath);
+            CHECK(freq.path != NULL);
+            CHECK(dav_request_set_header(
+                      &freq, "Destination",
+                      "http://example.com/remote.php/dav/files/alice/ladd.bin") == 0);
+            dav_response_init(&fresp);
+            const size_t aslacks[] = {0, 8192, 65536, 1048576};
+            size_t slack = aslacks[rep < 4 ? rep : 3];
+            sfx_cap_as(slack, &save);
+            if (slack == 0)
+                sx_sweep_all();
+            fe = dav_nextcloud_dispatch(g_store, &freq, &g_nc, &fresp);
+            CHECK(fe == DAV_ERR_NOMEM || fresp.status == 201 || fresp.status == 204 ||
+                  fresp.status == 500 || fresp.status == 409);
+            sfx_restore_as(&save);
+            dav_response_free(&fresp);
+            dav_request_free(&freq);
+            sx_undrain();
+            (void)hdl;
+        }
+        free(sx_blks);
+        sx_blks = NULL;
+    }
+#endif
 
     dav_store_close(g_store);
     fprintf(stderr, "test_nextcloud: ok\n");
