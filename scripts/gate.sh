@@ -466,7 +466,7 @@ cov_fail = False
 # below its floor. Floors are the measured values in docs/gates.md
 # (source-based metric, measured 2026-12-15); never ratchet a
 # floor down to make a drop pass.
-BLOCKING_FLOORS = {"alldav-util": 96.1, "davconfig": 90.4}
+BLOCKING_FLOORS = {"alldav-util": 96.1, "davxml": 92.5, "davconfig": 90.4}
 for name in order:
     ran, tot, files = agg[name]
     p = 100.0 * ran / tot if tot else 0.0
