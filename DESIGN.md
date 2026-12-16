@@ -517,9 +517,11 @@ blocks merge.
 `-Wall -Wextra -Wconversion -Wshadow -Werror`; `clang-tidy` (cert
 reading level, narrowed subset - see `docs/gates.md`), `cppcheck`
 (warning/performance/portability, zero findings) - all blocking.
-ASan+UBSan and TSan builds run the unit suite. Coverage is reported
-informationally (targets >=90% lines on parsers, path handling,
-auth, and sync logic are aspirational).
+ASan+UBSan and TSan builds run the unit suite. Coverage is measured
+with clang source-based instrumentation (`llvm-cov`): informational
+overall, but libraries at/above the >=90% lines target on parsers,
+path handling, auth, and sync logic are blocking below their
+recorded floors (see `docs/gates.md`).
 
 **CI pipeline:** there is no nightly/scheduled tier - every suite
 is a gate by default. `scripts/gate.sh` runs: format → cppcheck →

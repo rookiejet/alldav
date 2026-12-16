@@ -27,7 +27,7 @@ jobs:
             gcc clang cmake pkg-config \
             libical-dev libldap2-dev libssl-dev zlib1g-dev libargon2-dev \
             libneon27-dev \
-            clang-format cppcheck clang-tidy \
+            clang-format cppcheck clang-tidy llvm \
             python3 python3-venv
 
       - name: Fetch vendored deps (git-ignored in this repo)

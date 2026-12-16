@@ -11,7 +11,8 @@ server tester, the Radicale interop round-trip, the docs-sync check
 Tier-1 client-contract matrix (`nc-matrix`) over HTTP on both adapters
 (`tests/interop/nextcloud_matrix.py`: oc: props/headers, checksums,
 chunking v2, MOVE/COPY oc:id semantics), fuzz seed-corpus replay,
-a 60 s fuzz burst per harness, and an informational gcov report.
+a 60 s fuzz burst per harness, and a clang source-based
+coverage report (`llvm-cov`), blocking below per-library floors.
 The unit-level Nextcloud contract (`test-nextcloud` in ctest) pins
 the same surface plus negative paths (chunk gaps, quota 507,
 checksum algorithms) without servers.
@@ -75,22 +76,29 @@ visible in gate output, never silent):
   since the Sec. 7.10 marshalling fix returned the VFREEBUSY
   object directly instead of a multistatus). The tester profile
   otherwise matches the runbook baselines in `docs/deps.md`.
-- **coverage** is informational except for libraries that have
-  crossed the DESIGN Sec. 14 target (>=90% lines on parsers/path/
-  auth/sync): those are blocking below their floor in
-  `stage_coverage` (`BLOCKING_FLOORS`). Current floors (measured
-  2026-12-15): alldav-util 96.3% (blocking). A library joins the
-  blocking set when it crosses 90% on the replay metric; floors
-  are never ratcheted down to make a drop pass. The coverage stage emits per-library line
-  percentages (ctest replay over the gcc Debug build) into the
-  stage log and `$WORK/logs/coverage.txt`, which CI uploads with
-  the gate logs. Measured 2026-12-15: 74.8% overall (9093/12164
-  lines) - davcore 75.9% (queries.c 85.3%, report.c 82.5%,
-  locking.c 85.5% after the locking-surface tests), davcore-fs
-  63.7%, adical 72.3%, vdir 68.9%, lockdav 72.6%, davxml 82.8%,
-  nextcloud 77.5%, davappauth 78.4%, alldav-util 96.3%,
-  davconfig 91.1%. The
-  ratchet plan toward the Sec. 14 targets is in `TODO.md`
+- **coverage** uses clang source-based instrumentation
+  (`-fprofile-instr-generate -fcoverage-mapping`, merged with
+  `llvm-profdata`, reported per library archive with `llvm-cov`;
+  this replaced the earlier gcov replay on 2026-12-15 - the
+  numbers track the old metric closely but are not identical,
+  so floors were re-measured under the new metric). It is
+  informational except for libraries that have crossed the
+  DESIGN Sec. 14 target (>=90% lines on parsers/path/auth/
+  sync): those are blocking below their floor in
+  `stage_coverage` (`BLOCKING_FLOORS`). Current floors
+  (source-based, measured 2026-12-15): alldav-util 96.1%,
+  davconfig 90.4% (both blocking). A library joins the blocking
+  set when it crosses 90% on the replay metric; floors are
+  never ratcheted down to make a drop pass. The coverage stage
+  emits per-library line percentages (ctest replay over the
+  clang coverage build) into the stage log and
+  `$WORK/logs/coverage.txt`, which CI uploads with the gate
+  logs. Measured 2026-12-15 (source-based): 74.7% overall (11260/15066
+  lines) - davcore 76.2% (queries.c 85.1%,
+  report.c 82.1%, locking.c 85.1%), davcore-fs 62.4%, adical
+  72.6%, vdir 68.9%, lockdav 72.4%, davxml 82.8%, nextcloud
+  78.3%, davappauth 77.0%, alldav-util 96.1%, davconfig 90.4%.
+  The ratchet plan toward the Sec. 14 targets is in `TODO.md`
   (lift replay coverage first; make a library blocking only
   once it crosses 90% on the replay metric).
 - **clang-tidy scope** is narrowed from the full bugprone/cert

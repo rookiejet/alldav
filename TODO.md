@@ -59,7 +59,7 @@ list (gate exclusions included, since they are also targets).
   them in agreement).
 - **Coverage goal (DESIGN Sec. 14 ratchet).** Targets: >=90% lines
   on parsers, path handling, auth, and sync logic. Measured
-  2026-12-15: 74.8% overall (9093/12164). Step (1) done: REPORT
+  2026-12-15: 74.7% overall (11260/15066) clang source-based. Step (1) done: REPORT
   dispatch tests (`test_report_queries`) lifted queries.c
   25.1% -> 49.8% and report.c 17.3% -> 51.1% (davcore 57.4% ->
   64.2%). Step (2) largely done 2026-12-15: REPORT surface tests
@@ -72,15 +72,19 @@ list (gate exclusions included, since they are also targets).
   If-header parser and gate semantics, LOCK timeout/depth/owner/
   lock-null shapes, and config parse-error tests lifted
   locking.c 57.2% -> 85.5% and davconfig 79.9% -> 91.1%
-  (overall 73.0% -> 74.8%). Remaining gaps: davcore-fs 63.7%,
-  vdir 68.9%, adical 72.3%, davcore 75.9%, lockdav 72.6%,
-  nextcloud 77.5%, davappauth 78.4%. Steps (3) and (4) done
-  2026-12-15: libraries crossing 90% join `BLOCKING_FLOORS`
-  in `stage_coverage` (alldav-util 96.3%, davconfig 91.1%;
-  mirrored in `docs/gates.md`); floors never ratchet down.
-  Next test targets: fs.c/vdir.c error paths, nextcloud
-  route/checksum edges, then davcore-fs (63.7%) and vdir
-  (68.9%) lifts toward 90%.
+  (overall 73.0% -> 74.8% on the old gcov metric). The coverage
+  stage switched to clang source-based measurement
+  (`llvm-cov`/`llvm-profdata`) on 2026-12-15; numbers track the
+  gcov ones closely (overall 74.7% source-based) and floors
+  were re-measured under the new metric. Remaining gaps
+  (source-based): davcore-fs 62.4%, vdir 68.9%, adical 72.6%,
+  davcore 76.2%, lockdav 72.4%, nextcloud 78.3%, davappauth
+  77.0%. Steps (3) and (4) done 2026-12-15: libraries crossing
+  90% join `BLOCKING_FLOORS` in `stage_coverage` (alldav-util
+  96.1%, davconfig 90.4% source-based; mirrored in
+  `docs/gates.md`); floors never ratchet down. Next test
+  targets: fs.c/vdir.c error paths, nextcloud route/checksum
+  edges, then davcore-fs and vdir lifts toward 90%.
 - ~~**clang-tidy widening.**~~ **done 2026-12-16 (steps 1-3)**:
   the gate now runs bugprone-branch-clone,
   bugprone-assignment-in-if-condition,

@@ -19,7 +19,7 @@
 #   nc-matrix     Nextcloud Tier-1 client contract over HTTP (both adapters)
 #   fuzz-seed     replay the seed corpus on every harness
 #   fuzz-short    60s fuzz per harness (7 harnesses, about 7 min)
-#   coverage      gcov report; blocking below per-library floors (see stage)
+#   coverage      clang source-based coverage (llvm-cov); blocking floors
 #
 # Measured on this WSL host (2026-12-15): the full default gate is
 # about 12 min, dominated by fuzz-short. Two suites are treated
@@ -372,77 +372,119 @@ stage_fuzz_short() {
 }
 
 stage_coverage() {
-    # Gcov line coverage per library over the gcc Debug build via a
-    # replay ctest run. Informational overall, except libraries that
-    # have crossed the DESIGN Sec. 14 target (>=90% on parsers, path
-    # handling, auth, sync logic): those are BLOCKING below their
-    # floor (BLOCKING_FLOORS below, mirrored in docs/gates.md)
-    # so a regression fails loudly instead of silently eroding.
-    # The per-file table is written to $WORK/logs/coverage.txt
-    # (uploaded as a CI artifact) and printed to the gate log.
+    # Clang source-based line coverage per library over a ctest
+    # replay (llvm-cov/llvm-profdata; replaces the old gcov stage -
+    # source-based counts match the compiler's region model and
+    # need no gcov per-object replay). Informational overall,
+    # except libraries that have crossed the DESIGN Sec. 14 target
+    # (>=90% on parsers, path handling, auth, sync logic): those
+    # are BLOCKING below their floor (BLOCKING_FLOORS below,
+    # mirrored in docs/gates.md) so a regression fails loudly
+    # instead of silently eroding. The per-file table is written
+    # to $WORK/logs/coverage.txt (uploaded as a CI artifact) and
+    # printed to the gate log.
+    covbin=$(command -v llvm-cov 2>/dev/null) && profbin=$(command -v llvm-profdata 2>/dev/null) || true
+    if [ -z "${covbin:-}" ]; then
+        # Void-style versioned layout: /usr/lib/llvm/<ver>/bin
+        for d in $(ls -d /usr/lib/llvm/*/bin 2>/dev/null | sort -Vr); do
+            if [ -x "$d/llvm-cov" ] && [ -x "$d/llvm-profdata" ]; then
+                covbin="$d/llvm-cov"; profbin="$d/llvm-profdata"; break
+            fi
+        done
+    fi
+    if [ -z "${covbin:-}" ] || [ -z "${profbin:-}" ]; then
+        echo "coverage: llvm-cov/llvm-profdata not found (install the llvm package)" >&2
+        return 1
+    fi
     dir="$WORK/coverage-build"
     report="$WORK/logs/coverage.txt"
-    configure gcc "$dir" >/dev/null 2>&1 || return 0
-    cmake -S . -B "$dir" -DCMAKE_BUILD_TYPE=Debug \
-        -DCMAKE_C_FLAGS=--coverage -DCMAKE_EXE_LINKER_FLAGS=--coverage >/dev/null 2>&1 || return 0
-    cmake --build "$dir" -j"$JOBS" >/dev/null 2>&1 || return 0
-    ctest --test-dir "$dir" >/dev/null 2>&1 || true
+    profdir="$WORK/llvmcov-prof"
+    rm -rf "$dir" "$profdir"
+    mkdir -p "$profdir"
+    cmake -S . -B "$dir" -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ \
+        -DCMAKE_BUILD_TYPE=Debug -DALLDAV_USE_H2O=ON \
+        -DCMAKE_C_FLAGS="-fprofile-instr-generate -fcoverage-mapping" \
+        -DCMAKE_EXE_LINKER_FLAGS="-fprofile-instr-generate" \
+        -DCMAKE_SHARED_LINKER_FLAGS="-fprofile-instr-generate" >/dev/null 2>&1 || return 1
+    cmake --build "$dir" -j"$JOBS" >/dev/null 2>&1 || return 1
+    # One profraw per test binary (%m = mapping hash; %p can collide
+    # on PID reuse in short runs and silently drop a binary's counts).
+    LLVM_PROFILE_FILE="$profdir/%m.profraw" ctest --test-dir "$dir" >/dev/null 2>&1 || true
+    "$profbin" merge --sparse "$profdir"/*.profraw -o "$profdir/merged.profdata" || return 1
     cov_rc=0
-    python3 - "$dir" "$report" <<'PYEOF' || cov_rc=$?
-import glob, os, re, subprocess, sys
-build, report = sys.argv[1], sys.argv[2]
-libs = [("alldav-util", "src/util"), ("davxml", "src/xml"),
-        ("vdir", "src/store/vdir"), ("lockdav", "src/lock"),
-        ("adical", "src/ical"), ("davcore", "src/core"),
-        ("davcore-fs", "src/store/fs"), ("davappauth", "src/auth"),
-        ("davconfig", "src/config"), ("nextcloud", "src/nextcloud")]
-def cov(gcno):
-    rel = os.path.relpath(gcno, build)
-    r = subprocess.run(["gcov", "-n", rel], cwd=build,
+    python3 - "$covbin" "$profdir/merged.profdata" "$dir" "$report" <<'PYEOF' || cov_rc=$?
+import json, os, subprocess, sys
+cov, profdata, build, report = sys.argv[1:5]
+# library -> static archive in the coverage build (davcore.a also
+# carries src/store/fs.c, split out as davcore-fs by path below).
+libs = [("alldav-util", "liballdav-util.a"), ("davxml", "libdavxml.a"),
+        ("vdir", "libvdir.a"), ("lockdav", "liblockdav.a"),
+        ("adical", "libadical.a"), ("davcore", "libdavcore.a"),
+        ("davappauth", "libdavappauth.a"), ("davconfig", "libdavconfig.a"),
+        ("nextcloud", "libnextcloud.a")]
+order = ["alldav-util", "davxml", "vdir", "lockdav", "adical", "davcore",
+         "davcore-fs", "davappauth", "davconfig", "nextcloud"]
+perfile = {}  # path -> (covered, total)
+for libname, arc in libs:
+    r = subprocess.run([cov, "export", "-format=text", "-summary-only",
+                        "-ignore-filename-regex=^.*/(tests|deps|include)/",
+                        f"-instr-profile={profdata}", os.path.join(build, arc)],
                        capture_output=True, text=True)
-    m = re.search(r"Lines executed:([0-9.]+)% of (\d+)", r.stdout)
-    if not m:
-        return None, 0
-    return float(m.group(1)), int(m.group(2))
-lines = ["line coverage by library (ctest replay, informational only)", ""]
+    if r.returncode != 0:
+        print(f"WARN llvm-cov export failed for {arc}: {r.stderr.strip()[:160]}",
+              file=sys.stderr)
+        continue
+    for f in json.loads(r.stdout)["data"][0]["files"]:
+        sl = f["summary"]["lines"]
+        if sl["count"] == 0:
+            continue
+        perfile[f["filename"]] = (sl["covered"], sl["count"])
+def bucket(path):
+    if path.endswith("src/store/vdir.c"):
+        return "vdir"
+    if "/src/store/" in path:
+        return "davcore-fs"
+    if "/src/core/" in path:
+        return "davcore"
+    for frag, name in (("/src/util/", "alldav-util"), ("/src/xml/", "davxml"),
+                       ("/src/lock/", "lockdav"), ("/src/ical/", "adical"),
+                       ("/src/auth/", "davappauth"), ("/src/config/", "davconfig"),
+                       ("/src/nextcloud/", "nextcloud")):
+        if frag in path:
+            return name
+    return "davcore"
+agg = {k: [0, 0, []] for k in order}
+for path in sorted(perfile):
+    c, t = perfile[path]
+    b = bucket(path)
+    agg[b][0] += c; agg[b][1] += t
+    agg[b][2].append((os.path.basename(path), c, t))
+lines = ["line coverage by library (ctest replay, clang source-based)", ""]
 gtot = gran = 0
 cov_fail = False
-for name, src in libs:
-    if name == "davcore-fs":
-        gcnos = sorted(glob.glob(os.path.join(build, "CMakeFiles/davcore.dir/src/store/*.gcno")))
-    elif name == "vdir":
-        gcnos = sorted(glob.glob(os.path.join(build, "CMakeFiles/vdir.dir/src/store/*.gcno")))
-    elif name == "davcore":
-        gcnos = sorted(glob.glob(os.path.join(build, "CMakeFiles/davcore.dir/src/core/*.gcno")))
-    else:
-        gcnos = sorted(glob.glob(os.path.join(build, f"CMakeFiles/{name}.dir/{src}/*.gcno")))
-    tot = ran = 0.0
-    files = []
-    for g in gcnos:
-        pct, n = cov(g)
-        if pct is None:
-            continue
-        r_ = pct * n / 100.0
-        tot += n
-        ran += r_
-        files.append(f"  {os.path.basename(g)[:-5]:14s} {pct:5.1f}% ({n} lines)")
+# Ratchet (DESIGN Sec. 14): a library at/above 90% becomes blocking
+# below its floor. Floors are the measured values in docs/gates.md
+# (source-based metric, measured 2026-12-15); never ratchet a
+# floor down to make a drop pass.
+BLOCKING_FLOORS = {"alldav-util": 96.1, "davconfig": 90.4}
+for name in order:
+    ran, tot, files = agg[name]
     p = 100.0 * ran / tot if tot else 0.0
-    gtot += tot
-    gran += ran
-    # Ratchet (DESIGN Sec. 14): a library at/above 90% becomes
-    # blocking below its floor. Floors are the measured values in
-    # docs/gates.md; never ratchet a floor down to make a drop pass.
-    BLOCKING_FLOORS = {"alldav-util": 96.3, "davconfig": 91.1}
-    if name in BLOCKING_FLOORS and p < BLOCKING_FLOORS[name]:
-        lines.append(f"{name:14s} {p:5.1f}%  ({int(ran)}/{int(tot)} lines)  "
+    gtot += tot; gran += ran
+    # 0.05pt tolerance: a floor recorded at display precision (0.1pt)
+    # must not fail on the unrounded value (393/409 = 96.09% displays
+    # as 96.1%); real drops are far larger than the tolerance.
+    if name in BLOCKING_FLOORS and p < BLOCKING_FLOORS[name] - 0.05:
+        lines.append(f"{name:14s} {p:5.1f}%  ({ran}/{tot} lines)  "
                      f"BELOW FLOOR {BLOCKING_FLOORS[name]:.1f}% (blocking)")
         cov_fail = True
     else:
-        lines.append(f"{name:14s} {p:5.1f}%  ({int(ran)}/{int(tot)} lines)")
-    lines.extend(files)
+        lines.append(f"{name:14s} {p:5.1f}%  ({ran}/{tot} lines)")
+    for fn, fc, ft in files:
+        lines.append(f"  {fn:14s} {100.0*fc/ft:5.1f}% ({ft} lines)")
 gp = 100.0 * gran / gtot if gtot else 0.0
 lines.append("")
-lines.append(f"{'TOTAL':14s} {gp:5.1f}%  ({int(gran)}/{int(gtot)} lines)")
+lines.append(f"{'TOTAL':14s} {gp:5.1f}%  ({gran}/{gtot} lines)")
 out = "\n".join(lines) + "\n"
 print(out, end="")
 try:
@@ -452,7 +494,7 @@ except OSError:
     pass
 sys.exit(1 if cov_fail else 0)
 PYEOF
-    echo "coverage artifacts: $dir"
+    echo "coverage artifacts: $dir (profile: $profdir/merged.profdata)"
     [ "$cov_rc" = 0 ] || echo "coverage: a blocking-floor library is below its floor (see table above)"
     return "$cov_rc"
 }
