@@ -1,9 +1,11 @@
 #define _POSIX_C_SOURCE 200809L
 #include "alldav/xml.h"
 #include <assert.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
 /* Always-on check: assert() vanishes under NDEBUG (RelWithDebInfo), and
    these tests call the API inside the predicate, so CHECK must evaluate. */
@@ -14,6 +16,155 @@
             abort();                                                                               \
         }                                                                                          \
     } while (0)
+
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#include <malloc.h>
+#include <sys/resource.h>
+/* Cap RLIMIT_AS at current VmSize + slack (arena trimmed first;
+ * VmSize read with raw syscalls so the helper allocates nothing
+ * after the trim). */
+static void sx_cap_as(size_t slack, struct rlimit *save) {
+    malloc_trim(0);
+    int sfd = open("/proc/self/status", O_RDONLY);
+    CHECK(sfd >= 0);
+    char sbuf[4096];
+    ssize_t sn = read(sfd, sbuf, sizeof(sbuf) - 1);
+    close(sfd);
+    CHECK(sn > 0);
+    sbuf[sn] = '\0';
+    unsigned long vm = 0;
+    const char *hit = strstr(sbuf, "VmSize:");
+    CHECK(hit != NULL);
+    CHECK(sscanf(hit, "VmSize: %lu kB", &vm) == 1);
+    CHECK(vm > 0);
+    CHECK(getrlimit(RLIMIT_AS, save) == 0);
+    struct rlimit rl = *save;
+    rl.rlim_cur = (rlim_t)(vm * 1024UL + slack);
+    CHECK(setrlimit(RLIMIT_AS, &rl) == 0);
+}
+
+static void sx_restore_as(struct rlimit *save) { CHECK(setrlimit(RLIMIT_AS, save) == 0); }
+
+/* Leave `count` free chunks of request size `req` in the bins so
+ * capped allocations of that class still succeed. Called uncapped. */
+static void sx_stock(size_t req, int count) {
+    void *ptrs[16];
+    CHECK(count >= 0 && count <= 16);
+    for (int i = 0; i < count; i++) {
+        ptrs[i] = malloc(req);
+        CHECK(ptrs[i] != NULL);
+    }
+    for (int i = 0; i < count; i++)
+        free(ptrs[i]);
+}
+
+static void **sx_blks;
+static size_t sx_nblk;
+
+/* Allocate request-size blocks until failure under the cap, emptying
+ * that chunk class for the capped call that follows. */
+static void sx_drain(size_t req) {
+    void *q;
+    while ((q = malloc(req)) != NULL) {
+        CHECK(sx_nblk < 100000);
+        sx_blks[sx_nblk++] = q;
+    }
+    /* Eat the heap-top remainder below one 64-byte growth step so a
+       later realloc cannot extend a live chunk in place into the
+       top instead of failing. Chunk 64 is never a stocked class. */
+    while ((q = malloc(56)) != NULL) {
+        CHECK(sx_nblk < 100000);
+        sx_blks[sx_nblk++] = q;
+    }
+    /* When the drained class is itself chunk 32, also eat the top
+       below 32 bytes: the chunk-32 bins are empty at this point in
+       every fixture that drains 16 (stocked chunk-32 blocks are
+       either holds not yet released or not stocked at all), so a
+       later chunk-32 calloc cannot be served from the top. */
+    if (req == 16) {
+        while ((q = malloc(24)) != NULL) {
+            CHECK(sx_nblk < 100000);
+            sx_blks[sx_nblk++] = q;
+        }
+    }
+}
+
+static void sx_undrain(void) {
+    for (size_t i = 0; i < sx_nblk; i++)
+        free(sx_blks[i]);
+    sx_nblk = 0;
+}
+
+/* Sweep-drain every request class from 16 to 300000 (step 16) except
+ * keep[] under a small cap, then restore the cap. The second pass
+ * (sx_sweep_more, called under the final cap) consumes whatever the
+ * intervening trim/cap calls left in the heap top. This is the
+ * pattern that reliably starves one allocation class while the
+ * kept classes keep succeeding, including realloc growth. */
+static bool sx_skip(size_t sz, size_t keep_below, const size_t *keep, size_t nkeep) {
+    if (sz < keep_below)
+        return true;
+    for (size_t k = 0; k < nkeep; k++)
+        if (keep[k] == sz)
+            return true;
+    /* Sizes above 64 KiB are only drained when explicitly listed;
+       otherwise stocked large chunks would be split-consumed. */
+    if (sz > 65536)
+        return true;
+    return false;
+}
+
+static void sx_sweep(size_t keep_below, const size_t *keep, size_t nkeep, struct rlimit *save_as) {
+    mallopt(M_MMAP_THRESHOLD, 32 * 1024 * 1024);
+    sx_cap_as(64 * 1024, save_as);
+    for (size_t sz = 16; sz <= 300000; sz += 16) {
+        if (sx_skip(sz, keep_below, keep, nkeep))
+            continue;
+        void *q;
+        while ((q = malloc(sz)) != NULL) {
+            CHECK(sx_nblk < 100000);
+            sx_blks[sx_nblk++] = q;
+        }
+    }
+    sx_restore_as(save_as);
+}
+
+/* Precise-count bin stocking: hold blocks uncapped, drain the
+ * class under cap (empties bins; held blocks are live), then free
+ * the holds so the bins contain exactly the held count. Used when
+ * the target allocation must fail after N smaller allocations of
+ * the same class succeed (decode buffers stay within their first
+ * reserve, so no realloc growth is involved). */
+static void *sx_holds[64];
+static size_t sx_nholds;
+
+static void sx_hold(size_t req, int count) {
+    for (int i = 0; i < count; i++) {
+        CHECK(sx_nholds < 64);
+        sx_holds[sx_nholds] = malloc(req);
+        CHECK(sx_holds[sx_nholds] != NULL);
+        sx_nholds++;
+    }
+}
+
+static void sx_release_holds(void) {
+    for (size_t i = 0; i < sx_nholds; i++)
+        free(sx_holds[i]);
+    sx_nholds = 0;
+}
+
+static void sx_sweep_more(size_t keep_below, const size_t *keep, size_t nkeep) {
+    for (size_t sz = 16; sz <= 300000; sz += 16) {
+        if (sx_skip(sz, keep_below, keep, nkeep))
+            continue;
+        void *q;
+        while ((q = malloc(sz)) != NULL) {
+            CHECK(sx_nblk < 100000);
+            sx_blks[sx_nblk++] = q;
+        }
+    }
+}
+#endif
 
 static void expect_ok(const char *doc, const char *root_local) {
     ad_xml_tree_t t;
@@ -429,6 +580,415 @@ static void test_writer_sticky(void) {
     printf("xml writer sticky ok\n");
 }
 
+static void test_xml_close_edges(void) {
+    /* truncated closing tag (EOF after the name) and bad char where
+       '>' was expected both fail the post-name check, err_pos set */
+    expect_bad("<a></a");
+    expect_bad("<a></a!>");
+    expect_bad("<a></a x>");
+    /* max_nodes exceeded with err_pos reported */
+    ad_xml_limits_t lim = ad_xml_limits_default;
+    lim.max_nodes = 1;
+    ad_xml_tree_t t;
+    size_t pos = 0;
+    CHECK(ad_xml_parse("<a><b/></a>", 11, &lim, &t, &pos) != 0);
+    /* missing attribute lookup returns NULL */
+    CHECK(ad_xml_parse("<a h=\"v\"/>", 10, NULL, &t, NULL) == 0);
+    CHECK(t.root != NULL);
+    CHECK(ad_xml_attr(t.root, "missing") == NULL);
+    {
+        const char *hv = ad_xml_attr(t.root, "h");
+        CHECK(hv != NULL && strcmp(hv, "v") == 0);
+    }
+    ad_xml_free(&t);
+    printf("xml close edges ok\n");
+}
+
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+/* Fault fixtures: parse/writer calls under an RLIMIT_AS cap with one
+ * chunk class drained, so the targeted allocation is the one that
+ * fails. Chunk math: chunk = align16(req + 8), minimum 32. */
+static void test_xml_faults(void) {
+    struct rlimit save_as;
+    ad_xml_tree_t t;
+    sx_blks = malloc(100000 * sizeof(void *));
+    CHECK(sx_blks != NULL);
+    /* arena node-struct calloc failure: node req 88 (chunk 96)
+       drained; name (chunk 32) and allocs growth (chunk 528) stocked */
+    sx_stock(16, 7);
+    sx_stock(512, 2);
+    sx_cap_as(64 * 1024, &save_as);
+    sx_drain(80);
+    CHECK(ad_xml_parse("<a/>", 4, NULL, &t, NULL) == -2);
+    sx_restore_as(&save_as);
+    sx_undrain();
+    /* arena allocs-array realloc failure: growth to 512 (chunk 528)
+       drained; the name calloc (chunk 32) stays stocked */
+    sx_stock(16, 7);
+    sx_cap_as(64 * 1024, &save_as);
+    sx_drain(512);
+    /* the failed growth surfaces as a name-read parse error */
+    CHECK(ad_xml_parse("<a/>", 4, NULL, &t, NULL) == -1);
+    sx_restore_as(&save_as);
+    sx_undrain();
+    /* arena_strndup failure in read_name: a 5000-char element name
+       (req 5001, chunk 5008) drained; it is the first allocation */
+    {
+        char *doc = malloc(5010);
+        CHECK(doc != NULL);
+        doc[0] = '<';
+        memset(doc + 1, 'a', 5000);
+        doc[5001] = '/';
+        doc[5002] = '>';
+        doc[5003] = '\0';
+        sx_cap_as(64 * 1024, &save_as);
+        sx_drain(4992);
+        CHECK(ad_xml_parse(doc, 5003, NULL, &t, NULL) == -1);
+        sx_restore_as(&save_as);
+        sx_undrain();
+        free(doc);
+    }
+    /* decode_refs entity-append failure: sweep-drain every class
+       except the parse essentials and tb's first reserve (64);
+       the entity append that grows tb to 128 is the failure */
+    {
+        const size_t keep[] = {16, 32, 64, 80, 512};
+        char doc[640];
+        int n = snprintf(doc, sizeof(doc), "<a>");
+        for (int i = 0; i < 100; i++)
+            n += snprintf(doc + n, sizeof(doc) - (size_t)n, "&amp;");
+        n += snprintf(doc + n, sizeof(doc) - (size_t)n, "</a>");
+        CHECK(n > 0 && (size_t)n < sizeof(doc));
+        sx_sweep(0, keep, 5, &save_as);
+        sx_cap_as(0, &save_as);
+        mallopt(M_MMAP_THRESHOLD, 4096);
+        sx_sweep_more(0, keep, 5);
+        CHECK(ad_xml_parse(doc, (size_t)n, NULL, &t, NULL) == -2);
+        sx_restore_as(&save_as);
+        sx_undrain();
+    }
+    /* decode_refs plain-char append failure: 200 plain chars cross
+       the same reserve boundary via append_char */
+    {
+        char doc[256];
+        int n = snprintf(doc, sizeof(doc), "<a>");
+        memset(doc + n, 'x', 200);
+        n += 200;
+        n += snprintf(doc + n, sizeof(doc) - (size_t)n, "</a>");
+        CHECK(n > 0 && (size_t)n < sizeof(doc));
+        sx_stock(16, 7);
+        sx_stock(80, 4);
+        sx_stock(512, 2);
+        sx_stock(64, 4);
+        sx_cap_as(64 * 1024, &save_as);
+        sx_drain(128);
+        CHECK(ad_xml_parse(doc, (size_t)n, NULL, &t, NULL) == -2);
+        sx_restore_as(&save_as);
+        sx_undrain();
+    }
+    /* text concatenation arena_alloc failure: short chunks keep both
+       decode buffers inside their first reserve (no realloc). The
+       joined copy (7 bytes, chunk 32) is the 6th chunk-32 allocation
+       (name, ns_uri, first text, child name, child ns_uri precede
+       it), so exactly 5 chunk-32 blocks are left in the bins */
+    {
+        const char *doc = "<p>one<b/>two</p>";
+        sx_hold(512, 1); /* allocs-array growth */
+        sx_hold(80, 2);  /* nodes p, b */
+        sx_hold(64, 1);  /* decode buffer (reused per chunk) */
+        sx_hold(16, 5);  /* chunk-32 consumers before the concat */
+        sx_cap_as(64 * 1024, &save_as);
+        sx_drain(512);
+        sx_drain(80);
+        sx_drain(64);
+        sx_drain(16);
+        sx_release_holds();
+        CHECK(ad_xml_parse(doc, strlen(doc), NULL, &t, NULL) == -2);
+        sx_restore_as(&save_as);
+        sx_undrain();
+    }
+    /* first text chunk arena_strndup failure: a 60-char text fits
+       the decode buffer's first reserve, and its copy (61 bytes,
+       chunk 80) is the 2nd chunk-80 allocation, so exactly 1
+       chunk-80 block (the decode buffer) is left in the bins */
+    {
+        char doc[128];
+        int n = snprintf(doc, sizeof(doc), "<p>");
+        memset(doc + n, 't', 60);
+        n += 60;
+        n += snprintf(doc + n, sizeof(doc) - (size_t)n, "</p>");
+        CHECK(n > 0 && (size_t)n < sizeof(doc));
+        sx_hold(512, 1);
+        sx_hold(80, 1); /* node p */
+        sx_hold(64, 1); /* decode buffer */
+        sx_hold(16, 4); /* name, ns_uri (+ spare) */
+        sx_cap_as(64 * 1024, &save_as);
+        sx_drain(512);
+        sx_drain(80);
+        sx_drain(64);
+        sx_drain(16);
+        sx_release_holds();
+        CHECK(ad_xml_parse(doc, (size_t)n, NULL, &t, NULL) == -2);
+        sx_restore_as(&save_as);
+        sx_undrain();
+    }
+    /* attribute value arena_strndup failure: a 60-char value fits
+       the decode buffer's first reserve, and its copy (61 bytes,
+       chunk 80) is the 2nd chunk-80 allocation, so exactly 1
+       chunk-80 block (the decode buffer) is left in the bins */
+    {
+        char doc[128];
+        int n = snprintf(doc, sizeof(doc), "<a h=\"");
+        memset(doc + n, 'v', 60);
+        n += 60;
+        n += snprintf(doc + n, sizeof(doc) - (size_t)n, "\"/>");
+        CHECK(n > 0 && (size_t)n < sizeof(doc));
+        sx_hold(512, 1);
+        sx_hold(80, 1); /* node a */
+        sx_hold(64, 1); /* decode buffer */
+        sx_hold(16, 4); /* element name, attr name (+ spare) */
+        sx_cap_as(64 * 1024, &save_as);
+        sx_drain(512);
+        sx_drain(80);
+        sx_drain(64);
+        sx_drain(16);
+        sx_release_holds();
+        CHECK(ad_xml_parse(doc, (size_t)n, NULL, &t, NULL) == -2);
+        sx_restore_as(&save_as);
+        sx_undrain();
+    }
+    /* attribute-array growth failure at the 5th attribute (4->8
+       slots, 64-byte arrays = chunk 80). The 5th value is 61 chars
+       so its copy takes the second chunk-80 block (the decode
+       buffer is still live during the copy); the growth allocation
+       then finds no chunk-80 block left.
+       Chunk-32 consumers before it: element name, 5 attr names,
+       4 short values = 10. */
+    {
+        char doc[256];
+        int n = snprintf(doc, sizeof(doc), "<a h1=\"v\" h2=\"v\" h3=\"v\" h4=\"v\" h5=\"");
+        memset(doc + n, 'v', 61);
+        n += 61;
+        n += snprintf(doc + n, sizeof(doc) - (size_t)n, "\"/>");
+        CHECK(n > 0 && (size_t)n < sizeof(doc));
+        sx_hold(512, 1); /* allocs-array growth */
+        sx_hold(80, 1);  /* node a */
+        sx_hold(64, 2);  /* decode buffer + 5th value copy (taken
+                            while the buffer is still live) */
+        sx_hold(32, 2);  /* first attr-array growth (4 slots x2) */
+        sx_hold(16, 10); /* names and short values */
+        sx_cap_as(64 * 1024, &save_as);
+        sx_drain(512);
+        sx_drain(80);
+        sx_drain(64);
+        sx_drain(32);
+        sx_drain(16);
+        sx_release_holds();
+        CHECK(ad_xml_parse(doc, (size_t)n, NULL, &t, NULL) == -2);
+        sx_restore_as(&save_as);
+        sx_undrain();
+    }
+
+    /* ns_uri strdup failure: no-namespace element resolves to ""
+       (req 1, chunk 32) drained; long name (chunk 112), node
+       (chunk 96) and allocs growth (chunk 528) stocked */
+    {
+        char doc[128];
+        int n = snprintf(doc, sizeof(doc), "<");
+        memset(doc + n, 'a', 100);
+        n += 100;
+        n += snprintf(doc + n, sizeof(doc) - (size_t)n, "/>");
+        CHECK(n > 0 && (size_t)n < sizeof(doc));
+        sx_hold(512, 1); /* allocs-array growth */
+        sx_hold(80, 1);  /* node */
+        sx_hold(96, 1);  /* element name */
+        sx_cap_as(64 * 1024, &save_as);
+        sx_drain(512);
+        sx_drain(80);
+        sx_drain(64);
+        sx_drain(16);
+        sx_release_holds();
+        CHECK(ad_xml_parse(doc, (size_t)n, NULL, &t, NULL) == -2);
+        sx_restore_as(&save_as);
+        sx_undrain();
+    }
+
+    /* writer element_open: qname append fails (reserve 64 stocked,
+       growth to 128 drained) */
+    {
+        char qname[64];
+        memset(qname, 'e', 63);
+        qname[63] = '\0';
+        ad_buf_t b;
+        ad_buf_init(&b);
+        ad_xmlw_t w;
+        ad_xmlw_init(&w, &b);
+        sx_stock(64, 4);
+        sx_cap_as(64 * 1024, &save_as);
+        sx_drain(128);
+        CHECK(ad_xmlw_element_open(&w, qname, NULL) == -1 && w.err == 1);
+        sx_restore_as(&save_as);
+        sx_undrain();
+        ad_buf_free(&b);
+    }
+
+    /* writer write_attrs: the " " separator append fails inside
+       write_attrs, surfaced by element_open */
+    {
+        char qname[64];
+        memset(qname, 'e', 62);
+        qname[62] = '\0';
+        const char *const attrs[] = {"k", "v", NULL};
+        ad_buf_t b;
+        ad_buf_init(&b);
+        ad_xmlw_t w;
+        ad_xmlw_init(&w, &b);
+        sx_stock(64, 4);
+        sx_cap_as(64 * 1024, &save_as);
+        sx_drain(128);
+        CHECK(ad_xmlw_element_open(&w, qname, attrs) == -1 && w.err == 1);
+        sx_restore_as(&save_as);
+        sx_undrain();
+        ad_buf_free(&b);
+    }
+
+    /* writer write_attrs: the attribute-name append fails */
+    {
+        char qname[64];
+        memset(qname, 'e', 61);
+        qname[61] = '\0';
+        const char *const attrs[] = {"ab", "v", NULL};
+        ad_buf_t b;
+        ad_buf_init(&b);
+        ad_xmlw_t w;
+        ad_xmlw_init(&w, &b);
+        sx_stock(64, 4);
+        sx_cap_as(64 * 1024, &save_as);
+        sx_drain(128);
+        CHECK(ad_xmlw_element_open(&w, qname, attrs) == -1 && w.err == 1);
+        sx_restore_as(&save_as);
+        sx_undrain();
+        ad_buf_free(&b);
+    }
+
+    /* writer write_attrs: the =" append fails */
+    {
+        char qname[48];
+        memset(qname, 'e', 40);
+        qname[40] = '\0';
+        const char *const attrs[] = {"aaaaaaaaaaaaaaaaaaaaa", "v", NULL};
+        ad_buf_t b;
+        ad_buf_init(&b);
+        ad_xmlw_t w;
+        ad_xmlw_init(&w, &b);
+        sx_stock(64, 4);
+        sx_cap_as(64 * 1024, &save_as);
+        sx_drain(128);
+        CHECK(ad_xmlw_element_open(&w, qname, attrs) == -1 && w.err == 1);
+        sx_restore_as(&save_as);
+        sx_undrain();
+        ad_buf_free(&b);
+    }
+
+    /* writer write_attrs: the escaped-value append fails */
+    {
+        char qname[64];
+        memset(qname, 'e', 58);
+        qname[58] = '\0';
+        const char *const attrs[] = {"a", "v", NULL};
+        ad_buf_t b;
+        ad_buf_init(&b);
+        ad_xmlw_t w;
+        ad_xmlw_init(&w, &b);
+        sx_stock(64, 4);
+        sx_cap_as(64 * 1024, &save_as);
+        sx_drain(128);
+        CHECK(ad_xmlw_element_open(&w, qname, attrs) == -1 && w.err == 1);
+        sx_restore_as(&save_as);
+        sx_undrain();
+        ad_buf_free(&b);
+    }
+
+    /* writer write_attrs: the closing-quote append fails */
+    {
+        char qname[64];
+        memset(qname, 'e', 56);
+        qname[56] = '\0';
+        const char *const attrs[] = {"a", "vv", NULL};
+        ad_buf_t b;
+        ad_buf_init(&b);
+        ad_xmlw_t w;
+        ad_xmlw_init(&w, &b);
+        sx_stock(64, 4);
+        sx_cap_as(64 * 1024, &save_as);
+        sx_drain(128);
+        CHECK(ad_xmlw_element_open(&w, qname, attrs) == -1 && w.err == 1);
+        sx_restore_as(&save_as);
+        sx_undrain();
+        ad_buf_free(&b);
+    }
+
+    /* writer element_close: qname append fails */
+    {
+        char qname[64];
+        memset(qname, 'e', 62);
+        qname[62] = '\0';
+        ad_buf_t b;
+        ad_buf_init(&b);
+        ad_xmlw_t w;
+        ad_xmlw_init(&w, &b);
+        sx_stock(64, 4);
+        sx_cap_as(64 * 1024, &save_as);
+        sx_drain(128);
+        CHECK(ad_xmlw_element_close(&w, qname) == -1 && w.err == 1);
+        sx_restore_as(&save_as);
+        sx_undrain();
+        ad_buf_free(&b);
+    }
+
+    /* writer element_empty: qname append fails */
+    {
+        char qname[64];
+        memset(qname, 'e', 63);
+        qname[63] = '\0';
+        ad_buf_t b;
+        ad_buf_init(&b);
+        ad_xmlw_t w;
+        ad_xmlw_init(&w, &b);
+        sx_stock(64, 4);
+        sx_cap_as(64 * 1024, &save_as);
+        sx_drain(128);
+        CHECK(ad_xmlw_element_empty(&w, qname, NULL) == -1 && w.err == 1);
+        sx_restore_as(&save_as);
+        sx_undrain();
+        ad_buf_free(&b);
+    }
+
+    /* writer element_empty: write_attrs failure surfaces */
+    {
+        char qname[64];
+        memset(qname, 'e', 62);
+        qname[62] = '\0';
+        const char *const attrs[] = {"k", "v", NULL};
+        ad_buf_t b;
+        ad_buf_init(&b);
+        ad_xmlw_t w;
+        ad_xmlw_init(&w, &b);
+        sx_stock(64, 4);
+        sx_cap_as(64 * 1024, &save_as);
+        sx_drain(128);
+        CHECK(ad_xmlw_element_empty(&w, qname, attrs) == -1 && w.err == 1);
+        sx_restore_as(&save_as);
+        sx_undrain();
+        ad_buf_free(&b);
+    }
+
+    free(sx_blks);
+    sx_blks = NULL;
+    printf("xml faults ok\n");
+}
+#endif
+
 int main(void) {
     test_basic();
     test_text_and_refs();
@@ -443,6 +1003,10 @@ int main(void) {
     test_errpos_table();
     test_long_prefix();
     test_writer_sticky();
+    test_xml_close_edges();
+#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+    test_xml_faults();
+#endif
     printf("test_xml: all ok\n");
     return 0;
 }
