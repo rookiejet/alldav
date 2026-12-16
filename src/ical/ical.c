@@ -921,7 +921,7 @@ bool ad_ical_comp_alarm_overlaps(const ad_ical_comp_t *comp, time_t start, time_
        or beyond cap - a pragmatic windowed enumeration) */
     if (!comp->ical)
         return false;
-    time_t bound = end != 0 ? end + 36 * 3600 : 0;
+    time_t bound = end != 0 ? end + (time_t)36 * 3600 : 0;
     occ_list_t occs = {0};
     int r = enumerate_occs(comp->ical, comp, bound, 4096, &occs);
     bool hit = false;

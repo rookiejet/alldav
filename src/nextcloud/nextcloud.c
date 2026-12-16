@@ -210,10 +210,10 @@ static int nc_digest(nc_alg_t a, const void *data, size_t len, char *out, size_t
         return -1;
     static const char hexd[] = "0123456789abcdef";
     for (unsigned int i = 0; i < dlen; i++) {
-        out[2 * i] = hexd[(dig[i] >> 4) & 0xF];
+        out[(size_t)2 * i] = hexd[(dig[i] >> 4) & 0xF];
         out[2 * i + 1] = hexd[dig[i] & 0xF];
     }
-    out[2 * dlen] = '\0';
+    out[(size_t)2 * dlen] = '\0';
     return 0;
 }
 

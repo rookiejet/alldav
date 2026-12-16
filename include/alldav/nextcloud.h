@@ -18,7 +18,7 @@
 
 /* Default chunk-upload session lifetime: a session with no chunk
  * activity for this long is swept (DESIGN Sec. 10). */
-#define DAV_NC_UPLOAD_EXPIRY_SECONDS (24 * 3600)
+#define DAV_NC_UPLOAD_EXPIRY_SECONDS (24LL * 3600)
 
 typedef struct {
     /* Public Nextcloud prefix. Requests must begin with this prefix.

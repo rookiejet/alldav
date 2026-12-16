@@ -68,18 +68,18 @@ list (gate exclusions included, since they are also targets).
   in `stage_coverage` (fail below threshold, never below the
   measured floor); (4) track floors in `docs/gates.md` so a
   regression fails loudly instead of silently eroding.
-- ~~**clang-tidy widening.**~~ **done 2026-12-16 (steps 1-2)**:
+- ~~**clang-tidy widening.**~~ **done 2026-12-16 (steps 1-3)**:
   the gate now runs bugprone-branch-clone,
   bugprone-assignment-in-if-condition,
   bugprone-suspicious-string-compare,
-  bugprone-not-null-terminated-result and
-  bugprone-unchecked-string-to-number-conversion as
+  bugprone-not-null-terminated-result,
+  bugprone-unchecked-string-to-number-conversion and
+  bugprone-implicit-widening-of-multiplication-result as
   warnings-as-errors alongside the cert env/msc and analyzer
   core/deadcode subset (real hits fixed, intentional parallel
   writers and checked `sscanf` parses NOLINTed with rationale).
   Remaining widening: signed-bitwise (138),
   reserved-identifier (37), easily-swappable-parameters (54),
-  implicit-widening (21),
   multi-level-implicit-pointer-conversion (49) - each needs its
   own noise decision before joining the gate.
 

@@ -99,7 +99,7 @@ void ad_sha256_final(ad_sha256_ctx_t *ctx, unsigned char hash[32]) {
         sha256_transform(ctx, ctx->data);
         memset(ctx->data, 0, 56);
     }
-    ctx->bitlen += ctx->datalen * 8;
+    ctx->bitlen += (uint64_t)ctx->datalen * 8;
     ctx->data[63] = (unsigned char)(ctx->bitlen);
     ctx->data[62] = (unsigned char)(ctx->bitlen >> 8);
     ctx->data[61] = (unsigned char)(ctx->bitlen >> 16);
@@ -125,7 +125,7 @@ void ad_sha256_hex(const void *data, size_t len, char out[65]) {
     ad_sha256_update(&ctx, (const unsigned char *)data, len);
     ad_sha256_final(&ctx, hash);
     for (int i = 0; i < 32; i++) {
-        out[i * 2] = hexd[(hash[i] >> 4) & 0xF];
+        out[(size_t)i * 2] = hexd[(hash[i] >> 4) & 0xF];
         out[i * 2 + 1] = hexd[hash[i] & 0xF];
     }
     out[64] = '\0';

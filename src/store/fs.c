@@ -272,7 +272,7 @@ static dav_err_t fill_meta(fs_impl_t *im, const char *path, dav_meta_t *out) {
         /* vdir member: content-hash etag (matches libvdir/sync). Files
            over the cap keep the identity etag rather than hashing
            unbounded foreign content on every stat. */
-        if (st.st_size <= 64 * 1024 * 1024) {
+        if (st.st_size <= (off_t)(64 * 1024 * 1024)) {
             dav_err_t perr = DAV_OK;
             int pfd2 = resolve_parent(im, segs, n, &perr);
             int mfd = pfd2 >= 0 ? openat(pfd2, segs[n - 1], O_RDONLY | O_NOFOLLOW | O_CLOEXEC) : -1;
@@ -295,7 +295,7 @@ static dav_err_t fill_meta(fs_impl_t *im, const char *path, dav_meta_t *out) {
                     char hex[65];
                     ad_sha256_final(&ctx, digest);
                     for (int i = 0; i < 32; i++)
-                        snprintf(hex + i * 2, 3, "%02x", digest[i]);
+                        snprintf(hex + (size_t)i * 2, 3, "%02x", digest[i]);
                     out->etag = malloc(67);
                     if (out->etag) {
                         out->etag[0] = '"';
@@ -401,7 +401,8 @@ static dav_err_t fs_list(dav_store_t *s, const char *path, dav_meta_t **out, siz
         m.size = (uint64_t)st.st_size;
         m.mtime_ns = (int64_t)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
         m.etag = NULL;
-        if (im->is_vdir && m.kind == DAV_RES_FILE && n == 1 && st.st_size <= 64 * 1024 * 1024) {
+        if (im->is_vdir && m.kind == DAV_RES_FILE && n == 1 &&
+            st.st_size <= (off_t)(64 * 1024 * 1024)) {
             /* vdir member at child depth 2: content-hash etag, exactly
              * as fill_meta computes it (openat relative to dir_fd) */
             int mfd = openat(dir_fd, names[i], O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
@@ -421,7 +422,7 @@ static dav_err_t fs_list(dav_store_t *s, const char *path, dav_meta_t **out, siz
                     char hex[65];
                     ad_sha256_final(&ctx, digest);
                     for (int k = 0; k < 32; k++)
-                        snprintf(hex + k * 2, 3, "%02x", digest[k]);
+                        snprintf(hex + (size_t)k * 2, 3, "%02x", digest[k]);
                     m.etag = malloc(67);
                     if (m.etag) {
                         m.etag[0] = '"';

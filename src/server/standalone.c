@@ -158,7 +158,7 @@ static bool basic_enabled(void) {
 /* Serve one connection. Returns 0 normally, -1 if the caller must close the
  * fd immediately (peer gone / write failure). Borrows no caller state. */
 static int handle_conn(int fd) {
-    char *buf = malloc(CONN_BUF_MAX);
+    char *buf = malloc((size_t)CONN_BUF_MAX);
     if (!buf)
         return -1;
     size_t buffered = 0; /* bytes held in buf, not yet consumed */
@@ -188,7 +188,7 @@ static int handle_conn(int fd) {
             }
             if (hlen >= 0)
                 break;
-            if (conn_fill(fd, buf, CONN_BUF_MAX, &have) <= 0)
+            if (conn_fill(fd, buf, (size_t)CONN_BUF_MAX, &have) <= 0)
                 goto done; /* EOF/error before a full header block */
         }
         buffered = have;
@@ -291,7 +291,7 @@ static int handle_conn(int fd) {
             ret = 0;
             goto done;
         }
-        if (content_length > 0 && (size_t)content_length > MAX_BODY) {
+        if (content_length > 0 && (size_t)content_length > (size_t)MAX_BODY) {
             send_error_close(fd, 413);
             free((void *)req.method);
             dav_request_free(&req);

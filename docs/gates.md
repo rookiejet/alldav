@@ -91,19 +91,19 @@ visible in gate output, never silent):
   gate now also runs bugprone-branch-clone,
   bugprone-assignment-in-if-condition,
   bugprone-suspicious-string-compare,
-  bugprone-not-null-terminated-result and
-  bugprone-unchecked-string-to-number-conversion as
+  bugprone-not-null-terminated-result,
+  bugprone-unchecked-string-to-number-conversion and
+  bugprone-implicit-widening-of-multiplication-result as
   warnings-as-errors (real sites fixed; intentional parallel
   writers and checked `sscanf` parses carry NOLINT rationale).
   Still excluded as measured noise: signed-bitwise (138 hits on
   flag arithmetic), reserved-identifier (37 on `_POSIX_C_SOURCE`
   feature macros), easily-swappable-parameters (54),
-  implicit-widening-of-multiplication-result (21, length-checked
-  casts), multi-level-implicit-pointer-conversion (49 idiomatic
-  realloc growth assignments left uncast by design), and
-  analyzer insecureAPI/Malloc false positives on checked-length
-  string calls and ownership idioms. The remainder is tracked
-  debt to clear and widen deliberately. cppcheck
+  multi-level-implicit-pointer-conversion (49 idiomatic realloc
+  growth assignments left uncast by design), and analyzer
+  insecureAPI/Malloc false positives on checked-length string
+  calls and ownership idioms. The remainder is tracked debt to
+  clear and widen deliberately. cppcheck
   (warning/performance/portability) at zero findings is the
   blocking static-analysis gate today.
 

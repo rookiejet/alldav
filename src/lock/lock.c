@@ -556,7 +556,7 @@ static dav_err_t maybe_compact(dav_lock_table_t *tbl) {
     struct stat st;
     if (stat(tbl->db_path, &st) != 0)
         return DAV_OK;
-    if (st.st_size < JOURNAL_COMPACT_BYTES && tbl->pos_lines < JOURNAL_COMPACT_LINES)
+    if (st.st_size < (off_t)JOURNAL_COMPACT_BYTES && tbl->pos_lines < JOURNAL_COMPACT_LINES)
         return DAV_OK;
     prune_expired(tbl, time(NULL));
     char tmp_path[4096];

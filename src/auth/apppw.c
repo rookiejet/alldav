@@ -331,7 +331,7 @@ ad_auth_err_t ad_apppw_add(const char *store_dir, const char *user, const char *
         char id[17];
         static const char *hexd = "0123456789abcdef";
         for (int i = 0; i < 8; i++) {
-            id[i * 2] = hexd[(idb[i] >> 4) & 15];
+            id[(size_t)i * 2] = hexd[(idb[i] >> 4) & 15];
             id[i * 2 + 1] = hexd[idb[i] & 15];
         }
         id[16] = '\0';

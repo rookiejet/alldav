@@ -22,8 +22,8 @@
 
 #define AD_XML_MAX_DEPTH 32
 #define AD_XML_MAX_NODES 10000
-#define AD_XML_MAX_TEXT (1024 * 1024)
-#define AD_XML_MAX_INPUT (4 * 1024 * 1024)
+#define AD_XML_MAX_TEXT ((size_t)1024 * 1024)
+#define AD_XML_MAX_INPUT ((size_t)4 * 1024 * 1024)
 
 typedef struct ad_xml_node ad_xml_node_t;
 

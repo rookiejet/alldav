@@ -61,7 +61,7 @@ static bool parse_ical_time(const char *s, time_t *out) {
     for (int mm = 1; mm < mo; mm++)
         days += mdays[mm] + (mm == 2 ? leap : 0);
     days += d - 1;
-    *out = (time_t)(days * 86400LL + h * 3600 + mi * 60 + se);
+    *out = (time_t)(days * 86400LL + (long long)h * 3600 + (long long)mi * 60 + se);
     return true;
 }
 
