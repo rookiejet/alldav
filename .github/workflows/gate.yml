@@ -99,8 +99,12 @@ jobs:
         with:
           release: '14.3'
           prepare: |
-            pkg install -y git cmake ninja pkgconf gcc12 clang-format cppcheck clang-tidy llvm \
-              libical openldap26-client openssl argon2 neon python3
+            # FreeBSD package names: clang-format/clang-tidy ship in
+            # the llvm package (there are no clang-format/clang-tidy
+            # packages), and argon2's package is libargon2.  A single
+            # unmatched name makes pkg install fail atomically.
+            pkg install -y git cmake ninja pkgconf gcc12 cppcheck llvm \
+              libical openldap26-client openssl libargon2 neon python3
           run: |
             # vmactions syncs the checkout into the VM; locate it
             # rather than assuming the exact synced path.
