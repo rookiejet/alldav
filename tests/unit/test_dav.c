@@ -1,5 +1,11 @@
+/* FreeBSD: defining _POSIX_C_SOURCE at all drops __BSD_VISIBLE
+ * (sys/_visible.h has no _DEFAULT_SOURCE escape there), which
+ * hides BSD declarations (flock, SIGXFSZ, ...).  Leave feature
+ * macros unset on FreeBSD; other platforms get the strict view. */
+#ifndef __FreeBSD__
 #define _POSIX_C_SOURCE 200809L
 #define _DEFAULT_SOURCE 1
+#endif
 #include "alldav/dav.h"
 #include <dirent.h>
 #include <errno.h>
@@ -2174,7 +2180,9 @@ static void test_report_surface3(void) {
     CHECK(do_req("REPORT", "/cal", sc_huge, &r) == DAV_OK);
     CHECK(r.status == 207);
     CHECK(body_contains(&r, "evr.ics"));
-    CHECK(!body_contains(&r, "507"));
+    /* precise form: a bare "507" substring also matches sync
+       tokens/etags that happen to contain those digits */
+    CHECK(!body_contains(&r, "HTTP/1.1 507"));
     dav_response_free(&r);
     const char *sc_neg = "<?xml version=\"1.0\"?><D:sync-collection xmlns:D=\"DAV:\">"
                          "<D:sync-token/><D:sync-level>1</D:sync-level><D:prop>"

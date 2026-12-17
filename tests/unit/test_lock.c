@@ -2,7 +2,14 @@
  * write gating, discovery, and cross-instance persistence (the
  * standalone adapter forks per connection, so the table must behave
  * when two handles point at the same directory). */
+/* FreeBSD: defining _POSIX_C_SOURCE at all drops __BSD_VISIBLE
+ * (sys/_visible.h has no _DEFAULT_SOURCE escape there), which
+ * hides BSD declarations (flock, SIGXFSZ, ...).  Leave feature
+ * macros unset on FreeBSD; other platforms get the strict view. */
+#ifndef __FreeBSD__
 #define _POSIX_C_SOURCE 200809L
+#define _DEFAULT_SOURCE 1
+#endif
 #include "alldav/lock.h"
 
 #include <fcntl.h>
