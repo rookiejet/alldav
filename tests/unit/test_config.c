@@ -939,14 +939,28 @@ int main(void) {
                 mallopt(M_MMAP_THRESHOLD, 4096);
                 drain_more(blks, 2000000, &nblk, 512, keep_td, 9);
                 /* Probe-hold trim_dup's exact request (4201) until
-                   it fails.  The sweep skips the keep classes and
-                   can leave address-space holes of exactly this
-                   size (environment-dependent since glibc 2.43's
-                   consolidation changes); holding the holes here
-                   keeps the failure on trim_dup itself.  Bounded
-                   so getline's kept growth classes are not starved
-                   in the common case where the sweep already
-                   exhausted the class. */
+                   it fails, in both allocation modes.  The sweep
+                   skips the keep classes and can leave holes of
+                   exactly this size (environment-dependent since
+                   glibc 2.43's consolidation changes); holding
+                   them here keeps the failure on trim_dup itself.
+                   Heap mode first (threshold raised): getline's
+                   frees during load can adapt the mmap threshold
+                   upward, turning trim_dup into a heap request
+                   served by split residue.  Then mmap mode at the
+                   lowered threshold.  The mmap-mode loop is
+                   bounded so getline's kept growth classes are
+                   not starved when the sweep already exhausted
+                   the class. */
+                mallopt(M_MMAP_THRESHOLD, 32 * 1024 * 1024);
+                for (;;) {
+                    void *q = malloc(4201);
+                    if (!q)
+                        break;
+                    CHECK(nblk < 2000000);
+                    blks[nblk++] = q;
+                }
+                mallopt(M_MMAP_THRESHOLD, 4096);
                 for (int probe = 0; probe < 64; probe++) {
                     void *q = malloc(4201);
                     if (!q)
