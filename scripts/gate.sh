@@ -132,13 +132,23 @@ run_stage() {
     [ "$rc" = PASS ] || tail -n 25 "$WORK/logs/$name.log" | sed 's/^/    /'
 }
 
+# Toolchain name resolution: FreeBSD's gcc12 package installs gcc12
+# (no plain gcc), and the llvm port installs version-suffixed
+# clang-format19/clang-tidy19 with no unversioned names.  Prefer the
+# plain names, fall back to the newest versioned ones.
+GCC_BIN=$(command -v gcc || command -v gcc12 || echo gcc)
+CLANG_FORMAT_BIN=$(command -v clang-format || ls /usr/local/bin/clang-format* /usr/bin/clang-format* 2>/dev/null | sort -V | tail -1)
+CLANG_TIDY_BIN=$(command -v clang-tidy || ls /usr/local/bin/clang-tidy* /usr/bin/clang-tidy* 2>/dev/null | sort -V | tail -1)
+[ -n "$CLANG_FORMAT_BIN" ] || CLANG_FORMAT_BIN=clang-format
+[ -n "$CLANG_TIDY_BIN" ] || CLANG_TIDY_BIN=clang-tidy
+
 # ---------------- build helpers ----------------
 # mode gcc|clang|asan|tsan|fuzz Dir
 configure() {
     mode=$1; dir=$2
     rm -rf "$dir"
     case "$mode" in
-        gcc)   cmake -S . -B "$dir" -DCMAKE_C_COMPILER=gcc   -DALLDAV_WERROR=ON -DALLDAV_USE_H2O=ON ;;
+        gcc)   cmake -S . -B "$dir" -DCMAKE_C_COMPILER="$GCC_BIN" -DALLDAV_WERROR=ON -DALLDAV_USE_H2O=ON ;;
         clang) cmake -S . -B "$dir" -DCMAKE_C_COMPILER=clang -DALLDAV_WERROR=ON -DALLDAV_USE_H2O=ON -DCMAKE_EXPORT_COMPILE_COMMANDS=ON ;;
         asan)  cmake -S . -B "$dir" -DCMAKE_C_COMPILER=clang -DALLDAV_WERROR=ON -DALLDAV_USE_H2O=ON -DALLDAV_SANITIZE=ON ;;
         tsan)  cmake -S . -B "$dir" -DCMAKE_C_COMPILER=clang -DALLDAV_WERROR=ON -DALLDAV_USE_H2O=ON \
@@ -168,7 +178,7 @@ stage_format() {
     files=$(git ls-files -- '*.c' '*.h' | grep -v '^deps/')
     [ -n "$files" ] || return 1
     # shellcheck disable=SC2086
-    clang-format --dry-run --Werror $files
+    $CLANG_FORMAT_BIN --dry-run --Werror $files
 }
 
 stage_cppcheck() {
@@ -226,7 +236,7 @@ stage_tidy() {
     # realloc growth assignments left uncast by design).
     checks='cert-env33-c,cert-msc30-c,cert-msc51-cpp,clang-analyzer-core.*,clang-analyzer-deadcode.*,bugprone-branch-clone,bugprone-assignment-in-if-condition,bugprone-suspicious-string-compare,bugprone-not-null-terminated-result,bugprone-unchecked-string-to-number-conversion,bugprone-implicit-widening-of-multiplication-result'
     # shellcheck disable=SC2086
-    clang-tidy -p build-clang -checks="$checks" -warnings-as-errors="$checks" \
+    $CLANG_TIDY_BIN -p build-clang -checks="$checks" -warnings-as-errors="$checks" \
         --header-filter='^((?!deps/).)*$' $files
 }
 

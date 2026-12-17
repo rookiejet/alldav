@@ -111,4 +111,8 @@ jobs:
             for d in "$HOME"/work/*/*; do
               [ -x "$d/scripts/gate.sh" ] && cd "$d" && break
             done
+            # The synced tree is owned by a different uid than the
+            # VM user; git refuses it as dubious ownership and every
+            # stage that runs git ls-files dies on that first.
+            git config --global --add safe.directory "$PWD" || true
             scripts/gate.sh --keep-going --skip coverage,litmus,tester,interop,nc-matrix,fuzz-short
