@@ -6105,10 +6105,26 @@ static void test_fs_edges3(void) {
         CHECK(getrlimit(RLIMIT_NOFILE, &rl) == 0);
         save_rl = rl;
         size_t nopen = sfx_count_open_fds();
-        /* the scan fd itself is closed by now, so the live count is
-           nopen-1; capping there makes the next dup/open fail */
+        /* Cap at the live count (the scan fd itself is closed by
+           now), then probe-calibrate: a blind count-based cap can
+           still admit one more fd when a hole exists below the live
+           count (loader or earlier-fixture leftovers differ by
+           environment).  Lower the cap until a probe dup really
+           fails, so the budget is provably exhausted before the
+           store calls run. */
         rl.rlim_cur = (rlim_t)(nopen - 1);
         CHECK(setrlimit(RLIMIT_NOFILE, &rl) == 0);
+        for (int probe = 0; probe < 16; probe++) {
+            int pfd = dup(0);
+            if (pfd < 0)
+                break;
+            close(pfd);
+            if (rl.rlim_cur == 0)
+                break;
+            rl.rlim_cur--;
+            CHECK(setrlimit(RLIMIT_NOFILE, &rl) == 0);
+        }
+        CHECK(dup(0) < 0);
         dav_meta_init(&m);
         dav_err_t se = g_store->ops->stat(g_store, "/litmus", &m);
         dav_meta_free(&m);
