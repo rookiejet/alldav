@@ -1613,14 +1613,21 @@ int main(void) {
     }
 
     /* compaction temp-name overflow: db path near PATH_MAX makes the
-       "<db>.tmp.<pid>.<n>" name exceed the fixed buffer */
+       "<db>.tmp.<pid>.<n>" name exceed the fixed buffer.  The dir is
+       padded to a deterministic 4080 chars: db path 4089, compaction
+       temp name >= 4101 overflows the buffer, while the
+       4095-char locks.db.lock path still fits PATH_MAX.  Padding by
+       exact length, not fixed-size chunks: the pid suffix length
+       varies, and chunk padding overshot into locks.db.lock
+       ENAMETOOLONG on some pid lengths. */
     {
         static char deep[8192];
         snprintf(deep, sizeof(deep), "/tmp/alldav-lock-deep-%ld", (long)getpid());
-        while (strlen(deep) < 4079)
-            strcat(deep, "/aa");
-        while (strlen(deep) < 4081)
+        while (strlen(deep) < 4078)
             strcat(deep, "/a");
+        while (strlen(deep) < 4080)
+            strcat(deep, "a");
+        CHECK(strlen(deep) == 4080);
         {
             /* clear any leftover from a pid-reusing earlier run */
             char *cmd0 = malloc(strlen(deep) + 32);
