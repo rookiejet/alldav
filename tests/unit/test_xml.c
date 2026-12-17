@@ -137,13 +137,23 @@ static void sx_sweep(size_t keep_below, const size_t *keep, size_t nkeep, struct
  * reserve, so no realloc growth is involved). */
 static void *sx_holds[64];
 static size_t sx_nholds;
-
+/* Guards interleaved between held blocks stay allocated until
+   sx_undrain (they live in sx_blks).  Since glibc 2.43 removed
+   fastbin, adjacent freed blocks consolidate immediately and
+   would merge into one larger free chunk that a realloc can
+   expand into or a malloc can split twice-counted; pinning a
+   live guard after every held block keeps each released block
+   isolated so the modeled bin counts survive. */
 static void sx_hold(size_t req, int count) {
     for (int i = 0; i < count; i++) {
         CHECK(sx_nholds < 64);
         sx_holds[sx_nholds] = malloc(req);
         CHECK(sx_holds[sx_nholds] != NULL);
         sx_nholds++;
+        void *guard = malloc(16);
+        CHECK(guard != NULL);
+        CHECK(sx_nblk < 100000);
+        sx_blks[sx_nblk++] = guard;
     }
 }
 
