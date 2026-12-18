@@ -1,5 +1,11 @@
+/* FreeBSD: defining _POSIX_C_SOURCE at all drops __BSD_VISIBLE
+ * (sys/_visible.h has no _DEFAULT_SOURCE escape there), which
+ * hides BSD declarations (explicit_bzero, ...).  Leave feature
+ * macros unset on FreeBSD; other platforms get the strict view. */
+#ifndef __FreeBSD__
 #define _POSIX_C_SOURCE 200809L
 #define _DEFAULT_SOURCE 1
+#endif
 /*
  * alldav-admin - credential and store administration (DESIGN Sec. 11/12).
  *
