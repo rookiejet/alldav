@@ -507,6 +507,89 @@ int main(void) {
                 ad_apppw_entries_free(ents, ne);
             CHECK(unlink(epath) == 0);
         }
+        /* list: export strdup fails after the store loaded, and
+           (second trial) a load strdup fails mid-parse.  The hank
+           fixture above races the AS cap between the load dups
+           (load-cleanup path) and the export dups (list-cleanup
+           path), so on any given run only one of the two cleanup
+           paths executes and davappauth coverage flickers by
+           4-8 lines across the floor.  Make both deterministic:
+           seed each chunk class the call consumes before capping
+           (hold many blocks, free back exactly the keep count
+           the load itself needs: user path, FILE, getline
+           buffer, entry array, hash dup, export array), then
+           under the cap drain the 32-byte chunk class that the
+           hank churn populated unpredictably and hand back a
+           counted number of blocks: two (her id/label load dups
+           succeed, the first export dup fails -> NOMEM) or one
+           (the label load dup fails -> IO).  Held seed blocks
+           leak deliberately (out of circulation).  Per-class
+           seeding, not bin leftovers: glibc 2.43 churns the hank
+           bins into a different class population than 2.41, and
+           relying on those leftovers made load fail with IO
+           there. */
+        for (int trial = 0; trial < 2; trial++) {
+            struct seed_spec {
+                size_t req;
+                size_t keep;
+            };
+            const struct seed_spec specs[] = {
+                {32, 1},  /* export array calloc */
+                {82, 1},  /* load dup of the 81-char hash */
+                {128, 1}, /* getline first buffer */
+                {320, 1}, /* entry array first realloc (8*40) */
+                {464, 1}, /* FILE struct */
+            };
+            enum { NSEED = 4096 };
+            /* Freed keep-blocks come from the interior of each
+               seed run, never the top edge: sfx_cap_as trims the
+               heap top, and a keep-block merged into the top
+               would be returned to the OS, silently shortening
+               that class by one.  Interior blocks are fenced by
+               held neighbours on both sides. */
+            for (size_t s = 0; s < sizeof(specs) / sizeof(specs[0]); s++) {
+                void *blk[NSEED];
+                for (size_t i = 0; i < NSEED; i++) {
+                    blk[i] = malloc(specs[s].req);
+                    CHECK(blk[i] != NULL);
+                }
+                for (size_t k = 0; k < specs[s].keep; k++)
+                    free(blk[k]);
+            }
+            /* user path: exact request size for this store/user */
+            {
+                size_t need = strlen(edir) + 1 + strlen("heidi") + 8;
+                void *blk[NSEED];
+                for (size_t i = 0; i < NSEED; i++) {
+                    blk[i] = malloc(need);
+                    CHECK(blk[i] != NULL);
+                }
+                free(blk[0]);
+            }
+            struct rlimit save_as;
+            sfx_cap_as(2 * 1024 * 1024, &save_as);
+            void *keep2[2] = {NULL, NULL};
+            size_t n32 = 0;
+            void *p = NULL;
+            while ((p = malloc(24)) != NULL) {
+                n32++;
+                keep2[0] = keep2[1];
+                keep2[1] = p;
+            }
+            CHECK(n32 > 2);
+            free(keep2[1]);
+            if (trial == 0)
+                free(keep2[0]);
+            ad_apppw_entry_t *ents = NULL;
+            size_t ne = 0;
+            r = ad_apppw_list(edir, "heidi", &ents, &ne);
+            sfx_restore_as(&save_as);
+            /* trial 0 starves the export dup (NOMEM); trial 1
+               starves the label load dup, which load_entries
+               reports as IO */
+            CHECK(r == (trial == 0 ? AD_AUTH_ERR_NOMEM : AD_AUTH_ERR_IO));
+            CHECK(ents == NULL);
+        }
         /* user_path allocation failures across add/revoke/list/verify */
         {
             char deepstore[4100];

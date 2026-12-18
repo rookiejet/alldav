@@ -449,14 +449,23 @@ stage_coverage() {
     cov_ctest_ok=0
     for attempt in 1 2; do
         rm -f "$profdir"/*.profraw
-        LLVM_PROFILE_FILE="$profdir/%m.profraw" ctest --test-dir "$dir" \
-            > "$WORK/logs/coverage-ctest.log" 2>&1 || true
-        nprof=$(ls "$profdir"/*.profraw 2>/dev/null | wc -l)
-        if [ "$nprof" -ge "$ntests" ]; then
-            cov_ctest_ok=1
-            break
+        # A suite that aborts mid-run can still flush a partial
+        # profraw (run #27: test-vdir aborted under instrumentation
+        # in CI, the merge silently under-reported vdir.c to 63%
+        # and floors failed on a poisoned profile).  Treat any
+        # suite failure as a failed attempt - replay once - and
+        # keep the failing output in the log artifact.
+        if LLVM_PROFILE_FILE="$profdir/%m.profraw" ctest --test-dir "$dir" \
+            --output-on-failure > "$WORK/logs/coverage-ctest.log" 2>&1; then
+            nprof=$(ls "$profdir"/*.profraw 2>/dev/null | wc -l)
+            if [ "$nprof" -ge "$ntests" ]; then
+                cov_ctest_ok=1
+                break
+            fi
+            echo "coverage: only $nprof/$ntests profile files after replay attempt $attempt (see coverage-ctest.log)"
+        else
+            echo "coverage: replay attempt $attempt had failing suites (see coverage-ctest.log)"
         fi
-        echo "coverage: only $nprof/$ntests profile files after replay attempt $attempt (see coverage-ctest.log)"
     done
     if [ "$cov_ctest_ok" != 1 ]; then
         echo "coverage: profile replay incomplete ($nprof/$ntests binaries reported); refusing to merge a partial profile" >&2
