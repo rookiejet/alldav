@@ -940,43 +940,36 @@ int main(void) {
                 sfx_cap_as(0, &save_as);
                 mallopt(M_MMAP_THRESHOLD, 4096);
                 drain_more(blks, 2000000, &nblk, 512, keep_td, 10);
-                /* Probe-hold trim_dup's exact request (400001 for
-                   the 400000-char key) until it fails, in both
-                   allocation modes.  The sweep skips the keep
-                   classes and never drains above 64 KiB unlisted,
-                   so the large class survives to serve trim_dup;
-                   holding it here keeps the failure on trim_dup
-                   itself.  Heap mode first (threshold raised,
-                   sizes spaced 8192 apart so the heap hole each
-                   request needs is genuinely consumed, not one
-                   large free chunk split-served): getline's frees
-                   during load can adapt the mmap threshold upward,
-                   turning trim_dup into a heap request.  Then mmap
-                   mode at the lowered threshold, bounded so
-                   getline's kept growth classes are not starved
-                   when the sweep already exhausted the class. */
-                mallopt(M_MMAP_THRESHOLD, 32 * 1024 * 1024);
-                for (;;) {
-                    void *q = malloc(400001);
-                    if (!q)
-                        break;
-                    CHECK(nblk < 2000000);
-                    blks[nblk++] = q;
-                    for (int sp = 0; sp < 8; sp++) {
-                        void *s = malloc(400001 + 4096 + (size_t)sp * 4096);
-                        if (!s)
-                            break;
-                        CHECK(nblk < 2000000);
-                        blks[nblk++] = s;
-                    }
-                }
-                mallopt(M_MMAP_THRESHOLD, 4096);
-                for (int probe = 0; probe < 64; probe++) {
-                    void *q = malloc(400001);
-                    if (!q)
-                        break;
-                    CHECK(nblk < 2000000);
-                    blks[nblk++] = q;
+                /* Re-cap with slack sized to the load's own
+                   allocation profile, so exhaustion lands exactly
+                   on trim_dup and nowhere else.  Holding exact-size
+                   blocks cannot do this on glibc 2.43: getline's
+                   final growth then fails first (the load returns
+                   ERR_VALUE for the missing required key).  With
+                   slack 860000 above the post-drain VmSize:
+                   getline's peak concurrent growth (old 262144 +
+                   new 524288 buffers, plus the small FILE/cfg
+                   allocations) fits, while at trim_dup the live
+                   524288 line buffer leaves under 400001 of
+                   headroom, so the key dup must fail NOMEM in
+                   either allocation mode.  save_as still holds the
+                   original limit for the restore below. */
+                {
+                    int sfd = open("/proc/self/status", O_RDONLY);
+                    CHECK(sfd >= 0);
+                    char sbuf[4096];
+                    ssize_t sn = read(sfd, sbuf, sizeof(sbuf) - 1);
+                    close(sfd);
+                    CHECK(sn > 0);
+                    sbuf[sn] = '\0';
+                    unsigned long vm = 0;
+                    const char *hit = strstr(sbuf, "VmSize:");
+                    CHECK(hit != NULL);
+                    CHECK(sscanf(hit, "VmSize: %lu kB", &vm) == 1);
+                    struct rlimit rl;
+                    CHECK(getrlimit(RLIMIT_AS, &rl) == 0);
+                    rl.rlim_cur = (rlim_t)(vm * 1024UL + 860000);
+                    CHECK(setrlimit(RLIMIT_AS, &rl) == 0);
                 }
                 CHECK(ad_config_load(pbuf, &cfg2, errbuf, 512) == AD_CFG_ERR_NOMEM && cfg2 == NULL);
                 sfx_restore_as(&save_as);
