@@ -785,13 +785,17 @@ int main(void) {
                 CHECK(nkept < 4000);
             }
             CHECK(stat(dbp, &stb) == 0 && stb.st_size >= 512 * 1024);
-            CHECK(chmod(dirr, 0555) == 0);
+            /* read-only dir: compaction is skipped, locks still work
+               (skipped as root, where compaction succeeds) */
             dav_lock_info_t trig;
             memset(&trig, 0, sizeof(trig));
+            if (geteuid() != 0)
+                CHECK(chmod(dirr, 0555) == 0);
             CHECK(dav_lock_acquire(tr2, "/trig.txt", false, false, NULL, 600, false, &trig) ==
                   DAV_OK);
             CHECK(dav_lock_token_covers(tr2, "/trig.txt", trig.token));
-            CHECK(chmod(dirr, 0700) == 0);
+            if (geteuid() != 0)
+                CHECK(chmod(dirr, 0700) == 0);
             /* unlocking the bulk lets the next compaction shrink it */
             for (size_t i = 0; i < nkept; i++) {
                 CHECK(dav_lock_unlock(tr2, kept[i].token, NULL) == DAV_OK);
@@ -933,9 +937,9 @@ int main(void) {
             dav_lock_table_close(ti);
             rm_rf(diri);
         }
-        {
+        if (geteuid() != 0) {
             /* guard_lock open failure: read-only dir with no lock
-               file yet - every API reports IO */
+               file yet - every API reports IO (skipped as root) */
             char dirg[256];
             snprintf(dirg, sizeof(dirg), "/tmp/alldav-lock-testg-%ld", (long)getpid());
             rm_rf(dirg);

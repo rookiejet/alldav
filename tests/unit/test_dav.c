@@ -957,15 +957,18 @@ static void test_fs_scheduling(void) {
         CHECK(fs->ops->collection_info(fs, "/plain/afile.txt", &ci) == DAV_OK);
         CHECK(ci.tag != NULL && ci.tag[0] == '\0');
         dav_collection_info_free(&ci);
-        /* unreadable collinfo file: collection_info fails IO cleanly */
+        /* unreadable collinfo file: collection_info fails IO cleanly
+           (permission bits do not deny root; skip as root) */
         char cipath[1024];
         snprintf(cipath, sizeof(cipath), "%s/.alldav.d/plain.collinfo", dir);
         CHECK(access(cipath, F_OK) == 0);
-        CHECK(chmod(cipath, 0000) == 0);
-        dav_collection_info_init(&ci);
-        CHECK(fs->ops->collection_info(fs, "/plain", &ci) != DAV_OK);
-        dav_collection_info_free(&ci);
-        CHECK(chmod(cipath, 0644) == 0);
+        if (geteuid() != 0) {
+            CHECK(chmod(cipath, 0000) == 0);
+            dav_collection_info_init(&ci);
+            CHECK(fs->ops->collection_info(fs, "/plain", &ci) != DAV_OK);
+            dav_collection_info_free(&ci);
+            CHECK(chmod(cipath, 0644) == 0);
+        }
     }
     {
         dav_collection_info_t ci;
@@ -1028,25 +1031,27 @@ static void test_fs_scheduling(void) {
         /* clearing an absent key is a no-op success */
         CHECK(fs->ops->props_set(fs, "/plain", "C:calendar-order", DAV_NS_CALDAV, "calendar-order",
                                  NULL) == DAV_OK);
-        /* unreadable collinfo: props_set fails IO cleanly */
-        char cipath2[1024];
-        snprintf(cipath2, sizeof(cipath2), "%s/.alldav.d/plain.collinfo", dir);
-        CHECK(chmod(cipath2, 0000) == 0);
-        CHECK(fs->ops->props_set(fs, "/plain", "C:calendar-color", DAV_NS_CALDAV, "calendar-color",
-                                 "#000000") == DAV_ERR_IO);
-        CHECK(chmod(cipath2, 0644) == 0);
-        /* unwritable internals dir: mkcol_ex fails IO and leaves no
-           half-created collection behind */
-        char idir[1024];
-        snprintf(idir, sizeof(idir), "%s/.alldav.d", dir);
-        CHECK(chmod(idir, 0500) == 0);
-        dav_err_t be = fs->ops->mkcol_ex(fs, "/blocked", "VCALENDAR", "\"displayname\":\"B\"");
-        CHECK(be == DAV_ERR_IO);
-        CHECK(chmod(idir, 0700) == 0);
-        dav_meta_t bm;
-        dav_meta_init(&bm);
-        CHECK(fs->ops->stat(fs, "/blocked", &bm) != DAV_OK);
-        dav_meta_free(&bm);
+        /* unreadable collinfo: props_set fails IO cleanly;
+           unwritable internals dir: mkcol_ex fails IO and leaves no
+           half-created collection behind (both skipped as root) */
+        if (geteuid() != 0) {
+            char cipath2[1024];
+            snprintf(cipath2, sizeof(cipath2), "%s/.alldav.d/plain.collinfo", dir);
+            CHECK(chmod(cipath2, 0000) == 0);
+            CHECK(fs->ops->props_set(fs, "/plain", "C:calendar-color", DAV_NS_CALDAV,
+                                     "calendar-color", "#000000") == DAV_ERR_IO);
+            CHECK(chmod(cipath2, 0644) == 0);
+            char idir[1024];
+            snprintf(idir, sizeof(idir), "%s/.alldav.d", dir);
+            CHECK(chmod(idir, 0500) == 0);
+            dav_err_t be = fs->ops->mkcol_ex(fs, "/blocked", "VCALENDAR", "\"displayname\":\"B\"");
+            CHECK(be == DAV_ERR_IO);
+            CHECK(chmod(idir, 0700) == 0);
+            dav_meta_t bm;
+            dav_meta_init(&bm);
+            CHECK(fs->ops->stat(fs, "/blocked", &bm) != DAV_OK);
+            dav_meta_free(&bm);
+        }
     }
     /* caps-less shape: calendar REPORT/MKCALENDAR families answer
        the 501/415 refusals again */
@@ -1942,8 +1947,8 @@ static void test_report_surface3(void) {
     dav_response_free(&r);
 
     /* unreadable member: multiget serves props without the payload,
-       calendar-query skips the member entirely */
-    {
+       calendar-query skips the member entirely (skipped as root) */
+    if (geteuid() != 0) {
         char diskpath[512];
         snprintf(diskpath, sizeof(diskpath), "%s/collection-root/alice/cal/evp.ics", dir);
         CHECK(access(diskpath, F_OK) == 0);
@@ -2420,8 +2425,9 @@ static void test_report_surface4(void) {
     CHECK(body_contains(&r, "evr.ics"));
     dav_response_free(&r);
 
-    /* unreadable addressbook member is skipped by addressbook-query */
-    {
+    /* unreadable addressbook member is skipped by addressbook-query
+       (skipped as root) */
+    if (geteuid() != 0) {
         char diskpath[512];
         snprintf(diskpath, sizeof(diskpath), "%s/collection-root/alice/addr/bob.vcf", dir);
         CHECK(access(diskpath, F_OK) == 0);
@@ -3884,8 +3890,9 @@ static void test_locking_surface4(void) {
     }
 
     /* a store whose lock table could not be opened answers 501 to
-       LOCK/UNLOCK and omits lockdiscovery */
-    {
+       LOCK/UNLOCK and omits lockdiscovery (skipped as root, where
+       the read-only dir still opens the table) */
+    if (geteuid() != 0) {
         char rtmpl[] = "/tmp/alldav-nolock-XXXXXX";
         char *rdir = mkdtemp(rtmpl);
         CHECK(rdir != NULL);
@@ -5709,15 +5716,18 @@ static void test_fs_edges(void) {
         CHECK(do_req("PUT", "/plainfile.txt/sub.txt", "x", &r) == DAV_OK);
         CHECK(r.status == 409 || r.status == 405);
         dav_response_free(&r);
-        /* stat through a chmod-000 directory -> IO */
+        /* stat through a chmod-000 directory -> IO (skipped as root) */
         mkcol("/nopermdir");
         put("/nopermdir/f.txt", "x", 201);
         snprintf(diskpath, sizeof(diskpath), "%s/nopermdir", g_dir);
-        CHECK(chmod(diskpath, 0) == 0);
-        dav_meta_init(&m);
-        dav_err_t se = g_store->ops->stat(g_store, "/nopermdir/f.txt", &m);
-        dav_meta_free(&m);
-        CHECK(se == DAV_ERR_IO);
+        if (geteuid() != 0) {
+            CHECK(chmod(diskpath, 0) == 0);
+            dav_meta_init(&m);
+            dav_err_t se = g_store->ops->stat(g_store, "/nopermdir/f.txt", &m);
+            dav_meta_free(&m);
+            CHECK(se == DAV_ERR_IO);
+            CHECK(chmod(diskpath, 0700) == 0);
+        }
         /* list on a file -> NOTFOUND (resolve_dir ENOTDIR) */
         dav_meta_t *kids = NULL;
         size_t nk = 0;
@@ -5728,7 +5738,6 @@ static void test_fs_edges(void) {
             dav_meta_free(&kids[i]);
         free(kids);
         kids = NULL;
-        CHECK(chmod(diskpath, 0700) == 0);
         /* remove under a missing parent */
         CHECK(g_store->ops->remove(g_store, "/nope/x.txt") == DAV_ERR_NOTFOUND);
         /* write_new under missing parent / invalid path */
@@ -5783,40 +5792,45 @@ static void test_fs_edges(void) {
         dav_response_free(&r);
         snprintf(diskpath, sizeof(diskpath), "%s/.alldav.d/propfail.txt.props", g_dir);
         CHECK(access(diskpath, F_OK) == 0);
-        CHECK(chmod(diskpath, 0400) == 0);
-        const char *pp2 = "<?xml version=\"1.0\"?><D:propertyupdate xmlns:D=\"DAV:\">"
-                          "<D:set><D:prop><X:b xmlns:X=\"urn:x\">2</X:b></D:prop></D:set>"
-                          "</D:propertyupdate>";
-        CHECK(do_req("PROPPATCH", "/propfail.txt", pp2, &r) == DAV_OK);
-        /* per-prop failure surfaces as 500 inside the 207, and the
-           new prop was not persisted */
-        CHECK(r.status == 207);
-        CHECK(body_contains(&r, "500 Internal Server Error"));
-        {
-            dav_prop_list_t pl2;
-            dav_props_init(&pl2);
-            CHECK(g_store->ops->props_get_all(g_store, "/propfail.txt", &pl2) == DAV_OK);
-            bool has_b = false;
-            for (size_t i = 0; i < pl2.nprops; i++)
-                if (strcmp(pl2.props[i].local, "b") == 0)
-                    has_b = true;
-            CHECK(!has_b);
-            dav_props_free(&pl2);
+        /* permission-denied sidecar shapes; skipped as root, where
+           mode bits do not deny access */
+        if (geteuid() != 0) {
+            CHECK(chmod(diskpath, 0400) == 0);
+            const char *pp2 = "<?xml version=\"1.0\"?><D:propertyupdate xmlns:D=\"DAV:\">"
+                              "<D:set><D:prop><X:b xmlns:X=\"urn:x\">2</X:b></D:prop></D:set>"
+                              "</D:propertyupdate>";
+            CHECK(do_req("PROPPATCH", "/propfail.txt", pp2, &r) == DAV_OK);
+            /* per-prop failure surfaces as 500 inside the 207, and the
+               new prop was not persisted */
+            CHECK(r.status == 207);
+            CHECK(body_contains(&r, "500 Internal Server Error"));
+            {
+                dav_prop_list_t pl2;
+                dav_props_init(&pl2);
+                CHECK(g_store->ops->props_get_all(g_store, "/propfail.txt", &pl2) == DAV_OK);
+                bool has_b = false;
+                for (size_t i = 0; i < pl2.nprops; i++)
+                    if (strcmp(pl2.props[i].local, "b") == 0)
+                        has_b = true;
+                CHECK(!has_b);
+                dav_props_free(&pl2);
+            }
+            dav_response_free(&r);
+            CHECK(chmod(diskpath, 0644) == 0);
+            /* props_set with an empty value exercises the empty-escape path */
+            CHECK(g_store->ops->props_set(g_store, "/propfail.txt", "X:e", "urn:x", "e", "") ==
+                  DAV_OK);
+            /* unreadable sidecar: props_get_all reports IO, PROPFIND
+               still answers (dead props treated as absent) */
+            snprintf(diskpath, sizeof(diskpath), "%s/.alldav.d/propfail.txt.props", g_dir);
+            CHECK(access(diskpath, F_OK) == 0);
+            CHECK(chmod(diskpath, 0) == 0);
+            dav_prop_list_t pl;
+            dav_props_init(&pl);
+            CHECK(g_store->ops->props_get_all(g_store, "/propfail.txt", &pl) == DAV_ERR_IO);
+            dav_props_free(&pl);
+            CHECK(chmod(diskpath, 0644) == 0);
         }
-        dav_response_free(&r);
-        CHECK(chmod(diskpath, 0644) == 0);
-        /* props_set with an empty value exercises the empty-escape path */
-        CHECK(g_store->ops->props_set(g_store, "/propfail.txt", "X:e", "urn:x", "e", "") == DAV_OK);
-        /* unreadable sidecar: props_get_all reports IO, PROPFIND
-           still answers (dead props treated as absent) */
-        snprintf(diskpath, sizeof(diskpath), "%s/.alldav.d/propfail.txt.props", g_dir);
-        CHECK(access(diskpath, F_OK) == 0);
-        CHECK(chmod(diskpath, 0) == 0);
-        dav_prop_list_t pl;
-        dav_props_init(&pl);
-        CHECK(g_store->ops->props_get_all(g_store, "/propfail.txt", &pl) == DAV_ERR_IO);
-        dav_props_free(&pl);
-        CHECK(chmod(diskpath, 0644) == 0);
     }
 }
 
@@ -5840,9 +5854,9 @@ static void test_fs_edges2(void) {
         CHECK(g_store->ops->copy(g_store, "/litmus", "/copyblocker.txt", false, -1) ==
               DAV_ERR_EXISTS);
         /* mkdirat failure inside copy_tree: destination parent is
-           read-only */
+           read-only (permission fixtures below skipped as root) */
         mkcol("/dro2");
-        {
+        if (geteuid() != 0) {
             char dp[1024];
             int wn = snprintf(dp, sizeof(dp), "%s/dro2", g_dir);
             CHECK(wn >= 0 && wn < (int)sizeof(dp));
@@ -5854,23 +5868,30 @@ static void test_fs_edges2(void) {
         mkcol("/srccd");
         put("/srccd/f.txt", "x", 201);
         snprintf(diskpath, sizeof(diskpath), "%s/srccd", g_dir);
-        CHECK(chmod(diskpath, 0) == 0);
-        CHECK(g_store->ops->copy(g_store, "/srccd", "/srcdst", false, -1) == DAV_ERR_IO);
-        CHECK(chmod(diskpath, 0700) == 0);
+        if (geteuid() != 0) {
+            CHECK(chmod(diskpath, 0) == 0);
+            CHECK(g_store->ops->copy(g_store, "/srccd", "/srcdst", false, -1) == DAV_ERR_IO);
+            CHECK(chmod(diskpath, 0700) == 0);
+        }
         /* COPY file to a read-only destination directory */
         mkcol("/dro");
         put("/dro-src.txt", "hello", 201);
         snprintf(diskpath, sizeof(diskpath), "%s/dro", g_dir);
-        CHECK(chmod(diskpath, 0500) == 0);
-        CHECK(g_store->ops->copy(g_store, "/dro-src.txt", "/dro/x.txt", false, -1) == DAV_ERR_IO);
-        CHECK(chmod(diskpath, 0700) == 0);
+        if (geteuid() != 0) {
+            CHECK(chmod(diskpath, 0500) == 0);
+            CHECK(g_store->ops->copy(g_store, "/dro-src.txt", "/dro/x.txt", false, -1) ==
+                  DAV_ERR_IO);
+            CHECK(chmod(diskpath, 0700) == 0);
+        }
         /* COPY unreadable source file (copy_file_fd read fail) */
         put("/unread.txt", "hello", 201);
         snprintf(diskpath, sizeof(diskpath), "%s/unread.txt", g_dir);
-        CHECK(chmod(diskpath, 0) == 0);
-        CHECK(g_store->ops->copy(g_store, "/unread.txt", "/unread-copy.txt", false, -1) ==
-              DAV_ERR_IO);
-        CHECK(chmod(diskpath, 0644) == 0);
+        if (geteuid() != 0) {
+            CHECK(chmod(diskpath, 0) == 0);
+            CHECK(g_store->ops->copy(g_store, "/unread.txt", "/unread-copy.txt", false, -1) ==
+                  DAV_ERR_IO);
+            CHECK(chmod(diskpath, 0644) == 0);
+        }
         /* COPY of a file with no dead props (sidecar_copy early path):
            destination gets no sidecar either */
         CHECK(g_store->ops->copy(g_store, "/dro-src.txt", "/dro-copy.txt", false, -1) == DAV_OK);
@@ -5919,14 +5940,16 @@ static void test_fs_edges2(void) {
         dav_response_free(&r);
         snprintf(diskpath, sizeof(diskpath), "%s/collection-root/alice/vcal/ev.ics", dir);
         CHECK(access(diskpath, F_OK) == 0);
-        CHECK(chmod(diskpath, 0) == 0);
-        dav_meta_init(&m);
-        CHECK(vs->ops->stat(vs, "/vcal/ev.ics", &m) == DAV_OK);
-        CHECK(m.kind == DAV_RES_FILE);
-        /* hashing the unreadable member fails (bad) but the stat
-           falls back to the identity etag without failing */
-        dav_meta_free(&m);
-        CHECK(chmod(diskpath, 0644) == 0);
+        if (geteuid() != 0) {
+            CHECK(chmod(diskpath, 0) == 0);
+            dav_meta_init(&m);
+            CHECK(vs->ops->stat(vs, "/vcal/ev.ics", &m) == DAV_OK);
+            CHECK(m.kind == DAV_RES_FILE);
+            /* hashing the unreadable member fails (bad) but the stat
+               falls back to the identity etag without failing */
+            dav_meta_free(&m);
+            CHECK(chmod(diskpath, 0644) == 0);
+        }
         g_store = save;
         dav_store_close(vs);
         char cmd[512];
@@ -6083,20 +6106,22 @@ static void test_fs_edges3(void) {
         CHECK(g_store->ops->write_new_fd(g_store, "/nope/x.txt", tfd, 0, &m) == DAV_ERR_NOTFOUND);
         dav_meta_free(&m);
         close(tfd);
-        /* tmp-open failure: destination dir read-only */
+        /* tmp-open failure: destination dir read-only (skipped as root) */
         mkcol("/fdro");
         snprintf(diskpath, sizeof(diskpath), "%s/fdro", g_dir);
-        CHECK(chmod(diskpath, 0500) == 0);
-        char tmpl[] = "/tmp/alldav-fdro-XXXXXX";
-        int sfd = mkstemp(tmpl);
-        CHECK(sfd >= 0);
-        CHECK(write(sfd, "abc", 3) == 3);
-        dav_meta_init(&m);
-        CHECK(g_store->ops->write_new_fd(g_store, "/fdro/x.txt", sfd, 3, &m) == DAV_ERR_IO);
-        dav_meta_free(&m);
-        close(sfd);
-        unlink(tmpl);
-        CHECK(chmod(diskpath, 0700) == 0);
+        if (geteuid() != 0) {
+            CHECK(chmod(diskpath, 0500) == 0);
+            char tmpl[] = "/tmp/alldav-fdro-XXXXXX";
+            int sfd = mkstemp(tmpl);
+            CHECK(sfd >= 0);
+            CHECK(write(sfd, "abc", 3) == 3);
+            dav_meta_init(&m);
+            CHECK(g_store->ops->write_new_fd(g_store, "/fdro/x.txt", sfd, 3, &m) == DAV_ERR_IO);
+            dav_meta_free(&m);
+            close(sfd);
+            unlink(tmpl);
+            CHECK(chmod(diskpath, 0700) == 0);
+        }
     }
 
     /* --- open_read error shapes --- */
@@ -6160,8 +6185,9 @@ static void test_fs_edges3(void) {
         free(kids);
     }
 
-    /* --- resolve_dir parent failure (list through unreadable dir) --- */
-    {
+    /* --- resolve_dir parent failure (list through unreadable dir;
+       skipped as root) --- */
+    if (geteuid() != 0) {
         mkcol("/np2");
         mkcol("/np2/sub");
         snprintf(diskpath, sizeof(diskpath), "%s/np2", g_dir);
@@ -6176,8 +6202,8 @@ static void test_fs_edges3(void) {
     /* --- copy_tree depth-0 mkdir failure + collection sidecar failure --- */
     {
         /* depth==0 copy of a collection onto a path whose parent is
-           read-only: mkdirat fails */
-        {
+           read-only: mkdirat fails (skipped as root) */
+        if (geteuid() != 0) {
             char dp[1024];
             int wn = snprintf(dp, sizeof(dp), "%s/fdro", g_dir);
             CHECK(wn >= 0 && wn < (int)sizeof(dp));
@@ -6201,9 +6227,11 @@ static void test_fs_edges3(void) {
         CHECK(do_req("PROPPATCH", "/cpdst/seed.txt", pp2, &r) == DAV_OK);
         dav_response_free(&r);
         snprintf(diskpath, sizeof(diskpath), "%s/cpdst/.alldav.d", g_dir);
-        CHECK(chmod(diskpath, 0500) == 0);
-        CHECK(g_store->ops->copy(g_store, "/cpsrc", "/cpdst/newdir", false, -1) == DAV_ERR_IO);
-        CHECK(chmod(diskpath, 0700) == 0);
+        if (geteuid() != 0) {
+            CHECK(chmod(diskpath, 0500) == 0);
+            CHECK(g_store->ops->copy(g_store, "/cpsrc", "/cpdst/newdir", false, -1) == DAV_ERR_IO);
+            CHECK(chmod(diskpath, 0700) == 0);
+        }
         /* copy_tree child failure: second member unreadable, the
            remaining-kids cleanup runs */
         mkcol("/cptree");
@@ -6211,9 +6239,11 @@ static void test_fs_edges3(void) {
         put("/cptree/b.txt", "b", 201);
         put("/cptree/c.txt", "c", 201);
         snprintf(diskpath, sizeof(diskpath), "%s/cptree/b.txt", g_dir);
-        CHECK(chmod(diskpath, 0) == 0);
-        CHECK(g_store->ops->copy(g_store, "/cptree", "/cptree-dst", false, -1) == DAV_ERR_IO);
-        CHECK(chmod(diskpath, 0644) == 0);
+        if (geteuid() != 0) {
+            CHECK(chmod(diskpath, 0) == 0);
+            CHECK(g_store->ops->copy(g_store, "/cptree", "/cptree-dst", false, -1) == DAV_ERR_IO);
+            CHECK(chmod(diskpath, 0644) == 0);
+        }
     }
 
     /* --- move: source parent resolution failure --- */
@@ -6250,13 +6280,16 @@ static void test_fs_edges3(void) {
             CHECK(vs->ops->sync_token_current(vs, "/a/b", &tok) == DAV_ERR_INVALID);
             free(tok);
         }
-        /* write into a read-only collection -> IO (map default) */
+        /* write into a read-only collection -> IO (map default;
+           skipped as root) */
         snprintf(diskpath, sizeof(diskpath), "%s/collection-root/alice/vcal", dir);
-        CHECK(chmod(diskpath, 0500) == 0);
-        dav_meta_init(&m);
-        CHECK(vs->ops->write_new(vs, "/vcal/ro.ics", "x", 1, &m) == DAV_ERR_IO);
-        dav_meta_free(&m);
-        CHECK(chmod(diskpath, 0700) == 0);
+        if (geteuid() != 0) {
+            CHECK(chmod(diskpath, 0500) == 0);
+            dav_meta_init(&m);
+            CHECK(vs->ops->write_new(vs, "/vcal/ro.ics", "x", 1, &m) == DAV_ERR_IO);
+            dav_meta_free(&m);
+            CHECK(chmod(diskpath, 0700) == 0);
+        }
         /* vdir spool read failure: directory fd as the source */
         {
             int dfd = open(g_dir, O_RDONLY | O_DIRECTORY);
@@ -6420,14 +6453,17 @@ static void test_fs_edges4(void) {
         dav_response_free(&r);
         snprintf(diskpath, sizeof(diskpath), "%s/.alldav.d/scsrc.txt.props", g_dir);
         CHECK(access(diskpath, F_OK) == 0);
-        CHECK(chmod(diskpath, 0) == 0);
-        CHECK(g_store->ops->copy(g_store, "/scsrc.txt", "/scdst.txt", false, -1) == DAV_ERR_IO);
-        CHECK(chmod(diskpath, 0644) == 0);
-        /* destination sidecar dir read-only: copy_file_path write fails */
-        snprintf(diskpath, sizeof(diskpath), "%s/.alldav.d", g_dir);
-        CHECK(chmod(diskpath, 0500) == 0);
-        CHECK(g_store->ops->copy(g_store, "/scsrc.txt", "/scdst3.txt", false, -1) == DAV_ERR_IO);
-        CHECK(chmod(diskpath, 0700) == 0);
+        if (geteuid() != 0) {
+            CHECK(chmod(diskpath, 0) == 0);
+            CHECK(g_store->ops->copy(g_store, "/scsrc.txt", "/scdst.txt", false, -1) == DAV_ERR_IO);
+            CHECK(chmod(diskpath, 0644) == 0);
+            /* destination sidecar dir read-only: copy_file_path write fails */
+            snprintf(diskpath, sizeof(diskpath), "%s/.alldav.d", g_dir);
+            CHECK(chmod(diskpath, 0500) == 0);
+            CHECK(g_store->ops->copy(g_store, "/scsrc.txt", "/scdst3.txt", false, -1) ==
+                  DAV_ERR_IO);
+            CHECK(chmod(diskpath, 0700) == 0);
+        }
     }
 
     /* --- RLIMIT_FSIZE during COPY and fd-PUT (write loops) --- */
@@ -6523,7 +6559,7 @@ static void test_fs_edges4(void) {
         }
 #endif
 
-        {
+        if (geteuid() != 0) {
             char cmd[1400];
             snprintf(cmd, sizeof(cmd),
                      "mkdir -p %s/collection-root/alice/purge/.Radicale.cache/sub && "
@@ -6531,10 +6567,10 @@ static void test_fs_edges4(void) {
                      "%s/collection-root/alice/purge/.Radicale.cache/sub",
                      dir, dir, dir);
             CHECK(system(cmd) == 0);
+            CHECK(do_req("DELETE", "/purge", NULL, &r) == DAV_OK);
+            CHECK(r.status != 204);
+            dav_response_free(&r);
         }
-        CHECK(do_req("DELETE", "/purge", NULL, &r) == DAV_OK);
-        CHECK(r.status != 204);
-        dav_response_free(&r);
         {
             char cmd[1400];
             snprintf(cmd, sizeof(cmd),
@@ -6851,8 +6887,8 @@ static void test_store_ops(void) {
     }
 
     /* permission errors: EACCES parent on stat (IO), read-only
-     * parent on PUT/COPY/mkcol */
-    {
+     * parent on PUT/COPY/mkcol (skipped as root) */
+    if (geteuid() != 0) {
         char dpath[1024], fpath[1024];
         snprintf(dpath, sizeof(dpath), "%s/privdir", g_dir);
         CHECK(mkdir(dpath, 0755) == 0);
@@ -6875,7 +6911,7 @@ static void test_store_ops(void) {
         CHECK(chmod(dpath, 0755) == 0);
     }
     /* COPY into a read-only parent via dispatch (Destination) */
-    {
+    if (geteuid() != 0) {
         const char *hdrs[] = {"Destination: /privdir/copied.txt"};
         snprintf(pathbuf, sizeof(pathbuf), "%s/privdir", g_dir);
         CHECK(chmod(pathbuf, 0555) == 0);
@@ -6884,8 +6920,9 @@ static void test_store_ops(void) {
         dav_response_free(&r);
         CHECK(chmod(pathbuf, 0755) == 0);
     }
-    /* COPY a collection whose child file is unreadable -> 500 */
-    {
+    /* COPY a collection whose child file is unreadable -> 500
+       (skipped as root) */
+    if (geteuid() != 0) {
         char dpath[1024], fpath[1024];
         snprintf(dpath, sizeof(dpath), "%s/treeu", g_dir);
         CHECK(mkdir(dpath, 0755) == 0);
@@ -7027,25 +7064,28 @@ static void test_store_ops(void) {
         CHECK(body_contains(&r, "newauthor"));
         CHECK(!body_contains(&r, "legacy-val"));
         dav_response_free(&r);
-        /* unreadable sidecar: reads skip dead props, writes fail 500 */
-        CHECK(chmod(sp, 0000) == 0);
-        CHECK(do_req("PROPFIND", "/leg.txt", pf, &r) == DAV_OK);
-        CHECK(r.status == 207);
-        CHECK(!body_contains(&r, "current-val"));
-        dav_response_free(&r);
-        CHECK(do_req("PROPPATCH", "/leg.txt", pp, &r) == DAV_OK);
-        CHECK(r.status == 207);
-        CHECK(body_contains(&r, "500"));
-        dav_response_free(&r);
-        CHECK(chmod(sp, 0444) == 0);
-        const char *pp2 = "<?xml version=\"1.0\"?><D:propertyupdate xmlns:D=\"DAV:\">"
-                          "<D:set><D:prop><Z:other xmlns:Z=\"urn:test:z\">w</Z:other>"
-                          "</D:prop></D:set></D:propertyupdate>";
-        CHECK(do_req("PROPPATCH", "/leg.txt", pp2, &r) == DAV_OK);
-        CHECK(r.status == 207);
-        CHECK(body_contains(&r, "500")); /* fopen("w") on the readonly sidecar fails */
-        dav_response_free(&r);
-        CHECK(chmod(sp, 0644) == 0);
+        /* unreadable sidecar: reads skip dead props, writes fail 500
+           (skipped as root) */
+        if (geteuid() != 0) {
+            CHECK(chmod(sp, 0000) == 0);
+            CHECK(do_req("PROPFIND", "/leg.txt", pf, &r) == DAV_OK);
+            CHECK(r.status == 207);
+            CHECK(!body_contains(&r, "current-val"));
+            dav_response_free(&r);
+            CHECK(do_req("PROPPATCH", "/leg.txt", pp, &r) == DAV_OK);
+            CHECK(r.status == 207);
+            CHECK(body_contains(&r, "500"));
+            dav_response_free(&r);
+            CHECK(chmod(sp, 0444) == 0);
+            const char *pp2 = "<?xml version=\"1.0\"?><D:propertyupdate xmlns:D=\"DAV:\">"
+                              "<D:set><D:prop><Z:other xmlns:Z=\"urn:test:z\">w</Z:other>"
+                              "</D:prop></D:set></D:propertyupdate>";
+            CHECK(do_req("PROPPATCH", "/leg.txt", pp2, &r) == DAV_OK);
+            CHECK(r.status == 207);
+            CHECK(body_contains(&r, "500")); /* fopen("w") on the readonly sidecar fails */
+            dav_response_free(&r);
+            CHECK(chmod(sp, 0644) == 0);
+        }
         /* prop cap: >DAV_MAX_PROPS lines make the whole read fail */
         f = fopen(sp, "w");
         CHECK(f != NULL);
@@ -7216,8 +7256,8 @@ static void test_store_ops_vdir(void) {
         free(oid);
     }
     /* COPY of a member whose sidecar is unreadable: the copy
-       succeeds, the sidecar is silently not carried */
-    {
+       succeeds, the sidecar is silently not carried (skipped as root) */
+    if (geteuid() != 0) {
         const char *pp = "<?xml version=\"1.0\"?><D:propertyupdate xmlns:D=\"DAV:\">"
                          "<D:set><D:prop><Z:tag xmlns:Z=\"urn:test:z\">carryme</Z:tag>"
                          "</D:prop></D:set></D:propertyupdate>";
@@ -7270,8 +7310,9 @@ static void test_store_ops_vdir(void) {
         CHECK(body_contains(&r, "sidecarry"));
         dav_response_free(&r);
     }
-    /* unreadable vdir member: listing still shows it (identity etag) */
-    {
+    /* unreadable vdir member: listing still shows it (identity etag;
+       skipped as root) */
+    if (geteuid() != 0) {
         put("/calS/noperm.txt",
             "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
             "BEGIN:VEVENT\r\nUID:np@test\r\nDTSTAMP:20261215T120000Z\r\n"

@@ -542,11 +542,15 @@ int main(void) {
         ad_vdir_prop_entries_free(ents, nents);
         ents = NULL;
         nents = 0;
-        /* unreadable props file -> IO error; malformed -> IO on set */
-        CHECK(chmod(pf, 0000) == 0);
-        CHECK(ad_vdir_collection_props(&v, "alice", "personal", &ents, &nents) == AD_VDIR_ERR_IO);
-        CHECK(ad_vdir_set_collection_prop(&v, "alice", "personal", "x", "y") == AD_VDIR_ERR_IO);
-        CHECK(chmod(pf, 0644) == 0);
+        /* unreadable props file -> IO error (skipped as root);
+           malformed -> IO on set */
+        if (geteuid() != 0) {
+            CHECK(chmod(pf, 0000) == 0);
+            CHECK(ad_vdir_collection_props(&v, "alice", "personal", &ents, &nents) ==
+                  AD_VDIR_ERR_IO);
+            CHECK(ad_vdir_set_collection_prop(&v, "alice", "personal", "x", "y") == AD_VDIR_ERR_IO);
+            CHECK(chmod(pf, 0644) == 0);
+        }
         f = fopen(pf, "w");
         CHECK(f != NULL);
         fputs("{\"tag\":\"VCALENDAR\",\"k\":\"unterminated", f);
@@ -700,17 +704,22 @@ int main(void) {
             CHECK(ad_vdir_open(fp, &tv) == AD_VDIR_ERR_IO);
             unlink(fp);
             /* root exists (collection-root present) but is read-only:
-               the .Radicale.lock creation is best-effort and skipped */
+               the .Radicale.lock creation is best-effort and skipped
+               (the open itself succeeds either way; the mode only
+               matters for the lock create, so guard the whole shape
+               as root where the lock would be created) */
             char ro[1024];
             snprintf(ro, sizeof(ro), "%s/roroot", dir);
             char sub[1100];
             snprintf(sub, sizeof(sub), "%s/collection-root", ro);
             CHECK(mkdir(ro, 0755) == 0);
             CHECK(mkdir(sub, 0755) == 0);
-            CHECK(chmod(ro, 0555) == 0);
+            if (geteuid() != 0)
+                CHECK(chmod(ro, 0555) == 0);
             CHECK(ad_vdir_open(ro, &tv) == AD_VDIR_OK);
             ad_vdir_close(&tv);
-            CHECK(chmod(ro, 0755) == 0);
+            if (geteuid() != 0)
+                CHECK(chmod(ro, 0755) == 0);
             rm_rf(ro);
             /* over-long root: mkdir_p refuses */
             static char longroot[4200];
@@ -720,22 +729,27 @@ int main(void) {
             CHECK(ad_vdir_open(longroot, &tv) == AD_VDIR_ERR_IO);
         }
 
-        /* create_collection IO failures: RO user dir, RO coll dir,
-           malformed pre-existing props, RO save target */
+        /* create_collection IO failures: RO user dir, RO coll dir
+           (both skipped as root), malformed pre-existing props,
+           RO save target */
         {
             char cdirpath[1024], collpath[1024];
             snprintf(cdirpath, sizeof(cdirpath), "%s/collection-root/alice", dir);
-            CHECK(chmod(cdirpath, 0555) == 0);
-            CHECK(ad_vdir_create_collection(&v, "alice", "ro1", "VCALENDAR", NULL) ==
-                  AD_VDIR_ERR_IO);
-            CHECK(chmod(cdirpath, 0755) == 0);
+            if (geteuid() != 0) {
+                CHECK(chmod(cdirpath, 0555) == 0);
+                CHECK(ad_vdir_create_collection(&v, "alice", "ro1", "VCALENDAR", NULL) ==
+                      AD_VDIR_ERR_IO);
+                CHECK(chmod(cdirpath, 0755) == 0);
+            }
             CHECK(snprintf(collpath, sizeof(collpath), "%s/rodir", cdirpath) <
                   (int)sizeof(collpath));
             CHECK(mkdir(collpath, 0755) == 0);
-            CHECK(chmod(collpath, 0555) == 0);
-            CHECK(ad_vdir_create_collection(&v, "alice", "rodir", "VCALENDAR", NULL) ==
-                  AD_VDIR_ERR_IO);
-            CHECK(chmod(collpath, 0755) == 0);
+            if (geteuid() != 0) {
+                CHECK(chmod(collpath, 0555) == 0);
+                CHECK(ad_vdir_create_collection(&v, "alice", "rodir", "VCALENDAR", NULL) ==
+                      AD_VDIR_ERR_IO);
+                CHECK(chmod(collpath, 0755) == 0);
+            }
             /* malformed props already in place */
             CHECK(snprintf(collpath, sizeof(collpath), "%s/badprops/.Radicale.props", cdirpath) <
                   (int)sizeof(collpath));
@@ -770,69 +784,82 @@ int main(void) {
             fclose(ff);
             CHECK(ad_vdir_list(&v, "alice", "afile", &ml3) == AD_VDIR_ERR_IO);
             unlink(fpath);
-            /* unreadable member: listed with the empty etag fallback */
+            /* unreadable member: listed with the empty etag fallback
+               (skipped as root) */
             char *e1tag = NULL;
             CHECK(ad_vdir_write(&v, "alice", "personal", "noperm.ics", "zz", 2, &e1tag) ==
                   AD_VDIR_OK);
             free(e1tag);
             char mp2[1024];
             snprintf(mp2, sizeof(mp2), "%s/collection-root/alice/personal/noperm.ics", dir);
-            CHECK(chmod(mp2, 0000) == 0);
-            CHECK(ad_vdir_list(&v, "alice", "personal", &ml3) == AD_VDIR_OK);
-            bool saw_np = false;
-            for (size_t i = 0; i < ml3.count; i++)
-                if (strcmp(ml3.items[i].href, "noperm.ics") == 0) {
-                    saw_np = true;
-                    CHECK(strcmp(ml3.items[i].etag, "\"\"") == 0);
-                    CHECK(ml3.items[i].size == 2);
-                }
-            CHECK(saw_np);
-            ad_vdir_listing_free(&ml3);
-            CHECK(chmod(mp2, 0644) == 0);
-            /* read of the unreadable member -> IO (not NOTFOUND) */
-            CHECK(chmod(mp2, 0000) == 0);
-            ad_buf_t nb;
-            ad_buf_init(&nb);
-            CHECK(ad_vdir_read(&v, "alice", "personal", "noperm.ics", &nb, NULL, NULL) ==
-                  AD_VDIR_ERR_IO);
-            ad_buf_free(&nb);
-            CHECK(chmod(mp2, 0644) == 0);
+            if (geteuid() != 0) {
+                CHECK(chmod(mp2, 0000) == 0);
+                CHECK(ad_vdir_list(&v, "alice", "personal", &ml3) == AD_VDIR_OK);
+                bool saw_np = false;
+                for (size_t i = 0; i < ml3.count; i++)
+                    if (strcmp(ml3.items[i].href, "noperm.ics") == 0) {
+                        saw_np = true;
+                        CHECK(strcmp(ml3.items[i].etag, "\"\"") == 0);
+                        CHECK(ml3.items[i].size == 2);
+                    }
+                CHECK(saw_np);
+                ad_vdir_listing_free(&ml3);
+                CHECK(chmod(mp2, 0644) == 0);
+                /* read of the unreadable member -> IO (not NOTFOUND) */
+                CHECK(chmod(mp2, 0000) == 0);
+                ad_buf_t nb;
+                ad_buf_init(&nb);
+                CHECK(ad_vdir_read(&v, "alice", "personal", "noperm.ics", &nb, NULL, NULL) ==
+                      AD_VDIR_ERR_IO);
+                ad_buf_free(&nb);
+                CHECK(chmod(mp2, 0644) == 0);
+            }
             /* read of a directory member -> IO */
             char dp2[1024];
             snprintf(dp2, sizeof(dp2), "%s/collection-root/alice/personal/d.ics", dir);
             CHECK(mkdir(dp2, 0755) == 0);
+            ad_buf_t nb;
             ad_buf_init(&nb);
             CHECK(ad_vdir_read(&v, "alice", "personal", "d.ics", &nb, NULL, NULL) ==
                   AD_VDIR_ERR_IO);
             ad_buf_free(&nb);
         }
 
-        /* write IO failures: RO collection dir, dir-as-member rename,
-           unreadable props at seq-bump reload, long href tmpname */
+        /* write IO failures: RO collection dir (skipped as root),
+           dir-as-member rename, unreadable props at seq-bump reload,
+           long href tmpname */
         {
             char cdirpath[1024];
             snprintf(cdirpath, sizeof(cdirpath), "%s/collection-root/alice/personal", dir);
-            CHECK(chmod(cdirpath, 0555) == 0);
-            CHECK(ad_vdir_write(&v, "alice", "personal", "ro.ics", "x", 1, NULL) == AD_VDIR_ERR_IO);
-            CHECK(chmod(cdirpath, 0755) == 0);
+            if (geteuid() != 0) {
+                CHECK(chmod(cdirpath, 0555) == 0);
+                CHECK(ad_vdir_write(&v, "alice", "personal", "ro.ics", "x", 1, NULL) ==
+                      AD_VDIR_ERR_IO);
+                CHECK(chmod(cdirpath, 0755) == 0);
+            }
             /* member name collides with an existing directory -> rename fails */
             char dp3[1024];
             CHECK(snprintf(dp3, sizeof(dp3), "%s/collide.ics", cdirpath) < (int)sizeof(dp3));
             CHECK(mkdir(dp3, 0755) == 0);
             CHECK(ad_vdir_write(&v, "alice", "personal", "collide.ics", "x", 1, NULL) ==
                   AD_VDIR_ERR_IO);
-            /* props unreadable at reload: member write lands, seq bump fails */
+            /* props unreadable at reload: member write lands, seq bump fails
+               (skipped as root) */
             char pp3[1024];
             CHECK(snprintf(pp3, sizeof(pp3), "%s/.Radicale.props", cdirpath) < (int)sizeof(pp3));
-            CHECK(chmod(pp3, 0000) == 0);
-            CHECK(ad_vdir_write(&v, "alice", "personal", "landed.ics", "x", 1, NULL) ==
-                  AD_VDIR_ERR_IO);
-            CHECK(chmod(pp3, 0644) == 0);
+            if (geteuid() != 0) {
+                CHECK(chmod(pp3, 0000) == 0);
+                CHECK(ad_vdir_write(&v, "alice", "personal", "landed.ics", "x", 1, NULL) ==
+                      AD_VDIR_ERR_IO);
+                CHECK(chmod(pp3, 0644) == 0);
+                ad_buf_t lb;
+                ad_buf_init(&lb);
+                CHECK(ad_vdir_read(&v, "alice", "personal", "landed.ics", &lb, NULL, NULL) ==
+                      AD_VDIR_OK);
+                ad_buf_free(&lb);
+            }
             ad_buf_t lb;
             ad_buf_init(&lb);
-            CHECK(ad_vdir_read(&v, "alice", "personal", "landed.ics", &lb, NULL, NULL) ==
-                  AD_VDIR_OK);
-            ad_buf_free(&lb);
             /* long href (250 chars): tmp name truncates, write still works */
             char longhref[251];
             memset(longhref, 'h', 246);
@@ -896,23 +923,26 @@ int main(void) {
             CHECK(dav_vdir_sync_token_parse(ctok, &inc, &hseq, &hoff) == 0);
             char tok0buf[512];
             snprintf(tok0buf, sizeof(tok0buf), "urn:alldav:sync:%s:0", inc);
-            /* unreadable journal file is skipped silently */
+            /* unreadable journal file is skipped silently
+               (skipped as root) */
             snprintf(hp, sizeof(hp), "%s/b.ics", hdir);
-            CHECK(chmod(hp, 0000) == 0);
+            if (geteuid() != 0) {
+                CHECK(chmod(hp, 0000) == 0);
+                CHECK(ad_vdir_sync_since(&v, "alice", "manual", tok0buf, 0, &mc) == AD_VDIR_OK);
+                bool saw_a = false, saw_b = false;
+                for (size_t i = 0; i < mc.count; i++) {
+                    if (strcmp(mc.items[i].href, "a.ics") == 0)
+                        saw_a = true;
+                    if (strcmp(mc.items[i].href, "b.ics") == 0)
+                        saw_b = true;
+                }
+                CHECK(saw_a);  /* a.ics entries replayed */
+                CHECK(!saw_b); /* b.ics journal unreadable -> skipped */
+                CHECK(chmod(hp, 0644) == 0);
+                ad_vdir_changes_free(&mc);
+            }
             CHECK(ad_vdir_sync_since(&v, "alice", "manual", tok0buf, 0, &mc) == AD_VDIR_OK);
             bool saw_a = false, saw_b = false;
-            for (size_t i = 0; i < mc.count; i++) {
-                if (strcmp(mc.items[i].href, "a.ics") == 0)
-                    saw_a = true;
-                if (strcmp(mc.items[i].href, "b.ics") == 0)
-                    saw_b = true;
-            }
-            CHECK(saw_a);  /* a.ics entries replayed */
-            CHECK(!saw_b); /* b.ics journal unreadable -> skipped */
-            CHECK(chmod(hp, 0644) == 0);
-            ad_vdir_changes_free(&mc);
-            CHECK(ad_vdir_sync_since(&v, "alice", "manual", tok0buf, 0, &mc) == AD_VDIR_OK);
-            saw_a = saw_b = false;
             size_t cnt = mc.count;
             for (size_t i = 0; i < mc.count; i++) {
                 if (strcmp(mc.items[i].href, "a.ics") == 0)
@@ -1040,13 +1070,16 @@ int main(void) {
                     CHECK(ad_vdir_write(&v, "alice", "jfail", nm, "x", 1, NULL) == AD_VDIR_OK);
                 }
                 /* journal files now hold entries; make the dir
-                   read-only so prune rewrites fail silently */
-                CHECK(chmod(hd, 0555) == 0);
-                ad_vdir_changes_t pc2;
-                /* triggers maybe_prune; tmp writes fail silently */
-                CHECK(ad_vdir_sync_since(&v, "alice", "jfail", NULL, 0, &pc2) == AD_VDIR_OK);
-                ad_vdir_changes_free(&pc2);
-                CHECK(chmod(hd, 0755) == 0);
+                   read-only so prune rewrites fail silently
+                   (skipped as root) */
+                if (geteuid() != 0) {
+                    CHECK(chmod(hd, 0555) == 0);
+                    ad_vdir_changes_t pc2;
+                    /* triggers maybe_prune; tmp writes fail silently */
+                    CHECK(ad_vdir_sync_since(&v, "alice", "jfail", NULL, 0, &pc2) == AD_VDIR_OK);
+                    ad_vdir_changes_free(&pc2);
+                    CHECK(chmod(hd, 0755) == 0);
+                }
                 ad_vdir_set_journal_keep(&v, 0);
             }
         }
@@ -1493,8 +1526,9 @@ int main(void) {
 #endif
         }
 
-        /* journal_append open failure: history dir read-only */
-        {
+        /* journal_append open failure: history dir read-only
+           (skipped as root) */
+        if (geteuid() != 0) {
             CHECK(ad_vdir_create_collection(&v2, "alice", "jro", "VCALENDAR", NULL) == AD_VDIR_OK);
             CHECK(ad_vdir_write(&v2, "alice", "jro", "a.ics", "A", 1, NULL) == AD_VDIR_OK);
             char cmd[1200];
@@ -1671,8 +1705,8 @@ int main(void) {
 #endif
         /* mkdir_p mid-path component failure: a non-searchable
            intermediate directory makes the component mkdir fail EACCES
-           before the final component is reached */
-        {
+           before the final component is reached (skipped as root) */
+        if (geteuid() != 0) {
             char deeproot[512];
             wn = snprintf(deeproot, sizeof(deeproot), "%s/deep/aa/aa/aa/aa", dir2);
             CHECK(wn >= 0 && wn < (int)sizeof(deeproot));
@@ -1885,8 +1919,9 @@ int main(void) {
         }
         CHECK(stat(pp, &pst) == 0);
 
-        /* read-only collection dir: props set fails with IO */
-        {
+        /* read-only collection dir: props set fails with IO
+           (skipped as root) */
+        if (geteuid() != 0) {
             char cd[1024];
             snprintf(cd, sizeof(cd), "%s/collection-root/alice/personal", dir8);
             CHECK(chmod(cd, 0500) == 0);

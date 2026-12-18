@@ -237,8 +237,9 @@ int main(void) {
             CHECK(ad_apppw_add(fp, "alice", "x", pw1, &idx2) == AD_AUTH_ERR_IO);
             unlink(fp);
         }
-        /* ensure_dir: nested creation under a read-only parent */
-        {
+        /* ensure_dir: nested creation under a read-only parent
+           (skipped as root) */
+        if (geteuid() != 0) {
             char ro[512], sub[600];
             snprintf(ro, sizeof(ro), "%s/rodir", dir);
             CHECK(mkdir(ro, 0755) == 0);
@@ -257,8 +258,10 @@ int main(void) {
                 strncat(longdir, "/aa", sizeof(longdir) - strlen(longdir) - 1);
             CHECK(ad_apppw_add(longdir, "alice", "x", pw1, &idx2) == AD_AUTH_ERR_IO);
         }
-        /* unreadable store file: fopen fails -> IO on every op */
-        {
+        /* unreadable store file: fopen fails -> IO on every op;
+           read-only store dir: save fails on add/revoke/verify
+           (both skipped as root) */
+        if (geteuid() != 0) {
             char *uidx = NULL;
             CHECK(ad_apppw_add(dir, "dave", "phone", pw2, &uidx) == AD_AUTH_OK);
             char fp[512];

@@ -837,14 +837,16 @@ int main(void) {
         dav_response_free(&resp);
         char nppath[512];
         snprintf(nppath, sizeof(nppath), "%s/noperm", g_dir);
-        CHECK(chmod(nppath, 0) == 0);
-        CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/noperm", NULL, h0, 1, &resp) ==
-              DAV_OK);
-        CHECK(resp.status == 207);
-        CHECK(contains(&resp, ":size>0<") || contains(&resp, ":size>0<") ||
-              contains(&resp, ">0</oc:size>") || contains(&resp, "<oc:size>0</oc:size>"));
-        dav_response_free(&resp);
-        CHECK(chmod(nppath, 0700) == 0);
+        if (geteuid() != 0) {
+            CHECK(chmod(nppath, 0) == 0);
+            CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/noperm", NULL, h0, 1, &resp) ==
+                  DAV_OK);
+            CHECK(resp.status == 207);
+            CHECK(contains(&resp, ":size>0<") || contains(&resp, ":size>0<") ||
+                  contains(&resp, ">0</oc:size>") || contains(&resp, "<oc:size>0</oc:size>"));
+            dav_response_free(&resp);
+            CHECK(chmod(nppath, 0700) == 0);
+        }
     }
 
     /* --- header parse edges: X-OC-MTime / OC-Total-Length --- */
@@ -1147,15 +1149,16 @@ int main(void) {
         char chunkpath[512];
         snprintf(chunkpath, sizeof(chunkpath), "%s/.alldav.d/uploads/alice/sess5/1", g_dir);
         CHECK(access(chunkpath, F_OK) == 0);
-        CHECK(chmod(chunkpath, 0) == 0);
-        CHECK(nc_req("MOVE", "/remote.php/dav/uploads/alice/sess5/.file", NULL, hmk, 1, &resp) ==
-              DAV_OK);
-        CHECK(resp.status != 201 && resp.status != 204);
-        dav_response_free(&resp);
-        CHECK(chmod(chunkpath, 0644) == 0);
-        /* session tree removal fails partway on a read-only
-           session dir, then succeeds once writable again */
-        {
+        /* unreadable chunk (skipped as root) and session tree
+           removal failing partway on a read-only session dir, then
+           succeeding once writable again */
+        if (geteuid() != 0) {
+            CHECK(chmod(chunkpath, 0) == 0);
+            CHECK(nc_req("MOVE", "/remote.php/dav/uploads/alice/sess5/.file", NULL, hmk, 1,
+                         &resp) == DAV_OK);
+            CHECK(resp.status != 201 && resp.status != 204);
+            dav_response_free(&resp);
+            CHECK(chmod(chunkpath, 0644) == 0);
             char sessdir[512];
             snprintf(sessdir, sizeof(sessdir), "%s/.alldav.d/uploads/alice/sess5", g_dir);
             CHECK(chmod(sessdir, 0500) == 0);
@@ -1272,14 +1275,16 @@ int main(void) {
         char scdir[512];
         int wn = snprintf(scdir, sizeof(scdir), "%s/d1/.alldav.d", g_dir);
         CHECK(wn >= 0 && wn < (int)sizeof(scdir));
-        CHECK(chmod(scdir, 0500) == 0);
+        if (geteuid() != 0)
+            CHECK(chmod(scdir, 0500) == 0);
         const char *hmv2[] = {
             "Destination: http://example.com/remote.php/dav/files/alice/ckdst2.txt"};
         CHECK(nc_req("MOVE", "/remote.php/dav/files/alice/d1/f.txt", NULL, hmv2, 1, &resp) ==
               DAV_OK);
         CHECK(resp.status == 201 || resp.status == 204);
         dav_response_free(&resp);
-        CHECK(chmod(scdir, 0700) == 0);
+        if (geteuid() != 0)
+            CHECK(chmod(scdir, 0700) == 0);
         CHECK(nc_req("GET", "/remote.php/dav/files/alice/ckdst2.txt", NULL, NULL, 0, &resp) ==
               DAV_OK);
         CHECK(resp.status == 200);
@@ -1495,21 +1500,27 @@ int main(void) {
         snprintf(dpath, sizeof(dpath), "%s/.alldav.d/uploads/alice/zerosess", dir2);
         CHECK(utime(dpath, &old) == 0);
         CHECK(utime(f3, &old) == 0);
-        /* read-only subtree: children remove fine, the rmdir fails */
-        snprintf(dpath, sizeof(dpath), "%s/.alldav.d/uploads/alice/oldsess/sub", dir2);
-        CHECK(chmod(dpath, 0500) == 0);
-        /* unreadable session: listing it fails, so it cannot age out */
-        snprintf(dpath, sizeof(dpath), "%s/.alldav.d/uploads/alice/zerosess", dir2);
-        CHECK(chmod(dpath, 0000) == 0);
-        int removed = dav_nextcloud_sweep_uploads(store2, &sopt);
-        CHECK(removed == 1);
-        char chk[1024];
-        snprintf(chk, sizeof(chk), "%s/.alldav.d/uploads/alice/goodsess", dir2);
-        CHECK(access(chk, F_OK) != 0);
-        snprintf(chk, sizeof(chk), "%s/.alldav.d/uploads/alice/oldsess", dir2);
-        CHECK(access(chk, F_OK) == 0);
-        snprintf(chk, sizeof(chk), "%s/.alldav.d/uploads/alice/zerosess", dir2);
-        CHECK(access(chk, F_OK) == 0);
+        /* read-only subtree: children remove fine, the rmdir fails;
+           unreadable session: listing it fails, so it cannot age out
+           (both shapes skipped as root, where the sweep removes all) */
+        if (geteuid() != 0) {
+            snprintf(dpath, sizeof(dpath), "%s/.alldav.d/uploads/alice/oldsess/sub", dir2);
+            CHECK(chmod(dpath, 0500) == 0);
+            snprintf(dpath, sizeof(dpath), "%s/.alldav.d/uploads/alice/zerosess", dir2);
+            CHECK(chmod(dpath, 0000) == 0);
+            int removed = dav_nextcloud_sweep_uploads(store2, &sopt);
+            CHECK(removed == 1);
+            char chk[1024];
+            snprintf(chk, sizeof(chk), "%s/.alldav.d/uploads/alice/goodsess", dir2);
+            CHECK(access(chk, F_OK) != 0);
+            snprintf(chk, sizeof(chk), "%s/.alldav.d/uploads/alice/oldsess", dir2);
+            CHECK(access(chk, F_OK) == 0);
+            snprintf(chk, sizeof(chk), "%s/.alldav.d/uploads/alice/zerosess", dir2);
+            CHECK(access(chk, F_OK) == 0);
+        } else {
+            int removed = dav_nextcloud_sweep_uploads(store2, &sopt);
+            CHECK(removed == 3);
+        }
         /* a regular file where the uploads tree belongs: nothing to
            sweep, and no crash */
         snprintf(cmd, sizeof(cmd),

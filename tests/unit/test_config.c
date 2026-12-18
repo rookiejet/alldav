@@ -938,31 +938,39 @@ int main(void) {
                 sfx_cap_as(0, &save_as);
                 mallopt(M_MMAP_THRESHOLD, 4096);
                 drain_more(blks, 2000000, &nblk, 512, keep_td, 9);
-                /* Probe-hold trim_dup's exact request (4201) until
-                   it fails, in both allocation modes.  The sweep
-                   skips the keep classes and can leave holes of
-                   exactly this size (environment-dependent since
-                   glibc 2.43's consolidation changes); holding
-                   them here keeps the failure on trim_dup itself.
-                   Heap mode first (threshold raised): getline's
-                   frees during load can adapt the mmap threshold
-                   upward, turning trim_dup into a heap request
-                   served by split residue.  Then mmap mode at the
-                   lowered threshold.  The mmap-mode loop is
-                   bounded so getline's kept growth classes are
-                   not starved when the sweep already exhausted
-                   the class. */
+                /* Probe-hold trim_dup's exact request (200001 for
+                   the 200000-char key) until it fails, in both
+                   allocation modes.  The sweep skips the keep
+                   classes and never drains above 64 KiB unlisted,
+                   so the large class survives to serve trim_dup;
+                   holding it here keeps the failure on trim_dup
+                   itself.  Heap mode first (threshold raised,
+                   sizes spaced 8192 apart so the heap hole each
+                   request needs is genuinely consumed, not one
+                   large free chunk split-served): getline's frees
+                   during load can adapt the mmap threshold upward,
+                   turning trim_dup into a heap request.  Then mmap
+                   mode at the lowered threshold, bounded so
+                   getline's kept growth classes are not starved
+                   when the sweep already exhausted the class. */
                 mallopt(M_MMAP_THRESHOLD, 32 * 1024 * 1024);
                 for (;;) {
-                    void *q = malloc(4201);
+                    void *q = malloc(200001);
                     if (!q)
                         break;
                     CHECK(nblk < 2000000);
                     blks[nblk++] = q;
+                    for (int sp = 0; sp < 8; sp++) {
+                        void *s = malloc(200001 + 4096 + (size_t)sp * 4096);
+                        if (!s)
+                            break;
+                        CHECK(nblk < 2000000);
+                        blks[nblk++] = s;
+                    }
                 }
                 mallopt(M_MMAP_THRESHOLD, 4096);
                 for (int probe = 0; probe < 64; probe++) {
-                    void *q = malloc(4201);
+                    void *q = malloc(200001);
                     if (!q)
                         break;
                     CHECK(nblk < 2000000);
