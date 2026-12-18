@@ -74,13 +74,17 @@ visible in gate output, never silent):
   environmental (probe ordering) and are reported but not pinned.
   Current pinned deviations: `create-calendar.auto` and
   `url.encode-at.identity` (unsupported, deliberate leniency), and
-  the `unknown` features the single-user profile cannot probe in
-  this deployment (the four `scheduling.*` cross-user probes, plus
-  `url.encode-at.literal.principal` and `well-known`). RFC 6638
-  scheduling now grades `full` (`scheduling`, `scheduling.schedule-tag`,
-  `freebusy-query.schedule-calendar-transp`); the cross-user
-  sub-features stay `unknown` because this deployment has one
-  principal, so there is no second user to probe with. `freebusy-query.floating` now probes `full`:
+  the `unknown` features this deployment cannot probe
+  (`url.encode-at.literal.principal` and `well-known`). RFC 6638
+  scheduling grades `full` across the board (`scheduling`,
+  `scheduling.schedule-tag`, `scheduling.schedule-tag.stable-partstat`,
+  `scheduling.mailbox.inbox-delivery`, `scheduling.auto-schedule`,
+  `scheduling.freebusy-query`,
+  `freebusy-query.schedule-calendar-transp`): since 2026-12-18 the
+  tester stage runs a two-principal deployment (alice primary, bob
+  as an extra `--config-section`), and cross-principal delivery
+  (outbox POST, implicit PUT/DELETE scheduling, freebusy gathering)
+  lands in the sibling principal's store. `freebusy-query.floating` now probes `full`:
   floating times and DATE values are placed in the collection
   `calendar-timezone` (RFC 4791 Sec. 7.3) in free/busy and
   time-range evaluation. `save-load.event.timezone` and the

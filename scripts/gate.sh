@@ -306,14 +306,34 @@ stage_tester() {
     tester="$TESTER_VENV/bin/caldav-server-tester"
     [ -x "$tester" ] || { echo "missing tester venv: $TESTER_VENV (see docs/deps.md)"; return 1; }
     rm -rf "$WORK/vdir-tester"; mkdir -p "$WORK/vdir-tester"
-    ALLDAV_UID=alice ALLDAV_BASIC_USER=alice ALLDAV_BASIC_PASS=secret \
+    # Two principals (alice primary, bob extra): the RFC 6638
+    # cross-user scheduling probes (inbox delivery, auto-schedule,
+    # schedule-tag stability, outbox freebusy) need a second
+    # account; python-caldav takes it from a config section.
+    ALLDAV_UIDS=alice,bob ALLDAV_BASIC_PASS=secret \
         setsid ./build-clang/alldavd-standalone "$WORK/vdir-tester" 18765 /dav \
         > "$WORK/logs/tester-server.log" 2>&1 &
     srv=$!
     sleep 1
+    # Provision bob's account like a deployed principal: one
+    # starter calendar. The schedule-tag stability probe assumes
+    # the attendee has a calendar to auto-schedule into (RFC 6638
+    # Sec. 3.2.1 places into an existing collection; servers do
+    # not invent one), and the inbox-delivery probe's own temp
+    # calendar is deleted again before that check runs.
+    curl -s -u bob:secret -X MKCALENDAR http://127.0.0.1:18765/dav/calendar \
+        -o /dev/null || true
+    cat > "$WORK/tester-bob.yaml" <<EOF
+bob:
+  url: http://127.0.0.1:18765/dav
+  username: bob
+  password: secret
+EOF
+    CALDAV_CONFIG_FILE="$WORK/tester-bob.yaml" \
     CALDAV_SERVER_TESTER_LIMIT_OBJECTS=8 timeout 600 "$tester" --verbose \
         --caldav-url http://127.0.0.1:18765/dav \
         --caldav-username alice --caldav-password secret \
+        --config-section bob \
         > "$WORK/logs/tester.log" 2>&1
     rc=$?
     kill "$srv" 2>/dev/null; sleep 1; kill -9 "$srv" 2>/dev/null; wait "$srv" 2>/dev/null
@@ -332,10 +352,6 @@ stage_tester() {
         | paste - - | sed 's/^## //; s/\tFeature support level found: / /' \
         | awk '$2 != "full" && $2 != "?" {print $2, $1}' | sort > "$WORK/logs/tester-deviations.txt"
     cat > "$WORK/logs/tester-deviation-allowlist.txt" <<'ALLOW'
-unknown scheduling.auto-schedule
-unknown scheduling.freebusy-query
-unknown scheduling.mailbox.inbox-delivery
-unknown scheduling.schedule-tag.stable-partstat
 unknown url.encode-at.literal.principal
 unknown well-known
 unsupported create-calendar.auto

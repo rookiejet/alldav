@@ -20,10 +20,22 @@ list (gate exclusions included, since they are also targets).
   `If-Schedule-Tag-Match`, `schedule-calendar-transp`, and implicit
   local PUT/DELETE scheduling are implemented; `calendar-auto-schedule`
   is advertised. Tester grades `scheduling` and `scheduling.schedule-tag`
-  `full` (160 features probed); the cross-user sub-features grade
-  `unknown` in the single-principal profile. Remaining: true
-  cross-user delivery (needs a second principal in the store model)
-  and remote iTIP transport. Filesystem-backed scheduling
+  `full` (161 features probed). Cross-user delivery done
+  2026-12-18: the tester stage runs two principals (alice + bob
+  via `--config-section`) against the standalone adapter's
+  multi-principal mode, and delivery (outbox POST Sec. 4/5,
+  implicit PUT/DELETE Sec. 3.2.1/3.2.2, freebusy gathering) lands
+  in the sibling principal's vdir store via the store ops'
+  `sibling_for_address` resolution; schedule-tags stay stable
+  across PARTSTAT-only updates (Sec. 3.2.10). All scheduling
+  features now grade `full`, cross-user probes included
+  (`scheduling.mailbox.inbox-delivery`, `scheduling.auto-schedule`,
+  `scheduling.freebusy-query`,
+  `scheduling.schedule-tag.stable-partstat`). Remaining: remote
+  iTIP transport (a v1 non-goal: remote recipients get 5.3).
+  Production-daemon multi-principal routing (`alldavd` config)
+  is a follow-up; the store model and test adapters carry it.
+  Filesystem-backed scheduling
   collections shipped 2026-12-16: the plain fs store gained
   collection_info/mkcol_ex via a .collinfo sidecar and the CalDAV
   cap, so typed calendars, inbox/outbox discovery and outbox POST

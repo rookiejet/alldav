@@ -6,6 +6,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,6 +36,14 @@ typedef struct {
     bool is_vdir;
     char *uid; /* vdir only */
     ad_vdir_t *vdir;
+    /* vdir only: backend root (parent of collection-root/) for
+       sibling-store resolution, plus the opened-sibling cache
+       (borrowed refs handed to core for cross-principal
+       scheduling delivery; owned here, closed in fs_close). */
+    char *vdir_root;
+    dav_store_t **siblings;
+    size_t nsiblings;
+    pthread_mutex_t siblings_mu;
 } fs_impl_t;
 
 static int mkdir_p_global(const char *path) {
@@ -2016,9 +2025,18 @@ static void fs_close(dav_store_t *s) {
     }
     if (!im)
         return;
+    /* Close cached siblings first (they own their own fds and
+       lock tables). No concurrent delivery can be running: the
+       store is being torn down by its owner. */
+    for (size_t i = 0; i < im->nsiblings; i++)
+        dav_store_close(im->siblings[i]);
+    free(im->siblings);
+    if (im->vdir_root)
+        pthread_mutex_destroy(&im->siblings_mu);
     close(im->root_fd);
     free(im->root);
     free(im->uid);
+    free(im->vdir_root);
     if (im->vdir) {
         ad_vdir_close(im->vdir);
         free(im->vdir);
@@ -2531,6 +2549,77 @@ static dav_err_t vdir_owner_id(dav_store_t *s, char **out) {
     return *out ? DAV_OK : DAV_ERR_NOMEM;
 }
 
+/* Parse a local calendar-user address mailto:{uid}@localhost into
+ * uid_out (segment-validated). Returns false for anything else. */
+static bool parse_local_uid(const char *addr, char *uid_out, size_t uidcap) {
+    if (!addr || strncasecmp(addr, "mailto:", 7) != 0)
+        return false;
+    const char *u = addr + 7;
+    const char *at = strchr(u, '@');
+    if (!at || strcmp(at, "@localhost") != 0)
+        return false;
+    size_t n = (size_t)(at - u);
+    if (n == 0 || n >= uidcap || !ad_segment_valid(u, n))
+        return false;
+    memcpy(uid_out, u, n);
+    uid_out[n] = '\0';
+    return true;
+}
+
+/* Cross-principal scheduling delivery (RFC 6638 Sec. 4/5): resolve
+ * mailto:{uid}@localhost to the sibling vdir store for uid on the
+ * same backend root. Unknown principals (no collection-root dir)
+ * do not resolve: scheduling to them reports 5.3/3.7 exactly as
+ * remote addresses do. Opened siblings are cached (borrowed refs,
+ * closed with this store); the cache is mutex-guarded because
+ * h2o job workers deliver concurrently. */
+static dav_store_t *vdir_sibling_for_address(dav_store_t *s, const char *cu_address) {
+    fs_impl_t *im = (fs_impl_t *)s->impl;
+    if (!im || !im->vdir_root || !im->uid)
+        return NULL;
+    char uid[256];
+    if (!parse_local_uid(cu_address, uid, sizeof(uid)))
+        return NULL;
+    if (strcmp(uid, im->uid) == 0)
+        return NULL; /* self: caller uses this store */
+    pthread_mutex_lock(&im->siblings_mu);
+    for (size_t i = 0; i < im->nsiblings; i++) {
+        fs_impl_t *sim = (fs_impl_t *)im->siblings[i]->impl;
+        if (sim && sim->uid && strcmp(sim->uid, uid) == 0) {
+            dav_store_t *hit = im->siblings[i];
+            pthread_mutex_unlock(&im->siblings_mu);
+            return hit;
+        }
+    }
+    /* Existence check before opening: dav_store_open_vdir would
+       mkdir the principal dir, and an arbitrary mailto must not
+       create phantom principals. */
+    char udir[4096];
+    int wn = snprintf(udir, sizeof(udir), "%s/collection-root/%s", im->vdir_root, uid);
+    dav_store_t *sib = NULL;
+    if (wn > 0 && (size_t)wn < sizeof(udir)) {
+        struct stat st;
+        if (stat(udir, &st) == 0 && S_ISDIR(st.st_mode)) {
+            dav_err_t err = DAV_OK;
+            sib = dav_store_open_vdir(im->vdir_root, uid, &err);
+            if (sib && im->vdir)
+                dav_store_set_journal_keep(sib, im->vdir->journal_keep);
+        }
+    }
+    if (sib) {
+        dav_store_t **ns = realloc(im->siblings, (im->nsiblings + 1) * sizeof(*ns));
+        if (ns) {
+            im->siblings = ns;
+            im->siblings[im->nsiblings++] = sib;
+        } else {
+            dav_store_close(sib); /* cannot cache: report no transport */
+            sib = NULL;
+        }
+    }
+    pthread_mutex_unlock(&im->siblings_mu);
+    return sib;
+}
+
 static const dav_store_ops_t vdir_fs_ops = {
     .stat = fs_stat,
     .list = fs_list,
@@ -2549,6 +2638,7 @@ static const dav_store_ops_t vdir_fs_ops = {
     .collection_info = vdir_collection_info,
     .mkcol_ex = vdir_mkcol_ex,
     .owner_id = vdir_owner_id,
+    .sibling_for_address = vdir_sibling_for_address,
     .close = fs_close,
 };
 
@@ -2661,6 +2751,8 @@ dav_store_t *dav_store_open_vdir(const char *root, const char *uid, dav_err_t *e
     im->is_vdir = true;
     im->uid = strdup(uid);
     im->vdir = v;
+    im->vdir_root = strdup(root);
+    pthread_mutex_init(&im->siblings_mu, NULL);
     s->ops = &vdir_fs_ops;
     s->caps |= DAV_CAP_SYNC_TOKENS | DAV_CAP_CALDAV | DAV_CAP_CARDDAV;
     /* principal-level .Radicale.props (displayname etc. may follow) */

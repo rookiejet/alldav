@@ -15,8 +15,14 @@
  *
  * Usage: alldavd-standalone <root-dir> <port> [mount-prefix]
  * Env: ALLDAV_UID=<uid> selects the vdir store for that principal;
+ *      ALLDAV_UIDS=<uid>,<uid>,... selects one vdir store per
+ *      listed principal and routes each request to the store of
+ *      its Basic-authenticated user (cross-principal scheduling
+ *      delivery then applies, RFC 6638 Sec. 4);
  *      ALLDAV_BASIC_USER/ALLDAV_BASIC_PASS enable a Basic-auth stub
  *      (401 + WWW-Authenticate otherwise) for tester compatibility.
+ *      In multiuser mode any ALLDAV_UIDS user with the shared
+ *      ALLDAV_BASIC_PASS authenticates (test stub).
  *
  * Connection handling: persistent connections (HTTP/1.1 default),
  * pipelining-safe (leftover bytes are kept for the next request),
@@ -43,6 +49,16 @@
 
 static dav_store_t *g_store;
 static const char *g_mount = "";
+/* Multi-principal mode (ALLDAV_UIDS): one vdir store per listed
+ * uid, routed by Basic-authenticated user. g_store remains the
+ * first principal's store (unauthenticated/default fallback,
+ * and the fs store when no uids are configured). */
+#define MAX_PRINCIPALS 16
+static struct {
+    char *uid;
+    dav_store_t *store;
+} g_principals[MAX_PRINCIPALS];
+static size_t g_nprincipals = 0;
 #ifdef ALLDAV_HAVE_LIBCRYPTO
 /* Nextcloud mount (DESIGN s10), enabled with ALLDAV_NEXTCLOUD=1. The
  * public prefix is /remote.php/dav; the nc options user restricts the
@@ -116,11 +132,13 @@ static void send_error_close(int fd, int status) {
  * daemon's libdavauth in a later phase). Enabled when
  * ALLDAV_BASIC_USER is set. Constant-time-ish compare is unnecessary
  * for a loopback test stub; the parsed credential is checked here and
- * never reaches the core. */
-static bool basic_ok(const dav_request_t *req) {
-    const char *want_u = getenv("ALLDAV_BASIC_USER");
-    if (!want_u || !want_u[0])
-        return true;
+ * never reaches the core. In multi-principal mode
+ * (ALLDAV_UIDS) any listed uid with the shared ALLDAV_BASIC_PASS
+ * authenticates, and user_out (when given) receives the parsed
+ * username for store routing. */
+static bool basic_ok_user(const dav_request_t *req, char *user_out, size_t usercap) {
+    if (usercap)
+        user_out[0] = '\0';
     const char *want_p = getenv("ALLDAV_BASIC_PASS");
     const char *auth = dav_request_header(req, "Authorization");
     if (!auth || strncasecmp(auth, "Basic ", 6) != 0)
@@ -147,10 +165,38 @@ static bool basic_ok(const dav_request_t *req) {
     if (!colon)
         return false;
     *colon = '\0';
-    return strcmp(decoded, want_u) == 0 && strcmp(colon + 1, want_p ? want_p : "") == 0;
+    if (user_out && usercap) {
+        size_t ul = strlen(decoded);
+        if (ul >= usercap)
+            ul = usercap - 1;
+        memcpy(user_out, decoded, ul);
+        user_out[ul] = '\0';
+    }
+    if (g_nprincipals > 0) {
+        /* multiuser: any listed principal + shared password */
+        for (size_t i = 0; i < g_nprincipals; i++)
+            if (strcmp(decoded, g_principals[i].uid) == 0)
+                return strcmp(colon + 1, want_p ? want_p : "") == 0;
+        return false;
+    }
+    const char *want_u = getenv("ALLDAV_BASIC_USER");
+    return want_u && strcmp(decoded, want_u) == 0 && strcmp(colon + 1, want_p ? want_p : "") == 0;
+}
+
+/* Store for a Basic-authenticated user in multi-principal mode,
+ * or NULL (caller falls back to g_store). */
+static dav_store_t *store_for_user(const char *user) {
+    if (!user || !user[0])
+        return NULL;
+    for (size_t i = 0; i < g_nprincipals; i++)
+        if (strcmp(user, g_principals[i].uid) == 0)
+            return g_principals[i].store;
+    return NULL;
 }
 
 static bool basic_enabled(void) {
+    if (g_nprincipals > 0)
+        return true; /* multiuser mode always authenticates */
     const char *u = getenv("ALLDAV_BASIC_USER");
     return u && u[0];
 }
@@ -353,14 +399,27 @@ static int handle_conn(int fd) {
         req.has_body = content_length > 0;
         dav_response_t resp;
         dav_response_init(&resp);
-        if (basic_enabled() && !basic_ok(&req)) {
+        char auth_user[256];
+        auth_user[0] = '\0';
+        bool auth_bad = basic_enabled() && !basic_ok_user(&req, auth_user, sizeof(auth_user));
+        if (auth_bad) {
             resp.status = 401;
             dav_response_set_header(&resp, "WWW-Authenticate", "Basic realm=\"alldav\"");
         } else {
+            /* Route to the authenticated principal's store in
+               multi-principal mode; stamp req.principal for core
+               quota accounting like the h2o adapter does. */
+            dav_store_t *rstore = store_for_user(auth_user);
+            if (rstore && auth_user[0]) {
+                free(req.principal);
+                req.principal = strdup(auth_user);
+            }
+            if (!rstore)
+                rstore = g_store;
 #ifdef ALLDAV_HAVE_LIBCRYPTO
-            (void)dav_dispatch_or_nextcloud(g_store, &req, g_mount, &resp);
+            (void)dav_dispatch_or_nextcloud(rstore, &req, g_mount, &resp);
 #else
-            (void)dav_dispatch(g_store, &req, g_mount, &resp);
+            (void)dav_dispatch(rstore, &req, g_mount, &resp);
 #endif
         }
         int status = resp.status ? resp.status : 500;
@@ -462,8 +521,36 @@ int main(int argc, char **argv) {
     dav_err_t err = DAV_OK;
     /* ALLDAV_UID=<uid> serves the vdir (CalDAV/CardDAV) store for that
        principal instead of the plain fs tree; the production daemon
-       gets real config/auth in later phases. */
+       gets real config/auth in later phases.
+       ALLDAV_UIDS=<uid>,... (multi-principal tester mode) opens one
+       vdir store per uid; the first is also g_store. */
     const char *uid = getenv("ALLDAV_UID");
+    const char *uids_env = getenv("ALLDAV_UIDS");
+    if (uids_env && uids_env[0]) {
+        char *copy = strdup(uids_env);
+        if (!copy)
+            return 1;
+        char *saveptr = NULL;
+        for (char *tok = strtok_r(copy, ",", &saveptr); tok && g_nprincipals < MAX_PRINCIPALS;
+             tok = strtok_r(NULL, ",", &saveptr)) {
+            if (!tok[0])
+                continue;
+            dav_err_t perr = DAV_OK;
+            dav_store_t *ps = dav_store_open_vdir(root, tok, &perr);
+            if (!ps) {
+                fprintf(stderr, "cannot open store for principal %s (err %d)\n", tok, (int)perr);
+                free(copy);
+                return 1;
+            }
+            g_principals[g_nprincipals].uid = strdup(tok);
+            g_principals[g_nprincipals].store = ps;
+            g_nprincipals++;
+        }
+        free(copy);
+        if (g_nprincipals == 0)
+            return 1;
+        uid = g_principals[0].uid;
+    }
 #ifdef ALLDAV_HAVE_LIBCRYPTO
     {
         const char *nc = getenv("ALLDAV_NEXTCLOUD");
@@ -476,8 +563,11 @@ int main(int argc, char **argv) {
                     g_nc_options.user ? g_nc_options.user : "(any)");
     }
 #endif
-    g_store =
-        (uid && uid[0]) ? dav_store_open_vdir(root, uid, &err) : dav_store_open_fs(root, &err);
+    if (g_nprincipals > 0)
+        g_store = g_principals[0].store; /* already opened above */
+    else
+        g_store =
+            (uid && uid[0]) ? dav_store_open_vdir(root, uid, &err) : dav_store_open_fs(root, &err);
     if (!g_store) {
         fprintf(stderr, "cannot open store %s (err %d)\n", root, (int)err);
         return 1;
@@ -556,6 +646,13 @@ int main(int argc, char **argv) {
         }
     }
     close(ls);
-    dav_store_close(g_store);
+    if (g_nprincipals > 0) {
+        for (size_t i = 0; i < g_nprincipals; i++) {
+            dav_store_close(g_principals[i].store);
+            free(g_principals[i].uid);
+        }
+    } else {
+        dav_store_close(g_store);
+    }
     return 0;
 }

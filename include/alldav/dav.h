@@ -162,6 +162,14 @@ typedef struct {
                           const char *extra_json_pairs);
     /* Principal owner id for address synthesis (NULL when none). */
     dav_err_t (*owner_id)(dav_store_t *s, char **out);
+    /* Resolve a calendar-user address (mailto:{uid}@localhost) to
+     * the sibling store serving that principal on the same
+     * backend root, for local cross-principal scheduling delivery
+     * (RFC 6638 Sec. 4/5). Returns a borrowed reference owned by
+     * the store (valid until the store closes), or NULL when the
+     * address is not a local principal of this backend (or is
+     * this store itself). NULL op = single-principal store. */
+    dav_store_t *(*sibling_for_address)(dav_store_t *s, const char *cu_address);
     /* Member write/delete hooks for journalled stores: called by core
        PUT/DELETE paths after the fs-level mutation succeeds where the
        store needs to journal (vdir). NULL = not journalled. */

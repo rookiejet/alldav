@@ -27,6 +27,10 @@ static bool addr_is_local(const char *addr, const char *local_addr) {
 static int sched_find_by_uid_ex(dav_store_t *store, const char *uid, const char *skip_path,
                                 char *out_path, size_t outcap);
 static int sched_find_by_uid(dav_store_t *store, const char *uid, char *out_path, size_t outcap);
+static bool sched_objects_differ_consequential(const char *a, size_t alen, const char *b,
+                                               size_t blen);
+static void sched_implicit_deliver_put(dav_store_t *store, const char *data, size_t len,
+                                       const char *local_addr);
 #endif
 
 static bool starts_with_ci(const char *s, const char *pfx) {
@@ -156,6 +160,85 @@ static bool schedtag_header_present(const dav_request_t *req) {
 static void schedtag_set_response_header(dav_response_t *resp, const char *quoted_tag) {
     if (quoted_tag && quoted_tag[0])
         dav_response_set_header(resp, "Schedule-Tag", quoted_tag);
+}
+
+/* ---------------- cross-principal scheduling (RFC 6638 Sec. 4/5) ---
+ * A vdir backend may serve several principals (one store each,
+ * same root). sibling_for_address resolves a calendar-user
+ * address to that principal's store so REQUEST/CANCEL/REPLY
+ * delivery, implicit PUT/DELETE propagation, and freebusy
+ * gathering cross stores exactly as they already work within
+ * one store. NULL op (single-principal stores) keeps the
+ * historic self-only behaviour. */
+
+/* The store's own calendar-user address (mailto:{uid}@localhost)
+ * into buf; empty string when the store has no owner id. */
+static void sched_local_addr_for(dav_store_t *store, char *buf, size_t bufcap) {
+    char *owner = NULL;
+    if (bufcap)
+        buf[0] = '\0';
+    if (store && store->ops->owner_id && store->ops->owner_id(store, &owner) == DAV_OK && owner)
+        snprintf(buf, bufcap, "mailto:%s@localhost", owner);
+    free(owner);
+}
+
+/* Sibling store for a calendar-user address, or NULL. */
+static dav_store_t *sched_sibling(dav_store_t *store, const char *cu_address) {
+    if (!store || !store->ops->sibling_for_address || !cu_address)
+        return NULL;
+    return store->ops->sibling_for_address(store, cu_address);
+}
+
+/* True when addr is deliverable locally: this store's owner or a
+ * sibling principal on the same backend. */
+static bool sched_is_deliverable(dav_store_t *store, const char *addr, const char *local_addr) {
+    if (!addr)
+        return false;
+    if (local_addr && local_addr[0] && addr_is_local(addr, local_addr))
+        return true;
+    return sched_sibling(store, addr) != NULL;
+}
+
+/* File a scheduling message into a store's /inbox under the
+ * UID-derived name used by the outbox POST path (chars outside
+ * [A-Za-z0-9._-] become '-'; same-UID re-delivery overwrites). */
+static void sched_file_inbox(dav_store_t *store, const char *uid, const char *body, size_t len) {
+    if (!store || !store->ops->write_new || !uid || !uid[0] || !body)
+        return;
+    char name[300];
+    size_t ni = 0;
+    const char *pre = "sched-";
+    while (*pre)
+        name[ni++] = *pre++;
+    for (const char *p = uid; *p && ni < sizeof(name) - 5; p++) {
+        char c = *p;
+        name[ni++] = (isalnum((unsigned char)c) || c == '.' || c == '_' || c == '-') ? c : '-';
+    }
+    memcpy(name + ni, ".ics", 4);
+    ni += 4;
+    name[ni] = 0;
+    char ipath[DAV_MAX_PATH];
+    snprintf(ipath, sizeof(ipath), "/inbox/%s", name);
+    dav_meta_t wm;
+    dav_meta_init(&wm);
+    dav_err_t e = store->ops->write_new(store, ipath, body, len, &wm);
+    dav_meta_free(&wm);
+    if (e != DAV_OK && store->ops->mkcol_ex) {
+        /* /inbox is lazily created on principal discovery; a
+           delivery to a never-discovered principal must not
+           depend on that having happened. */
+        dav_meta_t sm;
+        dav_meta_init(&sm);
+        bool sexists = store->ops->stat(store, "/inbox", &sm) == DAV_OK;
+        dav_meta_free(&sm);
+        if (!sexists && store->ops->mkcol_ex(
+                            store, "/inbox", "VCALENDAR",
+                            "\"displayname\":\"Inbox\",\"schedule-kind\":\"inbox\"") == DAV_OK) {
+            dav_meta_init(&wm);
+            (void)store->ops->write_new(store, ipath, body, len, &wm);
+            dav_meta_free(&wm);
+        }
+    }
 }
 
 /* ---------------- prop list ---------------- */
@@ -871,16 +954,21 @@ static int collect_live_props(dav_store_t *store, const char *mount, const dav_m
         if (meta->kind == DAV_RES_COLLECTION)
             ad_buf_append_str(&b, "<D:collection/>");
         if (is_calendar) {
-            ad_buf_append_str(&b, "<C:calendar xmlns:C=\"");
-            ad_buf_append_str(&b, DAV_NS_CALDAV);
-            ad_buf_append_str(&b, "\"/>");
-            /* RFC 6638 scheduling markers (inbox/outbox collections). */
+            /* RFC 6638 Sec. 2.1/2.2: schedule-inbox/-outbox
+             * collections carry only their scheduling marker, not
+             * the calendar resourcetype (they are not calendars:
+             * clients must not offer them as event stores, and
+             * calendar listings must not include them). */
             if (have_info && info.schedule_kind == 1) {
                 ad_buf_append_str(&b, "<C:schedule-inbox xmlns:C=\"");
                 ad_buf_append_str(&b, DAV_NS_CALDAV);
                 ad_buf_append_str(&b, "\"/>");
             } else if (have_info && info.schedule_kind == 2) {
                 ad_buf_append_str(&b, "<C:schedule-outbox xmlns:C=\"");
+                ad_buf_append_str(&b, DAV_NS_CALDAV);
+                ad_buf_append_str(&b, "\"/>");
+            } else {
+                ad_buf_append_str(&b, "<C:calendar xmlns:C=\"");
                 ad_buf_append_str(&b, DAV_NS_CALDAV);
                 ad_buf_append_str(&b, "\"/>");
             }
@@ -1543,9 +1631,9 @@ static dav_err_t handle_options(dav_store_t *store, const dav_request_t *req,
     if (store->caps & DAV_CAP_CALDAV) {
         ad_buf_append_str(&dav, ", calendar-access");
         /* RFC 6638: inbox/outbox discovery, outbox POST processing
-         * (Sec. 4/5), schedule-tag and implicit local scheduling
-         * are implemented for the store owner; cross-user delivery
-         * is not (single-principal stores). */
+         * (Sec. 4/5), schedule-tag and implicit scheduling are
+         * implemented for the store owner and, on backends with
+         * sibling principals, across users (local delivery). */
         ad_buf_append_str(&dav, ", calendar-auto-schedule");
     }
     if (store->caps & DAV_CAP_CARDDAV)
@@ -2072,7 +2160,7 @@ static bool validate_caldav_put(dav_store_t *store, const dav_request_t *req, da
  * (caller then stores the body as sent). */
 static char *schedtag_merge_put(dav_store_t *store, const char *path, const char *body,
                                 size_t body_len) {
-    if (!store || !body || body_len == 0)
+    if (!store || !store->ops->read_all || !body || body_len == 0)
         return NULL;
     ad_buf_t cur;
     ad_buf_init(&cur);
@@ -2169,7 +2257,6 @@ static bool sched_agent_is_server(const char *agent) {
  * stamping applied (store as sent). */
 static char *sched_implicit_stamp_put(dav_store_t *store, const char *data, size_t len,
                                       const char *local_addr) {
-    (void)store;
     ad_ical_t *ical = NULL;
     if (!data || len == 0 || ad_ical_parse(data, len, &ical) != 0 || !ical)
         return NULL;
@@ -2206,7 +2293,7 @@ static char *sched_implicit_stamp_put(dav_store_t *store, const char *data, size
                 if (!sched_agent_is_server(atts[ai].schedule_agent))
                     continue;
                 char hv[600];
-                if (local_addr[0] && addr_is_local(a, local_addr))
+                if (sched_is_deliverable(store, a, local_addr))
                     snprintf(hv, sizeof(hv), "2.0;Success");
                 else
                     snprintf(hv, sizeof(hv), "5.3;No scheduling transport for %s", a);
@@ -2231,14 +2318,45 @@ static char *sched_implicit_stamp_put(dav_store_t *store, const char *data, size
     return out;
 }
 
+/* Counterpart removal for one store (implicit DELETE
+ * propagation): find the copy of uid (skipping skip_path in the
+ * origin store) and remove it, filing the deleted object in that
+ * store's inbox as the indicator. Returns true when a copy was
+ * removed. */
+static bool sched_delete_counterpart(dav_store_t *store, const char *uid, const char *skip_path,
+                                     const char *data, size_t len) {
+    char match[DAV_MAX_PATH];
+    if (sched_find_by_uid_ex(store, uid, skip_path, match, sizeof(match)) != 1)
+        return false;
+    dav_meta_t m2;
+    dav_meta_init(&m2);
+    bool is_file = store->ops->stat(store, match, &m2) == DAV_OK && m2.kind == DAV_RES_FILE;
+    dav_meta_free(&m2);
+    if (!is_file)
+        return false;
+    if (store->ops->remove(store, match) != DAV_OK)
+        return false;
+    sched_file_inbox(store, uid, data, len);
+    return true;
+}
+
 /* Implicit scheduling on DELETE (RFC 6638 Sec. 3.2.1.3 / 3.2.2.4):
  * when the deleted copy was a scheduling object handled by the
  * server, deliver the CANCEL/REPLY locally -- meaning the local
  * counterpart copy (attendee copy when I organized, organizer copy
  * when I attend) loses that UID, and the message is filed in /inbox.
  * The Schedule-Reply header (Sec. 8.1) suppresses the reply when it
- * is set to FALSE. Best-effort: failures never fail the DELETE. */
+ * is set to FALSE. Best-effort: failures never fail the DELETE.
+ * Cross-principal: the same counterpart removal runs on sibling
+ * stores named as organizer or attendees. */
 static void sched_implicit_on_delete(dav_store_t *store, const char *path) {
+    /* Deleting a filed inbox/outbox message is not deleting the
+     * scheduling-object copy: inbox items are per-message
+     * indicators (clients delete them after processing), and
+     * propagating that DELETE would remove the attendee's/organizer's
+     * calendar copy that the message merely announced. */
+    if (strncmp(path, "/inbox/", 7) == 0 || strncmp(path, "/outbox/", 8) == 0)
+        return;
     ad_buf_t cur;
     ad_buf_init(&cur);
     dav_meta_t cm;
@@ -2260,58 +2378,36 @@ static void sched_implicit_on_delete(dav_store_t *store, const char *path) {
     if (store->ops->owner_id && store->ops->owner_id(store, &owner) == DAV_OK && owner)
         snprintf(local_addr, sizeof(local_addr), "mailto:%s@localhost", owner);
     const char *uid = ad_ical_uid(ical);
-    bool did = false;
     if (uid && uid[0] && local_addr[0]) {
-        char match[DAV_MAX_PATH];
-        if (sched_find_by_uid_ex(store, uid, path, match, sizeof(match)) == 1) {
-            /* local counterpart exists: a CANCEL/REPLY removes it */
-            ad_buf_t cur2;
-            ad_buf_init(&cur2);
-            dav_meta_t cm2;
-            dav_meta_init(&cm2);
-            if (store->ops->read_all(store, match, &cur2, &cm2) == DAV_OK) {
-                dav_meta_t m2;
-                dav_meta_init(&m2);
-                bool is_file =
-                    store->ops->stat(store, match, &m2) == DAV_OK && m2.kind == DAV_RES_FILE;
-                dav_meta_free(&m2);
-                if (is_file) {
-                    (void)store->ops->remove(store, match);
-                    did = true;
+        /* local counterpart (same store): a CANCEL/REPLY removes it
+           and files the deleted object in this inbox */
+        (void)sched_delete_counterpart(store, uid, path, cur.data, cur.len);
+        /* Cross-principal counterparts: sibling stores named as
+           organizer or attendees. Each sibling resolves (and
+           caches) at most once via the store cache; duplicate
+           addresses simply re-run the find, which then misses. */
+        if (store->ops->sibling_for_address) {
+            for (size_t ci = 0; ci < ad_ical_ncomponents(ical); ci++) {
+                const ad_ical_comp_t *comp = ad_ical_component(ical, ci);
+                const char *org = ad_ical_comp_organizer(comp);
+                if (org && !addr_is_local(org, local_addr)) {
+                    dav_store_t *sib = sched_sibling(store, org);
+                    if (sib)
+                        (void)sched_delete_counterpart(sib, uid, NULL, cur.data, cur.len);
+                }
+                ad_ical_attendee_t atts[64];
+                size_t na = ad_ical_comp_attendees(comp, atts, 64);
+                for (size_t ai = 0; ai < na && ai < 64; ai++) {
+                    const char *a = atts[ai].address;
+                    if (!a || !a[0] || addr_is_local(a, local_addr))
+                        continue;
+                    if (org && addr_is_local(a, org))
+                        continue; /* never schedule myself */
+                    dav_store_t *sib = sched_sibling(store, a);
+                    if (sib)
+                        (void)sched_delete_counterpart(sib, uid, NULL, cur.data, cur.len);
                 }
             }
-            dav_meta_free(&cm2);
-            ad_buf_free(&cur2);
-        }
-    }
-    if (did && uid && uid[0]) {
-        /* file the deleted object itself as the inbox indicator */
-        char name[300];
-        size_t ni = 0;
-        const char *pre = "sched-";
-        while (*pre)
-            name[ni++] = *pre++;
-        for (const char *pp = uid; *pp && ni < sizeof(name) - 5; pp++) {
-            char c = *pp;
-            name[ni++] = (isalnum((unsigned char)c) || c == '.' || c == '_' || c == '-') ? c : '-';
-        }
-        memcpy(name + ni, ".ics", 4);
-        ni += 4;
-        name[ni] = 0;
-        char dest[DAV_MAX_PATH];
-        size_t dl = 0;
-        const char *dpre = "/inbox/";
-        while (dpre[dl] && dl + 1 < sizeof(dest)) {
-            dest[dl] = dpre[dl];
-            dl++;
-        }
-        size_t nl = strlen(name);
-        if (dl + nl < sizeof(dest)) {
-            memcpy(dest + dl, name, nl + 1);
-            dav_meta_t wm;
-            dav_meta_init(&wm);
-            (void)store->ops->write_new(store, dest, cur.data, cur.len, &wm);
-            dav_meta_free(&wm);
         }
     }
     free(owner);
@@ -2420,6 +2516,20 @@ static dav_err_t handle_put(dav_store_t *store, const dav_request_t *req, dav_re
     }
 #endif
 #ifdef ALLDAV_HAVE_ICAL
+    /* Snapshot the previously stored bytes (when replacing) for
+     * the schedule-tag consequential-change test below: a PUT
+     * that moves only PARTSTAT/SCHEDULE-STATUS parameters must
+     * keep the existing tag (RFC 6638 Sec. 3.2.10). */
+    ad_buf_t prev_body;
+    ad_buf_init(&prev_body);
+    bool have_prev = false;
+    if (existed && store->ops->read_all) {
+        dav_meta_t pm;
+        dav_meta_init(&pm);
+        if (store->ops->read_all(store, req->path, &prev_body, &pm) == DAV_OK && prev_body.data)
+            have_prev = true;
+        dav_meta_free(&pm);
+    }
     /* RFC 6638 Sec. 3.2.10.1: a PUT with a matching
      * If-Schedule-Tag-Match merges stored ATTENDEE rows (other than
      * the owner's) into the incoming object before storing. Only
@@ -2461,6 +2571,7 @@ static dav_err_t handle_put(dav_store_t *store, const dav_request_t *req, dav_re
     if (e != DAV_OK) {
         dav_meta_free(&out);
 #ifdef ALLDAV_HAVE_ICAL
+        ad_buf_free(&prev_body);
         free(merged_body);
         free(stamped_body);
 #endif
@@ -2470,11 +2581,33 @@ static dav_err_t handle_put(dav_store_t *store, const dav_request_t *req, dav_re
     if (out.etag)
         dav_response_set_header(resp, "ETag", out.etag);
 #ifdef ALLDAV_HAVE_ICAL
-    /* RFC 6638: a direct PUT is a consequential change, so mint a
-     * fresh schedule-tag (random nonce guarantees advancement) when
-     * the stored object is a scheduling object. Buffer-backed bodies
-     * are hashed directly; streamed bodies are hashed by re-reading
-     * the just-stored resource. */
+    /* Implicit cross-principal delivery (RFC 6638 Sec. 3.2.1/3.2.2):
+     * sibling attendee copies / organizer reply merge, from the
+     * bytes just stored. Buffer-backed bodies only (the same
+     * limit as the merge/stamp passes above). */
+    if (req->body_fd < 0) {
+        char *downer = NULL;
+        char dlocal[320];
+        dlocal[0] = 0;
+        if (store->ops->owner_id && store->ops->owner_id(store, &downer) == DAV_OK && downer)
+            snprintf(dlocal, sizeof(dlocal), "mailto:%s@localhost", downer);
+        free(downer);
+        const char *dsrc = stamped_body ? stamped_body : (merged_body ? merged_body : req->body);
+        size_t dsrclen = stamped_body ? strlen(stamped_body)
+                                      : (merged_body ? strlen(merged_body) : req->body_len);
+        if (dsrc && dsrclen)
+            sched_implicit_deliver_put(store, dsrc, dsrclen, dlocal);
+    }
+#endif
+#ifdef ALLDAV_HAVE_ICAL
+    /* RFC 6638 Sec. 3.2.10: mint a fresh schedule-tag (random
+     * nonce guarantees advancement) when the stored object is a
+     * scheduling object AND the change is consequential. A PUT
+     * that moves only PARTSTAT/SCHEDULE-STATUS parameters (the
+     * attendee RSVP round-trip) keeps the persisted tag, so a
+     * client holding the tag is not spuriously conflicted.
+     * Buffer-backed bodies are hashed directly; streamed bodies
+     * are hashed by re-reading the just-stored resource. */
     if (stamped_body || merged_body ||
         schedtag_is_scheduling_obj(req->body, req->body ? req->body_len : 0) || req->body_fd >= 0) {
         const char *hdata = stamped_body ? stamped_body : (merged_body ? merged_body : req->body);
@@ -2494,7 +2627,14 @@ static dav_err_t handle_put(dav_store_t *store, const dav_request_t *req, dav_re
             }
         }
         if (schedtag_is_scheduling_obj(hdata, hlen)) {
-            char *tag = schedtag_mint(hdata, hlen, true);
+            /* Inconsequential replacement (only PARTSTAT/
+             * SCHEDULE-STATUS moved): keep the persisted tag. */
+            char *tag = NULL;
+            if (have_prev && prev_body.data &&
+                !sched_objects_differ_consequential(prev_body.data, prev_body.len, hdata, hlen))
+                tag = schedtag_get(store, req->path);
+            if (!tag)
+                tag = schedtag_mint(hdata, hlen, true);
             if (tag) {
                 (void)schedtag_set(store, req->path, tag);
                 schedtag_set_response_header(resp, tag);
@@ -2506,6 +2646,7 @@ static dav_err_t handle_put(dav_store_t *store, const dav_request_t *req, dav_re
             ad_buf_free(&stored);
         }
     }
+    ad_buf_free(&prev_body);
 #endif
     dav_meta_free(&out);
 #ifdef ALLDAV_HAVE_ICAL
@@ -3528,13 +3669,14 @@ static dav_err_t handle_proppatch(dav_store_t *store, const dav_request_t *req,
 
 /* ---------------- dispatch ---------------- */
 
-/* RFC 6638 scheduling (v1): POST to a schedule-outbox delivers an
- * iTIP object. Self-addressed recipients (the store owner's
- * mailto:{owner}@localhost address, when the backend provides one)
- * get the object filed into /inbox and a 2.0 SCHEDULE-STATUS;
- * remote recipients get 5.3 (no transport). REPLY partstat merging
- * into the organizer's calendar copy is deferred - replies are
- * filed in the organizer inbox like any scheduling object. */
+/* RFC 6638 scheduling: POST to a schedule-outbox delivers an
+ * iTIP object. Local recipients (the store owner's
+ * mailto:{owner}@localhost address, and sibling principals on
+ * multi-principal backends) get the object processed into their
+ * calendars, filed into /inbox, and a 2.0 SCHEDULE-STATUS;
+ * remote recipients get 5.3 (no transport). REPLYs merge
+ * PARTSTAT/SCHEDULE-STATUS into the organizer copy (Sec. 4.2)
+ * and are filed in the organizer inbox. */
 #ifdef ALLDAV_HAVE_ICAL
 /* UTC iCalendar timestamp for time_t, into out[32]. */
 static void ical_utc_str(time_t t, char out[32]) {
@@ -3673,6 +3815,48 @@ static char *build_freebusy_reply(const char *uid, time_t start, time_t end, con
     return fb.data;
 }
 
+/* Gather one store's busy periods for [start,end) across its
+ * calendar collections (transparent collections excluded),
+ * appending raw "start/end" lines to out. */
+static void dav_collect_store_busy(dav_store_t *store, time_t start, time_t end, ad_buf_t *out) {
+    if (!store->ops->list)
+        return;
+    dav_meta_t *kids = NULL;
+    size_t nk = 0;
+    if (store->ops->list(store, "/", &kids, &nk) != DAV_OK)
+        return;
+    for (size_t i = 0; i < nk; i++) {
+        if (kids[i].kind != DAV_RES_COLLECTION || !kids[i].path) {
+            dav_meta_free(&kids[i]);
+            continue;
+        }
+        /* skip inbox/outbox themselves */
+        if (strcmp(kids[i].path, "/inbox") == 0 || strcmp(kids[i].path, "/outbox") == 0) {
+            dav_meta_free(&kids[i]);
+            continue;
+        }
+        dav_collection_info_t ci;
+        dav_collection_info_init(&ci);
+        bool is_cal = false;
+        bool transparent = false;
+        if (store->ops->collection_info &&
+            store->ops->collection_info(store, kids[i].path, &ci) == DAV_OK) {
+            is_cal = ci.tag && strcmp(ci.tag, "VCALENDAR") == 0;
+            for (size_t pi = 0; pi < ci.props.nprops; pi++) {
+                const dav_prop_t *pr = &ci.props.props[pi];
+                if (strcmp(pr->local, "schedule-calendar-transp") == 0 && pr->value &&
+                    strstr(pr->value, "transparent"))
+                    transparent = true;
+            }
+        }
+        dav_collection_info_free(&ci);
+        if (is_cal && !transparent)
+            collect_busy_periods(store, kids[i].path, start, end, out);
+        dav_meta_free(&kids[i]);
+    }
+    free(kids);
+}
+
 /* RFC 6638 Sec. 5: VFREEBUSY REQUEST to the outbox. Validates the
  * organizer against the store owner, gathers the owner's busy time
  * across calendar collections (schedule-calendar-transp opaque arms
@@ -3704,45 +3888,8 @@ static bool handle_post_freebusy(dav_store_t *store, const dav_request_t *req, d
         return true;
     }
     const char *uid = ad_ical_uid(ical);
-    /* gather busy periods over the owner's calendar collections */
-    ad_buf_t periods;
-    ad_buf_init(&periods);
-    {
-        dav_meta_t *kids = NULL;
-        size_t nk = 0;
-        if (store->ops->list && store->ops->list(store, "/", &kids, &nk) == DAV_OK) {
-            for (size_t i = 0; i < nk; i++) {
-                if (kids[i].kind != DAV_RES_COLLECTION || !kids[i].path) {
-                    dav_meta_free(&kids[i]);
-                    continue;
-                }
-                /* skip inbox/outbox themselves */
-                if (strcmp(kids[i].path, "/inbox") == 0 || strcmp(kids[i].path, "/outbox") == 0) {
-                    dav_meta_free(&kids[i]);
-                    continue;
-                }
-                dav_collection_info_t ci;
-                dav_collection_info_init(&ci);
-                bool is_cal = false;
-                bool transparent = false;
-                if (store->ops->collection_info &&
-                    store->ops->collection_info(store, kids[i].path, &ci) == DAV_OK) {
-                    is_cal = ci.tag && strcmp(ci.tag, "VCALENDAR") == 0;
-                    for (size_t pi = 0; pi < ci.props.nprops; pi++) {
-                        const dav_prop_t *pr = &ci.props.props[pi];
-                        if (strcmp(pr->local, "schedule-calendar-transp") == 0 && pr->value &&
-                            strstr(pr->value, "transparent"))
-                            transparent = true;
-                    }
-                }
-                dav_collection_info_free(&ci);
-                if (is_cal && !transparent)
-                    collect_busy_periods(store, kids[i].path, start, end, &periods);
-                dav_meta_free(&kids[i]);
-            }
-            free(kids);
-        }
-    }
+    /* Busy periods are gathered per recipient below, from that
+     * recipient's own store (self or a sibling principal). */
     /* schedule-response XML */
     ad_buf_clear(&resp->body);
     ad_xmlw_t w;
@@ -3756,15 +3903,23 @@ static bool handle_post_freebusy(dav_store_t *store, const dav_request_t *req, d
     size_t natts = ad_ical_comp_attendees(fbcomp, atts, 64);
     for (size_t ai = 0; ai < natts && ai < 64; ai++) {
         const char *addr = atts[ai].address ? atts[ai].address : "";
-        bool self = addr_is_local(addr, local_addr);
+        dav_store_t *target = NULL;
+        if (addr_is_local(addr, local_addr))
+            target = store;
+        else
+            target = sched_sibling(store, addr);
         (void)davw_open(&w, "C:response");
         (void)davw_open(&w, "C:recipient");
         (void)davw_text_elem(&w, "D:href", addr);
         (void)davw_close(&w, "C:recipient");
-        if (self) {
+        if (target) {
             (void)davw_text_elem(&w, "C:request-status", "2.0;Success");
+            ad_buf_t periods;
+            ad_buf_init(&periods);
+            dav_collect_store_busy(target, start, end, &periods);
             char *reply = build_freebusy_reply(uid, start, end, org, addr, periods.data,
                                                periods.data ? periods.len : 0);
+            ad_buf_free(&periods);
             if (reply) {
                 (void)davw_open(&w, "C:calendar-data");
                 (void)ad_xmlw_text(&w, reply);
@@ -3780,7 +3935,6 @@ static bool handle_post_freebusy(dav_store_t *store, const dav_request_t *req, d
     (void)ad_xmlw_done(&w);
     resp->status = 200;
     dav_response_set_header(resp, "Content-Type", "application/xml; charset=utf-8");
-    ad_buf_free(&periods);
     return true;
 }
 #endif
@@ -3959,50 +4113,79 @@ static bool sched_default_calendar(dav_store_t *store, char *out, size_t outcap)
     return found;
 }
 
+/* Normalise a serialized object for the consequential-change
+ * test: unfold continuation lines, then drop every PARTSTAT= and
+ * SCHEDULE-STATUS= parameter together with one adjacent ';'
+ * separator (the separator either precedes the parameter or, at
+ * end of the parameter list, the parameter is last and the ';'
+ * before it goes). Quoted parameter values are consumed whole.
+ * Two serializations of the same object that differ only in
+ * folding, parameter order of the dropped params, or those
+ * params' values normalise identically. */
+static void sched_strip_params(const char *s, size_t n, ad_buf_t *out) {
+    /* pass 1: unfold */
+    ad_buf_t u;
+    ad_buf_init(&u);
+    for (size_t i = 0; i < n; i++) {
+        if (s[i] == '\r' && i + 2 < n && s[i + 1] == '\n' &&
+            (s[i + 2] == ' ' || s[i + 2] == '\t')) {
+            i += 2; /* skip CRLF + WSP, keep the following text */
+            continue;
+        }
+        if (s[i] == '\n' && i + 1 < n && (s[i + 1] == ' ' || s[i + 1] == '\t')) {
+            i += 1;
+            continue;
+        }
+        ad_buf_append_char(&u, s[i]);
+    }
+    /* pass 2: strip the named parameters */
+    const char *t = u.data ? u.data : "";
+    size_t m = u.len;
+    static const char *const names[] = {"PARTSTAT=", "SCHEDULE-STATUS="};
+    static const size_t namelens[] = {9, 16};
+    size_t i = 0;
+    while (i < m) {
+        bool stripped = false;
+        for (size_t k = 0; k < 2 && !stripped; k++) {
+            if (i + namelens[k] <= m && strncasecmp(t + i, names[k], namelens[k]) == 0 &&
+                (i == 0 || t[i - 1] == ';' || t[i - 1] == ':')) {
+                /* drop one already-emitted ';' separator with it */
+                if (i > 0 && out->len > 0 && out->data && out->data[out->len - 1] == ';')
+                    out->len--;
+                size_t j = i + namelens[k];
+                if (j < m && t[j] == '"') {
+                    j++;
+                    while (j < m && t[j] != '"')
+                        j++;
+                    if (j < m)
+                        j++;
+                } else {
+                    while (j < m && t[j] != ';' && t[j] != ':' && t[j] != '\r' && t[j] != '\n')
+                        j++;
+                }
+                i = j;
+                stripped = true;
+            }
+        }
+        if (!stripped) {
+            ad_buf_append_char(out, t[i]);
+            i++;
+        }
+    }
+    ad_buf_free(&u);
+}
+
 /* Consequential-change test for the attendee copy (RFC 6638
  * Sec. 3.2.10): two serialized objects differ beyond attendee
- * PARTSTAT/SCHEDULE-STATUS parameters. Cheap approximation: strip
- * PARTSTAT=... and SCHEDULE-STATUS=... parameter text (and quoted
- * forms) from both, then byte-compare. */
+ * PARTSTAT/SCHEDULE-STATUS parameters (and serialization noise:
+ * line folding). */
 static bool sched_objects_differ_consequential(const char *a, size_t alen, const char *b,
                                                size_t blen) {
     ad_buf_t na, nb;
     ad_buf_init(&na);
     ad_buf_init(&nb);
-    const char *srcs[2] = {a, b};
-    size_t lens[2] = {alen, blen};
-    ad_buf_t *dsts[2] = {&na, &nb};
-    for (int k = 0; k < 2; k++) {
-        const char *s = srcs[k];
-        size_t n = lens[k];
-        size_t i = 0;
-        while (i < n) {
-            if (i + 8 <= n && strncasecmp(s + i, "PARTSTAT=", 9) == 0) {
-                size_t j = i + 9;
-                while (j < n && s[j] != ';' && s[j] != ':' && s[j] != '\r' && s[j] != '\n')
-                    j++;
-                i = j;
-                continue;
-            }
-            if (i + 16 <= n && strncasecmp(s + i, "SCHEDULE-STATUS=", 16) == 0) {
-                size_t j = i + 16;
-                if (j < n && s[j] == '"') {
-                    j++;
-                    while (j < n && s[j] != '"')
-                        j++;
-                    if (j < n)
-                        j++;
-                } else {
-                    while (j < n && s[j] != ';' && s[j] != ':' && s[j] != '\r' && s[j] != '\n')
-                        j++;
-                }
-                i = j;
-                continue;
-            }
-            ad_buf_append_char(dsts[k], s[i]);
-            i++;
-        }
-    }
+    sched_strip_params(a, alen, &na);
+    sched_strip_params(b, blen, &nb);
     bool differ = na.len != nb.len || (na.len && memcmp(na.data, nb.data, na.len) != 0);
     ad_buf_free(&na);
     ad_buf_free(&nb);
@@ -4209,6 +4392,77 @@ static const char *sched_process_reply(dav_store_t *store, ad_ical_t *ical) {
     ad_buf_free(&cur);
     return result;
 }
+
+/* Implicit cross-principal delivery on PUT (RFC 6638 Sec. 3.2.1
+ * organizer / Sec. 3.2.2 attendee): after the local copy is
+ * stored, deliver to sibling principals. Organizer PUT: each
+ * SERVER-agent attendee with a sibling store gets the attendee
+ * copy auto-scheduled into their calendar and the message filed
+ * in their inbox. Attendee PUT: the organizer sibling's copy
+ * absorbs my PARTSTAT/SCHEDULE-STATUS via the REPLY merge.
+ * Best-effort: failures never fail the PUT (the SCHEDULE-STATUS
+ * stamp already reported deliverability by sibling existence). */
+static void sched_implicit_deliver_put(dav_store_t *store, const char *data, size_t len,
+                                       const char *local_addr) {
+    if (!store || !data || len == 0 || !local_addr[0])
+        return;
+    if (!store->ops->sibling_for_address)
+        return; /* single-principal store: nothing to deliver */
+    ad_ical_t *ical = NULL;
+    if (ad_ical_parse(data, len, &ical) != 0 || !ical)
+        return;
+    const char *uid = ad_ical_uid(ical);
+    for (size_t ci = 0; ci < ad_ical_ncomponents(ical); ci++) {
+        const ad_ical_comp_t *comp = ad_ical_component(ical, ci);
+        const char *kind = ad_ical_comp_kind(comp);
+        if (!(strcmp(kind, "VEVENT") == 0 || strcmp(kind, "VTODO") == 0 ||
+              strcmp(kind, "VJOURNAL") == 0))
+            continue;
+        const char *org = ad_ical_comp_organizer(comp);
+        if (!org)
+            continue;
+        bool i_am_org = addr_is_local(org, local_addr);
+        ad_ical_attendee_t atts[64];
+        size_t na = ad_ical_comp_attendees(comp, atts, 64);
+        if (i_am_org) {
+            const char *agent = ad_ical_comp_schedule_agent(comp);
+            if (!sched_agent_is_server(agent))
+                continue;
+            for (size_t ai = 0; ai < na && ai < 64; ai++) {
+                const char *a = atts[ai].address;
+                if (!a || !a[0] || addr_is_local(a, org))
+                    continue;
+                if (!sched_agent_is_server(atts[ai].schedule_agent))
+                    continue;
+                dav_store_t *sib = sched_sibling(store, a);
+                if (!sib)
+                    continue;
+                char saddr[320];
+                sched_local_addr_for(sib, saddr, sizeof(saddr));
+                (void)sched_process_attendee_request(sib, ical, data, len, saddr, false);
+                /* Inbox filing (RFC 6638 Sec. 4.1) is the primary
+                 * delivery act and does not depend on calendar
+                 * placement succeeding (Sec. 3.2.1 auto-schedule);
+                 * file whenever the sibling resolved. */
+                if (uid)
+                    sched_file_inbox(sib, uid, data, len);
+            }
+        } else {
+            /* Attendee PUT: deliver the reply-side merge to the
+             * organizer sibling when I am an attendee. */
+            bool self = false;
+            for (size_t ai = 0; ai < na && ai < 64; ai++)
+                if (atts[ai].address && addr_is_local(atts[ai].address, local_addr))
+                    self = true;
+            if (!self)
+                continue;
+            dav_store_t *sib = sched_sibling(store, org);
+            if (sib)
+                (void)sched_process_reply(sib, ical);
+        }
+    }
+    ad_ical_free(ical);
+}
 #endif
 
 static dav_err_t handle_post(dav_store_t *store, const dav_request_t *req, dav_response_t *resp) {
@@ -4282,19 +4536,21 @@ static dav_err_t handle_post(dav_store_t *store, const dav_request_t *req, dav_r
         ad_ical_attendee_t atts[32];
         size_t natts = ad_ical_comp_attendees(comp, atts, 32);
         if (is_reply) {
-            if (org && local_addr[0] && addr_is_local(org, local_addr)) {
+            dav_store_t *org_store = NULL;
+            if (org && local_addr[0] && addr_is_local(org, local_addr))
+                org_store = store;
+            else if (org)
+                org_store = sched_sibling(store, org);
+            if (org_store) {
                 /* RFC 6638 Sec. 4.2: merge PARTSTAT/SCHEDULE-STATUS
                  * into the organizer copy (tag does not move). */
-                const char *mstat = sched_process_reply(store, ical);
-                if (mstat && strcmp(mstat, "2.0") == 0) {
-                    dav_response_add_header(resp, "SCHEDULE-STATUS", "2.0;\"Success\"");
-                    filed = true;
-                    continue;
-                }
-                /* no matching copy: still file the reply in the
-                 * organizer inbox, as before */
+                const char *mstat = sched_process_reply(org_store, ical);
+                (void)mstat;
                 dav_response_add_header(resp, "SCHEDULE-STATUS", "2.0;\"Success\"");
-                filed = true;
+                if (org_store == store)
+                    filed = true; /* filed into this inbox below */
+                else
+                    sched_file_inbox(org_store, uid, req->body, req->body_len);
             } else if (org) {
                 char hv[600];
                 snprintf(hv, sizeof(hv), "5.3;\"No scheduling transport for %s\"", org);
@@ -4317,37 +4573,31 @@ static dav_err_t handle_post(dav_store_t *store, const dav_request_t *req, dav_r
                 }
                 filed = true;
             } else {
-                char hv[600];
-                snprintf(hv, sizeof(hv), "5.3;\"No scheduling transport for %s\"", a);
-                dav_response_add_header(resp, "SCHEDULE-STATUS", hv);
+                /* Cross-principal: process into the sibling
+                 * principal's store and file its inbox copy. */
+                dav_store_t *sib = sched_sibling(store, a);
+                if (sib) {
+                    char saddr[320];
+                    sched_local_addr_for(sib, saddr, sizeof(saddr));
+                    /* Calendar placement is best-effort (auto-
+                     * schedule); delivery to the sibling inbox is
+                     * the transport act itself (Sec. 4.1), so a
+                     * resolved sibling always files + 2.0. */
+                    (void)sched_process_attendee_request(sib, ical, req->body, req->body_len, saddr,
+                                                         is_cancel);
+                    dav_response_add_header(resp, "SCHEDULE-STATUS", "2.0;\"Success\"");
+                    sched_file_inbox(sib, uid, req->body, req->body_len);
+                } else {
+                    char hv[600];
+                    snprintf(hv, sizeof(hv), "5.3;\"No scheduling transport for %s\"", a);
+                    dav_response_add_header(resp, "SCHEDULE-STATUS", hv);
+                }
             }
         }
         (void)org;
     }
-    if (filed && uid) {
-        /* File a copy into /inbox under a UID-derived name (chars
-           outside [A-Za-z0-9._-] become '-'). Same-UID re-delivery
-           overwrites, matching scheduling-object replacement. */
-        char name[300];
-        size_t ni = 0;
-        const char *pre = "sched-";
-        while (*pre)
-            name[ni++] = *pre++;
-        for (const char *p = uid; *p && ni < sizeof(name) - 5; p++) {
-            char c = *p;
-            name[ni++] = (isalnum((unsigned char)c) || c == '.' || c == '_' || c == '-') ? c : '-';
-        }
-        const char *suf = ".ics";
-        memcpy(name + ni, suf, 4);
-        ni += 4;
-        name[ni] = 0;
-        char ipath[DAV_MAX_PATH];
-        snprintf(ipath, sizeof(ipath), "/inbox/%s", name);
-        dav_meta_t wm;
-        dav_meta_init(&wm);
-        (void)store->ops->write_new(store, ipath, req->body, req->body_len, &wm);
-        dav_meta_free(&wm);
-    }
+    if (filed && uid)
+        sched_file_inbox(store, uid, req->body, req->body_len);
     free(owner);
     ad_ical_free(ical);
     /* RFC 6638: REQUEST gets the scheduling object back in the body. */

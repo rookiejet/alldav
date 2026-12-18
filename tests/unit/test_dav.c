@@ -648,6 +648,294 @@ static void test_scheduling(void) {
     printf("scheduling ok\n");
 }
 
+/* Cross-principal scheduling delivery (RFC 6638 Sec. 4/5) on a
+ * two-principal vdir backend: alice's organizer PUT auto-schedules
+ * into bob's calendar + inbox; bob's PARTSTAT round-trip merges
+ * back into alice's copy with a stable schedule-tag; alice's
+ * outbox VFREEBUSY gathers bob's busy time; alice's DELETE removes
+ * bob's copy. Unknown local addresses still get 5.3. */
+static void test_scheduling_xuser(void) {
+    char tmpl[] = "/tmp/alldav-xusersched-XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    CHECK(dir != NULL);
+    dav_err_t err = DAV_OK;
+    dav_store_t *alice = dav_store_open_vdir(dir, "alice", &err);
+    CHECK(alice != NULL && err == DAV_OK);
+    /* bob exists as a principal (his collection-root dir), with a
+     * calendar; sibling resolution must not invent principals. */
+    dav_store_t *bob = dav_store_open_vdir(dir, "bob", &err);
+    CHECK(bob != NULL && err == DAV_OK);
+    dav_store_t *save = g_store;
+    dav_response_t r;
+    g_store = bob;
+    CHECK(do_req("PROPFIND", "/", NULL, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    dav_response_free(&r);
+    CHECK(do_req("MKCALENDAR", "/bobcal", NULL, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+
+    g_store = alice;
+    CHECK(do_req("PROPFIND", "/", NULL, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    dav_response_free(&r);
+    CHECK(do_req("MKCALENDAR", "/acal", NULL, &r) == DAV_OK);
+    CHECK(r.status == 201);
+    dav_response_free(&r);
+    /* sibling resolution: bob resolves, unknown users and remote
+     * domains do not (and must not create collection dirs) */
+    CHECK(alice->ops->sibling_for_address != NULL);
+    CHECK(alice->ops->sibling_for_address(alice, "mailto:bob@localhost") != NULL);
+    CHECK(alice->ops->sibling_for_address(alice, "mailto:mallory@localhost") == NULL);
+    CHECK(alice->ops->sibling_for_address(alice, "mailto:bob@example.com") == NULL);
+    CHECK(alice->ops->sibling_for_address(alice, "mailto:alice@localhost") == NULL);
+    {
+        char mp[512];
+        int wn = snprintf(mp, sizeof(mp), "%s/collection-root/mallory", dir);
+        CHECK(wn > 0 && wn < (int)sizeof(mp));
+        struct stat st;
+        CHECK(stat(mp, &st) != 0);
+    }
+
+    /* organizer PUT with bob as attendee: alice's copy stamps
+     * SCHEDULE-STATUS 2.0 for bob; bob's calendar + inbox receive
+     * their copies without any bob-side request */
+    const char *invite = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
+                         "BEGIN:VEVENT\r\nUID:xuser-1\r\nDTSTAMP:20261215T120000Z\r\n"
+                         "DTSTART:20990615T100000Z\r\nDTEND:20990615T110000Z\r\nSUMMARY:XU\r\n"
+                         "ORGANIZER:mailto:alice@localhost\r\n"
+                         "ATTENDEE;PARTSTAT=NEEDS-ACTION;RSVP=TRUE:mailto:bob@localhost\r\n"
+                         "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:mallory@localhost\r\n"
+                         "END:VEVENT\r\nEND:VCALENDAR\r\n";
+    put("/acal/ev.ics", invite, 201);
+    CHECK(do_req("GET", "/acal/ev.ics", NULL, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    CHECK(body_contains(&r, "mailto:bob@localhost"));
+    /* bob's row carries the 2.0 stamp; mallory's does not */
+    CHECK(body_contains(&r, "SCHEDULE-STATUS=\"2.0;Success\""));
+    dav_response_free(&r);
+
+    g_store = bob;
+    CHECK(do_req("GET", "/bobcal/sched-xuser-1.ics", NULL, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    CHECK(body_contains(&r, "UID:xuser-1"));
+    dav_response_free(&r);
+    CHECK(do_req("GET", "/inbox/sched-xuser-1.ics", NULL, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    dav_response_free(&r);
+
+    /* bob's PARTSTAT round-trip: schedule-tag must not move
+     * (RFC 6638 Sec. 3.2.10), and alice's copy absorbs ACCEPTED */
+    CHECK(do_req("GET", "/bobcal/sched-xuser-1.ics", NULL, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    const char *tag0 = NULL;
+    for (size_t i = 0; i < r.nheaders; i++)
+        if (strcmp(r.headers[i].name, "Schedule-Tag") == 0)
+            tag0 = r.headers[i].value;
+    CHECK(tag0 != NULL);
+    char tagbuf[256];
+    snprintf(tagbuf, sizeof(tagbuf), "%s", tag0);
+    char *acc_body = NULL;
+    {
+        const char *na = strstr(r.body.data, "PARTSTAT=NEEDS-ACTION");
+        CHECK(na != NULL);
+        ad_buf_t bb;
+        ad_buf_init(&bb);
+        CHECK(ad_buf_append(&bb, r.body.data, (size_t)(na - r.body.data)) == 0);
+        CHECK(ad_buf_append_str(&bb, "PARTSTAT=ACCEPTED") == 0);
+        CHECK(ad_buf_append_str(&bb, na + strlen("PARTSTAT=NEEDS-ACTION")) == 0);
+        acc_body = bb.data;
+    }
+    dav_response_free(&r);
+    {
+        char hdr[512];
+        int wn = snprintf(hdr, sizeof(hdr), "If-Schedule-Tag-Match: %s", tagbuf);
+        CHECK(wn > 0 && wn < (int)sizeof(hdr));
+        const char *hdrs[] = {hdr};
+        CHECK(do_req_h("PUT", "/bobcal/sched-xuser-1.ics", acc_body, hdrs, 1, &r) == DAV_OK);
+        CHECK(r.status == 204);
+        const char *tag1 = NULL;
+        for (size_t i = 0; i < r.nheaders; i++)
+            if (strcmp(r.headers[i].name, "Schedule-Tag") == 0)
+                tag1 = r.headers[i].value;
+        CHECK(tag1 != NULL && strcmp(tag1, tagbuf) == 0);
+        dav_response_free(&r);
+    }
+    free(acc_body);
+
+    g_store = alice;
+    CHECK(do_req("GET", "/acal/ev.ics", NULL, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    CHECK(body_contains(&r, "PARTSTAT=ACCEPTED"));
+    dav_response_free(&r);
+
+    /* cross-user freebusy via alice's outbox: bob's event inside
+     * the queried window reports busy; a remote attendee gets 3.7 */
+    const char *fb = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nMETHOD:REQUEST\r\n"
+                     "BEGIN:VFREEBUSY\r\nUID:fb-xu-1\r\nDTSTAMP:20261215T120000Z\r\n"
+                     "DTSTART:20990615T000000Z\r\nDTEND:20990616T000000Z\r\n"
+                     "ORGANIZER:mailto:alice@localhost\r\n"
+                     "ATTENDEE:mailto:bob@localhost\r\n"
+                     "ATTENDEE:mailto:mallory@localhost\r\n"
+                     "END:VFREEBUSY\r\nEND:VCALENDAR\r\n";
+    CHECK(do_req("POST", "/outbox", fb, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    CHECK(body_contains(&r, "2.0;Success"));
+    CHECK(body_contains(&r, "3.7;Invalid calendar user"));
+    CHECK(body_contains(&r, "20990615T100000Z/20990615T110000Z"));
+    dav_response_free(&r);
+
+    /* outbox REQUEST to an unknown local address: 5.3, no filing */
+    const char *req_unknown =
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nMETHOD:REQUEST\r\n"
+        "BEGIN:VEVENT\r\nUID:xu-unknown-1\r\nDTSTAMP:20261215T120000Z\r\n"
+        "DTSTART:20990615T100000Z\r\nDTEND:20990615T110000Z\r\nSUMMARY:Nope\r\n"
+        "ORGANIZER:mailto:alice@localhost\r\n"
+        "ATTENDEE:mailto:mallory@localhost\r\n"
+        "END:VEVENT\r\nEND:VCALENDAR\r\n";
+    CHECK(do_req("POST", "/outbox", req_unknown, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    bool saw53 = false;
+    for (size_t i = 0; i < r.nheaders; i++)
+        if (strcmp(r.headers[i].name, "SCHEDULE-STATUS") == 0 &&
+            strncmp(r.headers[i].value, "5.3", 3) == 0)
+            saw53 = true;
+    CHECK(saw53);
+    dav_response_free(&r);
+
+    /* outbox POST REQUEST addressed to bob (alice's outbox):
+     * processed into bob's store + inbox, 2.0 reported */
+    const char *post_req =
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nMETHOD:REQUEST\r\n"
+        "BEGIN:VEVENT\r\nUID:xu-post-1\r\nDTSTAMP:20261215T120000Z\r\n"
+        "DTSTART:20990615T100000Z\r\nDTEND:20990615T110000Z\r\nSUMMARY:Posted\r\n"
+        "ORGANIZER:mailto:alice@localhost\r\n"
+        "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:bob@localhost\r\n"
+        "END:VEVENT\r\nEND:VCALENDAR\r\n";
+    CHECK(do_req("POST", "/outbox", post_req, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    bool saw20 = false;
+    for (size_t i = 0; i < r.nheaders; i++)
+        if (strcmp(r.headers[i].name, "SCHEDULE-STATUS") == 0 &&
+            strncmp(r.headers[i].value, "2.0", 3) == 0)
+            saw20 = true;
+    CHECK(saw20);
+    dav_response_free(&r);
+    g_store = bob;
+    CHECK(do_req("GET", "/bobcal/sched-xu-post-1.ics", NULL, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    dav_response_free(&r);
+    CHECK(do_req("GET", "/inbox/sched-xu-post-1.ics", NULL, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    dav_response_free(&r);
+
+    /* outbox POST REPLY from bob merging into alice's copy: alice
+     * is the organizer but not the POSTing store's owner here --
+     * deliver the merge into alice's sibling store from bob's
+     * outbox, and file the reply in alice's inbox */
+    const char *post_reply =
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nMETHOD:REPLY\r\n"
+        "BEGIN:VEVENT\r\nUID:xu-post-1\r\nDTSTAMP:20261215T120000Z\r\n"
+        "DTSTART:20990615T100000Z\r\nDTEND:20990615T110000Z\r\nSUMMARY:Posted\r\n"
+        "ORGANIZER:mailto:alice@localhost\r\n"
+        "ATTENDEE;PARTSTAT=ACCEPTED:mailto:bob@localhost\r\n"
+        "END:VEVENT\r\nEND:VCALENDAR\r\n";
+    CHECK(do_req("POST", "/outbox", post_reply, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    dav_response_free(&r);
+    g_store = alice;
+    CHECK(do_req("GET", "/inbox/sched-xu-post-1.ics", NULL, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    dav_response_free(&r);
+
+    /* outbox POST CANCEL to bob removes his copy */
+    g_store = bob;
+    const char *post_cxl =
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nMETHOD:CANCEL\r\n"
+        "BEGIN:VEVENT\r\nUID:xu-post-1\r\nDTSTAMP:20261215T120000Z\r\n"
+        "DTSTART:20990615T100000Z\r\nDTEND:20990615T110000Z\r\nSUMMARY:Posted\r\n"
+        "ORGANIZER:mailto:alice@localhost\r\n"
+        "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:bob@localhost\r\n"
+        "END:VEVENT\r\nEND:VCALENDAR\r\n";
+    CHECK(do_req("POST", "/outbox", post_cxl, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    dav_response_free(&r);
+    CHECK(do_req("GET", "/bobcal/sched-xu-post-1.ics", NULL, &r) == DAV_OK);
+    CHECK(r.status == 404);
+    dav_response_free(&r);
+    g_store = alice;
+
+    /* deleting bob's inbox indicator must not remove his calendar
+     * copy (the inbox item is a filed message, not the copy) */
+    g_store = bob;
+    CHECK(do_req("DELETE", "/inbox/sched-xuser-1.ics", NULL, &r) == DAV_OK);
+    CHECK(r.status == 204);
+    dav_response_free(&r);
+    CHECK(do_req("GET", "/bobcal/sched-xuser-1.ics", NULL, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    dav_response_free(&r);
+
+    /* organizer DELETE propagates the CANCEL to bob's store */
+    g_store = alice;
+    CHECK(do_req("DELETE", "/acal/ev.ics", NULL, &r) == DAV_OK);
+    CHECK(r.status == 204);
+    dav_response_free(&r);
+    g_store = bob;
+    CHECK(do_req("GET", "/bobcal/sched-xuser-1.ics", NULL, &r) == DAV_OK);
+    CHECK(r.status == 404);
+    dav_response_free(&r);
+    CHECK(do_req("GET", "/inbox/sched-xuser-1.ics", NULL, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    dav_response_free(&r);
+
+    /* attendee DELETE: bob deletes his copy of a fresh invite ->
+     * alice's organizer copy is removed (organizer-sibling arm) */
+    g_store = alice;
+    const char *invite2 = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
+                          "BEGIN:VEVENT\r\nUID:xuser-2\r\nDTSTAMP:20261215T120000Z\r\n"
+                          "DTSTART:20990615T100000Z\r\nDTEND:20990615T110000Z\r\nSUMMARY:XU2\r\n"
+                          "ORGANIZER:mailto:alice@localhost\r\n"
+                          "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:bob@localhost\r\n"
+                          "END:VEVENT\r\nEND:VCALENDAR\r\n";
+    put("/acal/ev2.ics", invite2, 201);
+    g_store = bob;
+    CHECK(do_req("DELETE", "/bobcal/sched-xuser-2.ics", NULL, &r) == DAV_OK);
+    CHECK(r.status == 204);
+    dav_response_free(&r);
+    g_store = alice;
+    CHECK(do_req("GET", "/acal/ev2.ics", NULL, &r) == DAV_OK);
+    CHECK(r.status == 404);
+    dav_response_free(&r);
+
+    /* delivery to a never-discovered principal: no /inbox exists
+     * yet and carol has no calendar at all -- the inbox copy is
+     * still filed (the collection is created on demand) */
+    dav_store_t *carol = dav_store_open_vdir(dir, "carol", &err);
+    CHECK(carol != NULL && err == DAV_OK);
+    const char *invite3 = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\n"
+                          "BEGIN:VEVENT\r\nUID:xuser-3\r\nDTSTAMP:20261215T120000Z\r\n"
+                          "DTSTART:20990615T100000Z\r\nDTEND:20990615T110000Z\r\nSUMMARY:XU3\r\n"
+                          "ORGANIZER:mailto:alice@localhost\r\n"
+                          "ATTENDEE;PARTSTAT=NEEDS-ACTION:mailto:carol@localhost\r\n"
+                          "END:VEVENT\r\nEND:VCALENDAR\r\n";
+    put("/acal/ev3.ics", invite3, 201);
+    g_store = carol;
+    CHECK(do_req("GET", "/inbox/sched-xuser-3.ics", NULL, &r) == DAV_OK);
+    CHECK(r.status == 200);
+    dav_response_free(&r);
+    g_store = alice;
+    dav_store_close(carol);
+
+    g_store = save;
+    dav_store_close(alice);
+    dav_store_close(bob);
+    char cmd[512];
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
+    int rc = system(cmd);
+    (void)rc;
+    printf("scheduling xuser ok\n");
+}
+
 static void test_fs_scheduling(void) {
     /* RFC 6638 scheduling collections + typed collections on a
      * plain fs store (no owner id: discovery advertises the
@@ -8065,6 +8353,7 @@ int main(void) {
 
     test_options();
     test_scheduling();
+    test_scheduling_xuser();
     test_fs_scheduling();
     test_report_queries();
     test_report_surface2();
