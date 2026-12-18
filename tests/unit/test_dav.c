@@ -6309,7 +6309,9 @@ static void test_fs_edges3(void) {
 
     /* --- open_vdir branch errors --- */
     {
-        /* derived user root overflows 4096 -> INVALID */
+        /* derived user root overflows 4096 -> INVALID.  On
+           FreeBSD (PATH_MAX 1024) the root cannot be created and
+           open fails IO in the earlier mkdir_p instead. */
         static char longroot[4200];
         snprintf(longroot, sizeof(longroot), "/tmp/alldav-fslong-%ld", (long)getpid());
         /* land the root length in [4074, 4076]: the derived user
@@ -6320,7 +6322,11 @@ static void test_fs_edges3(void) {
             strcat(longroot, "/aa");
         dav_err_t err = DAV_OK;
         CHECK(dav_store_open_vdir(longroot, "alice", &err) == NULL);
+#if defined(__FreeBSD__)
+        CHECK(err == DAV_ERR_IO);
+#else
         CHECK(err == DAV_ERR_INVALID);
+#endif
         /* collection-root/alice as a file: uroot mkdir/open fails */
         char tmpl[] = "/tmp/alldav-fsov-XXXXXX";
         char *dir = mkdtemp(tmpl);

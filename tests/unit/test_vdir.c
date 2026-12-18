@@ -1467,20 +1467,20 @@ int main(void) {
 #endif
 
         /* mkdir_p length guard: a collection path past the fixed
-           4096 buffer fails IO.  The root is sized relative to
-           PATH_MAX so mkdir -p can create it on every platform
-           (FreeBSD's PATH_MAX is 1024, Linux's is 4096). */
+           4096 buffer fails IO.  The root length targets the 4096
+           cap directly; on FreeBSD (PATH_MAX 1024) mkdir cannot
+           create such a path at all, so the equivalent reachable
+           behaviour is that open fails IO in mkdir_p. */
         {
             char longroot[4400];
             wn = snprintf(longroot, sizeof(longroot), "%s/long2", dir2);
             CHECK(wn >= 0 && wn < (int)sizeof(longroot));
-            size_t want = (size_t)PATH_MAX - 64;
-            if (want > sizeof(longroot) - 4)
-                want = sizeof(longroot) - 4;
-            while (strlen(longroot) + 3 < want)
+            for (int i = 0; i < 1350; i++)
                 strcat(longroot, "/aa");
-            while (strlen(longroot) < want)
-                strcat(longroot, "a");
+#if defined(__FreeBSD__)
+            ad_vdir_t v3;
+            CHECK(ad_vdir_open(longroot, &v3) == AD_VDIR_ERR_IO);
+#else
             char cmd[4600];
             snprintf(cmd, sizeof(cmd), "mkdir -p '%s'", longroot);
             CHECK(system(cmd) == 0);
@@ -1490,6 +1490,7 @@ int main(void) {
             int r = ad_vdir_create_collection(&v3, "uid-uid-uid-uid-1234", "c1", "VCALENDAR", NULL);
             CHECK(r == AD_VDIR_ERR_IO);
             ad_vdir_close(&v3);
+#endif
         }
 
         /* journal_append open failure: history dir read-only */
