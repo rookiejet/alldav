@@ -1525,13 +1525,19 @@ int main(void) {
             rm_rf(dir3);
         }
         /* write_atomic_file truncation guard: collection dir just
-           under the cap, tmp path over it */
+           under the cap, tmp path over it.  On FreeBSD (PATH_MAX
+           1024) such a root cannot be created; open fails IO in
+           mkdir_p instead. */
         {
             char longroot2[4400];
             wn = snprintf(longroot2, sizeof(longroot2), "%s/long3", dir2);
             CHECK(wn >= 0 && wn < (int)sizeof(longroot2));
             for (int i = 0; i < 1341; i++)
                 strcat(longroot2, "/aa");
+#if defined(__FreeBSD__)
+            ad_vdir_t v5;
+            CHECK(ad_vdir_open(longroot2, &v5) == AD_VDIR_ERR_IO);
+#else
             char cmd[4600];
             snprintf(cmd, sizeof(cmd), "mkdir -p '%s'", longroot2);
             CHECK(system(cmd) == 0);
@@ -1540,6 +1546,7 @@ int main(void) {
             CHECK(ad_vdir_create_collection(&v5, "alice", "c1", "VCALENDAR", NULL) ==
                   AD_VDIR_ERR_IO);
             ad_vdir_close(&v5);
+#endif
         }
 #if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
         /* Slack-ladder sweeps with mmap-threshold lowering: every
