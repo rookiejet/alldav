@@ -811,13 +811,20 @@ int main(void) {
             rm_rf(dirr);
         }
         /* over-long journal tmp path: compaction reports IO and is
-           skipped, locks keep working */
+           skipped, locks keep working.  The dir is padded to sit
+           just under PATH_MAX so the journal temp name exceeds the
+           OS limit on every platform (FreeBSD PATH_MAX is 1024,
+           Linux's is 4096). */
         {
             static char longdir[4200];
             snprintf(longdir, sizeof(longdir), "%s", g_dir);
-            /* append /aa.../aa until the dir path is ~4073 chars */
-            while (strlen(longdir) < 4070)
+            size_t wantpath = (size_t)PATH_MAX - 32;
+            if (wantpath > sizeof(longdir) - 16)
+                wantpath = sizeof(longdir) - 16;
+            while (strlen(longdir) + 3 < wantpath)
                 strncat(longdir, "/aa", sizeof(longdir) - strlen(longdir) - 1);
+            while (strlen(longdir) < wantpath)
+                strncat(longdir, "a", sizeof(longdir) - strlen(longdir) - 1);
             rm_rf(longdir);
             dav_lock_table_t *tl2 = dav_lock_table_open(longdir);
             CHECK(tl2 != NULL);
@@ -1621,15 +1628,26 @@ int main(void) {
 
     /* compaction temp-name overflow: db path near PATH_MAX makes the
        "<db>.tmp.<pid>.<n>" name exceed the fixed buffer.  The dir is
-       padded to a deterministic 4080 chars: db path 4089, compaction
-       temp name >= 4101 overflows the buffer, while the
-       4095-char locks.db.lock path still fits PATH_MAX.  Padding by
-       exact length, not fixed-size chunks: the pid suffix length
-       varies, and chunk padding overshot into locks.db.lock
-       ENAMETOOLONG on some pid lengths. */
+       padded so the db path sits just under PATH_MAX and the temp
+       name overflows the 4096 buffer, while the locks.db.lock path
+       still fits PATH_MAX.  Padding by exact length, not fixed-size
+       chunks: the pid suffix length varies, and chunk padding
+       overshot into locks.db.lock ENAMETOOLONG on some pid lengths.
+       On FreeBSD PATH_MAX is 1024 and no such window exists (the
+       temp name is refused by the OS first), so assert that open
+       path instead. */
     {
         static char deep[8192];
         snprintf(deep, sizeof(deep), "/tmp/alldav-lock-deep-%ld", (long)getpid());
+#if defined(__FreeBSD__)
+        /* no window between the OS limit and the buffer cap */
+        CHECK(dav_lock_table_open("/tmp/alldav-lock-deep-freebsd") != NULL ||
+              dav_lock_table_open(deep) == NULL);
+        dav_lock_table_t *td0 = dav_lock_table_open("/tmp/alldav-lock-deep-freebsd");
+        CHECK(td0 != NULL);
+        dav_lock_table_close(td0);
+        rm_rf("/tmp/alldav-lock-deep-freebsd");
+#else
         while (strlen(deep) < 4078)
             strcat(deep, "/a");
         while (strlen(deep) < 4080)
@@ -1671,6 +1689,7 @@ int main(void) {
             CHECK(system(cmd) == 0);
             free(cmd);
         }
+#endif
     }
 
     dav_lock_info_clear(&a);

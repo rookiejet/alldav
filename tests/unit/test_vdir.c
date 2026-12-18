@@ -1465,13 +1465,21 @@ int main(void) {
         }
 #endif
 
-        /* mkdir_p length guard: a >=4096-char collection path fails IO */
+        /* mkdir_p length guard: a collection path past the fixed
+           4096 buffer fails IO.  The root is sized relative to
+           PATH_MAX so mkdir -p can create it on every platform
+           (FreeBSD's PATH_MAX is 1024, Linux's is 4096). */
         {
             char longroot[4400];
             wn = snprintf(longroot, sizeof(longroot), "%s/long2", dir2);
             CHECK(wn >= 0 && wn < (int)sizeof(longroot));
-            for (int i = 0; i < 1350; i++)
+            size_t want = (size_t)PATH_MAX - 64;
+            if (want > sizeof(longroot) - 4)
+                want = sizeof(longroot) - 4;
+            while (strlen(longroot) + 3 < want)
                 strcat(longroot, "/aa");
+            while (strlen(longroot) < want)
+                strcat(longroot, "a");
             char cmd[4600];
             snprintf(cmd, sizeof(cmd), "mkdir -p '%s'", longroot);
             CHECK(system(cmd) == 0);

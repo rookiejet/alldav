@@ -6024,19 +6024,34 @@ static void test_fs_edges2(void) {
 }
 
 static size_t sfx_count_open_fds(void) {
-    /* count entries in /proc/self/fd (excluding the scan fd itself) */
-    size_t n = 0;
+    /* Count live fds.  /proc/self/fd works on Linux; FreeBSD has
+       no procfs by default, so fall back to probing fcntl over the
+       soft-limit range (bounded; this test runs with the default
+       limit in the hundreds, and the probe stops at the first
+       run of misses past the highest live fd). */
     int dfd = open("/proc/self/fd", O_RDONLY | O_DIRECTORY);
-    if (dfd < 0)
-        return 0;
-    DIR *d = fdopendir(dfd);
-    if (!d)
-        return 0;
-    struct dirent *de;
-    while ((de = readdir(d)) != NULL)
-        if (de->d_name[0] != '.')
+    if (dfd >= 0) {
+        size_t n = 0;
+        DIR *d = fdopendir(dfd);
+        if (!d)
+            return 0;
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL)
+            if (de->d_name[0] != '.')
+                n++;
+        closedir(d);
+        return n;
+    }
+    size_t n = 0;
+    size_t misses = 0;
+    for (int fd = 0; fd < 65536; fd++) {
+        if (fcntl(fd, F_GETFD) >= 0) {
             n++;
-    closedir(d);
+            misses = 0;
+        } else if (++misses > 1024 && n > 0) {
+            break;
+        }
+    }
     return n;
 }
 

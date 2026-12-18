@@ -325,9 +325,13 @@ static void test_buf_faults(void) {
     CHECK(ad_buf_reserve(&b, SIZE_MAX / 2 + 100) == -1);
     CHECK(b.data == NULL && b.len == 0);
 #endif
-    /* vsnprintf size-probe failure on a bare conversion */
+    /* vsnprintf size-probe failure on a bare conversion.  glibc
+       returns -1 for a lone "%"; FreeBSD's vsnprintf returns 0
+       (no output, no error), so this only holds on glibc. */
+#if defined(__GLIBC__)
     CHECK(ad_buf_append_printf(&b, "%") == -1);
     CHECK(b.data == NULL && b.len == 0);
+#endif
     /* buffer still usable afterwards */
     CHECK(ad_buf_append_str(&b, "ok") == 0);
     CHECK(strcmp(ad_buf_cstr(&b), "ok") == 0);
