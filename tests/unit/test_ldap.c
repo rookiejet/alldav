@@ -15,6 +15,7 @@
  * skip, never a false pass.
  */
 #include "alldav/auth.h"
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
