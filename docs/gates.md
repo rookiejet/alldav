@@ -26,6 +26,18 @@ scripts/gate.sh --fuzz-seconds 10    # shorter fuzz bursts
 scripts/gate.sh --keep-going         # run all stages even after a failure
 ```
 
+Allocator-sensitive fixtures (the RLIMIT_AS fault-injection
+sweeps) depend on glibc allocator behaviour, which moved in 2.43
+(the `ubuntu-latest` runners now ship Ubuntu 26.04). Exercise
+them under a locally built 2.43 instead of waiting on CI:
+`scripts/glibc243-env.sh build` caches a private-prefix build
+under `~/.cache/alldav/glibc-2.43`, and after
+`eval "$(scripts/glibc243-env.sh env)"` any test binary runs
+under it via
+`$GLIBC243_LD --library-path $GLIBC243_LIBPATH ./build-gcc/test-config`.
+The full gate stays on the host libc; the 2.43 prefix is for
+reproducing and iterating allocator fixtures locally.
+
 Measured stage costs on the reference WSL host (2026-12-15): litmus
 lockbomb alone is 277 s on the h2o adapter (800k lock/unlock ops;
 the journal flock serialises cross-process ops). That is why it is
