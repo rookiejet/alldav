@@ -1008,6 +1008,35 @@ int main(void) {
                 undrain_bins(blks, nblk);
                 nblk = 0;
             }
+            /* cfg_add strdup failure (165-167): the entries array
+               (1024-byte class, kept) grows, but the section/key
+               dups die.  Trim_dup runs first and needs the same
+               32-byte chunk class as the dups (5/3/8-byte requests),
+               so drain that class, then hand back exactly two
+               blocks for trim_dup(key) and trim_dup(value); the
+               first cfg_add strdup is the allocation that fails. */
+            {
+                char pbuf[512];
+                int wn = snprintf(pbuf, sizeof(pbuf), "%s/minimal.ini", g_dir);
+                CHECK(wn >= 0 && wn < (int)sizeof(pbuf));
+                drain_bins(blks, 2000000, &nblk, 512, keep_entries, 3, &save_as);
+                sfx_cap_as(0, &save_as);
+                mallopt(M_MMAP_THRESHOLD, 4096);
+                drain_more(blks, 2000000, &nblk, 512, keep_entries, 3);
+                size_t extra0 = nblk;
+                void *q;
+                while ((q = malloc(32)) != NULL) {
+                    CHECK(nblk < 2000000);
+                    blks[nblk++] = q;
+                }
+                CHECK(nblk >= extra0 + 2);
+                free(blks[--nblk]);
+                free(blks[--nblk]);
+                CHECK(ad_config_load(pbuf, &cfg2, errbuf, 512) == AD_CFG_ERR_NOMEM && cfg2 == NULL);
+                sfx_restore_as(&save_as);
+                undrain_bins(blks, nblk);
+                nblk = 0;
+            }
             /* secret buffer malloc failure (280-283): a 60000-byte
                secret whose buffer cannot be allocated under cap */
             {
