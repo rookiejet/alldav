@@ -40,7 +40,21 @@ static void rm_rf(const char *path) {
     (void)rc;
 }
 
-#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+/* Sanitizer detection for the allocator fault-injection guards
+ * below: some toolchains (FreeBSD clang) never defined the
+ * __SANITIZE_* macros under -fsanitize, and newer clang dropped
+ * them in favour of __has_feature.  SFX_SANITIZED is set when
+ * either sanitizer is active, by whichever spelling works. */
+#ifndef __has_feature
+#define __has_feature(x) 0
+#endif
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define SFX_SANITIZED 1
+#endif
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define SFX_SANITIZED 1
+#endif
+#if defined(__GLIBC__) && !defined(SFX_SANITIZED)
 #include <malloc.h>
 /* Cap RLIMIT_AS at current VmSize + slack (arena trimmed first). */
 static void sfx_cap_as(size_t slack, struct rlimit *save) {
@@ -1336,7 +1350,7 @@ int main(void) {
             CHECK(dav_vdir_sync_token_parse(NULL, &inc, &sq, &off) == -1);
         }
 
-#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#if defined(__GLIBC__) && !defined(SFX_SANITIZED)
         /* RLIMIT_FSIZE during the atomic props save */
         {
             struct rlimit rl, save_rl;
@@ -1582,7 +1596,7 @@ int main(void) {
             ad_vdir_close(&v5);
 #endif
         }
-#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#if defined(__GLIBC__) && !defined(SFX_SANITIZED)
         /* Slack-ladder sweeps with mmap-threshold lowering: every
            allocation >= 1 KiB goes through mmap, so the RLIMIT_AS cap
            starves each call site in turn as the slack grows. */
@@ -1722,7 +1736,7 @@ int main(void) {
             CHECK(chmod(mid, 0700) == 0);
             CHECK(r == AD_VDIR_ERR_IO);
         }
-#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#if defined(__GLIBC__) && !defined(SFX_SANITIZED)
         /* fp-join allocation failures: a 100000-char href makes the
            path_join2 malloc mmap-sized, starved by a zero-slack cap */
         {
@@ -1796,7 +1810,7 @@ int main(void) {
             ad_vdir_close(&v10);
             free(slashed);
         }
-#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#if defined(__GLIBC__) && !defined(SFX_SANITIZED)
         /* Bin-drained allocation failures: holding many same-class
            blocks plus a brk filler leaves neither bin chunks nor heap
            top for the capped calls, so even sub-4096 joins fail. */
@@ -1975,7 +1989,7 @@ int main(void) {
         rm_rf(dir8);
     }
 
-#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#if defined(__GLIBC__) && !defined(SFX_SANITIZED)
     /* --- allocation-failure ladders over props/tag/token paths on a
        fresh store: every rung either succeeds or fails cleanly --- */
     {

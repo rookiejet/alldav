@@ -45,7 +45,21 @@ static void rm_rf(const char *path) {
     }
 }
 
-#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+/* Sanitizer detection for the allocator fault-injection guards
+ * below: some toolchains (FreeBSD clang) never defined the
+ * __SANITIZE_* macros under -fsanitize, and newer clang dropped
+ * them in favour of __has_feature.  SFX_SANITIZED is set when
+ * either sanitizer is active, by whichever spelling works. */
+#ifndef __has_feature
+#define __has_feature(x) 0
+#endif
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define SFX_SANITIZED 1
+#endif
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define SFX_SANITIZED 1
+#endif
+#if defined(__GLIBC__) && !defined(SFX_SANITIZED)
 #include <malloc.h>
 
 /* Cap RLIMIT_AS at current VmSize + slack (arena trimmed first so
@@ -1027,7 +1041,7 @@ int main(void) {
             dav_lock_table_close(te);
             rm_rf(dire);
         }
-#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#if defined(__GLIBC__) && !defined(SFX_SANITIZED)
         {
             /* RLIMIT_AS fault sweeps (see sfx_cap_as above main). */
             mallopt(M_MMAP_THRESHOLD, 128 * 1024);

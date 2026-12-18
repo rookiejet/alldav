@@ -6396,7 +6396,21 @@ static void test_fs_edges3(void) {
     printf("fs edges3 ok\n");
 }
 
-#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+/* Sanitizer detection for the allocator fault-injection guards
+ * below: some toolchains (FreeBSD clang) never defined the
+ * __SANITIZE_* macros under -fsanitize, and newer clang dropped
+ * them in favour of __has_feature.  SFX_SANITIZED is set when
+ * either sanitizer is active, by whichever spelling works. */
+#ifndef __has_feature
+#define __has_feature(x) 0
+#endif
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define SFX_SANITIZED 1
+#endif
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define SFX_SANITIZED 1
+#endif
+#if defined(__GLIBC__) && !defined(SFX_SANITIZED)
 #include <malloc.h>
 /* Cap RLIMIT_AS at current VmSize + slack (arena trimmed first so the
  * sweep actually starves fresh allocations). */
@@ -6520,7 +6534,7 @@ static void test_fs_edges4(void) {
         CHECK(do_req("MKCALENDAR", "/purge", NULL, &r) == DAV_OK);
         dav_response_free(&r);
 
-#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#if defined(__GLIBC__) && !defined(SFX_SANITIZED)
         /* vdir fd-PUT spool append failure under RLIMIT_AS */
         {
             char stmpl[] = "/tmp/alldav-vspool-XXXXXX";
@@ -6589,7 +6603,7 @@ static void test_fs_edges4(void) {
         (void)rc;
     }
 
-#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#if defined(__GLIBC__) && !defined(SFX_SANITIZED)
     /* --- RLIMIT_AS sweeps over the fs.c allocation-failure paths --- */
     {
         struct rlimit save;
@@ -7721,7 +7735,7 @@ static void test_report_locking_edges(void) {
     }
 }
 
-#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#if defined(__GLIBC__) && !defined(SFX_SANITIZED)
 /* fs-store allocation-failure ladders: open/stat/list/write under a
    drained heap at increasing slack rungs */
 static void test_fs_fault_ladders(void) {
@@ -8086,7 +8100,7 @@ int main(void) {
     test_fs_edges4();
     test_fs_edges5();
     test_report_locking_edges();
-#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#if defined(__GLIBC__) && !defined(SFX_SANITIZED)
     test_fs_fault_ladders();
 #endif
 

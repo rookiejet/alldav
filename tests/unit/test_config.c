@@ -16,7 +16,21 @@
         }                                                                                          \
     } while (0)
 
-#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+/* Sanitizer detection for the allocator fault-injection guards
+ * below: some toolchains (FreeBSD clang) never defined the
+ * __SANITIZE_* macros under -fsanitize, and newer clang dropped
+ * them in favour of __has_feature.  SFX_SANITIZED is set when
+ * either sanitizer is active, by whichever spelling works. */
+#ifndef __has_feature
+#define __has_feature(x) 0
+#endif
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define SFX_SANITIZED 1
+#endif
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define SFX_SANITIZED 1
+#endif
+#if defined(__GLIBC__) && !defined(SFX_SANITIZED)
 #include <fcntl.h>
 #include <malloc.h>
 #include <sys/resource.h>
@@ -871,7 +885,7 @@ int main(void) {
             CHECK(wn >= 0 && wn < (int)sizeof(body));
             CHECK(try_load("secret-empty.ini", body, &cfg2) == AD_CFG_ERR_SECRET);
         }
-#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#if defined(__GLIBC__) && !defined(SFX_SANITIZED)
         {
             struct rlimit save_as;
             char *errbuf = malloc(512);

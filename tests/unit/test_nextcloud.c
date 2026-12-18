@@ -4,7 +4,21 @@
 #include "alldav/nextcloud.h"
 #include <errno.h>
 #include <fcntl.h>
-#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+/* Sanitizer detection for the allocator fault-injection guards
+ * below: some toolchains (FreeBSD clang) never defined the
+ * __SANITIZE_* macros under -fsanitize, and newer clang dropped
+ * them in favour of __has_feature.  SFX_SANITIZED is set when
+ * either sanitizer is active, by whichever spelling works. */
+#ifndef __has_feature
+#define __has_feature(x) 0
+#endif
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define SFX_SANITIZED 1
+#endif
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define SFX_SANITIZED 1
+#endif
+#if defined(__GLIBC__) && !defined(SFX_SANITIZED)
 #include <malloc.h>
 #endif
 #include <stdio.h>
@@ -29,7 +43,7 @@ static char g_dir[256];
 
 static const dav_nextcloud_options_t g_nc = {"/remote.php/dav", "alice", 0};
 
-#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#if defined(__GLIBC__) && !defined(SFX_SANITIZED)
 /* Fault injection under an RLIMIT_AS cap: trim the arena, read the
    raw VmSize (no stdio allocation after the trim), cap at
    VmSize + slack, then sweep-drain every bin class so only the
@@ -1557,7 +1571,7 @@ int main(void) {
         dav_request_free(&req);
     }
 
-#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#if defined(__GLIBC__) && !defined(SFX_SANITIZED)
     /* --- allocation-failure fixtures: dispatch path copy, MOVE
        header-copy allocation, and slack ladders over PROPFIND and
        assembly --- */

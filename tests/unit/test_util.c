@@ -15,7 +15,21 @@
         }                                                                                          \
     } while (0)
 
-#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+/* Sanitizer detection for the allocator fault-injection guards
+ * below: some toolchains (FreeBSD clang) never defined the
+ * __SANITIZE_* macros under -fsanitize, and newer clang dropped
+ * them in favour of __has_feature.  SFX_SANITIZED is set when
+ * either sanitizer is active, by whichever spelling works. */
+#ifndef __has_feature
+#define __has_feature(x) 0
+#endif
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer)
+#define SFX_SANITIZED 1
+#endif
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define SFX_SANITIZED 1
+#endif
+#if defined(__GLIBC__) && !defined(SFX_SANITIZED)
 #include <fcntl.h>
 #include <malloc.h>
 #include <sys/resource.h>
@@ -321,9 +335,9 @@ static void test_buf_faults(void) {
        clamp-to-need break fires; the huge realloc then fails.
        (Sanitizer allocators abort on the absurd allocation size
        instead of returning NULL, so this one check is non-sanitizer
-       only; FreeBSD clang does not define __SANITIZE_* under
-       -fsanitize, hence the glibc gate as well.) */
-#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+       only; see the SFX_SANITIZED detection block at the top
+       of this file.) */
+#if defined(__GLIBC__) && !defined(SFX_SANITIZED)
     CHECK(ad_buf_reserve(&b, SIZE_MAX / 2 + 100) == -1);
     CHECK(b.data == NULL && b.len == 0);
 #endif
@@ -339,7 +353,7 @@ static void test_buf_faults(void) {
     CHECK(strcmp(ad_buf_cstr(&b), "ok") == 0);
     ad_buf_free(&b);
 
-#if defined(__GLIBC__) && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#if defined(__GLIBC__) && !defined(SFX_SANITIZED)
     {
         struct rlimit save_as;
         /* append_printf reserve failure: the formatted size needs a
