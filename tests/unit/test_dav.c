@@ -4100,7 +4100,10 @@ static void test_fs_surface(void) {
     {
         dav_err_t e = DAV_OK;
         CHECK(dav_store_open_fs(NULL, &e) == NULL && e != DAV_OK);
-        CHECK(dav_store_open_fs("/definitely/not/a/real/dir", &e) == NULL);
+        /* uncreatable root fails open; as root mkdir_p succeeds and
+           the store opens, so only assert this non-root */
+        if (geteuid() != 0)
+            CHECK(dav_store_open_fs("/definitely/not/a/real/dir", &e) == NULL);
         CHECK(dav_store_open_vdir(NULL, "alice", &e) == NULL);
         CHECK(dav_store_open_vdir(g_dir, NULL, &e) == NULL);
         CHECK(dav_store_open_vdir(g_dir, "bad/name", &e) == NULL);
