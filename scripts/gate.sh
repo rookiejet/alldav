@@ -244,8 +244,12 @@ stage_build_gcc()   { configure gcc   build-gcc && build build-gcc; }
 stage_build_clang() { configure clang build-clang && build build-clang; }
 stage_ctest()       { ctest --test-dir build-clang -j"$JOBS" --output-on-failure; }
 stage_asan() {
+    # FreeBSD's ASan runtime has no leak checker and aborts at
+    # startup when detect_leaks is enabled; run without it there.
+    asan_leaks=1
+    [ "$(uname -s)" = "FreeBSD" ] && asan_leaks=0
     configure asan build-asan && build build-asan && \
-        ASAN_OPTIONS=detect_leaks=1 ctest --test-dir build-asan -j"$JOBS" --output-on-failure
+        ASAN_OPTIONS=detect_leaks=$asan_leaks ctest --test-dir build-asan -j"$JOBS" --output-on-failure
 }
 stage_tsan() {
     configure tsan build-tsan && build build-tsan && \
