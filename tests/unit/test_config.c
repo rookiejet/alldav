@@ -898,48 +898,50 @@ int main(void) {
                 undrain_bins(blks, nblk);
                 nblk = 0;
             }
-            /* trim_dup failure (408-412): a 4000-char key makes the
-               trim_dup request (4201) land in a drained class while
-               getline's growth classes, the FILE struct chunk, and
-               the cfg calloc chunk stay available */
+            /* trim_dup failure (408-412): a 400000-char key makes the
+               trim_dup request (400001) exceed every hole the load
+               itself can produce (getline's freed growth
+               intermediates consolidate to at most 393216) and the
+               drained classes, while getline's growth classes, the
+               FILE struct chunk, and the cfg calloc chunk stay
+               available */
             {
-                const size_t keep_td[] = {1024,  2048,  4096,   8192,  16384,
-                                          32768, 65536, 131072, 262144};
-                char *longkey = malloc(200001);
+                const size_t keep_td[] = {1024,  2048,  4096,   8192,   16384,
+                                          32768, 65536, 131072, 262144, 524288};
+                char *longkey = malloc(400001);
                 CHECK(longkey != NULL);
-                memset(longkey, 'k', 200000);
-                longkey[200000] = '\0';
-                char *body2 = malloc(200300);
+                memset(longkey, 'k', 400000);
+                longkey[400000] = '\0';
+                char *body2 = malloc(400300);
                 CHECK(body2 != NULL);
-                int wn = snprintf(body2, 200300, "[storage]\n%s = /x\n", longkey);
-                CHECK(wn >= 0 && wn < 200300);
+                int wn = snprintf(body2, 400300, "[storage]\n%s = /x\n", longkey);
+                CHECK(wn >= 0 && wn < 400300);
                 char pbuf[512];
                 wn = snprintf(pbuf, sizeof(pbuf), "%s/longkey.ini", g_dir);
                 CHECK(wn >= 0 && wn < (int)sizeof(pbuf));
                 write_file(pbuf, body2, 0);
                 /* Pre-warm free chunks at getline's growth sizes so
-                   the 200000-char line parses under cap (its buffer
-                   then holds the large chunk trim_dup needs). The
-                   filler is allocated first so the warmed chunks sit
-                   below it and survive the drain's malloc_trim. */
+                   the 400000-char line parses under cap. The filler
+                   is allocated first so the warmed chunks sit below
+                   it and survive the drain's malloc_trim. */
                 mallopt(M_MMAP_THRESHOLD, 32 * 1024 * 1024);
                 char *warm_filler = malloc(4 * 1024 * 1024);
                 CHECK(warm_filler != NULL);
                 {
-                    const size_t warm[] = {1024,  2048,  4096,   8192,  16384,
-                                           32768, 65536, 131072, 262144};
+                    const size_t warm[] = {1024,  2048,  4096,   8192,   16384,
+                                           32768, 65536, 131072, 262144, 524288};
                     for (size_t wi = 0; wi < sizeof(warm) / sizeof(warm[0]); wi++) {
                         void *q = malloc(warm[wi]);
                         CHECK(q != NULL);
                         free(q);
                     }
                 }
-                drain_bins(blks, 2000000, &nblk, 512, keep_td, 9, &save_as);
+                drain_bins(blks, 2000000, &nblk, 512, keep_td, 10, &save_as);
                 sfx_cap_as(0, &save_as);
                 mallopt(M_MMAP_THRESHOLD, 4096);
-                drain_more(blks, 2000000, &nblk, 512, keep_td, 9);
-                /* Probe-hold trim_dup's exact request (200001 for
-                   the 200000-char key) until it fails, in both
+                drain_more(blks, 2000000, &nblk, 512, keep_td, 10);
+                /* Probe-hold trim_dup's exact request (400001 for
+                   the 400000-char key) until it fails, in both
                    allocation modes.  The sweep skips the keep
                    classes and never drains above 64 KiB unlisted,
                    so the large class survives to serve trim_dup;
@@ -955,13 +957,13 @@ int main(void) {
                    when the sweep already exhausted the class. */
                 mallopt(M_MMAP_THRESHOLD, 32 * 1024 * 1024);
                 for (;;) {
-                    void *q = malloc(200001);
+                    void *q = malloc(400001);
                     if (!q)
                         break;
                     CHECK(nblk < 2000000);
                     blks[nblk++] = q;
                     for (int sp = 0; sp < 8; sp++) {
-                        void *s = malloc(200001 + 4096 + (size_t)sp * 4096);
+                        void *s = malloc(400001 + 4096 + (size_t)sp * 4096);
                         if (!s)
                             break;
                         CHECK(nblk < 2000000);
@@ -970,7 +972,7 @@ int main(void) {
                 }
                 mallopt(M_MMAP_THRESHOLD, 4096);
                 for (int probe = 0; probe < 64; probe++) {
-                    void *q = malloc(200001);
+                    void *q = malloc(400001);
                     if (!q)
                         break;
                     CHECK(nblk < 2000000);
