@@ -14,12 +14,16 @@ desktop/Android clients use:
   4. Chunking v2: MKCOL uploads session, out-of-order chunk PUTs,
      MOVE .file with X-Hash - assembled bytes check.
   5. MOVE preserves oc:id; COPY regenerates it.
+  6. Bulk upload: POST /bulk multipart/related - per-file JSON
+     replies, mtime, md5/original-checksum enforcement, GET parity.
 
 Run: python3 tests/interop/nextcloud_matrix.py
 Requires: build/alldavd-standalone and build/alldavd-h2o.
 Exit 0 iff every check passes on both adapters.
 """
+import hashlib
 import http.client
+import json
 import os
 import shutil
 import subprocess
@@ -74,6 +78,26 @@ def prop_text(body, local):
         m = re.search(rf"<[^>]*:{local}/>", body)
         return None
     return m.group(1)
+
+
+def bulk_body(parts, boundary="NCBULKBOUNDARY"):
+    """Build a multipart/related body like Qt's QHttpMultiPart does:
+    CRLF framing, per-part raw headers, Content-Length framing."""
+    out = bytearray()
+    for headers, data in parts:
+        out += f"--{boundary}\r\n".encode()
+        for k, v in headers:
+            out += f"{k}: {v}\r\n".encode()
+        out += b"\r\n"
+        out += data
+        out += b"\r\n"
+    out += f"--{boundary}--\r\n".encode()
+    return bytes(out)
+
+
+def bulk_req(port, parts, boundary="NCBULKBOUNDARY"):
+    return req(port, "POST", f"{NC}/bulk", bulk_body(parts, boundary),
+               {"Content-Type": f"multipart/related; boundary={boundary}"})
 
 
 def run_adapter(label, binary, port, workdir):
@@ -177,6 +201,83 @@ def run_adapter(label, binary, port, workdir):
         check(hd.get("oc-fileid") not in (None, "", file_id),
               f"{p} COPY mints fresh OC-FileId (got {hd.get('oc-fileid')!r})")
         check(bool(chunk_id), f"{p} chunk assembly set OC-FileId")
+        # 6. bulk upload
+        data1 = b"bulk one"
+        data2 = b"bulk two!"
+        md5_1 = hashlib.md5(data1).hexdigest()
+        md5_2 = hashlib.md5(data2).hexdigest()
+        st, hd, body = bulk_req(port, [
+            ([("X-File-Path", f"{NC}/files/{USER}/bulk/sub dir/one.txt"),
+              ("X-File-Mtime", "1700000000"),
+              ("X-File-MD5", md5_1),
+              ("Content-Length", str(len(data1))),
+              ("Content-Type", "application/octet-stream")], data1),
+            ([("X-File-Path", f"{NC}/files/{USER}/bulk/two.txt"),
+              ("OC-Checksum", f"md5:{md5_2}"),
+              ("Content-Length", str(len(data2)))], data2),
+            ([("X-File-Path", f"{NC}/files/{USER}/bulk/bad.txt"),
+              ("X-File-MD5", "0" * 32),
+              ("Content-Length", str(len(data1)))], data1),
+        ])
+        check(st == 200, f"{p} bulk POST -> 200 (got {st})")
+        try:
+            reply = json.loads(body.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            reply = {}
+        if not reply and hd.get("content-encoding", "").lower() == "gzip":
+            import gzip as _gz
+
+            try:
+                reply = json.loads(_gz.decompress(body).decode("utf-8"))
+            except (ValueError, UnicodeDecodeError, OSError):
+                reply = {}
+        k1 = f"{NC}/files/{USER}/bulk/sub dir/one.txt"
+        k2 = f"{NC}/files/{USER}/bulk/two.txt"
+        k3 = f"{NC}/files/{USER}/bulk/bad.txt"
+        row1 = reply.get(k1, {})
+        row2 = reply.get(k2, {})
+        row3 = reply.get(k3, {})
+        check(row1.get("error") is False, f"{p} bulk row1 error:false (got {row1!r})")
+        check(bool(row1.get("etag")), f"{p} bulk row1 etag present")
+        check(bool(row1.get("fileid")), f"{p} bulk row1 fileid present")
+        check(row1.get("permissions") == "RGDNVW", f"{p} bulk row1 permissions")
+        check(row1.get("X-OC-MTime") == "accepted", f"{p} bulk row1 X-OC-MTime accepted")
+        check(row2.get("error") is False, f"{p} bulk row2 (OC-Checksum) ok (got {row2!r})")
+        check(row3.get("error") is True and "mismatch" in str(row3.get("message", "")),
+              f"{p} bulk row3 md5 mismatch error (got {row3!r})")
+        st, hd, body = req(port, "GET", f"{NC}/files/{USER}/bulk/sub%20dir/one.txt")
+        check(st == 200 and body == data1,
+              f"{p} bulk file1 GET content (got {st} {len(body)} bytes)")
+        st, hd, body = req(port, "GET", f"{NC}/files/{USER}/bulk/two.txt")
+        check(st == 200 and body == data2, f"{p} bulk file2 GET content (got {st})")
+        check(hd.get("oc-checksum") == f"md5:{md5_2}",
+              f"{p} bulk file2 stored OC-Checksum (got {hd.get('oc-checksum')!r})")
+        st, _, _ = req(port, "GET", f"{NC}/files/{USER}/bulk/bad.txt")
+        check(st == 404, f"{p} bulk bad file not stored (got {st})")
+        # truncated second part -> 400 with first row present
+        trunc = bulk_body([
+            ([("X-File-Path", f"{NC}/files/{USER}/bulk/ok.txt"),
+              ("X-File-MD5", hashlib.md5(b"ok").hexdigest()),
+              ("Content-Length", "2")], b"ok"),
+            ([("X-File-Path", f"{NC}/files/{USER}/bulk/ok2.txt"),
+              ("X-File-MD5", hashlib.md5(b"ok2").hexdigest()),
+              ("Content-Length", "3")], b"ok2"),
+        ])[:-10]
+        st, hd, body = req(port, "POST", f"{NC}/bulk", trunc,
+                           {"Content-Type": "multipart/related; boundary=NCBULKBOUNDARY"})
+        check(st == 400, f"{p} bulk truncated -> 400 (got {st})")
+        raw = body
+        if hd.get("content-encoding", "").lower() == "gzip":
+            import gzip as _gz2
+
+            try:
+                raw = _gz2.decompress(body)
+            except OSError:
+                raw = body
+        check(b"ok.txt" in raw and b'"error":false' in raw,
+              f"{p} bulk truncated keeps first row")
+        st, hd, _ = req(port, "GET", f"{NC}/bulk")
+        check(st == 405, f"{p} bulk GET -> 405 (got {st})")
     finally:
         proc.terminate()
         try:

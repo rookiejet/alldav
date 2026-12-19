@@ -402,11 +402,20 @@ mini-redirector when locks are disabled by config (with real LOCK on, it is
 unnecessary), trashbin/versions.
 
 Shipped so far from Tier 2: `oc:favorite` (dead prop) +
-`filter-files` REPORT (favorite rule, Depth-aware walk). Still
-deferred, each individually gated: bulk upload, comments, public
-links, trashbin/versions (fake-locker is unnecessary with real LOCK
-on, the default). Webcal subscriptions shipped as Phase 6: GET on a
-calendar collection returns the merged feed.
+`filter-files` REPORT (favorite rule, Depth-aware walk); bulk
+upload (`POST /remote.php/dav/bulk`, `multipart/related`):
+per-part `X-File-Path` writes with parent auto-creation, quota
+precheck, `X-File-MD5`/`OC-Checksum` verification (server-parser
+parity: a hash failure is a parse error), `X-OC-MTime: accepted`
+echo in the per-file JSON rows (`error`/`etag`/`fileid`/
+`permissions`), HTTP 200 with per-file error rows, 400 with the
+rows written so far on framing errors. Buffered bodies only
+(spooled `body_fd` requests answer 400 `{}`); the desktop-client
+OCS capability gate (`dav.bulkupload`) is not answered (OCS is out
+of scope). Still deferred, each individually gated: comments,
+public links, trashbin/versions (fake-locker is unnecessary with
+real LOCK on, the default). Webcal subscriptions shipped as
+Phase 6: GET on a calendar collection returns the merged feed.
 
 **Out of scope:** OCS APIs, sharing/federation, web UI, 2FA flows (app
 passwords are the integration point).

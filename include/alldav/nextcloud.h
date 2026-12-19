@@ -57,4 +57,40 @@ dav_err_t dav_nextcloud_dispatch(dav_store_t *store, const dav_request_t *req,
  * the uploads area, throttled); the sweep itself is idempotent. */
 int dav_nextcloud_sweep_uploads(dav_store_t *store, const dav_nextcloud_options_t *options);
 
+/* One bulk-upload result row (the per-file JSON object rendered for
+ * POST {mount}/bulk). All strings are owned by the caller. */
+typedef struct {
+    char *path; /* part X-File-Path verbatim (reply key) */
+    bool error;
+    char *etag; /* successful writes only */
+    char *fileid;
+    char *message; /* failures only */
+    bool mtime_ok; /* success rows only (X-OC-MTime: accepted) */
+} dav_bulk_row_t;
+
+/* Render bulk result rows as the {"<path>": {...}} JSON object into
+ * resp->body. NULL row fields render as empty strings (error rows
+ * without a message render "upload failed"). Returns 0 ok. */
+int dav_nextcloud_bulk_render(const dav_bulk_row_t *rows, size_t nrows, dav_response_t *resp);
+
+/* Bulk per-part headers notionally collected by the multipart
+ * parser. Owned strings; NULL when absent. */
+typedef struct {
+    char *x_file_path;
+    char *x_file_mtime;
+    char *x_oc_mtime;
+    char *x_file_md5;
+    char *oc_checksum;
+    char *content_length;
+    bool has_content_length;
+} dav_bulk_part_headers_t;
+
+/* Process one parsed bulk part: validate the target, verify hashes,
+ * check quota, ensure parents, write, apply mtime, persist the
+ * checksum. Appends exactly one result row to *rows (grown as
+ * needed). Returns 0 ok, -1 on allocation failure. */
+int dav_nextcloud_bulk_process_part(dav_store_t *store, const dav_nextcloud_options_t *options,
+                                    const dav_bulk_part_headers_t *ph, const char *data, size_t len,
+                                    dav_bulk_row_t **rows, size_t *nrows, size_t *cap);
+
 #endif /* ALLDAV_NEXTCLOUD_H */

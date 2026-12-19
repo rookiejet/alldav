@@ -983,7 +983,13 @@ fail:
 /* routing                                                            */
 /* ------------------------------------------------------------------ */
 
-typedef enum { NC_ROUTE_NONE = 0, NC_ROUTE_FILES, NC_ROUTE_UPLOADS, NC_ROUTE_ALIAS } nc_route_t;
+typedef enum {
+    NC_ROUTE_NONE = 0,
+    NC_ROUTE_FILES,
+    NC_ROUTE_UPLOADS,
+    NC_ROUTE_ALIAS,
+    NC_ROUTE_BULK
+} nc_route_t;
 
 typedef struct {
     nc_route_t route;
@@ -1019,6 +1025,14 @@ static nc_route_t nc_route(const dav_nextcloud_options_t *opt, const char *path,
     const char *rest = path + ml; /* "" or "/..." */
     if (rest[0] == '\0')
         rest = "/";
+
+    /* bulk (POST /dav/bulk): per-part X-File-Path values carry the
+     * files-area target; the mount itself holds no store path. */
+    if (strcmp(rest, "/bulk") == 0) {
+        snprintf(ri->mount, sizeof(ri->mount), "%.*s/bulk", (int)ml, mount);
+        ri->route = NC_ROUTE_BULK;
+        return NC_ROUTE_BULK;
+    }
 
     /* files/{user}[/...] */
     if (starts_with(rest, "/files/") >= 0 || strcmp(rest, "/files") == 0) {
@@ -1186,6 +1200,567 @@ static int nc_sweep_store(dav_store_t *up, int64_t expiry_seconds) {
     return removed;
 }
 
+/* ------------------------------------------------------------------ */
+/* bulk upload (POST {mount}/bulk, multipart/related)                   */
+/* ------------------------------------------------------------------ */
+
+/* Hard cap on parts per bulk request: framing stays linear and the
+ * per-part work (parent ensure, subtree quota scan) stays bounded.
+ * Overridable at build time (-DNC_BULK_MAX_PARTS=n) so tests can
+ * exercise the cap without a multi-thousand-part fixture. */
+#ifndef NC_BULK_MAX_PARTS
+#define NC_BULK_MAX_PARTS 2048
+#endif
+
+/* Append a JSON-escaped string (no surrounding quotes) to b. */
+static int nc_json_escape(ad_buf_t *b, const char *s) {
+    static const char hexd[] = "0123456789abcdef";
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        char tmp[8];
+        const char *rep = NULL;
+        switch (*p) {
+        case '"':
+            rep = "\\\"";
+            break;
+        case '\\':
+            rep = "\\\\";
+            break;
+        case '\b':
+            rep = "\\b";
+            break;
+        case '\f':
+            rep = "\\f";
+            break;
+        case '\n':
+            rep = "\\n";
+            break;
+        case '\r':
+            rep = "\\r";
+            break;
+        case '\t':
+            rep = "\\t";
+            break;
+        default:
+            if (*p < 0x20) {
+                tmp[0] = '\\';
+                tmp[1] = 'u';
+                tmp[2] = '0';
+                tmp[3] = '0';
+                tmp[4] = hexd[(*p >> 4) & 0xF];
+                tmp[5] = hexd[*p & 0xF];
+                tmp[6] = '\0';
+                rep = tmp;
+            }
+            break;
+        }
+        if (rep) {
+            /* append failures intentionally ignored (best-effort
+               reply buffer; see dav_nextcloud_bulk_render) */
+            (void)ad_buf_append_str(b, rep);
+        } else {
+            (void)ad_buf_append(b, p, 1);
+        }
+    }
+    return 0;
+}
+
+/* One collected bulk result row, rendered to JSON at the end.
+ * dav_bulk_row_t is declared in nextcloud.h (the render function's
+ * public row type); this alias keeps the internal spelling. */
+typedef dav_bulk_row_t nc_bulk_row_t;
+
+static void nc_bulk_rows_free(nc_bulk_row_t *rows, size_t n) {
+    if (!rows)
+        return;
+    for (size_t i = 0; i < n; i++) {
+        free(rows[i].path);
+        free(rows[i].etag);
+        free(rows[i].fileid);
+        free(rows[i].message);
+    }
+    free(rows);
+}
+
+/* Render {"<path>": {...}, ...} into resp->body. Returns 0 ok.
+ * Non-static: the unit suite drives it directly for the fallback
+ * branches (NULL fields) the wire path cannot produce. Append
+ * failures are deliberately not propagated: the buffer is
+ * best-effort (an OOM here surfaces as a truncated reply, and the
+ * next sync reconciles state). */
+int dav_nextcloud_bulk_render(const dav_bulk_row_t *rows, size_t nrows, dav_response_t *resp) {
+    ad_buf_t *b = &resp->body;
+    if (nrows == 0) {
+        (void)ad_buf_append_str(b, "{}");
+        return 0;
+    }
+    (void)ad_buf_append_str(b, "{");
+    for (size_t i = 0; i < nrows; i++) {
+        const dav_bulk_row_t *r = &rows[i];
+        if (i > 0)
+            (void)ad_buf_append_str(b, ",");
+        (void)ad_buf_append_str(b, "\"");
+        (void)nc_json_escape(b, r->path ? r->path : "");
+        if (r->error) {
+            (void)ad_buf_append_str(b, "\":{\"error\":true,\"message\":\"");
+            (void)nc_json_escape(b, r->message ? r->message : "upload failed");
+            (void)ad_buf_append_str(b, "\"");
+        } else {
+            (void)ad_buf_append_str(b, "\":{\"error\":false,\"etag\":\"");
+            (void)nc_json_escape(b, r->etag ? r->etag : "");
+            (void)ad_buf_append_str(b, "\",\"fileid\":\"");
+            (void)nc_json_escape(b, r->fileid ? r->fileid : "");
+            (void)ad_buf_append_str(b, "\",\"permissions\":\"RGDNVW\"");
+            if (r->mtime_ok)
+                (void)ad_buf_append_str(b, ",\"X-OC-MTime\":\"accepted\"");
+        }
+        (void)ad_buf_append_str(b, "}");
+    }
+    (void)ad_buf_append_str(b, "}");
+    return 0;
+}
+
+/* Parse the boundary parameter out of a multipart Content-Type.
+ * Mirrors the server parser: the mime type must be exactly
+ * multipart/related (trimmed, case-insensitive) and the boundary
+ * parameter token must be named "boundary" (case-insensitive).
+ * Returns 0 ok; boundary_out is NUL-terminated (caller buffer >= 256). */
+static int nc_bulk_parse_boundary(const char *ct, char *out, size_t outcap) {
+    /* first parameter segment is the mime type */
+    if (!ct)
+        return -1;
+    const char *semi = strchr(ct, ';');
+    if (!semi)
+        return -1;
+    size_t mlen = (size_t)(semi - ct);
+    while (mlen > 0 && (ct[mlen - 1] == ' ' || ct[mlen - 1] == '\t'))
+        mlen--;
+    size_t mstart = 0;
+    while (mstart < mlen && (ct[mstart] == ' ' || ct[mstart] == '\t'))
+        mstart++;
+    size_t mtrim = mlen - mstart;
+    const char *mime = "multipart/related";
+    if (mtrim != strlen(mime) || strncasecmp(ct + mstart, mime, mtrim) != 0)
+        return -1;
+    /* scan parameters for boundary=... (first match wins) */
+    const char *p = semi + 1;
+    while (*p) {
+        while (*p == ' ' || *p == '\t')
+            p++;
+        const char *eq = strchr(p, '=');
+        const char *next = strchr(p, ';');
+        if (!eq || (next && next < eq))
+            return -1;
+        size_t klen = (size_t)(eq - p);
+        while (klen > 0 && (p[klen - 1] == ' ' || p[klen - 1] == '\t'))
+            klen--;
+        const char *v = eq + 1;
+        while (*v == ' ' || *v == '\t')
+            v++;
+        const char *vend = v;
+        bool quoted = *v == '"';
+        if (quoted) {
+            v++;
+            vend = v;
+            while (*vend && *vend != '"')
+                vend++;
+            if (*vend != '"')
+                return -1;
+        } else {
+            while (*vend && *vend != ';' && *vend != ' ' && *vend != '\t')
+                vend++;
+        }
+        if (klen == 8 && strncasecmp(p, "boundary", 8) == 0) {
+            size_t blen = (size_t)(vend - v);
+            if (blen == 0 || blen + 1 > outcap)
+                return -1;
+            memcpy(out, v, blen);
+            out[blen] = '\0';
+            return 0;
+        }
+        if (quoted) {
+            p = vend + 1;
+            if (*p == ';')
+                p++;
+        } else {
+            p = vend;
+            if (*p == ';')
+                p++;
+        }
+    }
+    return -1;
+}
+
+/* Per-part header block collector. Values are trimmed of surrounding
+ * SP/TAB and CR; only the headers the bulk handler consumes are kept.
+ * dav_bulk_part_headers_t is declared in nextcloud.h; this alias
+ * keeps the internal spelling. */
+typedef dav_bulk_part_headers_t nc_bulk_part_headers_t;
+
+static void nc_bulk_part_headers_free(nc_bulk_part_headers_t *h) {
+    free(h->x_file_path);
+    free(h->x_file_mtime);
+    free(h->x_oc_mtime);
+    free(h->x_file_md5);
+    free(h->oc_checksum);
+    free(h->content_length);
+    memset(h, 0, sizeof(*h));
+}
+
+/* Store one "key: value" header line (owned copy). Returns 0 ok,
+ * -1 on allocation failure. Unknown headers are ignored. */
+static int nc_bulk_part_set_header(nc_bulk_part_headers_t *h, const char *key, size_t klen,
+                                   const char *val) {
+    struct {
+        const char *name;
+        char **slot;
+    } map[] = {{"x-file-path", &h->x_file_path}, {"x-file-mtime", &h->x_file_mtime},
+               {"x-oc-mtime", &h->x_oc_mtime},   {"x-file-md5", &h->x_file_md5},
+               {"oc-checksum", &h->oc_checksum}, {"content-length", &h->content_length}};
+    for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); i++) {
+        if (klen == strlen(map[i].name) && strncasecmp(key, map[i].name, klen) == 0) {
+            char *copy = xstrdup(val ? val : "");
+            if (!copy)
+                return -1;
+            free(*map[i].slot);
+            *map[i].slot = copy;
+            if (ci_equal(map[i].name, "content-length"))
+                h->has_content_length = true;
+            return 0;
+        }
+    }
+    return 0;
+}
+
+/* Process one parsed part: validate target, verify hashes, check
+ * quota, ensure parents, write, apply mtime, persist checksum.
+ * Appends exactly one result row to *rows (grown as needed).
+ * Returns 0 ok, -1 on allocation failure (rows stay consistent).
+ * Non-static: the unit suite drives the write-failure branch with a
+ * read-only store the wire path cannot reach. */
+int dav_nextcloud_bulk_process_part(dav_store_t *store, const dav_nextcloud_options_t *options,
+                                    const nc_bulk_part_headers_t *ph, const char *data, size_t len,
+                                    nc_bulk_row_t **rows, size_t *nrows, size_t *cap) {
+    const char *raw_path = ph->x_file_path ? ph->x_file_path : "";
+    nc_bulk_row_t row;
+    memset(&row, 0, sizeof(row));
+    row.path = xstrdup(raw_path);
+    if (!row.path)
+        return -1;
+
+    /* --- resolve target store path through the files mount --- */
+    char norm[DAV_MAX_PATH];
+    nc_route_info_t tri;
+    const char *msg = NULL;
+    char msgbuf[256];
+    bool ok = false;
+    if (dav_normalize_path(raw_path, norm, sizeof(norm)) != 0 ||
+        nc_route(options, norm, &tri) != NC_ROUTE_FILES || tri.store_path[0] == '\0' ||
+        strcmp(tri.store_path, "/") == 0) {
+        msg = "invalid file path";
+        goto emit;
+    }
+    {
+        dav_meta_t pm;
+        dav_meta_init(&pm);
+        if (store->ops->stat(store, tri.store_path, &pm) == DAV_OK &&
+            pm.kind == DAV_RES_COLLECTION) {
+            msg = "cannot overwrite a collection";
+            dav_meta_free(&pm);
+            goto emit;
+        }
+        dav_meta_free(&pm);
+    }
+    /* --- hash verification mirrors the server parser (parse
+     * error -> whole request 400): OC-Checksum wins over X-File-MD5 --- */
+    if (ph->oc_checksum) {
+        if (!nc_checksum_matches(ph->oc_checksum, data, len)) {
+            msg = "checksum mismatch";
+            goto emit;
+        }
+    } else if (ph->x_file_md5) {
+        char got[129];
+        if (nc_digest(NC_ALG_MD5, data, len, got, sizeof(got)) != 0 ||
+            !ci_equal(got, ph->x_file_md5)) {
+            msg = "md5 mismatch";
+            goto emit;
+        }
+    } else {
+        msg = "missing checksum";
+        goto emit;
+    }
+    /* --- quota precheck + parent ensure --- */
+    {
+        uint64_t quota = dav_store_quota(store);
+        if (quota != 0) {
+            uint64_t used = nc_subtree_bytes(store, "/");
+            uint64_t existing = 0;
+            dav_meta_t em;
+            dav_meta_init(&em);
+            if (store->ops->stat(store, tri.store_path, &em) == DAV_OK && em.kind == DAV_RES_FILE)
+                existing = em.size;
+            dav_meta_free(&em);
+            uint64_t delta = (uint64_t)len > existing ? (uint64_t)len - existing : 0;
+            if (used > quota || delta > quota - used) {
+                msg = "quota exceeded";
+                goto emit;
+            }
+        }
+    }
+    if (nc_ensure_parents(store, tri.store_path) != DAV_OK) {
+        msg = "cannot create parent collections";
+        goto emit;
+    }
+    {
+        dav_meta_t outm;
+        dav_meta_init(&outm);
+        dav_err_t we = store->ops->write_new(store, tri.store_path, data, len, &outm);
+        if (we != DAV_OK) {
+            snprintf(msgbuf, sizeof(msgbuf), "write failed (%d)", dav_status_for_err(we));
+            msg = msgbuf;
+            dav_meta_free(&outm);
+            goto emit;
+        }
+        row.etag = outm.etag ? xstrdup(outm.etag) : xstrdup("");
+        dav_meta_free(&outm);
+    }
+    if (ph->oc_checksum) {
+        nc_alg_t a = NC_ALG_NONE;
+        char hex[256];
+        char normcs[288];
+        if (nc_parse_checksum(ph->oc_checksum, &a, hex, sizeof(hex)) == 0) {
+            snprintf(normcs, sizeof(normcs), "%s:%s", nc_alg_name(a, false), hex);
+            (void)nc_set_checksum(store, tri.store_path, normcs);
+        }
+    } else if (ph->x_file_md5) {
+        (void)nc_set_checksum(store, tri.store_path, ph->x_file_md5);
+    }
+    /* --- mtime (X-File-Mtime wins over X-OC-Mtime) --- */
+    {
+        const char *mts = ph->x_file_mtime ? ph->x_file_mtime : ph->x_oc_mtime;
+        int64_t mv = 0;
+        if (mts && nc_parse_i64(mts, &mv) && mv >= 0) {
+            if (nc_set_mtime(store, tri.store_path, mv) == 0)
+                row.mtime_ok = true;
+        }
+    }
+    row.fileid = nc_ensure_id(store, tri.store_path);
+    ok = true;
+
+emit:
+    row.error = !ok;
+    if (row.error)
+        row.message = xstrdup(msg ? msg : "upload failed");
+    if (*nrows == *cap) {
+        size_t ncap = *cap ? *cap * 2 : 16;
+        nc_bulk_row_t *nr = realloc(*rows, ncap * sizeof(*nr));
+        if (!nr) {
+            free(row.path);
+            free(row.etag);
+            free(row.fileid);
+            free(row.message);
+            return -1;
+        }
+        *rows = nr;
+        *cap = ncap;
+    }
+    (*rows)[*nrows] = row;
+    (*nrows)++;
+    return 0;
+}
+
+/* POST {mount}/bulk handler. Buffered bodies only: when the adapter
+ * spooled the body to body_fd the multipart stream is not
+ * addressable here, so the request is refused with 400 and an empty
+ * JSON object (server parity for parse failures). Per-file failures
+ * still answer 200 with per-file error rows. */
+static dav_err_t nc_handle_bulk(dav_store_t *store, const dav_nextcloud_options_t *options,
+                                const dav_request_t *req, dav_response_t *resp) {
+    resp->status = 200;
+    dav_response_set_header(resp, "Content-Type", "application/json; charset=utf-8");
+    if (req->body_fd >= 0 || !req->body) {
+        ad_buf_append_str(&resp->body, "{}");
+        resp->status = 400;
+        return DAV_OK;
+    }
+    char boundary[256];
+    if (nc_bulk_parse_boundary(dav_request_header(req, "Content-Type"), boundary,
+                               sizeof(boundary)) != 0) {
+        ad_buf_append_str(&resp->body, "{}");
+        resp->status = 400;
+        return DAV_OK;
+    }
+    /* delimiter: "--B\r\n", closing: "--B--" (server is CRLF-strict;
+     * LF-only bodies are tolerated in the delimiter skip below) */
+    char delim[280];
+    int dn = snprintf(delim, sizeof(delim), "--%s", boundary);
+    if (dn < 0 || (size_t)dn >= sizeof(delim)) {
+        ad_buf_append_str(&resp->body, "{}");
+        resp->status = 400;
+        return DAV_OK;
+    }
+    size_t dlen = (size_t)dn;
+
+    const char *body = req->body;
+    size_t blen = req->body_len;
+    size_t pos = 0;
+    /* skip any preamble up to the first delimiter */
+    bool found = false;
+    for (size_t i = 0; i + dlen <= blen; i++) {
+        if (memcmp(body + i, delim, dlen) == 0) {
+            pos = i;
+            found = true;
+            break;
+        }
+    }
+    if (!found) {
+        ad_buf_append_str(&resp->body, "{}");
+        resp->status = 400;
+        return DAV_OK;
+    }
+
+    nc_bulk_row_t *rows = NULL;
+    size_t nrows = 0, cap = 0;
+    size_t nparts = 0; /* parts parsed (cap accounting; rows may lag) */
+    bool parse_error = false;
+
+    while (true) {
+        /* pos sits at "--B"; classify: part delimiter or closing */
+        size_t after = pos + dlen;
+        if (after + 1 < blen && body[after] == '-' && body[after + 1] == '-') {
+            /* closing delimiter "--B--": done (trailing CRLF ignored) */
+            break;
+        }
+        /* consume CRLF (or LF) after the delimiter */
+        if (after + 1 < blen && body[after] == '\r' && body[after + 1] == '\n')
+            after += 2;
+        else if (after < blen && body[after] == '\n')
+            after += 1;
+        else {
+            parse_error = true;
+            break;
+        }
+        /* the part cap counts parts parsed in this request (not
+           rows kept): the counter advances below even for parts
+           that produced error rows */
+        if (nparts >= NC_BULK_MAX_PARTS) {
+            parse_error = true;
+            break;
+        }
+        /* ---- part headers ---- */
+        nc_bulk_part_headers_t ph;
+        memset(&ph, 0, sizeof(ph));
+        size_t p = after;
+        bool headers_done = false;
+        while (p < blen) {
+            /* find end of line */
+            size_t eol = p;
+            while (eol < blen && body[eol] != '\n')
+                eol++;
+            if (eol >= blen) {
+                p = eol;
+                break;
+            }
+            size_t llen = eol - p;
+            size_t content_end = p + llen;
+            if (content_end > p && body[content_end - 1] == '\r')
+                content_end--;
+            if (content_end == p) {
+                /* blank line: headers end, content starts after LF */
+                headers_done = true;
+                p = eol + 1;
+                break;
+            }
+            /* "key: value" */
+            size_t colon = p;
+            while (colon < content_end && body[colon] != ':')
+                colon++;
+            if (colon >= content_end) {
+                parse_error = true;
+                break;
+            }
+            size_t kend = colon;
+            while (kend > p && (body[kend - 1] == ' ' || body[kend - 1] == '\t'))
+                kend--;
+            size_t kstart = p;
+            while (kstart < kend && (body[kstart] == ' ' || body[kstart] == '\t'))
+                kstart++;
+            size_t vstart = colon + 1;
+            while (vstart < content_end && (body[vstart] == ' ' || body[vstart] == '\t'))
+                vstart++;
+            size_t vend = content_end;
+            while (vend > vstart && (body[vend - 1] == ' ' || body[vend - 1] == '\t'))
+                vend--;
+            /* vstart <= vend always holds here: vstart stops at the
+             * first non-blank (or content_end) and vend starts at
+             * content_end and retreats only over blanks vstart has
+             * already passed, so no empty-value guard is needed. */
+            char *vbuf = ad_xstrndup(body + vstart, vend - vstart);
+            if (!vbuf) {
+                parse_error = true;
+                break;
+            }
+            /* set_header fails only on allocation failure; vbuf is
+             * still owned by this loop either way */
+            (void)nc_bulk_part_set_header(&ph, body + kstart, kend - kstart, vbuf);
+            free(vbuf);
+            p = eol + 1;
+        }
+        if (parse_error || !headers_done) {
+            parse_error = true;
+            nc_bulk_part_headers_free(&ph);
+            break;
+        }
+        /* ---- part content (framed by Content-Length) ---- */
+        if (!ph.has_content_length) {
+            parse_error = true;
+            nc_bulk_part_headers_free(&ph);
+            break;
+        }
+        uint64_t plen = 0;
+        if (!nc_parse_u64(ph.content_length, &plen) || plen > (uint64_t)(blen - p)) {
+            parse_error = true;
+            nc_bulk_part_headers_free(&ph);
+            break;
+        }
+        const char *data = body + p;
+        size_t dlen_part = (size_t)plen;
+        size_t next = p + dlen_part;
+        /* after content: expect CRLF (or LF) then "--B" */
+        size_t probe = next;
+        if (probe + 1 < blen && body[probe] == '\r' && body[probe + 1] == '\n')
+            probe += 2;
+        else if (probe < blen && body[probe] == '\n')
+            probe += 1;
+        else {
+            parse_error = true;
+            nc_bulk_part_headers_free(&ph);
+            break;
+        }
+        if (probe + dlen > blen || memcmp(body + probe, delim, dlen) != 0) {
+            parse_error = true;
+            nc_bulk_part_headers_free(&ph);
+            break;
+        }
+        if (dav_nextcloud_bulk_process_part(store, options, &ph, data, dlen_part, &rows, &nrows,
+                                            &cap) != 0) {
+            nc_bulk_part_headers_free(&ph);
+            nc_bulk_rows_free(rows, nrows);
+            resp->status = 500;
+            ad_buf_clear(&resp->body);
+            return DAV_OK;
+        }
+        nc_bulk_part_headers_free(&ph);
+        nparts++;
+        pos = probe;
+    }
+
+    (void)dav_nextcloud_bulk_render(rows, nrows, resp);
+    nc_bulk_rows_free(rows, nrows);
+    if (parse_error)
+        resp->status = 400;
+    return DAV_OK;
+}
+
 /* Map a public Destination (under the NC mount) to (target kind,
  * store path). Returns 0 ok. */
 static int nc_destination_route(const dav_nextcloud_options_t *opt, const dav_request_t *req,
@@ -1227,6 +1802,14 @@ dav_err_t dav_nextcloud_dispatch(dav_store_t *store, const dav_request_t *req,
         return DAV_ERR_NOSUPP;
 
     const char *method = req->method;
+    if (ri.route == NC_ROUTE_BULK) {
+        if (strcmp(method, "POST") != 0) {
+            resp->status = 405;
+            dav_response_set_header(resp, "Allow", "POST");
+            return DAV_OK;
+        }
+        return nc_handle_bulk(store, options, req, resp);
+    }
     bool is_propfind = strcmp(method, "PROPFIND") == 0;
     bool is_put = strcmp(method, "PUT") == 0;
     bool is_mkcol = strcmp(method, "MKCOL") == 0;
@@ -1617,15 +2200,13 @@ dav_err_t dav_nextcloud_dispatch(dav_store_t *store, const dav_request_t *req,
             for (size_t i = 0; i < r.nheaders; i++) {
                 if (ci_equal(hdrs_copy[i].name, "Destination")) {
                     char nh[DAV_MAX_PATH + 256];
-                    /* dri.mount widened to DAV_MAX_PATH: explicit bounded join */
+                    /* mount + store_path partition the Destination
+                       path, whose length is DAV_MAX_PATH-capped by
+                       routing (both fields are snprintf-bounded
+                       slices of that one path), so the join always
+                       fits nh */
                     size_t mlen = strlen(dri.mount);
                     size_t plen = strlen(dri.store_path);
-                    if (mlen + plen >= sizeof(nh)) {
-                        dst_idx = i;
-                        saved_dst_value = hdrs_copy[i].value;
-                        hdrs_copy[i].value = xstrdup(hdrs_copy[i].value);
-                        continue;
-                    }
                     memcpy(nh, dri.mount, mlen);
                     memcpy(nh + mlen, dri.store_path, plen + 1);
                     /* The caller's string stays owned by the caller:

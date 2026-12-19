@@ -10,7 +10,8 @@ server tester, the Radicale interop round-trip, the docs-sync check
 (`scripts/check_docs.py`: TODO.md/docs/README agreement), the Nextcloud
 Tier-1 client-contract matrix (`nc-matrix`) over HTTP on both adapters
 (`tests/interop/nextcloud_matrix.py`: oc: props/headers, checksums,
-chunking v2, MOVE/COPY oc:id semantics), fuzz seed-corpus replay,
+chunking v2, MOVE/COPY oc:id semantics, bulk upload), fuzz
+seed-corpus replay,
 a 60 s fuzz burst per harness, and a clang source-based
 coverage report (`llvm-cov`), blocking below per-library floors.
 The unit-level Nextcloud contract (`test-nextcloud` in ctest) pins

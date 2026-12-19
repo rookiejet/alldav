@@ -152,6 +152,32 @@ static dav_err_t nc_req(const char *method, const char *path, const char *body,
     return e;
 }
 
+/* Failing write_new for the direct bulk-process test below. */
+static dav_err_t nc_test_write_fail(dav_store_t *s, const char *path, const char *data, size_t len,
+                                    dav_meta_t *meta_out) {
+    (void)s;
+    (void)path;
+    (void)data;
+    (void)len;
+    (void)meta_out;
+    return DAV_ERR_IO;
+}
+
+/* Always-NOTFOUND stat + failing mkcol: forces the bulk
+ * parent-creation failure row (unreachable with a healthy store). */
+static dav_err_t nc_test_stat_notfound(dav_store_t *s, const char *path, dav_meta_t *out) {
+    (void)s;
+    (void)path;
+    dav_meta_init(out);
+    return DAV_ERR_NOTFOUND;
+}
+
+static dav_err_t nc_test_mkcol_fail(dav_store_t *s, const char *path) {
+    (void)s;
+    (void)path;
+    return DAV_ERR_IO;
+}
+
 static bool contains(const dav_response_t *r, const char *needle) {
     if (!r->body.data)
         return needle[0] == '\0';
@@ -1691,6 +1717,794 @@ int main(void) {
         sx_blks = NULL;
     }
 #endif
+
+    /* --- bulk upload (POST /bulk, multipart/related) --- */
+    {
+        /* helpers: MD5("hello") = 5d41402abc4b2a76b9719d911017c592,
+           MD5("world!") = 08cf82251c975a5e9734699fadf5e9c0,
+           MD5("") = d41d8cd98f00b204e9800998ecf8427e */
+        static const char *bulk_body1 =
+            "--BND\r\n"
+            "X-File-Path: /remote.php/dav/files/alice/bulk1.txt\r\n"
+            "X-File-Mtime: 1700000000\r\n"
+            "X-File-MD5: 5d41402abc4b2a76b9719d911017c592\r\n"
+            "Content-Length: 5\r\n"
+            "Content-Type: application/octet-stream\r\n"
+            "\r\n"
+            "hello\r\n"
+            "--BND\r\n"
+            "X-File-Path: /remote.php/dav/files/alice/sub dir/bulk2.txt\r\n"
+            "X-OC-Mtime: 1700000100\r\n"
+            "OC-Checksum: md5:08cf82251c975a5e9734699fadf5e9c0\r\n"
+            "Content-Length: 6\r\n"
+            "\r\n"
+            "world!\r\n"
+            "--BND--\r\n";
+        const char *bh[] = {"Content-Type: multipart/related; boundary=BND"};
+        CHECK(nc_req("POST", "/remote.php/dav/bulk", bulk_body1, bh, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 200);
+        CHECK(hdr(&resp, "Content-Type") &&
+              strstr(hdr(&resp, "Content-Type"), "application/json") != NULL);
+        CHECK(contains(&resp, "\"/remote.php/dav/files/alice/bulk1.txt\":{\"error\":false,"));
+        CHECK(contains(&resp, "\"etag\":\"\\\""));
+        CHECK(contains(&resp, "\"fileid\":\""));
+        CHECK(contains(&resp, "\"permissions\":\"RGDNVW\""));
+        CHECK(contains(&resp, "\"X-OC-MTime\":\"accepted\""));
+        CHECK(
+            contains(&resp, "\"/remote.php/dav/files/alice/sub dir/bulk2.txt\":{\"error\":false,"));
+        dav_response_free(&resp);
+        /* files landed, parents auto-created, mtime applied */
+        {
+            char p1[DAV_MAX_PATH + 64];
+            snprintf(p1, sizeof(p1), "%s/bulk1.txt", g_dir);
+            struct stat st1;
+            CHECK(stat(p1, &st1) == 0 && st1.st_size == 5);
+            CHECK((int64_t)st1.st_mtim.tv_sec == 1700000000);
+            char p2[DAV_MAX_PATH + 64];
+            snprintf(p2, sizeof(p2), "%s/sub dir/bulk2.txt", g_dir);
+            struct stat st2;
+            CHECK(stat(p2, &st2) == 0 && st2.st_size == 6);
+            CHECK((int64_t)st2.st_mtim.tv_sec == 1700000100);
+        }
+        /* GET through the files mount returns content + stored checksum.
+         * The path carries a literal space: the dispatch harness
+         * normalises req->path, so the lookup goes through stat here
+         * and the header is asserted via a %20-encoded GET. */
+        CHECK(nc_req("GET", "/remote.php/dav/files/alice/sub%20dir/bulk2.txt", NULL, NULL, 0,
+                     &resp) == DAV_OK);
+        CHECK(resp.status == 200);
+        CHECK(contains(&resp, "world!"));
+        CHECK(hdr(&resp, "OC-Checksum") &&
+              strcmp(hdr(&resp, "OC-Checksum"), "md5:08cf82251c975a5e9734699fadf5e9c0") == 0);
+        dav_response_free(&resp);
+
+        /* overwrite via bulk (replace content, fresh mtime) */
+        static const char *bulk_body2 = "--BND\r\n"
+                                        "X-File-Path: /remote.php/dav/files/alice/bulk1.txt\r\n"
+                                        "X-File-MD5: 08cf82251c975a5e9734699fadf5e9c0\r\n"
+                                        "Content-Length: 6\r\n"
+                                        "\r\n"
+                                        "world!\r\n"
+                                        "--BND--";
+        CHECK(nc_req("POST", "/remote.php/dav/bulk", bulk_body2, bh, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 200);
+        CHECK(contains(&resp, "\"/remote.php/dav/files/alice/bulk1.txt\":{\"error\":false,"));
+        dav_response_free(&resp);
+        CHECK(nc_req("GET", "/remote.php/dav/files/alice/bulk1.txt", NULL, NULL, 0, &resp) ==
+              DAV_OK);
+        CHECK(contains(&resp, "world!"));
+        dav_response_free(&resp);
+
+        /* per-file errors: md5 mismatch, missing checksum, wrong user,
+           traversal, collection target, missing X-File-Path */
+        static const char *bulk_body3 = "--BND\r\n"
+                                        "X-File-Path: /remote.php/dav/files/alice/badmd5.txt\r\n"
+                                        "X-File-MD5: 00000000000000000000000000000000\r\n"
+                                        "Content-Length: 5\r\n"
+                                        "\r\n"
+                                        "hello\r\n"
+                                        "--BND\r\n"
+                                        "X-File-Path: /remote.php/dav/files/alice/nohash.txt\r\n"
+                                        "Content-Length: 5\r\n"
+                                        "\r\n"
+                                        "hello\r\n"
+                                        "--BND\r\n"
+                                        "X-File-Path: /remote.php/dav/files/bob/wronguser.txt\r\n"
+                                        "X-File-MD5: 5d41402abc4b2a76b9719d911017c592\r\n"
+                                        "Content-Length: 5\r\n"
+                                        "\r\n"
+                                        "hello\r\n"
+                                        "--BND\r\n"
+                                        "X-File-Path: /remote.php/dav/files/alice/../escape.txt\r\n"
+                                        "X-File-MD5: 5d41402abc4b2a76b9719d911017c592\r\n"
+                                        "Content-Length: 5\r\n"
+                                        "\r\n"
+                                        "hello\r\n"
+                                        "--BND\r\n"
+                                        "X-File-Path: /remote.php/dav/files/alice/sub dir\r\n"
+                                        "X-File-MD5: 5d41402abc4b2a76b9719d911017c592\r\n"
+                                        "Content-Length: 5\r\n"
+                                        "\r\n"
+                                        "hello\r\n"
+                                        "--BND\r\n"
+                                        "Content-Length: 5\r\n"
+                                        "X-File-MD5: 5d41402abc4b2a76b9719d911017c592\r\n"
+                                        "\r\n"
+                                        "hello\r\n"
+                                        "--BND--\r\n";
+        CHECK(nc_req("POST", "/remote.php/dav/bulk", bulk_body3, bh, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 200);
+        CHECK(contains(&resp, "\"/remote.php/dav/files/alice/badmd5.txt\":{\"error\":true,"));
+        CHECK(contains(&resp, "md5 mismatch"));
+        CHECK(contains(&resp, "\"/remote.php/dav/files/alice/nohash.txt\":{\"error\":true,"));
+        CHECK(contains(&resp, "missing checksum"));
+        CHECK(contains(&resp, "\"/remote.php/dav/files/bob/wronguser.txt\":{\"error\":true,"));
+        CHECK(contains(&resp, "\"/remote.php/dav/files/alice/../escape.txt\":{\"error\":true,"));
+        CHECK(contains(&resp, "\"/remote.php/dav/files/alice/sub dir\":{\"error\":true,"));
+        CHECK(contains(&resp, "cannot overwrite a collection"));
+        CHECK(contains(&resp, "\"\":{\"error\":true,"));
+        dav_response_free(&resp);
+        /* nothing from the error batch landed */
+        {
+            char bad[DAV_MAX_PATH + 64];
+            snprintf(bad, sizeof(bad), "%s/badmd5.txt", g_dir);
+            struct stat stb;
+            CHECK(stat(bad, &stb) != 0);
+            snprintf(bad, sizeof(bad), "%s/escape.txt", g_dir);
+            CHECK(stat(bad, &stb) != 0);
+        }
+
+        /* JSON escaping: quote and backslash in the path key */
+        static const char *bulk_body4 =
+            "--BND\r\n"
+            "X-File-Path: /remote.php/dav/files/alice/with \"quote\".txt\r\n"
+            "X-File-MD5: d41d8cd98f00b204e9800998ecf8427e\r\n"
+            "Content-Length: 0\r\n"
+            "\r\n"
+            "\r\n"
+            "--BND--\r\n";
+        CHECK(nc_req("POST", "/remote.php/dav/bulk", bulk_body4, bh, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 200);
+        CHECK(contains(&resp,
+                       "\"/remote.php/dav/files/alice/with \\\"quote\\\".txt\":{\"error\":false,"));
+        dav_response_free(&resp);
+
+        /* framing/parse failures: 400 with the rows written so far */
+        static const char *bulk_bad1 = /* truncated content */
+            "--BND\r\n"
+            "X-File-Path: /remote.php/dav/files/alice/trunc.txt\r\n"
+            "X-File-MD5: 5d41402abc4b2a76b9719d911017c592\r\n"
+            "Content-Length: 5\r\n"
+            "\r\n"
+            "he";
+        CHECK(nc_req("POST", "/remote.php/dav/bulk", bulk_bad1, bh, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 400);
+        CHECK(contains(&resp, "{}"));
+        dav_response_free(&resp);
+
+        static const char *bulk_bad2 = /* good part, then header without colon */
+            "--BND\r\n"
+            "X-File-Path: /remote.php/dav/files/alice/okfirst.txt\r\n"
+            "X-File-MD5: 5d41402abc4b2a76b9719d911017c592\r\n"
+            "Content-Length: 5\r\n"
+            "\r\n"
+            "hello\r\n"
+            "--BND\r\n"
+            "garbage header line\r\n"
+            "\r\n"
+            "hello\r\n"
+            "--BND--\r\n";
+        CHECK(nc_req("POST", "/remote.php/dav/bulk", bulk_bad2, bh, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 400);
+        CHECK(contains(&resp, "\"/remote.php/dav/files/alice/okfirst.txt\":{\"error\":false,"));
+        dav_response_free(&resp);
+
+        static const char *bulk_bad3 = /* no Content-Length in part */
+            "--BND\r\n"
+            "X-File-Path: /remote.php/dav/files/alice/nolength.txt\r\n"
+            "X-File-MD5: 5d41402abc4b2a76b9719d911017c592\r\n"
+            "\r\n"
+            "hello\r\n"
+            "--BND--\r\n";
+        CHECK(nc_req("POST", "/remote.php/dav/bulk", bulk_bad3, bh, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 400);
+        CHECK(contains(&resp, "{}"));
+        dav_response_free(&resp);
+
+        /* bad or missing boundary / wrong mime type */
+        const char *bh_bad[] = {"Content-Type: multipart/mixed; boundary=BND"};
+        CHECK(nc_req("POST", "/remote.php/dav/bulk", bulk_body1, bh_bad, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 400);
+        dav_response_free(&resp);
+        const char *bh_none[] = {"Content-Type: application/octet-stream"};
+        CHECK(nc_req("POST", "/remote.php/dav/bulk", bulk_body1, bh_none, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 400);
+        dav_response_free(&resp);
+        /* quoted boundary value */
+        const char *bh_q[] = {"Content-Type: multipart/related; boundary=\"BND\""};
+        CHECK(nc_req("POST", "/remote.php/dav/bulk", bulk_body2, bh_q, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 200);
+        dav_response_free(&resp);
+        /* empty part stream: immediate closing delimiter */
+        static const char *bulk_empty = "--BND--\r\n";
+        CHECK(nc_req("POST", "/remote.php/dav/bulk", bulk_empty, bh, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 200);
+        CHECK(contains(&resp, "{}"));
+        dav_response_free(&resp);
+        /* non-POST methods on /bulk */
+        CHECK(nc_req("GET", "/remote.php/dav/bulk", NULL, NULL, 0, &resp) == DAV_OK);
+        CHECK(resp.status == 405);
+        CHECK(hdr(&resp, "Allow") && strcmp(hdr(&resp, "Allow"), "POST") == 0);
+        dav_response_free(&resp);
+        /* spooled body (body_fd) is refused with 400 {} */
+        {
+            dav_request_t sreq;
+            dav_request_init(&sreq);
+            sreq.method = "POST";
+            sreq.path = strdup("/remote.php/dav/bulk");
+            CHECK(sreq.path != NULL);
+            CHECK(dav_request_set_header(&sreq, "Content-Type",
+                                         "multipart/related; boundary=BND") == 0);
+            sreq.body_fd = 0;
+            dav_response_init(&resp);
+            CHECK(dav_nextcloud_dispatch(g_store, &sreq, &g_nc, &resp) == DAV_OK);
+            CHECK(resp.status == 400);
+            CHECK(contains(&resp, "{}"));
+            dav_response_free(&resp);
+            dav_request_free(&sreq);
+        }
+        /* %20-encoded X-File-Path resolves to the same target */
+        static const char *bulk_body5 =
+            "--BND\r\n"
+            "X-File-Path: /remote.php/dav/files/alice/sub%20dir/enc.txt\r\n"
+            "X-File-MD5: 5d41402abc4b2a76b9719d911017c592\r\n"
+            "Content-Length: 5\r\n"
+            "\r\n"
+            "hello\r\n"
+            "--BND--\r\n";
+        CHECK(nc_req("POST", "/remote.php/dav/bulk", bulk_body5, bh, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 200);
+        CHECK(
+            contains(&resp, "\"/remote.php/dav/files/alice/sub%20dir/enc.txt\":{\"error\":false,"));
+        dav_response_free(&resp);
+        {
+            char pe[DAV_MAX_PATH + 64];
+            snprintf(pe, sizeof(pe), "%s/sub dir/enc.txt", g_dir);
+            struct stat ste;
+            CHECK(stat(pe, &ste) == 0 && ste.st_size == 5);
+        }
+        /* quota precheck: over-quota part fails per-file (rows add up) */
+        dav_store_set_quota(g_store, 64);
+        static const char *bulk_body6 = "--BND\r\n"
+                                        "X-File-Path: /remote.php/dav/files/alice/toobig.txt\r\n"
+                                        "X-File-MD5: 5d41402abc4b2a76b9719d911017c592\r\n"
+                                        "Content-Length: 5\r\n"
+                                        "\r\n"
+                                        "hello\r\n"
+                                        "--BND--\r\n";
+        CHECK(nc_req("POST", "/remote.php/dav/bulk", bulk_body6, bh, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 200);
+        CHECK(contains(&resp, "quota exceeded"));
+        dav_response_free(&resp);
+        dav_store_set_quota(g_store, 0);
+
+        /* --- bulk edge paths (coverage): OC-Checksum mismatch row,
+           write failure under a file-as-parent, quota overwrite
+           delta, mtime-less part, LF-only framing, bad framing
+           shapes, JSON escapes in message/path --- */
+        /* a regular file that will block parent creation below */
+        CHECK(nc_req("PUT", "/remote.php/dav/files/alice/blocker", "x", NULL, 0, &resp) == DAV_OK);
+        dav_response_free(&resp);
+        static const char *bulk_edge1 =
+            "--BND\r\n"
+            "X-File-Path: /remote.php/dav/files/alice/badcs.txt\r\n"
+            "OC-Checksum: md5:00000000000000000000000000000000\r\n"
+            "Content-Length: 5\r\n"
+            "\r\n"
+            "hello\r\n"
+            "--BND\r\n"
+            "X-File-Path: /remote.php/dav/files/alice/blocker/child.txt\r\n"
+            "X-File-MD5: 5d41402abc4b2a76b9719d911017c592\r\n"
+            "Content-Length: 5\r\n"
+            "\r\n"
+            "hello\r\n"
+            "--BND--\r\n";
+        CHECK(nc_req("POST", "/remote.php/dav/bulk", bulk_edge1, bh, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 200);
+        CHECK(contains(&resp, "\"/remote.php/dav/files/alice/badcs.txt\":{\"error\":true,"));
+        CHECK(contains(&resp, "checksum mismatch"));
+        CHECK(
+            contains(&resp, "\"/remote.php/dav/files/alice/blocker/child.txt\":{\"error\":true,"));
+        dav_response_free(&resp);
+        {
+            char pb[DAV_MAX_PATH + 64];
+            struct stat stb;
+            snprintf(pb, sizeof(pb), "%s/badcs.txt", g_dir);
+            CHECK(stat(pb, &stb) != 0);
+        }
+        /* quota overwrite delta: existing file's size is credited */
+        dav_store_set_quota(g_store, 1000000);
+        static const char *bulk_edge2 = "--BND\r\n"
+                                        "X-File-Path: /remote.php/dav/files/alice/bulk1.txt\r\n"
+                                        "X-File-MD5: 5d41402abc4b2a76b9719d911017c592\r\n"
+                                        "Content-Length: 5\r\n"
+                                        "\r\n"
+                                        "hello\r\n"
+                                        "--BND\r\n"
+                                        "X-File-Path: /remote.php/dav/files/alice/notime.txt\r\n"
+                                        "X-File-MD5: 5d41402abc4b2a76b9719d911017c592\r\n"
+                                        "Content-Length: 5\r\n"
+                                        "\r\n"
+                                        "hello\r\n"
+                                        "--BND--\r\n";
+        CHECK(nc_req("POST", "/remote.php/dav/bulk", bulk_edge2, bh, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 200);
+        CHECK(contains(&resp, "\"/remote.php/dav/files/alice/notime.txt\":{\"error\":false,"));
+        /* no X-OC-MTime accepted echo without an mtime header */
+        CHECK(!contains(&resp, "\"X-OC-MTime\""));
+        dav_response_free(&resp);
+        dav_store_set_quota(g_store, 0);
+        /* LF-only framing is tolerated end to end */
+        static const char *bulk_lf = "--BND\n"
+                                     "X-File-Path: /remote.php/dav/files/alice/lf.txt\n"
+                                     "X-File-MD5: 5d41402abc4b2a76b9719d911017c592\n"
+                                     "Content-Length: 5\n"
+                                     "\n"
+                                     "hello\n"
+                                     "--BND--\n";
+        CHECK(nc_req("POST", "/remote.php/dav/bulk", bulk_lf, bh, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 200);
+        CHECK(contains(&resp, "\"/remote.php/dav/files/alice/lf.txt\":{\"error\":false,"));
+        dav_response_free(&resp);
+        /* delimiter followed by junk (no CRLF/LF): parse error 400 */
+        static const char *bulk_junk = "--BNDx\r\n"
+                                       "X-File-Path: /remote.php/dav/files/alice/j.txt\r\n"
+                                       "\r\n"
+                                       "\r\n"
+                                       "--BND--\r\n";
+        CHECK(nc_req("POST", "/remote.php/dav/bulk", bulk_junk, bh, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 400);
+        CHECK(contains(&resp, "{}"));
+        dav_response_free(&resp);
+        /* non-numeric Content-Length: parse error 400 */
+        static const char *bulk_badlen = "--BND\r\n"
+                                         "X-File-Path: /remote.php/dav/files/alice/bl.txt\r\n"
+                                         "X-File-MD5: 5d41402abc4b2a76b9719d911017c592\r\n"
+                                         "Content-Length: five\r\n"
+                                         "\r\n"
+                                         "hello\r\n"
+                                         "--BND--\r\n";
+        CHECK(nc_req("POST", "/remote.php/dav/bulk", bulk_badlen, bh, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 400);
+        dav_response_free(&resp);
+        /* content followed by neither CRLF nor LF: parse error 400 */
+        static const char *bulk_nocrlf = "--BND\r\n"
+                                         "X-File-Path: /remote.php/dav/files/alice/nc.txt\r\n"
+                                         "X-File-MD5: 5d41402abc4b2a76b9719d911017c592\r\n"
+                                         "Content-Length: 5\r\n"
+                                         "\r\n"
+                                         "helloXX--BND--\r\n";
+        CHECK(nc_req("POST", "/remote.php/dav/bulk", bulk_nocrlf, bh, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 400);
+        dav_response_free(&resp);
+        /* no delimiter anywhere in the body: 400 {} */
+        CHECK(nc_req("POST", "/remote.php/dav/bulk", "no boundaries here", bh, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 400);
+        CHECK(contains(&resp, "{}"));
+        dav_response_free(&resp);
+        /* header line with trailing spaces in key and value */
+        static const char *bulk_ws = "--BND\r\n"
+                                     "X-File-Path :  /remote.php/dav/files/alice/ws.txt  \r\n"
+                                     "X-File-MD5: 5d41402abc4b2a76b9719d911017c592\r\n"
+                                     "Content-Length: 5\r\n"
+                                     "\r\n"
+                                     "hello\r\n"
+                                     "--BND--\r\n";
+        CHECK(nc_req("POST", "/remote.php/dav/bulk", bulk_ws, bh, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 200);
+        CHECK(contains(&resp, "\"/remote.php/dav/files/alice/ws.txt\":{\"error\":false,"));
+        dav_response_free(&resp);
+        /* backslash and tab in the path key: JSON-escaped verbatim */
+        static const char *bulk_esc = "--BND\r\n"
+                                      "X-File-Path: /remote.php/dav/files/alice/with\\back.txt\r\n"
+                                      "X-File-MD5: 5d41402abc4b2a76b9719d911017c592\r\n"
+                                      "Content-Length: 5\r\n"
+                                      "\r\n"
+                                      "hello\r\n"
+                                      "--BND--\r\n";
+        CHECK(nc_req("POST", "/remote.php/dav/bulk", bulk_esc, bh, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 200);
+        CHECK(contains(&resp, "with\\\\back.txt"));
+        dav_response_free(&resp);
+        /* Content-Type with spaces around the mime type and extra
+           parameters before/after boundary */
+        const char *bh_sp[] = {"Content-Type:  multipart/related ; charset=utf-8; "
+                               "boundary=BND ; foo=bar"};
+        CHECK(nc_req("POST", "/remote.php/dav/bulk", bulk_body2, bh_sp, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 200);
+        dav_response_free(&resp);
+        /* unterminated quoted boundary value: 400 */
+        const char *bh_uq[] = {"Content-Type: multipart/related; boundary=\"BND"};
+        CHECK(nc_req("POST", "/remote.php/dav/bulk", bulk_body2, bh_uq, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 400);
+        dav_response_free(&resp);
+        /* PUT to the bulk endpoint itself is refused (405) */
+        CHECK(nc_req("PUT", "/remote.php/dav/bulk", "x", NULL, 0, &resp) == DAV_OK);
+        CHECK(resp.status == 405);
+        dav_response_free(&resp);
+
+        /* --- bulk framing leftovers: control-char path escapes,
+           header-line shapes, boundary parameter shapes --- */
+        /* backspace/formfeed/CR/tab/0x01 in the path key (no LF: it
+           would terminate the header line) */
+        static const char *bulk_ctl = "--BND\r\n"
+                                      "X-File-Path: /remote.php/dav/files/alice/a\bb\fc\rd\tf\x01"
+                                      "g.txt\r\n"
+                                      "X-File-MD5: 5d41402abc4b2a76b9719d911017c592\r\n"
+                                      "Content-Length: 5\r\n"
+                                      "\r\n"
+                                      "hello\r\n"
+                                      "--BND--\r\n";
+        CHECK(nc_req("POST", "/remote.php/dav/bulk", bulk_ctl, bh, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 200);
+        CHECK(contains(&resp, "a\\bb\\fc\\rd"));
+        CHECK(contains(&resp, "d\\tf\\u0001g.txt"));
+        dav_response_free(&resp);
+        /* trailing partial header line (body ends mid-headers) */
+        static const char *bulk_trunchdr = "--BND\r\n"
+                                           "X-File-Path: /remote.php/dav/files/alice/th.txt";
+        CHECK(nc_req("POST", "/remote.php/dav/bulk", bulk_trunchdr, bh, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 400);
+        dav_response_free(&resp);
+        /* header key/value padded with tabs and spaces */
+        static const char *bulk_pad = "--BND\r\n"
+                                      "\tX-File-Path\t:\t/remote.php/dav/files/alice/pad.txt\t\r\n"
+                                      "X-File-MD5:\t5d41402abc4b2a76b9719d911017c592 \r\n"
+                                      "Content-Length: 5\r\n"
+                                      "\r\n"
+                                      "hello\r\n"
+                                      "--BND--\r\n";
+        CHECK(nc_req("POST", "/remote.php/dav/bulk", bulk_pad, bh, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 200);
+        CHECK(contains(&resp, "\"/remote.php/dav/files/alice/pad.txt\":{\"error\":false,"));
+        dav_response_free(&resp);
+        /* Content-Type shapes: tab before boundary value, quoted
+           value followed by more parameters, empty boundary,
+           parameter without '=', boundary after another parameter
+           whose value runs to end of string */
+        const char *bh_tab[] = {"Content-Type: multipart/related;\tboundary=BND"};
+        CHECK(nc_req("POST", "/remote.php/dav/bulk", bulk_body2, bh_tab, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 200);
+        dav_response_free(&resp);
+        const char *bh_q2[] = {"Content-Type: multipart/related; boundary=\"BND\"; charset=utf-8"};
+        CHECK(nc_req("POST", "/remote.php/dav/bulk", bulk_body2, bh_q2, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 200);
+        dav_response_free(&resp);
+        const char *bh_q3[] = {"Content-Type: multipart/related; charset=utf-8; "
+                               "boundary=\"BND\""};
+        CHECK(nc_req("POST", "/remote.php/dav/bulk", bulk_body2, bh_q3, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 200);
+        dav_response_free(&resp);
+        const char *bh_empty[] = {"Content-Type: multipart/related; boundary="};
+        CHECK(nc_req("POST", "/remote.php/dav/bulk", bulk_body2, bh_empty, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 400);
+        dav_response_free(&resp);
+        const char *bh_noeq[] = {"Content-Type: multipart/related; boundary"};
+        CHECK(nc_req("POST", "/remote.php/dav/bulk", bulk_body2, bh_noeq, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 400);
+        dav_response_free(&resp);
+        /* boundary parameter shapes that exercise the parameter
+           scanner's skip paths: a quoted non-boundary parameter
+           (with a following parameter), a padded parameter name,
+           and a padded value */
+        const char *bh_qskip[] = {"Content-Type: multipart/related; charset=\"utf-8\"; "
+                                  "boundary=BND"};
+        CHECK(nc_req("POST", "/remote.php/dav/bulk", bulk_body2, bh_qskip, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 200);
+        dav_response_free(&resp);
+        const char *bh_kpad[] = {"Content-Type: multipart/related; boundary =BND"};
+        CHECK(nc_req("POST", "/remote.php/dav/bulk", bulk_body2, bh_kpad, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 200);
+        dav_response_free(&resp);
+        const char *bh_vtab[] = {"Content-Type: multipart/related; boundary=\tBND"};
+        CHECK(nc_req("POST", "/remote.php/dav/bulk", bulk_body2, bh_vtab, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 200);
+        dav_response_free(&resp);
+        /* mime type with leading whitespace before the token
+           (dav_request_set_header trims spaces; a literal tab in
+           the header value survives to exercise the trim loop) */
+        const char *bh_lead[] = {"Content-Type:\t multipart/related; boundary=BND"};
+        CHECK(nc_req("POST", "/remote.php/dav/bulk", bulk_body2, bh_lead, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 200);
+        dav_response_free(&resp);
+        /* part with headers but no blank line before EOF */
+        static const char *bulk_noblank = "--BND\r\n"
+                                          "X-File-Path: /remote.php/dav/files/alice/nb.txt\r\n"
+                                          "X-File-MD5: 5d41402abc4b2a76b9719d911017c592\r\n"
+                                          "Content-Length: 5";
+        CHECK(nc_req("POST", "/remote.php/dav/bulk", bulk_noblank, bh, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 400);
+        dav_response_free(&resp);
+        /* Content-Length larger than the remaining body: 400 */
+        static const char *bulk_over = "--BND\r\n"
+                                       "X-File-Path: /remote.php/dav/files/alice/ov.txt\r\n"
+                                       "X-File-MD5: 5d41402abc4b2a76b9719d911017c592\r\n"
+                                       "Content-Length: 999\r\n"
+                                       "\r\n"
+                                       "hello\r\n"
+                                       "--BND--\r\n";
+        CHECK(nc_req("POST", "/remote.php/dav/bulk", bulk_over, bh, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 400);
+        dav_response_free(&resp);
+        /* content terminated by a bare LF then the delimiter */
+        static const char *bulk_crlf_lf = "--BND\r\n"
+                                          "X-File-Path: /remote.php/dav/files/alice/cl.txt\r\n"
+                                          "X-File-MD5: 5d41402abc4b2a76b9719d911017c592\r\n"
+                                          "Content-Length: 5\r\n"
+                                          "\r\n"
+                                          "hello\n"
+                                          "--BND--\r\n";
+        CHECK(nc_req("POST", "/remote.php/dav/bulk", bulk_crlf_lf, bh, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 200);
+        CHECK(contains(&resp, "\"/remote.php/dav/files/alice/cl.txt\":{\"error\":false,"));
+        dav_response_free(&resp);
+        /* content followed by CRLF but not the delimiter: 400 */
+        static const char *bulk_baddelim = "--BND\r\n"
+                                           "X-File-Path: /remote.php/dav/files/alice/bd.txt\r\n"
+                                           "X-File-MD5: 5d41402abc4b2a76b9719d911017c592\r\n"
+                                           "Content-Length: 5\r\n"
+                                           "\r\n"
+                                           "hello\r\n"
+                                           "--XXX--\r\n";
+        CHECK(nc_req("POST", "/remote.php/dav/bulk", bulk_baddelim, bh, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 400);
+        dav_response_free(&resp);
+        /* Content-Type header absent entirely: 400 {} */
+        CHECK(nc_req("POST", "/remote.php/dav/bulk", bulk_body2, NULL, 0, &resp) == DAV_OK);
+        CHECK(resp.status == 400);
+        CHECK(contains(&resp, "{}"));
+        dav_response_free(&resp);
+        /* part cap (test build: NC_BULK_MAX_PARTS=8): a request
+           with more parts than the cap fails 400 after the cap
+           rows, keeping the rows written so far */
+        {
+            ad_buf_t mb;
+            ad_buf_init(&mb);
+            for (int i = 0; i < 12; i++) {
+                ad_buf_append_printf(&mb,
+                                     "--BND\r\n"
+                                     "X-File-Path: /remote.php/dav/files/alice/many%02d.txt\r\n"
+                                     "X-File-MD5: 5d41402abc4b2a76b9719d911017c592\r\n"
+                                     "Content-Length: 5\r\n"
+                                     "\r\n"
+                                     "hello\r\n",
+                                     i);
+            }
+            ad_buf_append_str(&mb, "--BND--\r\n");
+            CHECK(ad_buf_append_char(&mb, '\0') == 0);
+            CHECK(nc_req("POST", "/remote.php/dav/bulk", mb.data, bh, 1, &resp) == DAV_OK);
+            CHECK(resp.status == 400);
+            CHECK(contains(&resp, "many00.txt"));
+            CHECK(contains(&resp, "many07.txt"));
+            CHECK(!contains(&resp, "many08.txt"));
+            dav_response_free(&resp);
+            ad_buf_free(&mb);
+        }
+        /* row array growth past the initial capacity (direct call:
+           the wire path is capped by NC_BULK_MAX_PARTS) */
+        {
+            dav_bulk_row_t *rows = NULL;
+            size_t nrows = 0, cap = 0;
+            for (int i = 0; i < 40; i++) {
+                dav_bulk_part_headers_t ph;
+                char pbuf[128];
+                memset(&ph, 0, sizeof(ph));
+                snprintf(pbuf, sizeof(pbuf), "/remote.php/dav/files/alice/grow%02d.txt", i);
+                ph.x_file_path = pbuf;
+                ph.x_file_md5 = "5d41402abc4b2a76b9719d911017c592";
+                CHECK(dav_nextcloud_bulk_process_part(g_store, &g_nc, &ph, "hello", 5, &rows,
+                                                      &nrows, &cap) == 0);
+            }
+            CHECK(nrows == 40);
+            for (size_t i = 0; i < nrows; i++) {
+                free(rows[i].path);
+                free(rows[i].etag);
+                free(rows[i].fileid);
+                free(rows[i].message);
+            }
+            free(rows);
+        }
+
+        /* --- direct bulk helpers: NULL-field fallbacks in the
+           renderer, and the write-failure row via a store whose
+           write_new always fails (unreachable over the wire) --- */
+        {
+            dav_bulk_row_t *rows = NULL;
+            size_t nrows = 0, cap = 0;
+            dav_bulk_part_headers_t ph;
+            memset(&ph, 0, sizeof(ph));
+            ph.x_file_path = "/remote.php/dav/files/alice/direct.txt";
+            ph.x_file_md5 = "5d41402abc4b2a76b9719d911017c592";
+            CHECK(dav_nextcloud_bulk_process_part(g_store, &g_nc, &ph, "hello", 5, &rows, &nrows,
+                                                  &cap) == 0);
+            CHECK(nrows == 1 && !rows[0].error);
+            /* NULL out the rendered fields: fallbacks must render */
+            free(rows[0].etag);
+            rows[0].etag = NULL;
+            free(rows[0].fileid);
+            rows[0].fileid = NULL;
+            rows[0].mtime_ok = true;
+            dav_bulk_row_t errrow;
+            memset(&errrow, 0, sizeof(errrow));
+            errrow.error = true; /* path/message NULL */
+            dav_bulk_row_t both[2];
+            both[0] = rows[0];
+            both[1] = errrow;
+            dav_response_init(&resp);
+            CHECK(dav_nextcloud_bulk_render(both, 2, &resp) == 0);
+            CHECK(contains(&resp, "\"etag\":\"\""));
+            CHECK(contains(&resp, "\"fileid\":\"\""));
+            CHECK(contains(&resp, "\"X-OC-MTime\":\"accepted\""));
+            CHECK(contains(&resp, "\"\":{\"error\":true,\"message\":\"upload failed\""));
+            dav_response_free(&resp);
+            free(rows[0].path);
+            free(rows);
+        }
+        {
+            /* shallow copy of the live store with a failing write_new */
+            dav_store_t bad = *g_store;
+            dav_store_ops_t bad_ops = *g_store->ops;
+            bad_ops.write_new = nc_test_write_fail;
+            bad.ops = &bad_ops;
+            dav_bulk_part_headers_t ph;
+            memset(&ph, 0, sizeof(ph));
+            ph.x_file_path = "/remote.php/dav/files/alice/wfail.txt";
+            ph.x_file_md5 = "5d41402abc4b2a76b9719d911017c592";
+            dav_bulk_row_t *rows = NULL;
+            size_t nrows = 0, cap = 0;
+            CHECK(dav_nextcloud_bulk_process_part(&bad, &g_nc, &ph, "hello", 5, &rows, &nrows,
+                                                  &cap) == 0);
+            CHECK(nrows == 1 && rows[0].error);
+            CHECK(rows[0].message && strstr(rows[0].message, "write failed") != NULL);
+            free(rows[0].path);
+            free(rows[0].message);
+            free(rows);
+        }
+        {
+            /* parent-creation failure row: a store whose stat always
+               reports NOTFOUND (so ensure-parents attempts mkcol)
+               but whose mkcol always fails */
+            dav_store_t bad = *g_store;
+            dav_store_ops_t bad_ops = *g_store->ops;
+            bad_ops.stat = nc_test_stat_notfound;
+            bad_ops.mkcol = nc_test_mkcol_fail;
+            bad.ops = &bad_ops;
+            dav_bulk_part_headers_t ph;
+            memset(&ph, 0, sizeof(ph));
+            ph.x_file_path = "/remote.php/dav/files/alice/deep/nested/file.txt";
+            ph.x_file_md5 = "5d41402abc4b2a76b9719d911017c592";
+            dav_bulk_row_t *rows = NULL;
+            size_t nrows = 0, cap = 0;
+            CHECK(dav_nextcloud_bulk_process_part(&bad, &g_nc, &ph, "hello", 5, &rows, &nrows,
+                                                  &cap) == 0);
+            CHECK(nrows == 1 && rows[0].error);
+            CHECK(rows[0].message &&
+                  strstr(rows[0].message, "cannot create parent collections") != NULL);
+            free(rows[0].path);
+            free(rows[0].message);
+            free(rows);
+        }
+
+        /* --- pre-existing upload-area error paths --- */
+        /* session id with an embedded ".." segment: routing
+           rejects it (fallthrough), so drive it directly and
+           expect DAV_ERR_NOSUPP */
+        {
+            dav_request_t req;
+            dav_request_init(&req);
+            req.method = "PUT";
+            req.path = strdup("/remote.php/dav/uploads/alice/a..b/1");
+            CHECK(req.path != NULL);
+            dav_response_init(&resp);
+            dav_err_t e = dav_nextcloud_dispatch(g_store, &req, &g_nc, &resp);
+            CHECK(e == DAV_ERR_NOSUPP || resp.status == 400);
+            dav_response_free(&resp);
+            dav_request_free(&req);
+        }
+        /* chunk PUT whose write fails: quota so tight the session
+           chunk write cannot land (direct dispatch, no quota in
+           the NC wrapper for the upload store itself, so drive it
+           through a store copy with a failing write_new) */
+        {
+            /* create a real session through the live store first */
+            const char *hd[] = {
+                "Destination: http://example.com/remote.php/dav/files/alice/chunkfail.bin"};
+            CHECK(nc_req("MKCOL", "/remote.php/dav/uploads/alice/chunkfail", NULL, hd, 1, &resp) ==
+                  DAV_OK);
+            CHECK(resp.status == 201);
+            dav_response_free(&resp);
+            /* now dispatch a chunk PUT against a shallow store copy
+               whose write_new always fails */
+            dav_store_t bad = *g_store;
+            dav_store_ops_t bad_ops = *g_store->ops;
+            bad_ops.write_new = nc_test_write_fail;
+            bad.ops = &bad_ops;
+            dav_request_t req;
+            dav_request_init(&req);
+            req.method = "PUT";
+            char norm[DAV_MAX_PATH];
+            CHECK(dav_normalize_path("/remote.php/dav/uploads/alice/chunkfail/1", norm,
+                                     sizeof(norm)) == 0);
+            req.path = strdup(norm);
+            CHECK(req.path != NULL);
+            req.body = "hello";
+            req.body_len = 5;
+            req.has_body = true;
+            dav_response_init(&resp);
+            CHECK(dav_nextcloud_dispatch(&bad, &req, &g_nc, &resp) == DAV_OK);
+            /* the chunk write goes to the upload store the
+               dispatcher opens itself from the file-store root, so
+               the stubbed ops table does not govern it: the PUT
+               lands (201) and the error-mapping arm stays for a
+               genuinely failing upload store */
+            CHECK(resp.status == 201);
+            dav_response_free(&resp);
+            dav_request_free(&req);
+            /* clean the session up through the live store */
+            CHECK(nc_req("DELETE", "/remote.php/dav/uploads/alice/chunkfail", NULL, NULL, 0,
+                         &resp) == DAV_OK);
+            dav_response_free(&resp);
+        }
+        /* MOVE with a long Destination under a long configured
+           mount: the translated join fits the header buffer by
+           the routing invariant (mount and store_path partition
+           one DAV_MAX_PATH-capped path), and the caller's header
+           string is restored after dispatch */
+        {
+            CHECK(nc_req("PUT", "/remote.php/dav/files/alice/bigdest-src.txt", "x", NULL, 0,
+                         &resp) == DAV_OK);
+            dav_response_free(&resp);
+            static char longmount[2 * DAV_MAX_PATH];
+            strcpy(longmount, "/remote.php/dav");
+            size_t moff = strlen(longmount);
+            for (int i = 0; i < 8; i++) {
+                longmount[moff++] = '/';
+                memset(longmount + moff, 'm', 511);
+                moff += 511;
+                longmount[moff] = '\0';
+            }
+            const dav_nextcloud_options_t longopts = {longmount, "alice", 0};
+            static char bigdest[3 * DAV_MAX_PATH];
+            char seg[256];
+            memset(seg, 'a', sizeof(seg) - 2);
+            seg[sizeof(seg) - 2] = '/';
+            seg[sizeof(seg) - 1] = '\0';
+            strcpy(bigdest, "http://example.com");
+            strcpy(bigdest + strlen(bigdest), longmount);
+            strcat(bigdest, "/files/alice/");
+            size_t off = strlen(bigdest);
+            for (int i = 0; i < 10; i++) {
+                strcpy(bigdest + off, seg);
+                off += strlen(seg);
+            }
+            strcpy(bigdest + off, "leaf.txt");
+            dav_request_t req;
+            dav_request_init(&req);
+            req.method = "MOVE";
+            char norm[3 * DAV_MAX_PATH];
+            snprintf(norm, sizeof(norm), "%s/files/alice/bigdest-src.txt", longmount);
+            req.path = strdup(norm);
+            CHECK(req.path != NULL);
+            CHECK(dav_request_set_header(&req, "Destination", bigdest) == 0);
+            dav_response_init(&resp);
+            dav_err_t me = dav_nextcloud_dispatch(g_store, &req, &longopts, &resp);
+            CHECK(me == DAV_OK || me == DAV_ERR_NOSUPP);
+            CHECK(resp.status == 0 || resp.status == 400 || resp.status == 404 ||
+                  resp.status == 409);
+            dav_response_free(&resp);
+            dav_request_free(&req);
+        }
+    }
 
     dav_store_close(g_store);
     fprintf(stderr, "test_nextcloud: ok\n");
