@@ -412,9 +412,17 @@ echo in the per-file JSON rows (`error`/`etag`/`fileid`/
 rows written so far on framing errors. Buffered bodies only
 (spooled `body_fd` requests answer 400 `{}`); the desktop-client
 OCS capability gate (`dav.bulkupload`) is not answered (OCS is out
-of scope). Still deferred, each individually gated: comments,
-public links, trashbin/versions (fake-locker is unnecessary with
-real LOCK on, the default). Webcal subscriptions shipped as
+of scope); comments endpoints (`/remote.php/dav/comments/files/
+{fileId}[/{id}]`): POST JSON -> 201 + `Content-Location`,
+`oc:filter-comments` REPORT (limit clamped 1..100, offset,
+strictly-newer datetime), PROPFIND collection/node,
+`oc:readMarker` PROPPATCH on the collection, `oc:message`
+PROPPATCH and DELETE author-only, datetime properties in the
+server's RFC 7231 serialisation; storage is a per-object NDJSON
+log under `.alldav.d/comments/` with ids as line positions (no
+file-existence check on the id). Still deferred, each
+individually gated: public links, trashbin/versions (fake-locker
+is unnecessary with real LOCK on, the default). Webcal subscriptions shipped as
 Phase 6: GET on a calendar collection returns the merged feed.
 
 **Out of scope:** OCS APIs, sharing/federation, web UI, 2FA flows (app

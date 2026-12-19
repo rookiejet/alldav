@@ -297,11 +297,11 @@ list (gate exclusions included, since they are also targets).
   publication is unblocked pending an operator decision. The DEB depends list follows the build
   host: Debian trixie's libldap2 (found on the comet soak host)
   instead of the older libldap-2.5-0.
-- **Nextcloud Tier 2** (DESIGN Sec. 10): comments, public-link
-  mounts, trashbin/versions remain. Each individually gated with
+- **Nextcloud Tier 2** (DESIGN Sec. 10): public-link mounts and
+  trashbin/versions remain. Each individually gated with
   client-contract tests. `oc:favorite` + `filter-files`, bulk
-  upload (`POST /remote.php/dav/bulk`, buffered bodies only), and
-  webcal subscriptions already shipped.
+  upload (`POST /remote.php/dav/bulk`, buffered bodies only),
+  comments endpoints, and webcal subscriptions already shipped.
 - ~~**Performance baselines.**~~ **done 2026-12-16**: dispatch
   and HTTP baselines refreshed in `docs/benchmarks.md`, including
   a same-harness Radicale 3.9.3 comparison (embedded wsgiref;

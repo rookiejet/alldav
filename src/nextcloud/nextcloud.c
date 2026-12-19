@@ -1,5 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
+#ifndef __FreeBSD__
 #define _DEFAULT_SOURCE 1
+#define _XOPEN_SOURCE 700
+#endif
 
 /*
  * Nextcloud Tier-1 file-sync compatibility (DESIGN s9-s10).
@@ -988,7 +991,8 @@ typedef enum {
     NC_ROUTE_FILES,
     NC_ROUTE_UPLOADS,
     NC_ROUTE_ALIAS,
-    NC_ROUTE_BULK
+    NC_ROUTE_BULK,
+    NC_ROUTE_COMMENTS
 } nc_route_t;
 
 typedef struct {
@@ -998,6 +1002,9 @@ typedef struct {
                                       truncate */
     char user[128];
     char upload_id[128];
+    char comment_type[64];           /* comments route: object type ("files") */
+    char comment_object[128];        /* comments route: object id segment */
+    char comment_rest[DAV_MAX_PATH]; /* comments route: tail after the object segment */
 } nc_route_info_t;
 
 /* Translate req->path (already mount-stripped by adapters? No: the
@@ -1032,6 +1039,32 @@ static nc_route_t nc_route(const dav_nextcloud_options_t *opt, const char *path,
         snprintf(ri->mount, sizeof(ri->mount), "%.*s/bulk", (int)ml, mount);
         ri->route = NC_ROUTE_BULK;
         return NC_ROUTE_BULK;
+    }
+
+    /* comments/{type}/{objectId}[/{commentId}] (Tier 2): served by
+     * nc_handle_comments from a dedicated on-disk store; the tail
+     * after the object segment is kept verbatim for id parsing. */
+    if (starts_with(rest, "/comments/") >= 0) {
+        const char *tp = rest + strlen("/comments/");
+        char type[64];
+        nc_first_segment(tp, type, sizeof(type));
+        const char *op = tp + strlen(type);
+        if (op[0] == '/') {
+            op++;
+            char object[128];
+            nc_first_segment(op, object, sizeof(object));
+            const char *tail = op + strlen(object);
+            if (object[0] && strlen(object) == strlen(op) - strlen(tail) &&
+                (type[0] && strcmp(type, "files") == 0)) {
+                snprintf(ri->comment_type, sizeof(ri->comment_type), "%s", type);
+                snprintf(ri->comment_object, sizeof(ri->comment_object), "%s", object);
+                snprintf(ri->comment_rest, sizeof(ri->comment_rest), "%s", tail);
+                snprintf(ri->mount, sizeof(ri->mount), "%.*s/comments/%s/%s", (int)ml, mount, type,
+                         object);
+                ri->route = NC_ROUTE_COMMENTS;
+                return NC_ROUTE_COMMENTS;
+            }
+        }
     }
 
     /* files/{user}[/...] */
@@ -1761,6 +1794,1684 @@ static dav_err_t nc_handle_bulk(dav_store_t *store, const dav_nextcloud_options_
     return DAV_OK;
 }
 
+/* ------------------------------------------------------------------ */
+/* comments (Tier 2: {mount}/comments/files/{fileId}[/{id}])           */
+/* ------------------------------------------------------------------ */
+
+/* Server parity (CommentsPlugin/CommentNode, verified against the
+ * Nextcloud server source): POST JSON -> 201 + Content-Location,
+ * oc:filter-comments REPORT -> 207 multistatus of standard
+ * D:response/D:propstat elements in the ownCloud namespace,
+ * PROPFIND collection + comment nodes, PROPPATCH oc:readMarker on
+ * the collection and oc:message on a comment (author-only),
+ * DELETE author-only. Datetimes serialise via the server's Sabre
+ * classMap override (RFC 7231 "D, d M Y H:i:s GMT"). Storage is a
+ * per-object NDJSON log at <root>/.alldav.d/comments/{type}/
+ * {object}.ndjson (line index = comment id; edits/deletes rewrite
+ * the file) plus a per-(user, object) read-marker file. The object
+ * id is keyed by our oc:id namespace; existence of the file itself
+ * is not checked (host leniency: the server 404s unknown ids). */
+
+#define NC_COMMENT_MAX_MESSAGE 1000 /* IComment::MAX_MESSAGE_LENGTH */
+
+typedef struct {
+    const char *p;
+    const char *end;
+} nc_json_t;
+
+static void nc_json_ws(nc_json_t *j) {
+    while (j->p < j->end && (*j->p == ' ' || *j->p == '\t' || *j->p == '\n' || *j->p == '\r'))
+        j->p++;
+}
+
+/* Append one code point as UTF-8. Failures are not reported (the
+ * buffer is best-effort, as in the bulk renderer). */
+static void nc_json_utf8_encode(ad_buf_t *b, unsigned cp) {
+    if (cp < 0x80) {
+        (void)ad_buf_append_char(b, (char)cp);
+    } else if (cp < 0x800) {
+        (void)ad_buf_append_char(b, (char)(0xC0 | (cp >> 6)));
+        (void)ad_buf_append_char(b, (char)(0x80 | (cp & 0x3F)));
+    } else if (cp < 0x10000) {
+        (void)ad_buf_append_char(b, (char)(0xE0 | (cp >> 12)));
+        (void)ad_buf_append_char(b, (char)(0x80 | ((cp >> 6) & 0x3F)));
+        (void)ad_buf_append_char(b, (char)(0x80 | (cp & 0x3F)));
+    } else {
+        (void)ad_buf_append_char(b, (char)(0xF0 | (cp >> 18)));
+        (void)ad_buf_append_char(b, (char)(0x80 | ((cp >> 12) & 0x3F)));
+        (void)ad_buf_append_char(b, (char)(0x80 | ((cp >> 6) & 0x3F)));
+        (void)ad_buf_append_char(b, (char)(0x80 | (cp & 0x3F)));
+    }
+}
+
+static int nc_json_hex4(nc_json_t *j, unsigned *out) {
+    if ((size_t)(j->end - j->p) < 4)
+        return -1;
+    unsigned v = 0;
+    for (int i = 0; i < 4; i++) {
+        char ch = j->p[i];
+        v <<= 4;
+        if (ch >= '0' && ch <= '9')
+            v |= (unsigned)(ch - '0');
+        else if (ch >= 'a' && ch <= 'f')
+            v |= (unsigned)(ch - 'a' + 10);
+        else if (ch >= 'A' && ch <= 'F')
+            v |= (unsigned)(ch - 'A' + 10);
+        else
+            return -1;
+    }
+    j->p += 4;
+    *out = v;
+    return 0;
+}
+
+/* Parse one JSON string into b (decoded, NUL appended). -1
+ * malformed. Append failures are best-effort OOM (as in the bulk
+ * renderer) and are not propagated. */
+static int nc_json_string(nc_json_t *j, ad_buf_t *b) {
+    if (j->p >= j->end || *j->p != '"')
+        return -1;
+    j->p++;
+    ad_buf_clear(b);
+    while (j->p < j->end) {
+        unsigned char c = (unsigned char)*j->p++;
+        if (c == '"') {
+            (void)ad_buf_append_char(b, '\0');
+            return 0;
+        }
+        if (c < 0x20)
+            return -1;
+        if (c != '\\') {
+            (void)ad_buf_append_char(b, (char)c);
+            continue;
+        }
+        if (j->p >= j->end)
+            return -1;
+        char e = *j->p++;
+        switch (e) {
+        case '"':
+            (void)ad_buf_append_char(b, '"');
+            break;
+        case '\\':
+            (void)ad_buf_append_char(b, '\\');
+            break;
+        case '/':
+            (void)ad_buf_append_char(b, '/');
+            break;
+        case 'b':
+            (void)ad_buf_append_char(b, '\b');
+            break;
+        case 'f':
+            (void)ad_buf_append_char(b, '\f');
+            break;
+        case 'n':
+            (void)ad_buf_append_char(b, '\n');
+            break;
+        case 'r':
+            (void)ad_buf_append_char(b, '\r');
+            break;
+        case 't':
+            (void)ad_buf_append_char(b, '\t');
+            break;
+        case 'u': {
+            unsigned cp;
+            if (nc_json_hex4(j, &cp) != 0)
+                return -1;
+            if (cp >= 0xD800 && cp <= 0xDBFF) {
+                if ((size_t)(j->end - (j->p)) < 2 || j->p[0] != '\\' || j->p[1] != 'u')
+                    return -1;
+                j->p += 2;
+                unsigned lo;
+                if (nc_json_hex4(j, &lo) != 0 || lo < 0xDC00 || lo > 0xDFFF)
+                    return -1;
+                cp = 0x10000 + ((cp - 0xD800) << 10) + (lo - 0xDC00);
+            } else if (cp >= 0xDC00 && cp <= 0xDFFF) {
+                cp = 0xFFFD;
+            }
+            nc_json_utf8_encode(b, cp);
+            break;
+        }
+        default:
+            return -1;
+        }
+    }
+    return -1;
+}
+
+static int nc_json_skip_value(nc_json_t *j, int depth) {
+    if (depth > 64)
+        return -1;
+    nc_json_ws(j);
+    if (j->p >= j->end)
+        return -1;
+    char c = *j->p;
+    if (c == '"') {
+        ad_buf_t tmp;
+        ad_buf_init(&tmp);
+        int rc = nc_json_string(j, &tmp);
+        ad_buf_free(&tmp);
+        return rc;
+    }
+    if (c == '{') {
+        j->p++;
+        nc_json_ws(j);
+        if (j->p < j->end && *j->p == '}') {
+            j->p++;
+            return 0;
+        }
+        for (;;) {
+            ad_buf_t tmp;
+            ad_buf_init(&tmp);
+            if (nc_json_string(j, &tmp) != 0) {
+                ad_buf_free(&tmp);
+                return -1;
+            }
+            ad_buf_free(&tmp);
+            nc_json_ws(j);
+            if (j->p >= j->end || *j->p != ':')
+                return -1;
+            j->p++;
+            if (nc_json_skip_value(j, depth + 1) != 0)
+                return -1;
+            nc_json_ws(j);
+            if (j->p >= j->end)
+                return -1;
+            if (*j->p == ',') {
+                j->p++;
+                continue;
+            }
+            if (*j->p == '}') {
+                j->p++;
+                return 0;
+            }
+            return -1;
+        }
+    }
+    if (c == '[') {
+        j->p++;
+        nc_json_ws(j);
+        if (j->p < j->end && *j->p == ']') {
+            j->p++;
+            return 0;
+        }
+        for (;;) {
+            if (nc_json_skip_value(j, depth + 1) != 0)
+                return -1;
+            nc_json_ws(j);
+            if (j->p >= j->end)
+                return -1;
+            if (*j->p == ',') {
+                j->p++;
+                continue;
+            }
+            if (*j->p == ']') {
+                j->p++;
+                return 0;
+            }
+            return -1;
+        }
+    }
+    /* literal / number: scan to the next structural delimiter */
+    const char *start = j->p;
+    while (j->p < j->end && *j->p != ',' && *j->p != '}' && *j->p != ']' && *j->p != ' ' &&
+           *j->p != '\t' && *j->p != '\n' && *j->p != '\r')
+        j->p++;
+    if (j->p == start)
+        return -1;
+    size_t n = (size_t)(j->p - start);
+    if (n == 4 && memcmp(start, "true", 4) == 0)
+        return 0;
+    if (n == 5 && memcmp(start, "false", 5) == 0)
+        return 0;
+    if (n == 4 && memcmp(start, "null", 4) == 0)
+        return 0;
+    /* number token: [-0-9.eE+] with at least one digit */
+    bool digit = false;
+    for (size_t i = 0; i < n; i++) {
+        char ch = start[i];
+        if (ch >= '0' && ch <= '9')
+            digit = true;
+        else if (ch != '-' && ch != '+' && ch != '.' && ch != 'e' && ch != 'E')
+            return -1;
+    }
+    return digit ? 0 : -1;
+}
+
+static char *nc_comment_take(ad_buf_t *b) {
+    /* b->data is non-NULL on every success path (the string parser
+     * appends its NUL terminator); NULL here means OOM. */
+    char *r = b->data;
+    b->data = NULL;
+    b->len = 0;
+    b->cap = 0;
+    return r ? r : ad_xstrdup("");
+}
+
+int dav_nextcloud_comment_json_parse(const char *data, size_t len, dav_nc_comment_t *out) {
+    if (!data || !out)
+        return -1;
+    memset(out, 0, sizeof(*out));
+    nc_json_t j = {data, data + len};
+    ad_buf_t key, val;
+    ad_buf_init(&key);
+    ad_buf_init(&val);
+    int rc = -1;
+    for (;;) {
+        nc_json_ws(&j);
+        if (j.p >= j.end || *j.p != '{')
+            break;
+        j.p++;
+        for (;;) {
+            nc_json_ws(&j);
+            if (nc_json_string(&j, &key) != 0)
+                goto done;
+            nc_json_ws(&j);
+            if (j.p >= j.end || *j.p != ':')
+                goto done;
+            j.p++;
+            nc_json_ws(&j);
+            bool known = strcmp(key.data ? key.data : "", "actorType") == 0 ||
+                         strcmp(key.data ? key.data : "", "actorId") == 0 ||
+                         strcmp(key.data ? key.data : "", "verb") == 0 ||
+                         strcmp(key.data ? key.data : "", "message") == 0;
+            bool is_creation = strcmp(key.data ? key.data : "", "creation") == 0;
+            bool is_deleted = strcmp(key.data ? key.data : "", "deleted") == 0;
+            if (is_deleted) {
+                const char *start = j.p;
+                while (j.p < j.end && *j.p != ',' && *j.p != '}')
+                    j.p++;
+                size_t n = (size_t)(j.p - start);
+                /* whitespace-tolerant "true" check */
+                while (n > 0 && (*start == ' ' || *start == '\t')) {
+                    start++;
+                    n--;
+                }
+                while (n > 0 && (start[n - 1] == ' ' || start[n - 1] == '\t'))
+                    n--;
+                if (n == 4 && memcmp(start, "true", 4) == 0)
+                    out->deleted = true;
+            } else if (known) {
+                if (nc_json_string(&j, &val) != 0)
+                    goto done;
+                char **slot = strcmp(key.data, "actorType") == 0 ? &out->actor_type
+                              : strcmp(key.data, "actorId") == 0 ? &out->actor_id
+                              : strcmp(key.data, "verb") == 0    ? &out->verb
+                                                                 : &out->message;
+                free(*slot);
+                *slot = nc_comment_take(&val);
+                if (!*slot)
+                    goto done;
+            } else if (is_creation) {
+                const char *start = j.p;
+                while (j.p < j.end && *j.p != ',' && *j.p != '}')
+                    j.p++;
+                size_t n = (size_t)(j.p - start);
+                char tmp[32];
+                if (n >= sizeof(tmp))
+                    goto done;
+                memcpy(tmp, start, n);
+                tmp[n] = '\0';
+                char *endp = NULL;
+                long long v = strtoll(tmp, &endp, 10);
+                if (endp != tmp)
+                    out->creation = (int64_t)v;
+            } else {
+                if (nc_json_skip_value(&j, 0) != 0)
+                    goto done;
+            }
+            nc_json_ws(&j);
+            if (j.p >= j.end)
+                goto done;
+            if (*j.p == ',') {
+                j.p++;
+                continue;
+            }
+            if (*j.p == '}') {
+                j.p++;
+                rc = 0;
+            }
+            break;
+        }
+        break;
+    }
+done:
+    ad_buf_free(&key);
+    ad_buf_free(&val);
+    if (rc != 0)
+        dav_nextcloud_comment_free(out);
+    return rc;
+}
+
+void dav_nextcloud_comment_free(dav_nc_comment_t *c) {
+    if (!c)
+        return;
+    free(c->actor_type);
+    free(c->actor_id);
+    free(c->verb);
+    free(c->message);
+    memset(c, 0, sizeof(*c));
+}
+
+void dav_nextcloud_comment_list_free(dav_nc_comment_t *list, size_t n) {
+    if (!list)
+        return;
+    for (size_t i = 0; i < n; i++)
+        dav_nextcloud_comment_free(&list[i]);
+    free(list);
+}
+
+/* Object/type segments double as path components under
+ * .alldav.d/comments, so both must be single safe segments. */
+static bool nc_comment_segment_ok(const char *s) {
+    if (!s || !s[0] || strlen(s) > 120)
+        return false;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        if (!((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') || (*p >= '0' && *p <= '9') ||
+              *p == '_' || *p == '-'))
+            return false;
+    }
+    return true;
+}
+
+static bool nc_comment_user_ok(const char *s) {
+    if (!s || !s[0] || strchr(s, '/') || strchr(s, '\\') || strstr(s, "..") || strlen(s) > 120)
+        return false;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++)
+        if (*p < 0x20 || *p == 0x7F)
+            return false;
+    return true;
+}
+
+/* "<root>/.alldav.d/comments" */
+static int nc_comment_dir(const dav_store_t *store, char *out, size_t outcap) {
+    const char *root = nc_store_root((dav_store_t *)store);
+    if (!root)
+        return -1;
+    int n = snprintf(out, outcap, "%s/.alldav.d/comments", root);
+    return (n < 0 || (size_t)n >= outcap) ? -1 : 0;
+}
+
+static int nc_comment_obj_path(const dav_store_t *store, const char *type, const char *object,
+                               char *out, size_t outcap) {
+    if (!nc_comment_segment_ok(type) || !nc_comment_segment_ok(object))
+        return -1;
+    char dir[DAV_MAX_PATH];
+    if (nc_comment_dir(store, dir, sizeof(dir)) != 0)
+        return -1;
+    int n = snprintf(out, outcap, "%s/%s/%s.ndjson", dir, type, object);
+    return (n < 0 || (size_t)n >= outcap) ? -1 : 0;
+}
+
+static int nc_comment_marker_path(const dav_store_t *store, const char *type, const char *object,
+                                  const char *user, char *out, size_t outcap) {
+    if (!nc_comment_segment_ok(type) || !nc_comment_segment_ok(object) || !nc_comment_user_ok(user))
+        return -1;
+    char dir[DAV_MAX_PATH];
+    if (nc_comment_dir(store, dir, sizeof(dir)) != 0)
+        return -1;
+    int n = snprintf(out, outcap, "%s/%s/%s.read/%s", dir, type, object, user);
+    return (n < 0 || (size_t)n >= outcap) ? -1 : 0;
+}
+
+static int nc_comment_mkdir_p(const char *path) {
+    char buf[DAV_MAX_PATH];
+    if (strlen(path) >= sizeof(buf))
+        return -1;
+    strcpy(buf, path);
+    for (char *p = buf + 1; *p; p++) {
+        if (*p != '/')
+            continue;
+        *p = '\0';
+        if (mkdir(buf, 0755) != 0 && errno != EEXIST)
+            return -1;
+        *p = '/';
+    }
+    return mkdir(path, 0755) == 0 || errno == EEXIST ? 0 : -1;
+}
+
+static int nc_comment_store_load_raw(dav_store_t *store, const char *type, const char *object,
+                                     dav_nc_comment_t **out, size_t *nout) {
+    *out = NULL;
+    *nout = 0;
+    char path[DAV_MAX_PATH];
+    if (nc_comment_obj_path(store, type, object, path, sizeof(path)) != 0)
+        return -1;
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return errno == ENOENT ? 0 : -1;
+    ad_buf_t data;
+    ad_buf_init(&data);
+    char chunk[8192];
+    size_t r;
+    bool ioerr = false;
+    while ((r = fread(chunk, 1, sizeof(chunk), f)) > 0)
+        if (ad_buf_append(&data, chunk, r) != 0)
+            ioerr = true;
+    if (ferror(f))
+        ioerr = true;
+    fclose(f);
+    if (ioerr) {
+        ad_buf_free(&data);
+        return -1;
+    }
+    /* Lines are the tombstone-inclusive slots: id = index + 1. Blank
+     * lines are skipped (they can only come from external damage). */
+    dav_nc_comment_t *arr = NULL;
+    size_t n = 0, cap = 0;
+    const char *p = data.data ? data.data : "";
+    size_t left = data.len;
+    while (left > 0) {
+        const char *nl = memchr(p, '\n', left);
+        size_t ll = nl ? (size_t)(nl - p) : left;
+        while (ll > 0 && p[ll - 1] == '\r')
+            ll--;
+        if (ll > 0) {
+            dav_nc_comment_t c;
+            memset(&c, 0, sizeof(c));
+            int bad = dav_nextcloud_comment_json_parse(p, ll, &c) != 0;
+            c.id = (long)n + 1;
+            if (!bad && (!c.actor_type || !c.actor_id || !c.verb || !c.message))
+                bad = 1;
+            if (!bad && n == cap) {
+                size_t nc = cap ? cap * 2 : 16;
+                dav_nc_comment_t *na = realloc(arr, nc * sizeof(*na));
+                if (!na)
+                    bad = 1;
+                else {
+                    arr = na;
+                    cap = nc;
+                }
+            }
+            if (bad) {
+                dav_nextcloud_comment_free(&c);
+                dav_nextcloud_comment_list_free(arr, n);
+                ad_buf_free(&data);
+                return -1;
+            }
+            arr[n++] = c;
+        }
+        if (!nl)
+            break;
+        p = nl + 1;
+        left = data.len - (size_t)(p - (data.data ? data.data : ""));
+    }
+    ad_buf_free(&data);
+    *out = arr;
+    *nout = n;
+    return 0;
+}
+
+static void nc_comment_serialise(ad_buf_t *b, const dav_nc_comment_t *c) {
+    char num[32];
+    (void)ad_buf_append_str(b, "{\"actorType\":\"");
+    (void)nc_json_escape(b, c->actor_type ? c->actor_type : "");
+    (void)ad_buf_append_str(b, "\",\"actorId\":\"");
+    (void)nc_json_escape(b, c->actor_id ? c->actor_id : "");
+    (void)ad_buf_append_str(b, "\",\"verb\":\"");
+    (void)nc_json_escape(b, c->verb ? c->verb : "");
+    (void)ad_buf_append_str(b, "\",\"message\":\"");
+    (void)nc_json_escape(b, c->message ? c->message : "");
+    snprintf(num, sizeof(num), "%lld", (long long)c->creation);
+    (void)ad_buf_append_str(b, "\",\"creation\":");
+    (void)ad_buf_append_str(b, num);
+    if (c->deleted)
+        (void)ad_buf_append_str(b, ",\"deleted\":true");
+    (void)ad_buf_append_str(b, "}\n");
+}
+
+static int nc_comment_store_write(dav_store_t *store, const char *type, const char *object,
+                                  const dav_nc_comment_t *list, size_t n) {
+    char path[DAV_MAX_PATH];
+    char dir[DAV_MAX_PATH];
+    char sub[DAV_MAX_PATH];
+    int sn = 0;
+    int rc = nc_comment_obj_path(store, type, object, path, sizeof(path)) != 0 ||
+                     nc_comment_dir(store, dir, sizeof(dir)) != 0
+                 ? -1
+                 : 0;
+    if (rc == 0) {
+        sn = snprintf(sub, sizeof(sub), "%s/%s", dir, type);
+        rc = sn < 0 || (size_t)sn >= sizeof(sub) || nc_comment_mkdir_p(sub) != 0 ? -1 : 0;
+    }
+    ad_buf_t b;
+    ad_buf_init(&b);
+    if (rc == 0) {
+        for (size_t i = 0; i < n; i++)
+            nc_comment_serialise(&b, &list[i]);
+        char tmp[DAV_MAX_PATH];
+        int tn = snprintf(tmp, sizeof(tmp), "%s.tmp%ld", path, (long)getpid());
+        FILE *f = tn >= 0 && (size_t)tn < sizeof(tmp) ? fopen(tmp, "w") : NULL;
+        if (!f)
+            rc = -1;
+        else {
+            if (b.len > 0 && fwrite(b.data, 1, b.len, f) != b.len)
+                rc = -1;
+            if (fclose(f) != 0)
+                rc = -1;
+            if (rc == 0 && rename(tmp, path) != 0) {
+                (void)unlink(tmp);
+                rc = -1;
+            }
+        }
+    }
+    ad_buf_free(&b);
+    return rc;
+}
+
+int dav_nextcloud_comment_list(dav_store_t *store, const char *type, const char *object,
+                               dav_nc_comment_t **out, size_t *nout) {
+    if (!store || !out || !nout)
+        return -1;
+    dav_nc_comment_t *raw = NULL;
+    size_t n = 0;
+    if (nc_comment_store_load_raw(store, type, object, &raw, &n) != 0)
+        return -1;
+    /* Compact in place: live slots move to the front, tombstones
+     * are freed, and the tail is zeroed so the caller can free the
+     * array with dav_nextcloud_comment_list_free(out, *nout). */
+    size_t m = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (raw[i].deleted) {
+            dav_nextcloud_comment_free(&raw[i]);
+            continue;
+        }
+        if (m != i)
+            raw[m] = raw[i];
+        m++;
+    }
+    for (size_t i = m; i < n; i++)
+        memset(&raw[i], 0, sizeof(raw[i])); /* moved or freed slots */
+    *out = raw;
+    *nout = m;
+    return 0;
+}
+
+int dav_nextcloud_comment_resolve(dav_store_t *store, const char *type, const char *object, long id,
+                                  dav_nc_comment_t *out) {
+    if (!store || !out)
+        return -1;
+    dav_nc_comment_t *raw = NULL;
+    size_t n = 0;
+    if (nc_comment_store_load_raw(store, type, object, &raw, &n) != 0)
+        return -1;
+    int rc = 1;
+    if (id >= 1 && (size_t)id <= n && !raw[id - 1].deleted) {
+        *out = raw[id - 1];
+        memset(&raw[id - 1], 0, sizeof(raw[id - 1]));
+        rc = 0;
+    }
+    dav_nextcloud_comment_list_free(raw, n);
+    return rc;
+}
+
+int dav_nextcloud_comment_store_add(dav_store_t *store, const char *type, const char *object,
+                                    dav_nc_comment_t *cj) {
+    if (!store || !cj)
+        return -1;
+    dav_nc_comment_t *raw = NULL;
+    size_t n = 0;
+    if (nc_comment_store_load_raw(store, type, object, &raw, &n) != 0)
+        return -1;
+    dav_nc_comment_t *na = realloc(raw, (n + 1) * sizeof(*na));
+    if (!na) {
+        dav_nextcloud_comment_list_free(raw, n);
+        return -1;
+    }
+    raw = na;
+    dav_nc_comment_t nw = *cj;
+    nw.id = (long)n + 1;
+    nw.deleted = false;
+    raw[n] = nw;
+    /* own the stored strings: detach from cj, blank its pointers */
+    cj->actor_type = NULL;
+    cj->actor_id = NULL;
+    cj->verb = NULL;
+    cj->message = NULL;
+    int rc = nc_comment_store_write(store, type, object, raw, n + 1) != 0 ? -1 : 0;
+    if (rc == 0)
+        cj->id = (long)n + 1;
+    dav_nextcloud_comment_list_free(raw, n + 1);
+    return rc;
+}
+
+int dav_nextcloud_comment_store_update(dav_store_t *store, const char *type, const char *object,
+                                       const dav_nc_comment_t *cj) {
+    if (!store || !cj)
+        return -1;
+    dav_nc_comment_t *raw = NULL;
+    size_t n = 0;
+    if (nc_comment_store_load_raw(store, type, object, &raw, &n) != 0)
+        return -1;
+    if (cj->id < 1 || (size_t)cj->id > n || raw[cj->id - 1].deleted) {
+        dav_nextcloud_comment_list_free(raw, n);
+        return 1;
+    }
+    dav_nc_comment_t *t = &raw[cj->id - 1];
+    free(t->message);
+    t->message = ad_xstrdup(cj->message ? cj->message : "");
+    int rc = !t->message || nc_comment_store_write(store, type, object, raw, n) != 0 ? -1 : 0;
+    dav_nextcloud_comment_list_free(raw, n);
+    return rc;
+}
+
+int dav_nextcloud_comment_store_delete(dav_store_t *store, const char *type, const char *object,
+                                       long id) {
+    if (!store)
+        return -1;
+    dav_nc_comment_t *raw = NULL;
+    size_t n = 0;
+    if (nc_comment_store_load_raw(store, type, object, &raw, &n) != 0)
+        return -1;
+    if (id < 1 || (size_t)id > n || raw[id - 1].deleted) {
+        dav_nextcloud_comment_list_free(raw, n);
+        return 1;
+    }
+    raw[id - 1].deleted = true;
+    int rc = nc_comment_store_write(store, type, object, raw, n) != 0 ? -1 : 0;
+    dav_nextcloud_comment_list_free(raw, n);
+    return rc;
+}
+
+int64_t dav_nextcloud_comment_read_marker(dav_store_t *store, const char *type, const char *object,
+                                          const char *user) {
+    if (!store || !nc_comment_user_ok(user))
+        return 0;
+    char path[DAV_MAX_PATH];
+    if (nc_comment_marker_path(store, type, object, user, path, sizeof(path)) != 0)
+        return 0;
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return 0;
+    char buf[64];
+    size_t r = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    if (r == 0)
+        return 0;
+    buf[r] = '\0';
+    char *endp = NULL;
+    long long v = strtoll(buf, &endp, 10);
+    return endp != buf ? (int64_t)v : 0;
+}
+
+int dav_nextcloud_comment_write_marker(dav_store_t *store, const char *type, const char *object,
+                                       const char *user, int64_t epoch) {
+    if (!store || !nc_comment_user_ok(user))
+        return -1;
+    char path[DAV_MAX_PATH];
+    char dir[DAV_MAX_PATH];
+    char sub[DAV_MAX_PATH];
+    int rc = nc_comment_marker_path(store, type, object, user, path, sizeof(path)) != 0 ||
+                     nc_comment_dir(store, dir, sizeof(dir)) != 0
+                 ? -1
+                 : 0;
+    if (rc == 0) {
+        int sn = snprintf(sub, sizeof(sub), "%s/%s/%s.read", dir, type, object);
+        rc = sn < 0 || (size_t)sn >= sizeof(sub) || nc_comment_mkdir_p(sub) != 0 ? -1 : 0;
+    }
+    if (rc != 0)
+        return rc;
+    if (epoch <= 0)
+        return unlink(path) == 0 || errno == ENOENT ? 0 : -1;
+    char tmp[DAV_MAX_PATH];
+    int tn = snprintf(tmp, sizeof(tmp), "%s.tmp%ld", path, (long)getpid());
+    FILE *f = tn >= 0 && (size_t)tn < sizeof(tmp) ? fopen(tmp, "w") : NULL;
+    if (!f)
+        return -1;
+    char buf[32];
+    int bn = snprintf(buf, sizeof(buf), "%lld\n", (long long)epoch);
+    int ok = bn > 0 && fwrite(buf, 1, (size_t)bn, f) == (size_t)bn;
+    if (fclose(f) != 0)
+        ok = 0;
+    if (!ok || rename(tmp, path) != 0) {
+        (void)unlink(tmp);
+        return -1;
+    }
+    return 0;
+}
+
+static void nc_comment_fmt_datetime(int64_t epoch, char *out, size_t outcap) {
+    time_t t = (time_t)epoch;
+    struct tm tmv;
+    /* gmtime_r fails only for out-of-range input; callers pass
+     * sane store epochs, so a failure just leaves out empty. */
+    if (!gmtime_r(&t, &tmv))
+        tmv = (struct tm){0};
+    (void)strftime(out, outcap, "%a, %d %b %Y %H:%M:%S GMT", &tmv);
+}
+
+/* "Y-m-d H:i:s" (PHP DateTime::__toString) */
+static void nc_comment_fmt_php(int64_t epoch, char *out, size_t outcap) {
+    time_t t = (time_t)epoch;
+    struct tm tmv;
+    if (!gmtime_r(&t, &tmv))
+        tmv = (struct tm){0};
+    (void)strftime(out, outcap, "%Y-%m-%d %H:%M:%S", &tmv);
+}
+
+/* Convert a broken-down UTC time without relying on timegm()
+ * visibility (not declared under this file's macros on FreeBSD).
+ * Howard Hinnant's days-from-civil algorithm; the caller supplies
+ * validated field ranges. Returns epoch seconds. */
+static int64_t nc_comment_timegm_utc(const struct tm *tmv) {
+    int64_t y = (int64_t)tmv->tm_year + 1900;
+    /* March-based month index: Jan/Feb belong to the prior year */
+    unsigned mp = tmv->tm_mon >= 2 ? (unsigned)(tmv->tm_mon - 2) : (unsigned)(tmv->tm_mon + 10);
+    if (tmv->tm_mon < 2)
+        y--;
+    int64_t era = (y >= 0 ? y : y - 399) / 400;
+    unsigned yoe = (unsigned)(y - era * 400);
+    unsigned doy = (153 * mp + 2) / 5 + (unsigned)tmv->tm_mday - 1;
+    unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    int64_t days = era * 146097 + (int64_t)doe - 719468;
+    return days * 86400 + (int64_t)tmv->tm_hour * 3600 + (int64_t)tmv->tm_min * 60 +
+           (int64_t)tmv->tm_sec;
+}
+
+/* Read exactly n decimal digits. Returns 0 ok. */
+static int nc_comment_read_ndigits(const char *p, int n, long *out, const char **next) {
+    long v = 0;
+    for (int i = 0; i < n; i++) {
+        if (!isdigit((unsigned char)p[i]))
+            return -1;
+        v = v * 10 + (p[i] - '0');
+    }
+    *out = v;
+    *next = p + n;
+    return 0;
+}
+
+/* Parse "Tue, 14 Nov 2023 22:13:20 GMT" (IMF-fixdate, the server's
+ * serialisation). Weekday name is checked but not cross-validated
+ * against the date, matching strptime behaviour. Returns 0 ok. */
+static int nc_comment_parse_http_date(const char *buf, struct tm *tmv) {
+    static const char *const months[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                         "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+    static const char *const days[] = {"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"};
+    const char *p = buf;
+    bool dow_ok = false;
+    for (size_t i = 0; i < sizeof(days) / sizeof(days[0]); i++)
+        if (strncmp(p, days[i], 3) == 0)
+            dow_ok = true;
+    if (!dow_ok || strncmp(p + 3, ", ", 2) != 0)
+        return -1;
+    p += 5;
+    long day, year, hh, mm, ss;
+    const char *next = NULL;
+    if (nc_comment_read_ndigits(p, 2, &day, &next) != 0 || *next != ' ')
+        return -1;
+    p = next + 1;
+    int mon = -1;
+    for (int i = 0; i < 12; i++)
+        if (strncmp(p, months[i], 3) == 0)
+            mon = i;
+    if (mon < 0 || p[3] != ' ')
+        return -1;
+    p += 4;
+    if (nc_comment_read_ndigits(p, 4, &year, &next) != 0 || *next != ' ')
+        return -1;
+    p = next + 1;
+    if (nc_comment_read_ndigits(p, 2, &hh, &next) != 0 || *next != ':')
+        return -1;
+    p = next + 1;
+    if (nc_comment_read_ndigits(p, 2, &mm, &next) != 0 || *next != ':')
+        return -1;
+    p = next + 1;
+    if (nc_comment_read_ndigits(p, 2, &ss, &next) != 0 || strcmp(next, " GMT") != 0)
+        return -1;
+    if (day < 1 || day > 31 || hh > 23 || mm > 59 || ss > 60)
+        return -1;
+    tmv->tm_year = (int)year - 1900;
+    tmv->tm_mon = mon;
+    tmv->tm_mday = (int)day;
+    tmv->tm_hour = (int)hh;
+    tmv->tm_min = (int)mm;
+    tmv->tm_sec = (int)ss;
+    return 0;
+}
+
+/* Parse "Y-m-d" or "Y-m-d H:M:S" (PHP DateTime::__toString form).
+ * date_only accepts only the date part. Returns 0 ok. */
+static int nc_comment_parse_ymd(const char *buf, bool date_only, struct tm *tmv) {
+    long year, mon, day, hh = 0, mm = 0, ss = 0;
+    const char *next = NULL;
+    const char *p = buf;
+    if (nc_comment_read_ndigits(p, 4, &year, &next) != 0 || *next != '-')
+        return -1;
+    p = next + 1;
+    if (nc_comment_read_ndigits(p, 2, &mon, &next) != 0 || *next != '-')
+        return -1;
+    p = next + 1;
+    if (nc_comment_read_ndigits(p, 2, &day, &next) != 0)
+        return -1;
+    p = next;
+    if (*p != '\0') {
+        if (date_only || *p != ' ')
+            return -1;
+        p++;
+        if (nc_comment_read_ndigits(p, 2, &hh, &next) != 0 || *next != ':')
+            return -1;
+        p = next + 1;
+        if (nc_comment_read_ndigits(p, 2, &mm, &next) != 0 || *next != ':')
+            return -1;
+        p = next + 1;
+        if (nc_comment_read_ndigits(p, 2, &ss, &next) != 0 || *next != '\0')
+            return -1;
+    }
+    if (year > 9999 || mon < 1 || mon > 12 || day < 1 || day > 31 || hh > 23 || mm > 59 || ss > 60)
+        return -1;
+    tmv->tm_year = (int)year - 1900;
+    tmv->tm_mon = (int)mon - 1;
+    tmv->tm_mday = (int)day;
+    tmv->tm_hour = (int)hh;
+    tmv->tm_min = (int)mm;
+    tmv->tm_sec = (int)ss;
+    return 0;
+}
+
+/* Accept the datetime text forms clients send: IMF-fixdate (what
+ * the server emits), ISO 8601, and "Y-m-d H:i:s". Returns 0 ok. */
+static int nc_comment_parse_datetime(const char *s, int64_t *out) {
+    if (!s || !*s)
+        return -1;
+    while (*s == ' ' || *s == '\t')
+        s++;
+    size_t l = strlen(s);
+    while (l > 0 && (s[l - 1] == ' ' || s[l - 1] == '\t' || s[l - 1] == '\r' || s[l - 1] == '\n'))
+        l--;
+    if (l == 0 || l >= 64)
+        return -1;
+    char buf[64];
+    memcpy(buf, s, l);
+    buf[l] = '\0';
+    struct tm tmv;
+    memset(&tmv, 0, sizeof(tmv));
+    if (strchr(buf, 'T')) {
+        /* ISO 8601: 2026-12-19T17:00:00Z / with offset / fractional.
+         * Fields are walked with strtol so malformed numbers fail
+         * the parse instead of being silently skipped. */
+        static const char *const seps[] = {"-", "-", "T", ":", ":"};
+        long fields[6];
+        const char *p = buf;
+        bool ok = true;
+        for (int i = 0; i < 6 && ok; i++) {
+            char *end = NULL;
+            errno = 0;
+            fields[i] = strtol(p, &end, 10);
+            ok = end != p && errno != ERANGE && fields[i] >= 0 &&
+                 fields[i] <= (i == 0 ? 9999 : 59) && !(i == 1 && fields[i] < 1) &&
+                 !(i == 2 && fields[i] < 1);
+            p = end;
+            if (ok && i < 5)
+                ok = strncmp(p, seps[i], strlen(seps[i])) == 0;
+            if (ok && i < 5)
+                p += strlen(seps[i]);
+        }
+        if (ok) {
+            tmv.tm_year = (int)fields[0] - 1900;
+            tmv.tm_mon = (int)fields[1] - 1;
+            tmv.tm_mday = (int)fields[2];
+            tmv.tm_hour = (int)fields[3];
+            tmv.tm_min = (int)fields[4];
+            tmv.tm_sec = (int)fields[5];
+            int64_t t = nc_comment_timegm_utc(&tmv);
+            /* offset adjustment; fractional seconds ignored */
+            if (*p == '+' || *p == '-') {
+                int sign = *p == '-' ? -1 : 1;
+                const char *z = p + 1;
+                long zh = 0, zm = 0;
+                char *end = NULL;
+                errno = 0;
+                zh = strtol(z, &end, 10);
+                bool zone_ok = !(end == z || errno == ERANGE || zh < 0 || zh > 23);
+                if (zone_ok && *end == ':') {
+                    char *mend = NULL;
+                    errno = 0;
+                    zm = strtol(end + 1, &mend, 10);
+                    zone_ok = mend != end + 1 && errno != ERANGE && zm >= 0 && zm <= 59;
+                    if (!zone_ok)
+                        zm = 0;
+                } else if (zone_ok && strlen(z) == 4 && isdigit((unsigned char)z[2]) &&
+                           isdigit((unsigned char)z[3])) {
+                    zh = (z[0] - '0') * 10 + (z[1] - '0');
+                    zm = (z[2] - '0') * 10 + (z[3] - '0');
+                } else if (zone_ok && strlen(z) != 2) {
+                    zone_ok = false;
+                }
+                if (!zone_ok) {
+                    zh = 0;
+                    zm = 0;
+                }
+                *out = t - sign * (zh * 3600L + zm * 60L);
+            } else {
+                *out = t;
+            }
+            return 0;
+        }
+        /* date-only or partial: fall through to the formats below */
+    }
+    if (nc_comment_parse_http_date(buf, &tmv) == 0) {
+        *out = nc_comment_timegm_utc(&tmv);
+        return 0;
+    }
+    memset(&tmv, 0, sizeof(tmv));
+    if (nc_comment_parse_ymd(buf, false, &tmv) == 0) {
+        *out = nc_comment_timegm_utc(&tmv);
+        return 0;
+    }
+    memset(&tmv, 0, sizeof(tmv));
+    if (nc_comment_parse_ymd(buf, true, &tmv) == 0) {
+        *out = nc_comment_timegm_utc(&tmv);
+        return 0;
+    }
+    return -1;
+}
+
+static long nc_parse_long_clamped(const char *s, long lo, long hi) {
+    /* callers pass non-empty text (guarded at the REPORT site) */
+    char *end = NULL;
+    errno = 0;
+    long v = strtol(s, &end, 10);
+    if (end == s)
+        return lo;
+    while (*end == ' ' || *end == '\t')
+        end++;
+    if (*end != '\0')
+        return lo;
+    if (errno == ERANGE)
+        return v < 0 ? lo : hi;
+    if (v < lo)
+        return lo;
+    if (v > hi)
+        return hi;
+    return v;
+}
+
+static int nc_comment_add_prop(dav_prop_list_t *all, const char *qname, const char *local,
+                               const char *value) {
+    char *v = ad_xstrdup(value ? value : "");
+    if (!v)
+        return -1;
+    if (dav_props_add(all, qname, DAV_NS_OWNCLOUD, local, v) != 0) {
+        free(v);
+        return -1;
+    }
+    return 0;
+}
+
+int dav_nextcloud_comment_put_response(dav_prop_list_t *all, const dav_nc_comment_t *c,
+                                       const char *object_id, const char *user,
+                                       int64_t read_marker) {
+    char num[64];
+    char dt1[64], dt2[64];
+    if (!all || !c)
+        return -1;
+    snprintf(num, sizeof(num), "%ld", c->id);
+    nc_comment_fmt_datetime(c->creation, dt1, sizeof(dt1));
+    nc_comment_fmt_datetime(c->creation, dt2, sizeof(dt2));
+    const char *unread = read_marker == 0 ? "true" : (c->creation > read_marker ? "true" : "false");
+    /* Server order (CommentNode property names). Adds accumulate:
+     * on failure the caller discards the list, so there is no need
+     * to stop at the first failed property. */
+    int ok = 1;
+    ok &= nc_comment_add_prop(all, "oc:id", "id", num) == 0;
+    ok &= nc_comment_add_prop(all, "oc:parentId", "parentId", "0") == 0;
+    ok &= nc_comment_add_prop(all, "oc:topmostParentId", "topmostParentId", "0") == 0;
+    ok &= nc_comment_add_prop(all, "oc:childrenCount", "childrenCount", "0") == 0;
+    ok &= nc_comment_add_prop(all, "oc:verb", "verb", c->verb ? c->verb : "") == 0;
+    ok &= nc_comment_add_prop(all, "oc:actorType", "actorType",
+                              c->actor_type ? c->actor_type : "") == 0;
+    ok &= nc_comment_add_prop(all, "oc:actorId", "actorId", c->actor_id ? c->actor_id : "") == 0;
+    ok &= nc_comment_add_prop(all, "oc:creationDateTime", "creationDateTime", dt1) == 0;
+    ok &= nc_comment_add_prop(all, "oc:latestChildDateTime", "latestChildDateTime", dt2) == 0;
+    ok &= nc_comment_add_prop(all, "oc:objectType", "objectType", "files") == 0;
+    ok &= nc_comment_add_prop(all, "oc:objectId", "objectId", object_id ? object_id : "") == 0;
+    ok &= nc_comment_add_prop(all, "oc:message", "message", c->message ? c->message : "") == 0;
+    ok &= nc_comment_add_prop(all, "oc:actorDisplayName", "actorDisplayName",
+                              c->actor_id ? c->actor_id : "") == 0;
+    if (user && user[0])
+        ok &= nc_comment_add_prop(all, "oc:isUnread", "isUnread", unread) == 0;
+    ok &= nc_comment_add_prop(all, "oc:mentions", "mentions", "") == 0;
+    return ok ? 0 : -1;
+}
+
+int dav_nextcloud_comment_collection_put_response(dav_prop_list_t *all, const char *user,
+                                                  int64_t read_marker) {
+    if (!all)
+        return -1;
+    if (user && user[0] && read_marker > 0) {
+        char dt[64];
+        nc_comment_fmt_php(read_marker, dt, sizeof(dt));
+        return nc_comment_add_prop(all, "oc:readMarker", "readMarker", dt);
+    }
+    return nc_comment_add_prop(all, "oc:readMarker", "readMarker", "");
+}
+
+int dav_nextcloud_comment_write_response(ad_xmlw_t *w, const char *mount, const char *object_id,
+                                         const dav_nc_comment_t *c, const char *user,
+                                         int64_t read_marker, const ad_xml_node_t *wanted,
+                                         bool propname_only) {
+    if (!w || !c)
+        return -1;
+    dav_prop_list_t all;
+    dav_props_init(&all);
+    int ok = dav_nextcloud_comment_put_response(&all, c, object_id, user, read_marker) == 0;
+    dav_meta_t meta;
+    dav_meta_init(&meta);
+    char idbuf[32];
+    snprintf(idbuf, sizeof(idbuf), "/%ld", c->id);
+    meta.path = ok ? ad_xstrdup(idbuf) : NULL;
+    meta.kind = DAV_RES_FILE;
+    int rc = meta.path ? dav_write_prop_response(w, mount, &meta, &all, wanted, propname_only) : -1;
+    dav_meta_free(&meta);
+    dav_props_free(&all);
+    return rc;
+}
+
+static const ad_xml_node_t *nc_comment_prop_names_node(void);
+
+int dav_nextcloud_comment_report_render(ad_buf_t *body, const char *mount, const char *object_id,
+                                        const dav_nc_comment_t *list, size_t n, const char *user,
+                                        int64_t read_marker) {
+    if (!body || (n > 0 && !list))
+        return -1;
+    ad_xmlw_t w;
+    ad_xmlw_init(&w, body);
+    (void)ad_xmlw_raw(&w, "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
+    {
+        const char *attrs[] = {"xmlns:D", "DAV:", NULL};
+        (void)ad_xmlw_element_open(&w, "D:multistatus", attrs);
+    }
+    for (size_t i = 0; i < n; i++)
+        (void)dav_nextcloud_comment_write_response(
+            &w, mount, object_id, &list[i], user, read_marker, nc_comment_prop_names_node(), false);
+    (void)davw_close(&w, "D:multistatus");
+    return ad_xmlw_done(&w);
+}
+
+/* Build a static <D:prop> node restricted to the CommentNode
+ * property names, parsed once. Used only for REPORT rendering. */
+static const ad_xml_node_t *nc_comment_prop_names_node(void) {
+    static ad_xml_tree_t tree;
+    static bool built = false;
+    static const ad_xml_node_t *propn = NULL;
+    if (built)
+        return propn;
+    built = true;
+    static const char xml[] = "<?xml version=\"1.0\"?><D:propfind xmlns:D=\"DAV:\" "
+                              "xmlns:oc=\"http://owncloud.org/ns\">"
+                              "<D:prop>"
+                              "<oc:id/><oc:parentId/><oc:topmostParentId/><oc:childrenCount/>"
+                              "<oc:verb/><oc:actorType/><oc:actorId/><oc:creationDateTime/>"
+                              "<oc:latestChildDateTime/><oc:objectType/><oc:objectId/>"
+                              "<oc:message/><oc:actorDisplayName/><oc:isUnread/><oc:mentions/>"
+                              "</D:prop></D:propfind>";
+    ad_xml_tree_t t;
+    memset(&t, 0, sizeof(t));
+    if (ad_xml_parse(xml, sizeof(xml) - 1, NULL, &t, NULL) != 0) {
+        ad_xml_free(&t);
+        return NULL;
+    }
+    tree = t;
+    propn = ad_xml_child(tree.root, "prop");
+    return propn;
+}
+
+static void nc_comment_multistatus_open(ad_xmlw_t *w) {
+    (void)ad_xmlw_raw(w, "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
+    const char *attrs[] = {"xmlns:D", "DAV:", NULL};
+    (void)ad_xmlw_element_open(w, "D:multistatus", attrs);
+}
+
+/* Close a comments multistatus; on writer failure (OOM) the reply
+ * degrades to a bare 500 with an empty body. */
+static void nc_comment_multistatus_close(ad_xmlw_t *w, dav_response_t *resp) {
+    (void)davw_close(w, "D:multistatus");
+    if (ad_xmlw_done(w) != 0) {
+        resp->status = 500;
+        ad_buf_clear(&resp->body);
+    }
+}
+
+/* Parse a PROPFIND-style request body. Returns 0 ok; sets *allprop,
+ * *propname_only, *prop_node (tree-owned, valid until *tree freed). */
+static int nc_comment_parse_propfind_body(const dav_request_t *req, const ad_xml_node_t **prop_node,
+                                          bool *allprop, bool *propname_only, ad_xml_tree_t *tree) {
+    memset(tree, 0, sizeof(*tree));
+    *prop_node = NULL;
+    *allprop = true;
+    *propname_only = false;
+    if (!req->has_body || req->body_len == 0)
+        return 0;
+    if (ad_xml_parse(req->body, req->body_len, NULL, tree, NULL) != 0)
+        return 400;
+    const ad_xml_node_t *root = tree->root;
+    if (!root || strcmp(root->local, "propfind") != 0)
+        return 400;
+    const ad_xml_node_t *pn = ad_xml_child(root, "prop");
+    const ad_xml_node_t *ap = ad_xml_child(root, "allprop");
+    const ad_xml_node_t *pname = ad_xml_child(root, "propname");
+    if (pn) {
+        *allprop = false;
+        *prop_node = pn;
+    } else if (pname) {
+        *allprop = false;
+        *propname_only = true;
+    } else if (ap) {
+        *allprop = true;
+    }
+    return 0;
+}
+
+static dav_err_t nc_comment_handle_propfind_collection(dav_store_t *store,
+                                                       const dav_nextcloud_options_t *options,
+                                                       const dav_request_t *req,
+                                                       nc_route_info_t *ri, dav_response_t *resp,
+                                                       const char *user) {
+    ad_xml_tree_t tree;
+    const ad_xml_node_t *prop_node = NULL;
+    bool allprop = true, propname_only = false;
+    int pr = nc_comment_parse_propfind_body(req, &prop_node, &allprop, &propname_only, &tree);
+    if (pr != 0) {
+        ad_xml_free(&tree);
+        resp->status = 400;
+        return DAV_OK;
+    }
+    const char *dh = dav_request_header(req, "Depth");
+    int depth = 1;
+    if (dh) {
+        if (strcmp(dh, "0") == 0)
+            depth = 0;
+        else if (strcmp(dh, "1") == 0)
+            depth = 1;
+        else if (strcasecmp(dh, "infinity") == 0) {
+            ad_xml_free(&tree);
+            resp->status = 403;
+            return DAV_OK;
+        } else {
+            ad_xml_free(&tree);
+            resp->status = 400;
+            return DAV_OK;
+        }
+    }
+    dav_nc_comment_t *list = NULL;
+    size_t n = 0;
+    if (depth == 1 &&
+        dav_nextcloud_comment_list(store, ri->comment_type, ri->comment_object, &list, &n) != 0) {
+        ad_xml_free(&tree);
+        resp->status = 500;
+        return DAV_OK;
+    }
+    int64_t marker =
+        dav_nextcloud_comment_read_marker(store, ri->comment_type, ri->comment_object, user);
+    dav_response_set_header(resp, "Content-Type", "application/xml; charset=utf-8");
+    resp->status = 207;
+    ad_xmlw_t w;
+    ad_xmlw_init(&w, &resp->body);
+    nc_comment_multistatus_open(&w);
+    {
+        /* collection response: <mount>/ */
+        dav_prop_list_t all;
+        dav_props_init(&all);
+        dav_meta_t meta;
+        dav_meta_init(&meta);
+        meta.path = ad_xstrdup("/");
+        meta.kind = DAV_RES_COLLECTION;
+        dav_nextcloud_comment_collection_put_response(&all, user, marker);
+        (void)dav_write_prop_response(&w, ri->mount, &meta, &all, (allprop ? NULL : prop_node),
+                                      propname_only && !allprop);
+        dav_meta_free(&meta);
+        dav_props_free(&all);
+    }
+    if (depth == 1) {
+        for (size_t i = 0; i < n; i++)
+            (void)dav_nextcloud_comment_write_response(&w, ri->mount, ri->comment_object, &list[i],
+                                                       user, marker, (allprop ? NULL : prop_node),
+                                                       propname_only && !allprop);
+    }
+    dav_nextcloud_comment_list_free(list, n);
+    ad_xml_free(&tree);
+    nc_comment_multistatus_close(&w, resp);
+    (void)options;
+    return DAV_OK;
+}
+
+static dav_err_t nc_comment_handle_propfind_comment(dav_store_t *store, const dav_request_t *req,
+                                                    nc_route_info_t *ri, dav_response_t *resp,
+                                                    const char *user, long cid) {
+    ad_xml_tree_t tree;
+    const ad_xml_node_t *prop_node = NULL;
+    bool allprop = true, propname_only = false;
+    int pr = nc_comment_parse_propfind_body(req, &prop_node, &allprop, &propname_only, &tree);
+    if (pr != 0) {
+        ad_xml_free(&tree);
+        resp->status = 400;
+        return DAV_OK;
+    }
+    dav_nc_comment_t c;
+    int rr = dav_nextcloud_comment_resolve(store, ri->comment_type, ri->comment_object, cid, &c);
+    if (rr < 0) {
+        ad_xml_free(&tree);
+        resp->status = 500;
+        return DAV_OK;
+    }
+    if (rr > 0) {
+        ad_xml_free(&tree);
+        dav_err_resp(resp, 404, NULL);
+        return DAV_OK;
+    }
+    int64_t marker =
+        dav_nextcloud_comment_read_marker(store, ri->comment_type, ri->comment_object, user);
+    dav_response_set_header(resp, "Content-Type", "application/xml; charset=utf-8");
+    resp->status = 207;
+    ad_xmlw_t w;
+    ad_xmlw_init(&w, &resp->body);
+    nc_comment_multistatus_open(&w);
+    (void)dav_nextcloud_comment_write_response(&w, ri->mount, ri->comment_object, &c, user, marker,
+                                               (allprop ? NULL : prop_node),
+                                               propname_only && !allprop);
+    dav_nextcloud_comment_free(&c);
+    ad_xml_free(&tree);
+    nc_comment_multistatus_close(&w, resp);
+    return DAV_OK;
+}
+
+/* Emit one <D:response>/<D:propstat> for a PROPPATCH result. Write
+ * failures are not reported (best-effort, as in the bulk renderer);
+ * the multistatus tail checks ad_xmlw_done() once. */
+static void nc_comment_write_proppatch_response(ad_xmlw_t *w, const char *href, const char *qname,
+                                                const char *ns_uri, const char *local, int status) {
+    char stbuf[64];
+    snprintf(stbuf, sizeof(stbuf), "HTTP/1.1 %d %s", status, dav_reason_for_status(status));
+    (void)davw_open(w, "D:response");
+    (void)davw_text_elem(w, "D:href", href);
+    (void)davw_open(w, "D:propstat");
+    if (ns_uri && ns_uri[0] && strcmp(ns_uri, DAV_NS) != 0) {
+        char ename[1200];
+        snprintf(ename, sizeof(ename), "P0:%s", local);
+        const char *attrs[] = {"xmlns:P0", ns_uri, NULL};
+        (void)ad_xmlw_element_open(w, "D:prop", attrs);
+        (void)davw_empty(w, ename);
+    } else {
+        (void)davw_open(w, "D:prop");
+        (void)davw_empty(w, qname);
+    }
+    (void)davw_close(w, "D:prop");
+    (void)davw_text_elem(w, "D:status", stbuf);
+    (void)davw_close(w, "D:propstat");
+    (void)davw_close(w, "D:response");
+}
+
+/* Parse a PROPPATCH body into *root (tree-owned). Returns 0 ok,
+ * 400 when the body is absent, malformed, or not a propertyupdate. */
+static int nc_comment_parse_propertyupdate(const dav_request_t *req, ad_xml_tree_t *tree,
+                                           const ad_xml_node_t **root) {
+    memset(tree, 0, sizeof(*tree));
+    *root = NULL;
+    if (!req->has_body || req->body_len == 0 ||
+        ad_xml_parse(req->body, req->body_len, NULL, tree, NULL) != 0)
+        return 400;
+    if (!tree->root || strcmp(tree->root->local, "propertyupdate") != 0)
+        return 400;
+    *root = tree->root;
+    return 0;
+}
+
+static dav_err_t nc_comment_handle_proppatch_collection(dav_store_t *store,
+                                                        const dav_request_t *req,
+                                                        nc_route_info_t *ri, dav_response_t *resp,
+                                                        const char *user) {
+    ad_xml_tree_t tree;
+    const ad_xml_node_t *root = NULL;
+    if (nc_comment_parse_propertyupdate(req, &tree, &root) != 0) {
+        ad_xml_free(&tree);
+        resp->status = 400;
+        return DAV_OK;
+    }
+    char *href = dav_href_for(ri->mount, "/", true);
+    bool href_owned = href != NULL;
+    if (!href)
+        href = (char *)ri->mount; /* OOM fallback: bare mount href */
+    dav_response_set_header(resp, "Content-Type", "application/xml; charset=utf-8");
+    resp->status = 207;
+    ad_xmlw_t w;
+    ad_xmlw_init(&w, &resp->body);
+    nc_comment_multistatus_open(&w);
+    for (const ad_xml_node_t *op = root->first_child; op; op = op->next_sibling) {
+        bool is_set = strcmp(op->local, "set") == 0;
+        if (!is_set && strcmp(op->local, "remove") != 0)
+            continue;
+        const ad_xml_node_t *pn = ad_xml_child(op, "prop");
+        if (!pn)
+            continue;
+        for (const ad_xml_node_t *pr = pn->first_child; pr; pr = pr->next_sibling) {
+            int status = 403;
+            char *qname = pr->qname;
+            if (is_set && strcmp(pr->local, "readMarker") == 0 &&
+                strcmp(pr->ns_uri, DAV_NS_OWNCLOUD) == 0) {
+                int64_t epoch = 0;
+                if (nc_comment_parse_datetime(pr->text ? pr->text : "", &epoch) == 0) {
+                    status = dav_nextcloud_comment_write_marker(
+                                 store, ri->comment_type, ri->comment_object, user, epoch) == 0
+                                 ? 200
+                                 : 500;
+                } else {
+                    status = 400;
+                }
+                (void)nc_comment_write_proppatch_response(&w, href, qname, pr->ns_uri, pr->local,
+                                                          status);
+            } else if (!is_set && strcmp(pr->local, "readMarker") == 0 &&
+                       strcmp(pr->ns_uri, DAV_NS_OWNCLOUD) == 0) {
+                int rc = dav_nextcloud_comment_write_marker(store, ri->comment_type,
+                                                            ri->comment_object, user, 0);
+                (void)nc_comment_write_proppatch_response(&w, href, qname, pr->ns_uri, pr->local,
+                                                          rc == 0 ? 200 : 500);
+            } else {
+                (void)nc_comment_write_proppatch_response(&w, href, qname, pr->ns_uri, pr->local,
+                                                          403);
+            }
+        }
+    }
+    if (href_owned)
+        free(href);
+    ad_xml_free(&tree);
+    nc_comment_multistatus_close(&w, resp);
+    return DAV_OK;
+}
+
+static dav_err_t nc_comment_handle_proppatch_comment(dav_store_t *store, const dav_request_t *req,
+                                                     nc_route_info_t *ri, dav_response_t *resp,
+                                                     const char *user, long cid) {
+    ad_xml_tree_t tree;
+    const ad_xml_node_t *root = NULL;
+    if (nc_comment_parse_propertyupdate(req, &tree, &root) != 0) {
+        ad_xml_free(&tree);
+        resp->status = 400;
+        return DAV_OK;
+    }
+    dav_nc_comment_t c;
+    int rr = dav_nextcloud_comment_resolve(store, ri->comment_type, ri->comment_object, cid, &c);
+    if (rr < 0) {
+        ad_xml_free(&tree);
+        resp->status = 500;
+        return DAV_OK;
+    }
+    if (rr > 0) {
+        ad_xml_free(&tree);
+        dav_err_resp(resp, 404, NULL);
+        return DAV_OK;
+    }
+    char idbuf[32];
+    snprintf(idbuf, sizeof(idbuf), "/%ld", cid);
+    char *href = dav_href_for(ri->mount, idbuf, false);
+    dav_response_set_header(resp, "Content-Type", "application/xml; charset=utf-8");
+    resp->status = 207;
+    ad_xmlw_t w;
+    ad_xmlw_init(&w, &resp->body);
+    nc_comment_multistatus_open(&w);
+    bool author = c.actor_type && strcmp(c.actor_type, "users") == 0 && user && user[0] &&
+                  c.actor_id && strcmp(c.actor_id, user) == 0;
+    for (const ad_xml_node_t *op = root->first_child; op; op = op->next_sibling) {
+        bool is_set = strcmp(op->local, "set") == 0;
+        if (!is_set && strcmp(op->local, "remove") != 0)
+            continue;
+        const ad_xml_node_t *pn = ad_xml_child(op, "prop");
+        if (!pn)
+            continue;
+        for (const ad_xml_node_t *pr = pn->first_child; pr; pr = pr->next_sibling) {
+            int status;
+            if (is_set && strcmp(pr->local, "message") == 0 &&
+                strcmp(pr->ns_uri, DAV_NS_OWNCLOUD) == 0) {
+                const char *msg = pr->text ? pr->text : "";
+                if (!author) {
+                    status = 403;
+                } else if (strlen(msg) > NC_COMMENT_MAX_MESSAGE) {
+                    status = 400;
+                } else {
+                    dav_nc_comment_t upd = c;
+                    upd.message = (char *)msg;
+                    int rc = dav_nextcloud_comment_store_update(store, ri->comment_type,
+                                                                ri->comment_object, &upd);
+                    status = rc == 0 ? 200 : 500;
+                }
+            } else {
+                status = 403;
+            }
+            (void)nc_comment_write_proppatch_response(&w, href ? href : "", pr->qname, pr->ns_uri,
+                                                      pr->local, status);
+        }
+    }
+    free(href);
+    dav_nextcloud_comment_free(&c);
+    ad_xml_free(&tree);
+    nc_comment_multistatus_close(&w, resp);
+    return DAV_OK;
+}
+
+static const char *nc_comment_actor(const dav_nextcloud_options_t *options,
+                                    const dav_request_t *req) {
+    if (req && req->principal && req->principal[0])
+        return req->principal;
+    if (options && options->user && options->user[0])
+        return options->user;
+    return NULL;
+}
+
+static dav_err_t nc_comment_handle_post(dav_store_t *store, const dav_request_t *req,
+                                        nc_route_info_t *ri, dav_response_t *resp,
+                                        const char *user) {
+    const char *ct = dav_request_header(req, "Content-Type");
+    bool json_ct = false;
+    if (ct) {
+        while (*ct == ' ' || *ct == '\t')
+            ct++;
+        json_ct = strncasecmp(ct, "application/json", 16) == 0 &&
+                  (ct[16] == '\0' || ct[16] == ';' || ct[16] == ' ' || ct[16] == '\t');
+    }
+    if (!json_ct) {
+        resp->status = 415;
+        return DAV_OK;
+    }
+    if (req->body_fd >= 0 || !req->has_body || !req->body) {
+        resp->status = 400;
+        return DAV_OK;
+    }
+    dav_nc_comment_t c;
+    memset(&c, 0, sizeof(c));
+    if (dav_nextcloud_comment_json_parse(req->body, req->body_len, &c) != 0) {
+        resp->status = 400;
+        return DAV_OK;
+    }
+    if (!c.actor_type || strcmp(c.actor_type, "users") != 0 || !user || !user[0] || !c.message ||
+        c.message[0] == '\0') {
+        dav_nextcloud_comment_free(&c);
+        resp->status = 400;
+        return DAV_OK;
+    }
+    if (!c.verb || c.verb[0] == '\0') {
+        free(c.verb);
+        c.verb = ad_xstrdup("comment");
+        if (!c.verb) {
+            dav_nextcloud_comment_free(&c);
+            resp->status = 500;
+            return DAV_OK;
+        }
+    }
+    if (strlen(c.message) > NC_COMMENT_MAX_MESSAGE) {
+        dav_nextcloud_comment_free(&c);
+        resp->status = 400;
+        return DAV_OK;
+    }
+    free(c.actor_id);
+    c.actor_id = ad_xstrdup(user);
+    c.creation = (int64_t)time(NULL);
+    if (!c.actor_id) {
+        dav_nextcloud_comment_free(&c);
+        resp->status = 500;
+        return DAV_OK;
+    }
+    if (dav_nextcloud_comment_store_add(store, ri->comment_type, ri->comment_object, &c) != 0) {
+        dav_nextcloud_comment_free(&c);
+        resp->status = 500;
+        return DAV_OK;
+    }
+    /* ri->mount is DAV_MAX_PATH-bounded and c.id is a short decimal,
+     * so the join always fits loc */
+    char loc[DAV_MAX_PATH + 64];
+    (void)snprintf(loc, sizeof(loc), "%s/%ld", ri->mount, c.id);
+    dav_response_set_header(resp, "Content-Location", loc);
+    (void)dav_nextcloud_comment_write_marker(store, ri->comment_type, ri->comment_object, user,
+                                             (int64_t)time(NULL));
+    resp->status = 201;
+    return DAV_OK;
+}
+
+static dav_err_t nc_comment_handle_report(dav_store_t *store, const dav_request_t *req,
+                                          nc_route_info_t *ri, dav_response_t *resp,
+                                          const char *user) {
+    ad_xml_tree_t tree;
+    memset(&tree, 0, sizeof(tree));
+    if (!req->has_body || req->body_len == 0 ||
+        ad_xml_parse(req->body, req->body_len, NULL, &tree, NULL) != 0) {
+        resp->status = 400;
+        return DAV_OK;
+    }
+    const ad_xml_node_t *root = tree.root;
+    bool is_filter_comments = root && strcmp(root->local, "filter-comments") == 0 &&
+                              strcmp(root->ns_uri, DAV_NS_OWNCLOUD) == 0;
+    if (!is_filter_comments) {
+        ad_xml_free(&tree);
+        resp->status = 501;
+        return DAV_OK;
+    }
+    long limit = 0;
+    long offset = 0;
+    int64_t datetime = 0;
+    bool have_datetime = false;
+    for (const ad_xml_node_t *ch = root->first_child; ch; ch = ch->next_sibling) {
+        if (strcmp(ch->ns_uri, DAV_NS_OWNCLOUD) != 0)
+            continue;
+        const char *text = ch->text ? ch->text : "";
+        if (strcmp(ch->local, "limit") == 0) {
+            if (text[0])
+                limit = nc_parse_long_clamped(text, 1, 100);
+        } else if (strcmp(ch->local, "offset") == 0) {
+            if (text[0])
+                offset = nc_parse_long_clamped(text, 0, 1000000000L);
+        } else if (strcmp(ch->local, "datetime") == 0) {
+            if (text[0]) {
+                int64_t v;
+                if (nc_comment_parse_datetime(text, &v) == 0) {
+                    datetime = v;
+                    have_datetime = true;
+                }
+            }
+        }
+    }
+    ad_xml_free(&tree);
+    dav_nc_comment_t *list = NULL;
+    size_t n = 0;
+    if (dav_nextcloud_comment_list(store, ri->comment_type, ri->comment_object, &list, &n) != 0) {
+        resp->status = 500;
+        return DAV_OK;
+    }
+    /* Newest first (creation DESC; ties by id DESC to stay stable
+     * within one second), datetime strictly-newer filter, then
+     * offset/limit slicing. */
+    size_t nwalk = 0;
+    dav_nc_comment_t *ordered = malloc((n ? n : 1) * sizeof(*ordered));
+    if (!ordered) {
+        dav_nextcloud_comment_list_free(list, n);
+        resp->status = 500;
+        return DAV_OK;
+    }
+    for (size_t i = n; i-- > 0;) {
+        if (have_datetime && !(list[i].creation > datetime))
+            continue;
+        ordered[nwalk++] = list[i];
+        memset(&list[i], 0, sizeof(list[i]));
+    }
+    dav_nextcloud_comment_list_free(list, n);
+    size_t start = offset >= 0 && (size_t)offset < nwalk ? (size_t)offset : nwalk;
+    size_t end = start <= nwalk && (size_t)limit <= nwalk - start ? start + (size_t)limit : nwalk;
+    int64_t marker =
+        dav_nextcloud_comment_read_marker(store, ri->comment_type, ri->comment_object, user);
+    dav_response_set_header(resp, "Content-Type", "application/xml; charset=utf-8");
+    resp->status = 207;
+    /* best-effort render (bulk precedent): a writer OOM truncates
+     * the reply rather than failing the whole REPORT */
+    (void)dav_nextcloud_comment_report_render(&resp->body, ri->mount, ri->comment_object,
+                                              end > start ? ordered + start : ordered, end - start,
+                                              user, marker);
+    dav_nextcloud_comment_list_free(ordered, nwalk);
+    return DAV_OK;
+}
+
+static dav_err_t nc_comment_handle_delete(dav_store_t *store, nc_route_info_t *ri,
+                                          dav_response_t *resp, const char *user, long cid) {
+    dav_nc_comment_t c;
+    int rr = dav_nextcloud_comment_resolve(store, ri->comment_type, ri->comment_object, cid, &c);
+    if (rr < 0) {
+        resp->status = 500;
+        return DAV_OK;
+    }
+    if (rr > 0) {
+        dav_err_resp(resp, 404, NULL);
+        return DAV_OK;
+    }
+    bool author = c.actor_type && strcmp(c.actor_type, "users") == 0 && user && user[0] &&
+                  c.actor_id && strcmp(c.actor_id, user) == 0;
+    dav_nextcloud_comment_free(&c);
+    if (!author) {
+        resp->status = 403;
+        return DAV_OK;
+    }
+    int rc = dav_nextcloud_comment_store_delete(store, ri->comment_type, ri->comment_object, cid);
+    resp->status = rc == 0 ? 204 : 500;
+    return DAV_OK;
+}
+
+static dav_err_t nc_handle_comments(dav_store_t *store, const dav_nextcloud_options_t *options,
+                                    const dav_request_t *req, nc_route_info_t *ri,
+                                    dav_response_t *resp) {
+    const char *method = req->method ? req->method : "";
+    const char *user = nc_comment_actor(options, req);
+    long cid = 0;
+    bool have_id = false;
+    if (ri->comment_rest[0] == '/') {
+        const char *seg = ri->comment_rest + 1;
+        if (seg[0] && !strchr(seg, '/')) {
+            char *endp = NULL;
+            long v = strtol(seg, &endp, 10);
+            if (endp && *endp == '\0' && v > 0) {
+                cid = v;
+                have_id = true;
+            }
+        }
+    }
+    if (have_id) {
+        if (strcmp(method, "DELETE") == 0)
+            return nc_comment_handle_delete(store, ri, resp, user, cid);
+        if (strcmp(method, "PROPFIND") == 0)
+            return nc_comment_handle_propfind_comment(store, req, ri, resp, user, cid);
+        if (strcmp(method, "PROPPATCH") == 0)
+            return nc_comment_handle_proppatch_comment(store, req, ri, resp, user, cid);
+        resp->status = 405;
+        dav_response_set_header(resp, "Allow", "PROPFIND, PROPPATCH, DELETE");
+        return DAV_OK;
+    }
+    if (strcmp(method, "POST") == 0)
+        return nc_comment_handle_post(store, req, ri, resp, user);
+    if (strcmp(method, "REPORT") == 0)
+        return nc_comment_handle_report(store, req, ri, resp, user);
+    if (strcmp(method, "PROPFIND") == 0)
+        return nc_comment_handle_propfind_collection(store, options, req, ri, resp, user);
+    if (strcmp(method, "PROPPATCH") == 0)
+        return nc_comment_handle_proppatch_collection(store, req, ri, resp, user);
+    resp->status = 405;
+    dav_response_set_header(resp, "Allow", "POST, REPORT, PROPFIND, PROPPATCH");
+    return DAV_OK;
+}
+
 /* Map a public Destination (under the NC mount) to (target kind,
  * store path). Returns 0 ok. */
 static int nc_destination_route(const dav_nextcloud_options_t *opt, const dav_request_t *req,
@@ -1809,6 +3520,9 @@ dav_err_t dav_nextcloud_dispatch(dav_store_t *store, const dav_request_t *req,
             return DAV_OK;
         }
         return nc_handle_bulk(store, options, req, resp);
+    }
+    if (ri.route == NC_ROUTE_COMMENTS) {
+        return nc_handle_comments(store, options, req, &ri, resp);
     }
     bool is_propfind = strcmp(method, "PROPFIND") == 0;
     bool is_put = strcmp(method, "PUT") == 0;

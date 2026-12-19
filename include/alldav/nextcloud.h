@@ -93,4 +93,92 @@ int dav_nextcloud_bulk_process_part(dav_store_t *store, const dav_nextcloud_opti
                                     const dav_bulk_part_headers_t *ph, const char *data, size_t len,
                                     dav_bulk_row_t **rows, size_t *nrows, size_t *cap);
 
+/* One Nextcloud file comment (Tier-2 comments endpoints,
+ * {mount}/comments/files/{objectId}[/{id}]). All strings are owned
+ * by the struct; id is 0 until the store assigns one. */
+typedef struct {
+    long id;
+    char *actor_type; /* always "users" for accepted comments */
+    char *actor_id;
+    char *verb;
+    char *message;
+    int64_t creation; /* epoch seconds (creationDateTime) */
+    bool deleted;     /* tombstone slot in a parsed store listing */
+} dav_nc_comment_t;
+
+void dav_nextcloud_comment_free(dav_nc_comment_t *c);
+void dav_nextcloud_comment_list_free(dav_nc_comment_t *list, size_t n);
+
+/* Minimal strict JSON object reader for comment POST bodies and
+ * stored comment lines: reads the string fields actorType, actorId,
+ * verb and message (last duplicate wins) plus a numeric creation
+ * when present; unknown keys with any JSON value are skipped.
+ * *out must be zeroed by the caller and owns the decoded strings on
+ * success. Returns 0 ok, -1 malformed/OOM (out left clean). */
+int dav_nextcloud_comment_json_parse(const char *data, size_t len, dav_nc_comment_t *out);
+
+/* Read the per-(user, object) read marker (epoch seconds, 0 when
+ * the user has none). */
+int64_t dav_nextcloud_comment_read_marker(dav_store_t *store, const char *type, const char *object,
+                                          const char *user);
+
+/* Set the read marker (epoch seconds; 0 clears it). Returns 0 ok,
+ * -1 on IO failure or an unusable user name. */
+int dav_nextcloud_comment_write_marker(dav_store_t *store, const char *type, const char *object,
+                                       const char *user, int64_t epoch);
+
+/* Load all live comments for (type, object), ascending by id.
+ * Returns 0 ok (*out may be NULL when empty) or -1 on IO/OOM. */
+int dav_nextcloud_comment_list(dav_store_t *store, const char *type, const char *object,
+                               dav_nc_comment_t **out, size_t *nout);
+
+/* Resolve one comment by id within (type, object). Returns 0 found
+ * (*out filled), 1 not found, -1 on IO/OOM. */
+int dav_nextcloud_comment_resolve(dav_store_t *store, const char *type, const char *object, long id,
+                                  dav_nc_comment_t *out);
+
+/* Append cj (without id) to the store, assigning the next id into
+ * cj->id. Returns 0 ok, -1 on IO/OOM. */
+int dav_nextcloud_comment_store_add(dav_store_t *store, const char *type, const char *object,
+                                    dav_nc_comment_t *cj);
+
+/* Rewrite one stored comment (message edits; ids stay stable).
+ * Returns 0 ok, 1 not found, -1 on IO/OOM. */
+int dav_nextcloud_comment_store_update(dav_store_t *store, const char *type, const char *object,
+                                       const dav_nc_comment_t *cj);
+
+/* Remove one stored comment. Returns 0 ok, 1 not found, -1 on IO. */
+int dav_nextcloud_comment_store_delete(dav_store_t *store, const char *type, const char *object,
+                                       long id);
+
+/* Build the oc: property set for one comment (the CommentNode
+ * property names, server order) into all. read_marker is the
+ * current user's marker epoch (0 = none); user NULL/empty omits
+ * oc:isUnread. actorDisplayName falls back to actorId for user
+ * actors. Returns 0 ok, -1 OOM/limit. */
+int dav_nextcloud_comment_put_response(dav_prop_list_t *all, const dav_nc_comment_t *c,
+                                       const char *object_id, const char *user,
+                                       int64_t read_marker);
+
+/* Build the collection property set (oc:readMarker when the user
+ * has one) into all. Returns 0 ok, -1 OOM/limit. */
+int dav_nextcloud_comment_collection_put_response(dav_prop_list_t *all, const char *user,
+                                                  int64_t read_marker);
+
+/* Render one D:response element for a comment (href + 200 propstat
+ * honouring the wanted prop node / propname-only selection).
+ * object_id is the collection object; mount is the collection
+ * mount. Returns 0 ok, -1 on failure. */
+int dav_nextcloud_comment_write_response(ad_xmlw_t *w, const char *mount, const char *object_id,
+                                         const dav_nc_comment_t *c, const char *user,
+                                         int64_t read_marker, const ad_xml_node_t *wanted,
+                                         bool propname_only);
+
+/* Render a filter-comments REPORT multistatus for an already
+ * filtered (datetime), ordered (newest first) and sliced
+ * (offset/limit applied) comment list. Returns 0 ok, -1 on failure. */
+int dav_nextcloud_comment_report_render(ad_buf_t *body, const char *mount, const char *object_id,
+                                        const dav_nc_comment_t *list, size_t n, const char *user,
+                                        int64_t read_marker);
+
 #endif /* ALLDAV_NEXTCLOUD_H */

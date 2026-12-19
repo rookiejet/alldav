@@ -16,6 +16,9 @@ desktop/Android clients use:
   5. MOVE preserves oc:id; COPY regenerates it.
   6. Bulk upload: POST /bulk multipart/related - per-file JSON
      replies, mtime, md5/original-checksum enforcement, GET parity.
+  7. Comments: POST JSON -> 201 + Content-Location, REPORT
+     filter-comments (207, newest first), PROPFIND collection/node,
+     PROPPATCH readMarker/message, DELETE author rules, 415/400s.
 
 Run: python3 tests/interop/nextcloud_matrix.py
 Requires: build/alldavd-standalone and build/alldavd-h2o.
@@ -278,6 +281,102 @@ def run_adapter(label, binary, port, workdir):
               f"{p} bulk truncated keeps first row")
         st, hd, _ = req(port, "GET", f"{NC}/bulk")
         check(st == 405, f"{p} bulk GET -> 405 (got {st})")
+        # 7. comments (keyed by the assembled file's OC-FileId)
+        cmnt = f"{NC}/comments/files/{chunk_id}"
+        cbody = json.dumps({"actorType": "users", "verb": "comment",
+                            "message": "matrix first note"}).encode()
+        st, hd2, _ = req(port, "POST", cmnt, cbody,
+                         {"Content-Type": "application/json"})
+        check(st == 201, f"{p} comment POST -> 201 (got {st})")
+        loc = hd2.get("content-location", "")
+        check(loc.endswith("/1"), f"{p} comment Content-Location /1 (got {loc!r})")
+        cbody2 = json.dumps({"actorType": "users", "verb": "comment",
+                             "message": "second <note>"}).encode()
+        st, hd2, _ = req(port, "POST", cmnt, cbody2,
+                         {"Content-Type": "application/json; charset=utf-8"})
+        check(st == 201 and hd2.get("content-location", "").endswith("/2"),
+              f"{p} comment POST 2 -> 201 /2 (got {st})")
+        rep = ("<?xml version=\"1.0\"?>"
+               "<oc:filter-comments xmlns:D=\"DAV:\" "
+               "xmlns:oc=\"http://owncloud.org/ns\">"
+               "<oc:limit>5</oc:limit><oc:offset>0</oc:offset>"
+               "</oc:filter-comments>").encode()
+        st, hd2, body = req(port, "REPORT", cmnt, rep,
+                            {"Content-Type": "text/xml"})
+        raw = body
+        if hd2.get("content-encoding", "").lower() == "gzip":
+            import gzip as _gz3
+
+            try:
+                raw = _gz3.decompress(body)
+            except OSError:
+                raw = body
+        text = raw.decode("utf-8", "replace")
+        check(st == 207, f"{p} comment REPORT -> 207 (got {st})")
+        check("second &lt;note&gt;" in text and "matrix first note" in text,
+              f"{p} comment REPORT bodies (escaped)")
+        idx2 = text.find("second")
+        idx1 = text.find("matrix first note")
+        check(0 <= idx2 < idx1, f"{p} comment REPORT newest first")
+        check("objectId" in text, f"{p} comment REPORT objectId present")
+        check("GMT" in text, f"{p} comment REPORT creationDateTime RFC7231")
+        # PROPFIND collection lists the comments
+        st, hd2, body = req(port, "PROPFIND", cmnt, headers={"Depth": "1"})
+        text = body.decode("utf-8", "replace") if hd2.get(
+            "content-encoding", "").lower() != "gzip" else ""
+        check(st == 207 and "matrix first note" in text,
+              f"{p} comment PROPFIND collection -> 207 with children (got {st})")
+        # PROPFIND one node
+        st, hd2, body = req(port, "PROPFIND", f"{cmnt}/1", headers={"Depth": "0"})
+        text = body.decode("utf-8", "replace") if hd2.get(
+            "content-encoding", "").lower() != "gzip" else ""
+        check(st == 207 and "matrix first note" in text,
+              f"{p} comment PROPFIND node -> 207 (got {st})")
+        # PROPPATCH readMarker on the collection
+        pp_marker = ("<?xml version=\"1.0\"?>"
+                     "<D:propertyupdate xmlns:D=\"DAV:\" "
+                     "xmlns:oc=\"http://owncloud.org/ns\">"
+                     "<D:set><D:prop><oc:readMarker>2026-12-19 00:00:00"
+                     "</oc:readMarker></D:prop></D:set></D:propertyupdate>").encode()
+        st, hd2, body = req(port, "PROPPATCH", cmnt, pp_marker,
+                            {"Content-Type": "text/xml"})
+        text = body.decode("utf-8", "replace") if hd2.get(
+            "content-encoding", "").lower() != "gzip" else ""
+        check(st == 207 and "HTTP/1.1 200" in text,
+              f"{p} comment PROPPATCH readMarker -> 207/200 (got {st})")
+        # PROPPATCH message as the author
+        pp_msg = ("<?xml version=\"1.0\"?>"
+                  "<D:propertyupdate xmlns:D=\"DAV:\" "
+                  "xmlns:oc=\"http://owncloud.org/ns\">"
+                  "<D:set><D:prop><oc:message>edited by matrix</oc:message>"
+                  "</D:prop></D:set></D:propertyupdate>").encode()
+        st, hd2, body = req(port, "PROPPATCH", f"{cmnt}/1", pp_msg,
+                            {"Content-Type": "text/xml"})
+        text = body.decode("utf-8", "replace") if hd2.get(
+            "content-encoding", "").lower() != "gzip" else ""
+        check(st == 207 and "HTTP/1.1 200" in text,
+              f"{p} comment PROPPATCH message -> 207/200 (got {st})")
+        st, hd2, body = req(port, "PROPFIND", f"{cmnt}/1", headers={"Depth": "0"})
+        text = body.decode("utf-8", "replace") if hd2.get(
+            "content-encoding", "").lower() != "gzip" else ""
+        check("edited by matrix" in text, f"{p} comment edit persisted")
+        # DELETE the second comment (author), then it is gone
+        st, hd2, _ = req(port, "DELETE", f"{cmnt}/2")
+        check(st == 204, f"{p} comment DELETE -> 204 (got {st})")
+        st, hd2, _ = req(port, "PROPFIND", f"{cmnt}/2", headers={"Depth": "0"})
+        check(st == 404, f"{p} deleted comment PROPFIND -> 404 (got {st})")
+        # negatives: wrong media type, bad actor, unknown report
+        st, hd2, _ = req(port, "POST", cmnt, b"hello",
+                         {"Content-Type": "text/plain"})
+        check(st == 415, f"{p} comment POST text/plain -> 415 (got {st})")
+        bad_actor = json.dumps({"actorType": "robots", "verb": "comment",
+                                "message": "x"}).encode()
+        st, hd2, _ = req(port, "POST", cmnt, bad_actor,
+                         {"Content-Type": "application/json"})
+        check(st == 400, f"{p} comment POST robots actor -> 400 (got {st})")
+        st, hd2, _ = req(port, "REPORT", f"{cmnt}/1", rep,
+                         {"Content-Type": "text/xml"})
+        check(st == 405, f"{p} comment REPORT on node -> 405 (got {st})")
     finally:
         proc.terminate()
         try:

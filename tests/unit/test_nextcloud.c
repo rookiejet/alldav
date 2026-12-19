@@ -2506,6 +2506,1050 @@ int main(void) {
         }
     }
 
+    /* ------------------------------------------------------------------ */
+    /* comments (Tier 2: {mount}/comments/files/{fileId}[/{id}])           */
+    /* ------------------------------------------------------------------ */
+    {
+        static const dav_nextcloud_options_t bob_nc = {"/remote.php/dav", "bob", 0};
+        const char *cmnt = "/remote.php/dav/comments/files/42";
+        const char *json_ct[] = {"Content-Type: application/json"};
+        const char *post1 = "{\"actorType\":\"users\",\"verb\":\"comment\","
+                            "\"message\":\"first note\"}";
+        dav_response_t r;
+
+        /* POST creates -> 201 + Content-Location {mount}/{id} */
+        CHECK(nc_req("POST", cmnt, post1, json_ct, 1, &r) == DAV_OK);
+        CHECK(r.status == 201);
+        CHECK(hdr(&r, "Content-Location") &&
+              strcmp(hdr(&r, "Content-Location"), "/remote.php/dav/comments/files/42/1") == 0);
+        dav_response_free(&r);
+
+        /* second comment (id 2); unknown JSON fields are skipped */
+        const char *post2 = "{\"actorType\":\"users\",\"verb\":\"comment\","
+                            "\"message\":\"second <note> & co\",\"extra\":{\"n\":[1,true,null]}}";
+        CHECK(nc_req("POST", cmnt, post2, json_ct, 1, &r) == DAV_OK);
+        CHECK(r.status == 201);
+        CHECK(hdr(&r, "Content-Location") &&
+              strcmp(hdr(&r, "Content-Location"), "/remote.php/dav/comments/files/42/2") == 0);
+        dav_response_free(&r);
+
+        /* REPORT filter-comments: newest first, standard propstats */
+        const char *rep = "<?xml version=\"1.0\"?>"
+                          "<oc:filter-comments xmlns:D=\"DAV:\" "
+                          "xmlns:oc=\"http://owncloud.org/ns\">"
+                          "<oc:limit>5</oc:limit><oc:offset>0</oc:offset>"
+                          "</oc:filter-comments>";
+        const char *xml_ct[] = {"Content-Type: text/xml"};
+        CHECK(nc_req("REPORT", cmnt, rep, xml_ct, 1, &r) == DAV_OK);
+        CHECK(r.status == 207);
+        CHECK(contains(&r, "second &lt;note&gt; &amp; co"));
+        CHECK(contains(&r, ":objectId>42</"));
+        {
+            const char *p1 = r.body.data ? strstr(r.body.data, "first note") : NULL;
+            const char *p2 = r.body.data ? strstr(r.body.data, "second") : NULL;
+            CHECK(p1 != NULL && p2 != NULL && p2 < p1); /* newest first */
+        }
+        /* author read marker was set by POST: own comments are read */
+        CHECK(contains(&r, "isUnread") && contains(&r, ">false<"));
+        dav_response_free(&r);
+
+        /* PROPFIND collection Depth 1: collection + children */
+        const char *d1[] = {"Depth: 1"};
+        CHECK(nc_req("PROPFIND", cmnt, NULL, d1, 1, &r) == DAV_OK);
+        CHECK(r.status == 207);
+        CHECK(contains(&r, "first note") && contains(&r, "second"));
+        dav_response_free(&r);
+
+        /* PROPFIND one comment node */
+        CHECK(nc_req("PROPFIND", "/remote.php/dav/comments/files/42/2", NULL, NULL, 0, &r) ==
+              DAV_OK);
+        CHECK(r.status == 207);
+        CHECK(contains(&r, "second"));
+        dav_response_free(&r);
+
+        /* PROPPATCH oc:message by the author */
+        const char *pp_msg =
+            "<?xml version=\"1.0\"?>"
+            "<D:propertyupdate xmlns:D=\"DAV:\" xmlns:oc=\"http://owncloud.org/ns\">"
+            "<D:set><D:prop><oc:message>edited note</oc:message></D:prop></D:set>"
+            "</D:propertyupdate>";
+        CHECK(nc_req("PROPPATCH", "/remote.php/dav/comments/files/42/1", pp_msg, xml_ct, 1, &r) ==
+              DAV_OK);
+        CHECK(r.status == 207);
+        CHECK(contains(&r, "HTTP/1.1 200"));
+        dav_response_free(&r);
+        CHECK(nc_req("PROPFIND", "/remote.php/dav/comments/files/42/1", NULL, NULL, 0, &r) ==
+              DAV_OK);
+        CHECK(contains(&r, "edited note"));
+        dav_response_free(&r);
+
+        /* PROPPATCH as bob (not the author): 403 per-prop */
+        {
+            dav_request_t breq;
+            dav_request_init(&breq);
+            breq.method = "PROPPATCH";
+            breq.path = strdup("/remote.php/dav/comments/files/42/1");
+            breq.body = pp_msg;
+            breq.body_len = strlen(pp_msg);
+            breq.has_body = true;
+            dav_response_init(&r);
+            CHECK(dav_nextcloud_dispatch(g_store, &breq, &bob_nc, &r) == DAV_OK);
+            CHECK(r.status == 207);
+            CHECK(contains(&r, "HTTP/1.1 403"));
+            dav_response_free(&r);
+            dav_request_free(&breq);
+        }
+
+        /* DELETE: bob forbidden, author ok */
+        {
+            dav_request_t breq;
+            dav_request_init(&breq);
+            breq.method = "DELETE";
+            breq.path = strdup("/remote.php/dav/comments/files/42/2");
+            dav_response_init(&r);
+            CHECK(dav_nextcloud_dispatch(g_store, &breq, &bob_nc, &r) == DAV_OK);
+            CHECK(r.status == 403);
+            dav_response_free(&r);
+            dav_request_free(&breq);
+        }
+        CHECK(nc_req("DELETE", "/remote.php/dav/comments/files/42/2", NULL, NULL, 0, &r) == DAV_OK);
+        CHECK(r.status == 204);
+        dav_response_free(&r);
+        /* deleted comment no longer resolves; sibling keeps its id */
+        CHECK(nc_req("PROPFIND", "/remote.php/dav/comments/files/42/2", NULL, NULL, 0, &r) ==
+              DAV_OK);
+        CHECK(r.status == 404);
+        dav_response_free(&r);
+        CHECK(nc_req("PROPFIND", "/remote.php/dav/comments/files/42/1", NULL, NULL, 0, &r) ==
+              DAV_OK);
+        CHECK(r.status == 207);
+        dav_response_free(&r);
+
+        /* PROPPATCH oc:readMarker on the collection */
+        const char *pp_marker =
+            "<?xml version=\"1.0\"?>"
+            "<D:propertyupdate xmlns:D=\"DAV:\" xmlns:oc=\"http://owncloud.org/ns\">"
+            "<D:set><D:prop><oc:readMarker>2026-12-19 00:00:00</oc:readMarker></D:prop></D:set>"
+            "</D:propertyupdate>";
+        CHECK(nc_req("PROPPATCH", cmnt, pp_marker, xml_ct, 1, &r) == DAV_OK);
+        CHECK(r.status == 207);
+        CHECK(contains(&r, "HTTP/1.1 200"));
+        dav_response_free(&r);
+        CHECK(nc_req("PROPFIND", cmnt, NULL, d1, 1, &r) == DAV_OK);
+        CHECK(contains(&r, "readMarker") && contains(&r, "2026-12-19 00:00:00"));
+        dav_response_free(&r);
+
+        /* REPORT datetime filter (strictly newer) excludes everything */
+        const char *rep_dt =
+            "<?xml version=\"1.0\"?>"
+            "<oc:filter-comments xmlns:D=\"DAV:\" xmlns:oc=\"http://owncloud.org/ns\">"
+            "<oc:limit>1</oc:limit><oc:offset>0</oc:offset>"
+            "<oc:datetime>2999-01-01 00:00:00</oc:datetime>"
+            "</oc:filter-comments>";
+        CHECK(nc_req("REPORT", cmnt, rep_dt, xml_ct, 1, &r) == DAV_OK);
+        CHECK(r.status == 207);
+        CHECK(!contains(&r, "edited note"));
+        dav_response_free(&r);
+
+        /* negatives: wrong content type, robots actor, oversized,
+         * empty message, malformed JSON, POST to a comment node,
+         * unsupported methods */
+        const char *txt_ct[] = {"Content-Type: text/plain"};
+        CHECK(nc_req("POST", cmnt, post1, txt_ct, 1, &r) == DAV_OK);
+        CHECK(r.status == 415);
+        dav_response_free(&r);
+        const char *post_robot = "{\"actorType\":\"robots\",\"verb\":\"comment\","
+                                 "\"message\":\"x\"}";
+        CHECK(nc_req("POST", cmnt, post_robot, json_ct, 1, &r) == DAV_OK);
+        CHECK(r.status == 400);
+        dav_response_free(&r);
+        {
+            static char big[1200];
+            strcpy(big, "{\"actorType\":\"users\",\"verb\":\"comment\",\"message\":\"");
+            for (int i = 0; i < 1001; i++)
+                strcat(big, "x");
+            strcat(big, "\"}");
+            CHECK(nc_req("POST", cmnt, big, json_ct, 1, &r) == DAV_OK);
+            CHECK(r.status == 400);
+            dav_response_free(&r);
+        }
+        const char *post_empty = "{\"actorType\":\"users\",\"verb\":\"comment\",\"message\":\"\"}";
+        CHECK(nc_req("POST", cmnt, post_empty, json_ct, 1, &r) == DAV_OK);
+        CHECK(r.status == 400);
+        dav_response_free(&r);
+        CHECK(nc_req("POST", cmnt, "{not json", json_ct, 1, &r) == DAV_OK);
+        CHECK(r.status == 400);
+        dav_response_free(&r);
+        CHECK(nc_req("POST", "/remote.php/dav/comments/files/42/1", post1, json_ct, 1, &r) ==
+              DAV_OK);
+        CHECK(r.status == 405);
+        dav_response_free(&r);
+        CHECK(nc_req("PUT", cmnt, "x", NULL, 0, &r) == DAV_OK);
+        CHECK(r.status == 405);
+        dav_response_free(&r);
+        CHECK(nc_req("REPORT", "/remote.php/dav/comments/files/42/1", rep, xml_ct, 1, &r) ==
+              DAV_OK);
+        CHECK(r.status == 405);
+        dav_response_free(&r);
+
+        /* direct store hooks: parse (escapes, surrogates, nesting),
+         * list, resolve, markers */
+        {
+            dav_nc_comment_t c;
+            memset(&c, 0, sizeof(c));
+            const char *doc = "{\"verb\":\"comment\",\"message\":\"caf\\u00e9 "
+                              "\\ud83d\\ude00\",\"actorId\":\"carol\",\"actorType\":\"users\","
+                              "\"creation\":1700000000,\"nested\":{\"a\":[true,null,\"s\"]}}";
+            CHECK(dav_nextcloud_comment_json_parse(doc, strlen(doc), &c) == 0);
+            CHECK(c.verb && strcmp(c.verb, "comment") == 0);
+            CHECK(c.actor_id && strcmp(c.actor_id, "carol") == 0);
+            CHECK(c.creation == 1700000000);
+            CHECK(c.message && strstr(c.message, "\xC3\xA9") != NULL);         /* e-acute */
+            CHECK(c.message && strstr(c.message, "\xF0\x9F\x98\x80") != NULL); /* emoji */
+            dav_nextcloud_comment_free(&c);
+            CHECK(dav_nextcloud_comment_json_parse("{bad", 4, &c) != 0);
+            CHECK(dav_nextcloud_comment_json_parse("[]", 2, &c) != 0);
+            const char *badesc = "{\"message\":\"a\\x\"}";
+            CHECK(dav_nextcloud_comment_json_parse(badesc, strlen(badesc), &c) != 0);
+            const char *badctrl = "{\"message\":\"a\x01\"}";
+            CHECK(dav_nextcloud_comment_json_parse(badctrl, strlen(badctrl), &c) != 0);
+            const char *lone = "{\"message\":\"\\ud800x\"}";
+            CHECK(dav_nextcloud_comment_json_parse(lone, strlen(lone), &c) != 0);
+        }
+        {
+            dav_nc_comment_t *lst = NULL;
+            size_t nl = 0;
+            CHECK(dav_nextcloud_comment_list(g_store, "files", "42", &lst, &nl) == 0);
+            CHECK(nl == 1 && lst[0].id == 1);
+            dav_nextcloud_comment_list_free(lst, nl);
+            dav_nc_comment_t one;
+            CHECK(dav_nextcloud_comment_resolve(g_store, "files", "42", 1, &one) == 0);
+            CHECK(one.message && strcmp(one.message, "edited note") == 0);
+            dav_nextcloud_comment_free(&one);
+            CHECK(dav_nextcloud_comment_resolve(g_store, "files", "42", 99, &one) == 1);
+            CHECK(dav_nextcloud_comment_read_marker(g_store, "files", "42", "alice") > 0);
+            CHECK(dav_nextcloud_comment_write_marker(g_store, "files", "42", "alice", 0) == 0);
+            CHECK(dav_nextcloud_comment_read_marker(g_store, "files", "42", "alice") == 0);
+            CHECK(dav_nextcloud_comment_write_marker(g_store, "files", "42", "a/b", 5) != 0);
+            CHECK(dav_nextcloud_comment_list(g_store, "files", "../x", &lst, &nl) != 0);
+        }
+        /* parser coverage: every escape branch, bare 3-byte \u,
+         * numeric/keyword skips and malformed tokens */
+        {
+            dav_nc_comment_t c;
+            memset(&c, 0, sizeof(c));
+            const char *esc = "{\"actorType\":\"users\",\"verb\":\"comment\","
+                              "\"message\":\"q\\\"w\\\\e\\/r\\bt\\fy\\nu\\ri\\to\"}";
+            CHECK(dav_nextcloud_comment_json_parse(esc, strlen(esc), &c) == 0);
+            CHECK(c.message && strstr(c.message, "\\") != NULL);
+            CHECK(c.message && strstr(c.message, "\b") != NULL);
+            CHECK(c.message && strstr(c.message, "\t") != NULL);
+            dav_nextcloud_comment_free(&c);
+            const char *three = "{\"message\":\"\\u20AC\"}";
+            CHECK(dav_nextcloud_comment_json_parse(three, strlen(three), &c) == 0);
+            CHECK(c.message && strstr(c.message, "\xE2\x82\xAC") != NULL); /* euro sign */
+            dav_nextcloud_comment_free(&c);
+            const char *upper = "{\"message\":\"\\u00E9\"}";
+            CHECK(dav_nextcloud_comment_json_parse(upper, strlen(upper), &c) == 0);
+            CHECK(c.message && strstr(c.message, "\xC3\xA9") != NULL);
+            dav_nextcloud_comment_free(&c);
+            const char *numskip = "{\"message\":\"m\",\"n\":-12.5e+3,\"ok\":true}";
+            CHECK(dav_nextcloud_comment_json_parse(numskip, strlen(numskip), &c) == 0);
+            dav_nextcloud_comment_free(&c);
+            const char *badkw = "{\"message\":\"m\",\"n\":nul}";
+            CHECK(dav_nextcloud_comment_json_parse(badkw, strlen(badkw), &c) != 0);
+            const char *lone_low = "{\"message\":\"\\udc00x\"}";
+            CHECK(dav_nextcloud_comment_json_parse(lone_low, strlen(lone_low), &c) == 0);
+            dav_nextcloud_comment_free(&c);
+        }
+        /* verb defaulting + malformed propfind/report bodies */
+        {
+            const char *post_noverb = "{\"actorType\":\"users\",\"message\":\"no verb\"}";
+            CHECK(nc_req("POST", cmnt, post_noverb, json_ct, 1, &r) == DAV_OK);
+            CHECK(r.status == 201);
+            dav_response_free(&r);
+            const char *badpf = "<D:propfind xmlns:D=\"DAV:\"><D:prop>";
+            CHECK(nc_req("PROPFIND", cmnt, badpf, xml_ct, 1, &r) == DAV_OK);
+            CHECK(r.status == 400);
+            dav_response_free(&r);
+            const char *wrongroot = "<?xml version=\"1.0\"?><D:propertyupdate xmlns:D=\"DAV:\"/>";
+            CHECK(nc_req("PROPFIND", cmnt, wrongroot, xml_ct, 1, &r) == DAV_OK);
+            CHECK(r.status == 400);
+            dav_response_free(&r);
+            /* named props, propname-only and allprop bodies */
+            const char *named = "<?xml version=\"1.0\"?>"
+                                "<D:propfind xmlns:D=\"DAV:\" xmlns:oc=\"http://owncloud.org/ns\">"
+                                "<D:prop><oc:message/><oc:actorId/></D:prop></D:propfind>";
+            CHECK(nc_req("PROPFIND", "/remote.php/dav/comments/files/42/1", named, xml_ct, 1, &r) ==
+                  DAV_OK);
+            CHECK(r.status == 207);
+            CHECK(contains(&r, "edited note"));
+            dav_response_free(&r);
+            const char *pname = "<?xml version=\"1.0\"?>"
+                                "<D:propfind xmlns:D=\"DAV:\"><D:propname/></D:propfind>";
+            CHECK(nc_req("PROPFIND", "/remote.php/dav/comments/files/42/1", pname, xml_ct, 1, &r) ==
+                  DAV_OK);
+            CHECK(r.status == 207);
+            dav_response_free(&r);
+            const char *allp = "<?xml version=\"1.0\"?>"
+                               "<D:propfind xmlns:D=\"DAV:\"><D:allprop/></D:propfind>";
+            CHECK(nc_req("PROPFIND", cmnt, allp, xml_ct, 1, &r) == DAV_OK);
+            CHECK(r.status == 207);
+            dav_response_free(&r);
+            /* Depth extremes */
+            const char *dinf[] = {"Depth: infinity"};
+            CHECK(nc_req("PROPFIND", cmnt, NULL, dinf, 1, &r) == DAV_OK);
+            CHECK(r.status == 403);
+            dav_response_free(&r);
+            const char *dbad[] = {"Depth: 7"};
+            CHECK(nc_req("PROPFIND", cmnt, NULL, dbad, 1, &r) == DAV_OK);
+            CHECK(r.status == 400);
+            dav_response_free(&r);
+            /* unknown report name -> 501; empty body -> 400 */
+            CHECK(nc_req("REPORT", cmnt, wrongroot, xml_ct, 1, &r) == DAV_OK);
+            CHECK(r.status == 501);
+            dav_response_free(&r);
+            CHECK(nc_req("REPORT", cmnt, NULL, NULL, 0, &r) == DAV_OK);
+            CHECK(r.status == 400);
+            dav_response_free(&r);
+            /* DELETE of a missing comment -> 404 */
+            CHECK(nc_req("DELETE", "/remote.php/dav/comments/files/42/99", NULL, NULL, 0, &r) ==
+                  DAV_OK);
+            CHECK(r.status == 404);
+            dav_response_free(&r);
+            /* PROPPATCH comment with a remove op + a foreign prop */
+            const char *pp_remove =
+                "<?xml version=\"1.0\"?>"
+                "<D:propertyupdate xmlns:D=\"DAV:\" xmlns:oc=\"http://owncloud.org/ns\">"
+                "<D:remove><D:prop><oc:message/></D:prop></D:remove>"
+                "<D:set><D:prop><oc:verb>x</oc:verb></D:prop></D:set>"
+                "</D:propertyupdate>";
+            CHECK(nc_req("PROPPATCH", "/remote.php/dav/comments/files/42/1", pp_remove, xml_ct, 1,
+                         &r) == DAV_OK);
+            CHECK(r.status == 207);
+            CHECK(contains(&r, "HTTP/1.1 403"));
+            dav_response_free(&r);
+            /* PROPPATCH collection: remove + foreign prop */
+            const char *pp_coll_remove =
+                "<?xml version=\"1.0\"?>"
+                "<D:propertyupdate xmlns:D=\"DAV:\" xmlns:oc=\"http://owncloud.org/ns\">"
+                "<D:remove><D:prop><oc:readMarker/></D:prop></D:remove>"
+                "<D:set><D:prop><oc:other>x</oc:other></D:prop></D:set>"
+                "</D:propertyupdate>";
+            CHECK(nc_req("PROPPATCH", cmnt, pp_coll_remove, xml_ct, 1, &r) == DAV_OK);
+            CHECK(r.status == 207);
+            CHECK(contains(&r, "HTTP/1.1 403"));
+            dav_response_free(&r);
+        }
+        /* readMarker datetime spellings: ISO with Z, with offset,
+         * fractional seconds, date-only, garbage (400) */
+        {
+            static const char *const markers[] = {
+                "<oc:readMarker>2026-12-19T00:00:00Z</oc:readMarker>",
+                "<oc:readMarker>2026-12-19T05:30:00+05:30</oc:readMarker>",
+                "<oc:readMarker>2026-12-19T00:00:00.250+0000</oc:readMarker>",
+                "<oc:readMarker>2026-12-19T00:00:00+00</oc:readMarker>",
+                "<oc:readMarker>2026-12-19</oc:readMarker>",
+                "<oc:readMarker>Tue, 14 Nov 2023 22:13:20 GMT</oc:readMarker>",
+            };
+            for (size_t i = 0; i < sizeof(markers) / sizeof(markers[0]); i++) {
+                char bodybuf[512];
+                snprintf(bodybuf, sizeof(bodybuf),
+                         "<?xml version=\"1.0\"?>"
+                         "<D:propertyupdate xmlns:D=\"DAV:\" "
+                         "xmlns:oc=\"http://owncloud.org/ns\">"
+                         "<D:set><D:prop>%s</D:prop></D:set></D:propertyupdate>",
+                         markers[i]);
+                CHECK(nc_req("PROPPATCH", cmnt, bodybuf, xml_ct, 1, &r) == DAV_OK);
+                CHECK(r.status == 207);
+                CHECK(contains(&r, "HTTP/1.1 200"));
+                dav_response_free(&r);
+            }
+            const char *bad_marker =
+                "<?xml version=\"1.0\"?>"
+                "<D:propertyupdate xmlns:D=\"DAV:\" xmlns:oc=\"http://owncloud.org/ns\">"
+                "<D:set><D:prop><oc:readMarker>not a date</oc:readMarker></D:prop></D:set>"
+                "</D:propertyupdate>";
+            CHECK(nc_req("PROPPATCH", cmnt, bad_marker, xml_ct, 1, &r) == DAV_OK);
+            CHECK(r.status == 207);
+            CHECK(contains(&r, "HTTP/1.1 400"));
+            dav_response_free(&r);
+            /* REPORT with an ISO datetime */
+            const char *rep_iso =
+                "<?xml version=\"1.0\"?>"
+                "<oc:filter-comments xmlns:D=\"DAV:\" xmlns:oc=\"http://owncloud.org/ns\">"
+                "<oc:limit>5</oc:limit><oc:offset>0</oc:offset>"
+                "<oc:datetime>2020-01-01T00:00:00Z</oc:datetime>"
+                "</oc:filter-comments>";
+            CHECK(nc_req("REPORT", cmnt, rep_iso, xml_ct, 1, &r) == DAV_OK);
+            CHECK(r.status == 207);
+            dav_response_free(&r);
+            /* PROPPATCH on a missing comment -> 404; bad body -> 400 */
+            CHECK(nc_req("PROPPATCH", "/remote.php/dav/comments/files/42/99", pp_msg, xml_ct, 1,
+                         &r) == DAV_OK);
+            CHECK(r.status == 404);
+            dav_response_free(&r);
+            CHECK(nc_req("PROPPATCH", cmnt, "{broken", xml_ct, 1, &r) == DAV_OK);
+            CHECK(r.status == 400);
+            dav_response_free(&r);
+        }
+        /* Depth 0, limit clamps, offset slicing, ISO negative
+         * offset, no-body POST, content-type parameters, oversized
+         * edit, unknown elements inside propertyupdate. */
+        {
+            const char *d0[] = {"Depth: 0"};
+            CHECK(nc_req("PROPFIND", cmnt, NULL, d0, 1, &r) == DAV_OK);
+            CHECK(r.status == 207);
+            dav_response_free(&r);
+            const char *rep_big =
+                "<?xml version=\"1.0\"?>"
+                "<oc:filter-comments xmlns:D=\"DAV:\" xmlns:oc=\"http://owncloud.org/ns\">"
+                "<oc:limit>999</oc:limit><oc:offset>0</oc:offset>"
+                "</oc:filter-comments>";
+            CHECK(nc_req("REPORT", cmnt, rep_big, xml_ct, 1, &r) == DAV_OK);
+            CHECK(r.status == 207);
+            dav_response_free(&r);
+            const char *rep_off =
+                "<?xml version=\"1.0\"?>"
+                "<oc:filter-comments xmlns:D=\"DAV:\" xmlns:oc=\"http://owncloud.org/ns\">"
+                "<oc:limit>0</oc:limit><oc:offset>1</oc:offset>"
+                "</oc:filter-comments>";
+            CHECK(nc_req("REPORT", cmnt, rep_off, xml_ct, 1, &r) == DAV_OK);
+            CHECK(r.status == 207);
+            dav_response_free(&r);
+            const char *marker_neg =
+                "<?xml version=\"1.0\"?>"
+                "<D:propertyupdate xmlns:D=\"DAV:\" xmlns:oc=\"http://owncloud.org/ns\">"
+                "<D:set><D:prop>"
+                "<oc:readMarker>2026-12-18T19:00:00-05:00</oc:readMarker>"
+                "</D:prop></D:set></D:propertyupdate>";
+            CHECK(nc_req("PROPPATCH", cmnt, marker_neg, xml_ct, 1, &r) == DAV_OK);
+            CHECK(r.status == 207);
+            CHECK(contains(&r, "HTTP/1.1 200"));
+            dav_response_free(&r);
+            const char *pp_skip =
+                "<?xml version=\"1.0\"?>"
+                "<D:propertyupdate xmlns:D=\"DAV:\" xmlns:oc=\"http://owncloud.org/ns\">"
+                "<D:foo><D:prop/></D:foo>"
+                "</D:propertyupdate>";
+            CHECK(nc_req("PROPPATCH", cmnt, pp_skip, xml_ct, 1, &r) == DAV_OK);
+            CHECK(r.status == 207);
+            dav_response_free(&r);
+            CHECK(nc_req("POST", cmnt, NULL, json_ct, 1, &r) == DAV_OK);
+            CHECK(r.status == 400);
+            dav_response_free(&r);
+            const char *ct_param[] = {"Content-Type: application/json; charset=utf-8"};
+            CHECK(nc_req("POST", cmnt, post1, ct_param, 1, &r) == DAV_OK);
+            CHECK(r.status == 201);
+            dav_response_free(&r);
+            {
+                static char bigmsg[1300];
+                strcpy(bigmsg, "<?xml version=\"1.0\"?>"
+                               "<D:propertyupdate xmlns:D=\"DAV:\" "
+                               "xmlns:oc=\"http://owncloud.org/ns\">"
+                               "<D:set><D:prop><oc:message>");
+                for (int i = 0; i < 1001; i++)
+                    strcat(bigmsg, "x");
+                strcat(bigmsg, "</oc:message></D:prop></D:set></D:propertyupdate>");
+                CHECK(nc_req("PROPPATCH", "/remote.php/dav/comments/files/42/1", bigmsg, xml_ct, 1,
+                             &r) == DAV_OK);
+                CHECK(r.status == 207);
+                CHECK(contains(&r, "HTTP/1.1 400"));
+                dav_response_free(&r);
+            }
+            /* actor via req.principal (transport-stamped) */
+            {
+                dav_request_t preq;
+                dav_request_init(&preq);
+                preq.method = "DELETE";
+                preq.path = strdup("/remote.php/dav/comments/files/42/1");
+                preq.principal = strdup("alice");
+                dav_response_init(&r);
+                CHECK(dav_nextcloud_dispatch(g_store, &preq, &bob_nc, &r) == DAV_OK);
+                CHECK(r.status == 204 || r.status == 404);
+                dav_response_free(&r);
+                dav_request_free(&preq);
+            }
+        }
+        /* parser error arms + lexical forms via the direct hook */
+        {
+            static const char *const bad[] = {
+                "",                            /* empty */
+                "x",                           /* not an object */
+                "{",                           /* EOF in object */
+                "{\"message\"",                /* EOF after key */
+                "{\"message\" \"v\"}",         /* missing colon */
+                "{\"message\":}",              /* missing value */
+                "{\"message\":\"v\"",          /* EOF after value */
+                "{\"message\":\"v\" \"x\":1}", /* missing comma */
+                "{\"message\":\"unterminated}",
+                "{\"message\":\"bad\\qesc\"}",
+                "{\"message\":\"\\u12\"}",
+                "{\"message\":\"\\uZZZZ\"}",
+                "{\"message\":\"\\ud800\\u0041\"}", /* bad low surrogate */
+                "{\"message\":\"\\ud800x\"}",       /* lone high surrogate */
+                "{\"message\":\"a\x01\"}",          /* raw control char */
+                "{\"n\":tru}",                      /* bad literal */
+                "{\"n\":fals}",                     /* bad literal */
+                "{\"n\":-}",                        /* sign-only number */
+                "{\"n\":nul}",                      /* bad null */
+                "{\"n\":[1,]}",                     /* trailing comma */
+                "{\"n\":[1 2]}",                    /* missing comma in array */
+                "{\"n\":{\"a\":}}",                 /* bad nested value */
+                "{\"n\":{\"a\"}}",                  /* missing colon nested */
+                "{\"n\":{\"a\":1 \"b\":2}}",        /* missing comma nested */
+                "{\"n\":[}",                        /* mismatched bracket */
+                "{\"message\":5}",                  /* known key, non-string */
+            };
+            for (size_t i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
+                dav_nc_comment_t c;
+                memset(&c, 0, sizeof(c));
+                CHECK(dav_nextcloud_comment_json_parse(bad[i], strlen(bad[i]), &c) != 0);
+            }
+            /* good lexical corner forms */
+            dav_nc_comment_t c;
+            memset(&c, 0, sizeof(c));
+            const char *empty_obj =
+                "{\"n\":{},\"m\":[1,2],\"o\":{\"a\":1,\"b\":2},\"f\":false,\"message\":\"ok\"}";
+            CHECK(dav_nextcloud_comment_json_parse(empty_obj, strlen(empty_obj), &c) == 0);
+            dav_nextcloud_comment_free(&c);
+            const char *low_surr = "{\"message\":\"\\udc00 lone\"}";
+            CHECK(dav_nextcloud_comment_json_parse(low_surr, strlen(low_surr), &c) == 0);
+            CHECK(c.message && strstr(c.message, "\xEF\xBF\xBD") != NULL); /* U+FFFD */
+            dav_nextcloud_comment_free(&c);
+            const char *ascii_u = "{\"message\":\"\\u0041\\u00e9\"}";
+            CHECK(dav_nextcloud_comment_json_parse(ascii_u, strlen(ascii_u), &c) == 0);
+            CHECK(c.message && strcmp(c.message, "A\xC3\xA9") == 0);
+            dav_nextcloud_comment_free(&c);
+            const char *ws_del = "{\"deleted\": true ,\"message\":\"x\",\"creation\": 42 }";
+            CHECK(dav_nextcloud_comment_json_parse(ws_del, strlen(ws_del), &c) == 0);
+            CHECK(c.deleted && c.creation == 42);
+            dav_nextcloud_comment_free(&c);
+            /* NULL/empty guards */
+            CHECK(dav_nextcloud_comment_json_parse(NULL, 0, &c) != 0);
+            CHECK(dav_nextcloud_comment_json_parse("{}", 2, NULL) != 0);
+            dav_nextcloud_comment_free(NULL);
+        }
+        /* direct store-layer fault paths */
+        {
+            dav_nc_comment_t *lst = NULL;
+            size_t nl = 0;
+            dav_nc_comment_t one;
+            /* bad ids/segments/users */
+            CHECK(dav_nextcloud_comment_resolve(g_store, "files", "42", 0, &one) == 1);
+            CHECK(dav_nextcloud_comment_resolve(g_store, "files", "42", -3, &one) == 1);
+            CHECK(dav_nextcloud_comment_resolve(NULL, "files", "42", 1, &one) != 0);
+            CHECK(dav_nextcloud_comment_list(NULL, "files", "42", &lst, &nl) != 0);
+            CHECK(dav_nextcloud_comment_list(g_store, "files", "42", NULL, &nl) != 0);
+            CHECK(dav_nextcloud_comment_list(g_store, "bad type", "42", &lst, &nl) != 0);
+            char longseg[200];
+            memset(longseg, 'a', sizeof(longseg) - 1);
+            longseg[sizeof(longseg) - 1] = '\0';
+            CHECK(dav_nextcloud_comment_list(g_store, "files", longseg, &lst, &nl) != 0);
+            CHECK(dav_nextcloud_comment_read_marker(g_store, "files", "42", "bad/user") == 0);
+            CHECK(dav_nextcloud_comment_read_marker(NULL, "files", "42", "alice") == 0);
+            CHECK(dav_nextcloud_comment_write_marker(NULL, "files", "42", "alice", 9) != 0);
+            /* store update/delete on missing ids */
+            dav_nc_comment_t ghost;
+            memset(&ghost, 0, sizeof(ghost));
+            ghost.id = 99;
+            ghost.message = strdup("x");
+            CHECK(dav_nextcloud_comment_store_update(g_store, "files", "42", &ghost) == 1);
+            dav_nextcloud_comment_free(&ghost);
+            ghost.id = 0;
+            CHECK(dav_nextcloud_comment_store_update(g_store, "files", "42", &ghost) == 1);
+            CHECK(dav_nextcloud_comment_store_delete(g_store, "files", "42", 99) == 1);
+            CHECK(dav_nextcloud_comment_store_delete(g_store, "files", "42", 0) == 1);
+            CHECK(dav_nextcloud_comment_store_delete(NULL, "files", "42", 1) != 0);
+            CHECK(dav_nextcloud_comment_store_add(NULL, "files", "42", &ghost) != 0);
+            CHECK(dav_nextcloud_comment_store_add(g_store, "files", "42", NULL) != 0);
+            /* prop-response builders: NULL comment / full list */
+            dav_prop_list_t all;
+            dav_props_init(&all);
+            CHECK(dav_nextcloud_comment_put_response(&all, NULL, "42", "alice", 0) != 0);
+            CHECK(dav_nextcloud_comment_put_response(NULL, &ghost, "42", "alice", 0) != 0);
+            CHECK(dav_nextcloud_comment_write_response(NULL, "/m", "42", &ghost, "alice", 0, NULL,
+                                                       false) != 0);
+            CHECK(dav_nextcloud_comment_write_response(&(ad_xmlw_t){0}, "/m", "42", NULL, "alice",
+                                                       0, NULL, false) != 0);
+            dav_props_free(&all);
+            /* NULL-field comment renders with empty strings */
+            dav_props_init(&all);
+            ghost.id = 3;
+            CHECK(dav_nextcloud_comment_put_response(&all, &ghost, NULL, NULL, 0) == 0);
+            dav_props_free(&all);
+            /* out-of-range creation epoch: gmtime_r failure arm */
+            dav_props_init(&all);
+            ghost.creation = (int64_t)4000000000000000000LL;
+            CHECK(dav_nextcloud_comment_put_response(&all, &ghost, "42", "alice", 0) == 0);
+            dav_props_free(&all);
+            /* collection response variants */
+            dav_props_init(&all);
+            CHECK(dav_nextcloud_comment_collection_put_response(&all, NULL, 0) == 0);
+            CHECK(dav_nextcloud_comment_collection_put_response(&all, "alice", 5) == 0);
+            CHECK(dav_nextcloud_comment_collection_put_response(NULL, "alice", 5) != 0);
+            dav_props_free(&all);
+            /* report render entry guards */
+            ad_buf_t rb;
+            ad_buf_init(&rb);
+            CHECK(dav_nextcloud_comment_report_render(NULL, "/m", "42", NULL, 0, "alice", 0) != 0);
+            CHECK(dav_nextcloud_comment_report_render(&rb, "/m", "42", NULL, 1, "alice", 0) != 0);
+            CHECK(dav_nextcloud_comment_report_render(&rb, "/m", "42", NULL, 0, "alice", 0) == 0);
+            ad_buf_free(&rb);
+        }
+        /* fault files under the store comments directory */
+        {
+            char pbuf[1024];
+            char pbuf2[1024];
+            snprintf(pbuf, sizeof(pbuf), "%s/.alldav.d/comments/files", g_dir);
+            CHECK(mkdir(pbuf, 0755) == 0 || errno == EEXIST);
+            /* malformed line */
+            snprintf(pbuf, sizeof(pbuf), "%s/.alldav.d/comments/files/fault1.ndjson", g_dir);
+            FILE *f = fopen(pbuf, "w");
+            CHECK(f != NULL);
+            fputs("not json\n", f);
+            fclose(f);
+            dav_nc_comment_t *lst = NULL;
+            size_t nl = 0;
+            CHECK(dav_nextcloud_comment_list(g_store, "files", "fault1", &lst, &nl) != 0);
+            /* missing-fields line */
+            f = fopen(pbuf, "w");
+            CHECK(f != NULL);
+            fputs("{\"message\":\"only\"}\n", f);
+            fclose(f);
+            CHECK(dav_nextcloud_comment_list(g_store, "files", "fault1", &lst, &nl) != 0);
+            /* no trailing newline on the last line */
+            f = fopen(pbuf, "w");
+            CHECK(f != NULL);
+            fputs("{\"actorType\":\"users\",\"actorId\":\"a\",\"verb\":\"comment\","
+                  "\"message\":\"tail\",\"creation\":7}",
+                  f);
+            fclose(f);
+            CHECK(dav_nextcloud_comment_list(g_store, "files", "fault1", &lst, &nl) == 0);
+            CHECK(nl == 1 && lst[0].id == 1 && lst[0].creation == 7);
+            dav_nextcloud_comment_list_free(lst, nl);
+            /* directory in place of the store file: read error */
+            snprintf(pbuf2, sizeof(pbuf2), "%s/.alldav.d/comments/files/fault2.ndjson", g_dir);
+            CHECK(mkdir(pbuf2, 0755) == 0);
+            CHECK(dav_nextcloud_comment_list(g_store, "files", "fault2", &lst, &nl) != 0);
+            CHECK(rmdir(pbuf2) == 0);
+            /* garbage marker file */
+            snprintf(pbuf, sizeof(pbuf), "%s/.alldav.d/comments/files/42.read", g_dir);
+            CHECK(mkdir(pbuf, 0755) == 0 || errno == EEXIST);
+            int wn2 = snprintf(pbuf2, sizeof(pbuf2), "%s/alice", pbuf);
+            CHECK(wn2 > 0 && (size_t)wn2 < sizeof(pbuf2));
+            f = fopen(pbuf2, "w");
+            CHECK(f != NULL);
+            fputs("garbage\n", f);
+            fclose(f);
+            CHECK(dav_nextcloud_comment_read_marker(g_store, "files", "42", "alice") == 0);
+            /* empty marker file */
+            f = fopen(pbuf2, "w");
+            CHECK(f != NULL);
+            fclose(f);
+            CHECK(dav_nextcloud_comment_read_marker(g_store, "files", "42", "alice") == 0);
+            /* wire: corrupt store -> 500 arms */
+            snprintf(pbuf, sizeof(pbuf), "%s/.alldav.d/comments/files/fault1.ndjson", g_dir);
+            f = fopen(pbuf, "w");
+            CHECK(f != NULL);
+            fputs("broken\n", f);
+            fclose(f);
+            CHECK(nc_req("PROPFIND", "/remote.php/dav/comments/files/fault1", NULL, d1, 1, &r) ==
+                  DAV_OK);
+            CHECK(r.status == 500);
+            dav_response_free(&r);
+            const char *rep_fault = "<?xml version=\"1.0\"?>"
+                                    "<oc:filter-comments xmlns:D=\"DAV:\" "
+                                    "xmlns:oc=\"http://owncloud.org/ns\">"
+                                    "<oc:limit>5</oc:limit></oc:filter-comments>";
+            CHECK(nc_req("REPORT", "/remote.php/dav/comments/files/fault1", rep_fault, xml_ct, 1,
+                         &r) == DAV_OK);
+            CHECK(r.status == 500);
+            dav_response_free(&r);
+            CHECK(nc_req("DELETE", "/remote.php/dav/comments/files/fault1/1", NULL, NULL, 0, &r) ==
+                  DAV_OK);
+            CHECK(r.status == 500);
+            dav_response_free(&r);
+            CHECK(nc_req("PROPFIND", "/remote.php/dav/comments/files/fault1/1", NULL, NULL, 0,
+                         &r) == DAV_OK);
+            CHECK(r.status == 500);
+            dav_response_free(&r);
+            CHECK(nc_req("POST", "/remote.php/dav/comments/files/fault1", post1, json_ct, 1, &r) ==
+                  DAV_OK);
+            CHECK(r.status == 500);
+            dav_response_free(&r);
+        }
+        /* REPORT limit/offset text matrix + datetime spellings */
+        {
+            static const char *const reports[] = {
+                "<oc:filter-comments xmlns:D=\"DAV:\" xmlns:oc=\"http://owncloud.org/ns\">"
+                "<oc:limit>abc</oc:limit></oc:filter-comments>",
+                "<oc:filter-comments xmlns:D=\"DAV:\" xmlns:oc=\"http://owncloud.org/ns\">"
+                "<oc:limit>-5</oc:limit><oc:offset>-1</oc:offset></oc:filter-comments>",
+                "<oc:filter-comments xmlns:D=\"DAV:\" xmlns:oc=\"http://owncloud.org/ns\">"
+                "<oc:limit>99999999999999999999999</oc:limit>"
+                "<oc:offset>99999999999999999999999</oc:offset></oc:filter-comments>",
+                "<oc:filter-comments xmlns:D=\"DAV:\" xmlns:oc=\"http://owncloud.org/ns\">"
+                "<oc:limit>5x</oc:limit><oc:offset> 2 </oc:offset></oc:filter-comments>",
+                "<oc:filter-comments xmlns:D=\"DAV:\" xmlns:oc=\"http://owncloud.org/ns\">"
+                "<oc:limit> 3</oc:limit><D:foo>1</D:foo></oc:filter-comments>",
+                "<oc:filter-comments xmlns:D=\"DAV:\" xmlns:oc=\"http://owncloud.org/ns\">"
+                "<oc:datetime>garbage</oc:datetime></oc:filter-comments>",
+                "<oc:filter-comments xmlns:D=\"DAV:\" xmlns:oc=\"http://owncloud.org/ns\">"
+                "<oc:datetime>2020-01-01T00:00:00+0530</oc:datetime></oc:filter-comments>",
+                "<oc:filter-comments xmlns:D=\"DAV:\" xmlns:oc=\"http://owncloud.org/ns\">"
+                "<oc:datetime> 2020-01-01T00:00:00Z </oc:datetime></oc:filter-comments>",
+            };
+            for (size_t i = 0; i < sizeof(reports) / sizeof(reports[0]); i++) {
+                char bodybuf[768];
+                snprintf(bodybuf, sizeof(bodybuf), "<?xml version=\"1.0\"?>%s", reports[i]);
+                CHECK(nc_req("REPORT", cmnt, bodybuf, xml_ct, 1, &r) == DAV_OK);
+                CHECK(r.status == 207);
+                dav_response_free(&r);
+            }
+            /* spaced readMarker value + HHMM zone via PROPPATCH */
+            const char *pp_spaced =
+                "<?xml version=\"1.0\"?>"
+                "<D:propertyupdate xmlns:D=\"DAV:\" xmlns:oc=\"http://owncloud.org/ns\">"
+                "<D:set><D:prop>"
+                "<oc:readMarker> 2020-01-01T05:30:00+0530 </oc:readMarker>"
+                "</D:prop></D:set></D:propertyupdate>";
+            CHECK(nc_req("PROPPATCH", cmnt, pp_spaced, xml_ct, 1, &r) == DAV_OK);
+            CHECK(r.status == 207);
+            CHECK(contains(&r, "HTTP/1.1 200"));
+            dav_response_free(&r);
+            /* fallback datetime spellings and malformed variants */
+            {
+                static const char *const fallback_markers[] = {
+                    "<oc:readMarker>Tue, 14 Nov 2023 22:13:20 GMT</oc:readMarker>",
+                    "<oc:readMarker>Xxx, 14 Nov 2023 22:13:20 GMT</oc:readMarker>",
+                    "<oc:readMarker>Tue 14 Nov 2023 22:13:20 GMT</oc:readMarker>",
+                    "<oc:readMarker>Tue, 1 Nov 2023 22:13:20 GMT</oc:readMarker>",
+                    "<oc:readMarker>Tue, 14 Foo 2023 22:13:20 GMT</oc:readMarker>",
+                    "<oc:readMarker>Tue, 14 Nov 23 22:13:20 GMT</oc:readMarker>",
+                    "<oc:readMarker>Tue, 14 Nov 2023 2:13:20 GMT</oc:readMarker>",
+                    "<oc:readMarker>Tue, 14 Nov 2023 22:1:20 GMT</oc:readMarker>",
+                    "<oc:readMarker>Tue, 14 Nov 2023 22:13:2 GMT</oc:readMarker>",
+                    "<oc:readMarker>Tue, 14 Nov 2023 22:13:20 UTC</oc:readMarker>",
+                    "<oc:readMarker>Tue, 32 Nov 2023 22:13:20 GMT</oc:readMarker>",
+                    "<oc:readMarker>2023-1-14 22:13:20</oc:readMarker>",
+                    "<oc:readMarker>2023-11-1 22:13:20</oc:readMarker>",
+                    "<oc:readMarker>2023-11-14T22:13:20</oc:readMarker>",
+                    "<oc:readMarker>2023-13-14 22:13:20</oc:readMarker>",
+                    "<oc:readMarker>2023-11-32 22:13:20</oc:readMarker>",
+                    "<oc:readMarker>2023-11-14 22:13</oc:readMarker>",
+                    "<oc:readMarker>2023-11-14 24:13:20</oc:readMarker>",
+                    "<oc:readMarker>2020-01-01T05:30:00+05:30</oc:readMarker>",
+                };
+                const char *want[] = {
+                    "HTTP/1.1 200", "HTTP/1.1 400", "HTTP/1.1 400", "HTTP/1.1 400", "HTTP/1.1 400",
+                    "HTTP/1.1 400", "HTTP/1.1 400", "HTTP/1.1 400", "HTTP/1.1 400", "HTTP/1.1 400",
+                    "HTTP/1.1 400", "HTTP/1.1 400", "HTTP/1.1 400", "HTTP/1.1 200", "HTTP/1.1 400",
+                    "HTTP/1.1 400", "HTTP/1.1 400", "HTTP/1.1 400", "HTTP/1.1 200"};
+                for (size_t i = 0; i < sizeof(fallback_markers) / sizeof(fallback_markers[0]);
+                     i++) {
+                    char bodybuf[512];
+                    snprintf(bodybuf, sizeof(bodybuf),
+                             "<?xml version=\"1.0\"?>"
+                             "<D:propertyupdate xmlns:D=\"DAV:\" "
+                             "xmlns:oc=\"http://owncloud.org/ns\">"
+                             "<D:set><D:prop>%s</D:prop></D:set></D:propertyupdate>",
+                             fallback_markers[i]);
+                    CHECK(nc_req("PROPPATCH", cmnt, bodybuf, xml_ct, 1, &r) == DAV_OK);
+                    CHECK(r.status == 207);
+                    CHECK(contains(&r, want[i]));
+                    dav_response_free(&r);
+                }
+            }
+            /* ISO zone spellings: invalid minutes reset the offset;
+             * the compact HHMM form contributes both components. */
+            {
+                static const char *const zone_markers[] = {
+                    "<oc:readMarker>2020-01-01T05:30:00+05:99</oc:readMarker>",
+                    "<oc:readMarker>2020-01-01T05:30:00+0530</oc:readMarker>",
+                    "<oc:readMarker>2020-01-01T05:30:00+5</oc:readMarker>",
+                };
+                for (size_t i = 0; i < sizeof(zone_markers) / sizeof(zone_markers[0]); i++) {
+                    char bodybuf[512];
+                    snprintf(bodybuf, sizeof(bodybuf),
+                             "<?xml version=\"1.0\"?>"
+                             "<D:propertyupdate xmlns:D=\"DAV:\" "
+                             "xmlns:oc=\"http://owncloud.org/ns\">"
+                             "<D:set><D:prop>%s</D:prop></D:set></D:propertyupdate>",
+                             zone_markers[i]);
+                    CHECK(nc_req("PROPPATCH", cmnt, bodybuf, xml_ct, 1, &r) == DAV_OK);
+                    CHECK(r.status == 207);
+                    CHECK(contains(&r, "HTTP/1.1 200"));
+                    dav_response_free(&r);
+                }
+            }
+            /* PROPPATCH skip branches on the comment node too */
+            const char *pp_skip =
+                "<?xml version=\"1.0\"?>"
+                "<D:propertyupdate xmlns:D=\"DAV:\" xmlns:oc=\"http://owncloud.org/ns\">"
+                "<D:foo><D:prop/></D:foo>"
+                "<D:set><D:bar/></D:set>"
+                "</D:propertyupdate>";
+            CHECK(nc_req("PROPPATCH", cmnt, pp_skip, xml_ct, 1, &r) == DAV_OK);
+            CHECK(r.status == 207);
+            dav_response_free(&r);
+            /* wrong-root / malformed bodies on both PROPPATCH targets */
+            const char *wrong = "<?xml version=\"1.0\"?><D:propfind xmlns:D=\"DAV:\"/>";
+            CHECK(nc_req("PROPPATCH", cmnt, wrong, xml_ct, 1, &r) == DAV_OK);
+            CHECK(r.status == 400);
+            dav_response_free(&r);
+            CHECK(nc_req("PROPPATCH", "/remote.php/dav/comments/files/42/3", "{bad", xml_ct, 1,
+                         &r) == DAV_OK);
+            CHECK(r.status == 400);
+            dav_response_free(&r);
+            /* DAV: namespace prop in PROPPATCH comment update */
+            const char *pp_dav = "<?xml version=\"1.0\"?>"
+                                 "<D:propertyupdate xmlns:D=\"DAV:\">"
+                                 "<D:set><D:prop><D:displayname>x</D:displayname></D:prop></D:set>"
+                                 "</D:propertyupdate>";
+            CHECK(nc_req("PROPPATCH", "/remote.php/dav/comments/files/42/3", pp_dav, xml_ct, 1,
+                         &r) == DAV_OK);
+            CHECK(r.status == 207);
+            CHECK(contains(&r, "HTTP/1.1 403"));
+            dav_response_free(&r);
+            /* PROPFIND on a missing comment node */
+            CHECK(nc_req("PROPFIND", "/remote.php/dav/comments/files/42/77", NULL, NULL, 0, &r) ==
+                  DAV_OK);
+            CHECK(r.status == 404);
+            dav_response_free(&r);
+            /* spooled body (body_fd) POST -> 400 like bulk */
+            {
+                dav_request_t sreq;
+                dav_request_init(&sreq);
+                sreq.method = "POST";
+                sreq.path = strdup(cmnt);
+                sreq.body_fd = 0;
+                CHECK(dav_request_set_header(&sreq, "Content-Type", "application/json") == 0);
+                dav_response_init(&r);
+                CHECK(dav_nextcloud_dispatch(g_store, &sreq, &g_nc, &r) == DAV_OK);
+                CHECK(r.status == 400);
+                dav_response_free(&r);
+                dav_request_free(&sreq);
+            }
+            /* no actor configured (user NULL, no principal) -> 400 */
+            {
+                static const dav_nextcloud_options_t any_nc = {"/remote.php/dav", NULL, 0};
+                dav_request_t areq;
+                dav_request_init(&areq);
+                areq.method = "POST";
+                areq.path = strdup(cmnt);
+                areq.body = post1;
+                areq.body_len = strlen(post1);
+                areq.has_body = true;
+                CHECK(dav_request_set_header(&areq, "Content-Type", "application/json") == 0);
+                dav_response_init(&r);
+                CHECK(dav_nextcloud_dispatch(g_store, &areq, &any_nc, &r) == DAV_OK);
+                CHECK(r.status == 400);
+                dav_response_free(&r);
+                dav_request_free(&areq);
+            }
+        }
+        /* remaining parser/store arms: EOF shapes, tiny known
+         * strings, long creation tokens, CRLF store lines, many
+         * comments (growth), control-char usernames */
+        {
+            static const char *const bad2[] = {
+                "{\"message\":\"abc",   /* EOF inside string */
+                "{\"message\":\"abc\\", /* EOF after backslash */
+                "{\"n\":",              /* EOF at value start */
+                "{\"n\":[1,",           /* EOF inside array */
+                "{\"n\":{\"a\":1",      /* EOF inside object */
+                "{\"message\":\"\\u12", /* short hex4 at EOF */
+                "{\"message\":true}",   /* known key, literal */
+            };
+            for (size_t i = 0; i < sizeof(bad2) / sizeof(bad2[0]); i++) {
+                dav_nc_comment_t c;
+                memset(&c, 0, sizeof(c));
+                CHECK(dav_nextcloud_comment_json_parse(bad2[i], strlen(bad2[i]), &c) != 0);
+            }
+            dav_nc_comment_t c;
+            memset(&c, 0, sizeof(c));
+            /* empty known string takes the take() path */
+            const char *empty_str = "{\"message\":\"\",\"actorType\":\"users\"}";
+            CHECK(dav_nextcloud_comment_json_parse(empty_str, strlen(empty_str), &c) == 0);
+            CHECK(c.message && c.message[0] == '\0');
+            dav_nextcloud_comment_free(&c);
+            /* over-long creation token */
+            const char *long_created =
+                "{\"creation\":12345678901234567890123456789012345,\"message\":\"x\"}";
+            CHECK(dav_nextcloud_comment_json_parse(long_created, strlen(long_created), &c) != 0);
+            dav_nextcloud_comment_free(&c);
+            /* control-char username rejected */
+            CHECK(dav_nextcloud_comment_read_marker(g_store, "files", "42", "a\x01b") == 0);
+            CHECK(dav_nextcloud_comment_write_marker(g_store, "files", "42",
+                                                     "a\x7f"
+                                                     "b",
+                                                     5) != 0);
+            /* CRLF store line + blank line tolerance */
+            char pbuf[1024];
+            int wn =
+                snprintf(pbuf, sizeof(pbuf), "%s/.alldav.d/comments/files/crlf1.ndjson", g_dir);
+            CHECK(wn > 0 && (size_t)wn < sizeof(pbuf));
+            FILE *f = fopen(pbuf, "wb");
+            CHECK(f != NULL);
+            fputs("{\"actorType\":\"users\",\"actorId\":\"a\",\"verb\":\"comment\","
+                  "\"message\":\"crlf\",\"creation\":9}\r\n\r\n",
+                  f);
+            fclose(f);
+            dav_nc_comment_t *lst = NULL;
+            size_t nl = 0;
+            CHECK(dav_nextcloud_comment_list(g_store, "files", "crlf1", &lst, &nl) == 0);
+            CHECK(nl == 1);
+            dav_nextcloud_comment_list_free(lst, nl);
+            /* growth: 40 comments force realloc past the first cap */
+            for (int i = 0; i < 40; i++) {
+                char bodybuf[128];
+                snprintf(bodybuf, sizeof(bodybuf),
+                         "{\"actorType\":\"users\",\"verb\":\"comment\","
+                         "\"message\":\"bulk%d\"}",
+                         i);
+                CHECK(nc_req("POST", "/remote.php/dav/comments/files/grow1", bodybuf, json_ct, 1,
+                             &r) == DAV_OK);
+                CHECK(r.status == 201);
+                dav_response_free(&r);
+            }
+            CHECK(dav_nextcloud_comment_list(g_store, "files", "grow1", &lst, &nl) == 0);
+            CHECK(nl == 40);
+            dav_nextcloud_comment_list_free(lst, nl);
+        }
+        /* last handler arms: comment-node skips, garbage propfind
+         * body on a node, leading-space Content-Type, props-fill
+         * failure, INT64_MAX gmtime failure */
+        {
+            const char *pp_skip_node =
+                "<?xml version=\"1.0\"?>"
+                "<D:propertyupdate xmlns:D=\"DAV:\" xmlns:oc=\"http://owncloud.org/ns\">"
+                "<D:foo><D:prop/></D:foo>"
+                "<D:set><D:bar/></D:set>"
+                "</D:propertyupdate>";
+            CHECK(nc_req("PROPPATCH", "/remote.php/dav/comments/files/42/3", pp_skip_node, xml_ct,
+                         1, &r) == DAV_OK);
+            CHECK(r.status == 207);
+            dav_response_free(&r);
+            CHECK(nc_req("PROPFIND", "/remote.php/dav/comments/files/42/3", "<D:propfind", xml_ct,
+                         1, &r) == DAV_OK);
+            CHECK(r.status == 400);
+            dav_response_free(&r);
+            /* corrupt store: PROPPATCH comment resolve failure */
+            {
+                char pbuf[1024];
+                int wn = snprintf(pbuf, sizeof(pbuf), "%s/.alldav.d/comments/files/fault9.ndjson",
+                                  g_dir);
+                CHECK(wn > 0 && (size_t)wn < sizeof(pbuf));
+                FILE *f = fopen(pbuf, "w");
+                CHECK(f != NULL);
+                fputs("junk\n", f);
+                fclose(f);
+                const char *pp_msg9 =
+                    "<?xml version=\"1.0\"?>"
+                    "<D:propertyupdate xmlns:D=\"DAV:\" xmlns:oc=\"http://owncloud.org/ns\">"
+                    "<D:set><D:prop><oc:message>x</oc:message></D:prop></D:set>"
+                    "</D:propertyupdate>";
+                CHECK(nc_req("PROPPATCH", "/remote.php/dav/comments/files/fault9/1", pp_msg9,
+                             xml_ct, 1, &r) == DAV_OK);
+                CHECK(r.status == 500);
+                dav_response_free(&r);
+                const char *rep9 = "<?xml version=\"1.0\"?>"
+                                   "<oc:filter-comments xmlns:D=\"DAV:\" "
+                                   "xmlns:oc=\"http://owncloud.org/ns\">"
+                                   "<oc:limit>5</oc:limit></oc:filter-comments>";
+                CHECK(nc_req("REPORT", "/remote.php/dav/comments/files/fault9", rep9, xml_ct, 1,
+                             &r) == DAV_OK);
+                CHECK(r.status == 500);
+                dav_response_free(&r);
+            }
+            /* over-long datetime text */
+            {
+                const char *pp_long =
+                    "<?xml version=\"1.0\"?>"
+                    "<D:propertyupdate xmlns:D=\"DAV:\" xmlns:oc=\"http://owncloud.org/ns\">"
+                    "<D:set><D:prop><oc:readMarker>"
+                    "2026-12-19T00:00:00Z"
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                    "</oc:readMarker></D:prop></D:set></D:propertyupdate>";
+                CHECK(nc_req("PROPPATCH", cmnt, pp_long, xml_ct, 1, &r) == DAV_OK);
+                CHECK(r.status == 207);
+                CHECK(contains(&r, "HTTP/1.1 400"));
+                dav_response_free(&r);
+            }
+            /* leading-space Content-Type value (raw header array) */
+            {
+                dav_header_t *spaced = malloc(sizeof(*spaced));
+                CHECK(spaced != NULL);
+                spaced[0].name = strdup("Content-Type");
+                spaced[0].value = strdup(" application/json");
+                CHECK(spaced[0].name && spaced[0].value);
+                dav_request_t sreq;
+                dav_request_init(&sreq);
+                sreq.method = "POST";
+                sreq.path = strdup("/remote.php/dav/comments/files/space1");
+                sreq.headers = spaced;
+                sreq.nheaders = 1;
+                sreq.body = post1;
+                sreq.body_len = strlen(post1);
+                sreq.has_body = true;
+                dav_response_init(&r);
+                CHECK(dav_nextcloud_dispatch(g_store, &sreq, &g_nc, &r) == DAV_OK);
+                CHECK(r.status == 201);
+                dav_response_free(&r);
+                dav_request_free(&sreq);
+            }
+            /* props list at the cap: add_prop failure arm */
+            dav_prop_list_t all;
+            dav_props_init(&all);
+            for (int i = 0; i < DAV_MAX_PROPS - 1; i++) {
+                char *v = strdup("x");
+                CHECK(v && dav_props_add(&all, "oc:pad", DAV_NS_OWNCLOUD, "pad", v) == 0);
+            }
+            dav_nc_comment_t c;
+            memset(&c, 0, sizeof(c));
+            c.id = 1;
+            CHECK(dav_nextcloud_comment_put_response(&all, &c, "42", "alice", 0) != 0);
+            dav_props_free(&all);
+            /* gmtime_r failure at INT64_MAX */
+            dav_props_init(&all);
+            c.creation = INT64_MAX;
+            c.actor_type = strdup("users");
+            c.actor_id = strdup("alice");
+            c.verb = strdup("comment");
+            c.message = strdup("hi");
+            CHECK(dav_nextcloud_comment_put_response(&all, &c, "42", "alice", 0) == 0);
+            dav_props_free(&all);
+            dav_nextcloud_comment_free(&c);
+        }
+        {
+            dav_prop_list_t all;
+            dav_props_init(&all);
+            dav_nc_comment_t c;
+            memset(&c, 0, sizeof(c));
+            c.id = 7;
+            c.actor_type = strdup("users");
+            c.actor_id = strdup("alice");
+            c.verb = strdup("comment");
+            c.message = strdup("hi");
+            c.creation = 1700000000; /* 2023-11-14 22:13:20 GMT */
+            CHECK(dav_nextcloud_comment_put_response(&all, &c, "42", "alice", 0) == 0);
+            bool saw_dt = false, saw_unread = false;
+            for (size_t i = 0; i < all.nprops; i++) {
+                if (strcmp(all.props[i].local, "creationDateTime") == 0 &&
+                    strcmp(all.props[i].value, "Tue, 14 Nov 2023 22:13:20 GMT") == 0)
+                    saw_dt = true;
+                if (strcmp(all.props[i].local, "isUnread") == 0 &&
+                    strcmp(all.props[i].value, "true") == 0)
+                    saw_unread = true;
+            }
+            CHECK(saw_dt);
+            CHECK(saw_unread);
+            dav_props_free(&all);
+            dav_nextcloud_comment_free(&c);
+        }
+    }
+
     dav_store_close(g_store);
     fprintf(stderr, "test_nextcloud: ok\n");
     return 0;
