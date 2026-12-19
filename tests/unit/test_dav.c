@@ -4371,6 +4371,12 @@ static void test_fs_surface(void) {
     /* corrupt sidecar: garbage lines skipped, valid line still served */
     {
         char sp[512];
+        /* the sidecar dir normally exists after any props write;
+           create it explicitly so the fixture does not depend on
+           which earlier writes landed on this platform */
+        char sd[512];
+        snprintf(sd, sizeof(sd), "%s/.alldav.d", g_dir);
+        (void)mkdir(sd, 0700);
         snprintf(sp, sizeof(sp), "%s/.alldav.d/esc.txt.props", g_dir);
         FILE *f = fopen(sp, "w");
         CHECK(f != NULL);
@@ -4389,9 +4395,14 @@ static void test_fs_surface(void) {
         dav_err_t e = DAV_OK;
         CHECK(dav_store_open_fs(NULL, &e) == NULL && e != DAV_OK);
         /* uncreatable root fails open; as root mkdir_p succeeds and
-           the store opens, so only assert this non-root */
-        if (geteuid() != 0)
-            CHECK(dav_store_open_fs("/definitely/not/a/real/dir", &e) == NULL);
+           the store opens, so only assert this non-root, and only
+           when no earlier root run already created the tree (which
+           would make it a creatable, existing root) */
+        if (geteuid() != 0) {
+            struct stat nds;
+            if (stat("/definitely/not/a/real/dir", &nds) != 0)
+                CHECK(dav_store_open_fs("/definitely/not/a/real/dir", &e) == NULL);
+        }
         CHECK(dav_store_open_vdir(NULL, "alice", &e) == NULL);
         CHECK(dav_store_open_vdir(g_dir, NULL, &e) == NULL);
         CHECK(dav_store_open_vdir(g_dir, "bad/name", &e) == NULL);
