@@ -875,7 +875,7 @@ static int copy_file_path(const char *spath, const char *dpath) {
 }
 
 static void mkdir_parent_of(const char *path) {
-    char *slash = strrchr(path, '/');
+    char *slash = (char *)strrchr(path, '/');
     if (!slash)
         return;
     char saved = *slash;
@@ -1458,7 +1458,7 @@ static dav_err_t fs_props_get_all(dav_store_t *s, const char *path, dav_prop_lis
         *tab = '\0';
         const char *ns_uri = "";
         const char *rest = tab + 1;
-        char *tab2 = strchr(rest, '\t');
+        char *tab2 = (char *)strchr(rest, '\t');
         const char *qname;
         const char *val;
         if (tab2) {
