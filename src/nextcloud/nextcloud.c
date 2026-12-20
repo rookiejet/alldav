@@ -5320,6 +5320,13 @@ static int nc_version_rev_parse(const char *rev, int64_t *epoch_out) {
 
 static int nc_clone_file_fd_mech(int sfd, int dfd, int mech);
 
+/* Errnos that mean "cloning is not available here" (filesystem,
+ * kernel, or mount), as opposed to a genuine copy failure. */
+static bool nc_clone_unsupported(int e) {
+    return e == ENOSYS || e == ENOTTY || e == EOPNOTSUPP || e == EINVAL || e == EXDEV ||
+           e == EBADF || e == ETXTBSY || e == EPERM || e == EACCES;
+}
+
 /* Perform only the requested clone mechanisms, in order, so the
  * callers (and their tests) can drive each fast path separately:
  * 0 = copy_file_range, 1 = FICLONE. Each step is followed by a
@@ -5333,20 +5340,7 @@ static int nc_clone_try(int sfd, int dfd, uint64_t size, int mech) {
     if (mech == 1) {
         if (ioctl(dfd, FICLONE, sfd) == 0)
             return 1;
-        switch (errno) {
-        case ENOSYS:
-        case ENOTTY:
-        case EOPNOTSUPP:
-        case EINVAL:
-        case EXDEV:
-        case EBADF:
-        case ETXTBSY:
-        case EPERM:
-        case EACCES:
-            return 0;
-        default:
-            return -1;
-        }
+        return nc_clone_unsupported(errno) ? 0 : -1;
     }
 #else
     (void)mech;
@@ -5360,20 +5354,7 @@ static int nc_clone_try(int sfd, int dfd, uint64_t size, int mech) {
             if (n < 0) {
                 if (errno == EINTR)
                     continue;
-                switch (errno) {
-                case ENOSYS:
-                case ENOTTY:
-                case EOPNOTSUPP:
-                case EINVAL:
-                case EXDEV:
-                case EBADF:
-                case ETXTBSY:
-                case EPERM:
-                case EACCES:
-                    return 0;
-                default:
-                    return -1;
-                }
+                return nc_clone_unsupported(errno) ? 0 : -1;
             }
             if (n == 0)
                 break; /* EOF reached early: treat as complete */
@@ -5424,23 +5405,17 @@ static int nc_clone_file_fd_mech(int sfd, int dfd, int mech) {
         int r = nc_clone_try(sfd, dfd, (uint64_t)st.st_size, 1);
         if (r != 0)
             return r;
-        if (nc_clone_reset(sfd, dfd) != 0)
-            return -1;
-#endif
-#if defined(ALLDAV_HAVE_COPY_FILE_RANGE)
-        return nc_clone_try(sfd, dfd, (uint64_t)st.st_size, 0);
-#elif defined(ALLDAV_HAVE_FICLONE)
-        return 0; /* FICLONE refused; byte-copy fallback */
+        mech = 0; /* FICLONE refused: fall through to the next path */
 #else
-        (void)sfd;
-        (void)dfd;
-        return 0;
+        mech = 0;
 #endif
     }
-    int r = nc_clone_try(sfd, dfd, (uint64_t)st.st_size, mech);
-    if (r == 0 && nc_clone_reset(sfd, dfd) != 0)
-        return -1;
-    return r;
+    {
+        int r = nc_clone_try(sfd, dfd, (uint64_t)st.st_size, mech);
+        if (r == 0 && nc_clone_reset(sfd, dfd) != 0)
+            return -1;
+        return r;
+    }
 }
 
 static int nc_version_copy_bytes(int sfd, int dfd);
