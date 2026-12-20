@@ -40,6 +40,10 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include <time.h>
+#ifdef ALLDAV_HAVE_FICLONE
+#include <linux/fs.h>
+#include <sys/ioctl.h>
+#endif
 #include <unistd.h>
 
 /* Internal core surface shared with libdavcore (not installed). */
@@ -991,6 +995,7 @@ typedef enum {
     NC_ROUTE_BULK,
     NC_ROUTE_COMMENTS,
     NC_ROUTE_TRASH,
+    NC_ROUTE_VERSIONS,
     /* client-discovery surface (DESIGN Sec. 10): the three
      * root-relative endpoints below. Answered from static
      * documents by nc_handle_discovery; no store access. */
@@ -1011,6 +1016,9 @@ typedef struct {
     char comment_rest[DAV_MAX_PATH]; /* comments route: tail after the object segment */
     char trash_area[16];             /* trash route: "trash" or "restore" */
     char trash_rest[DAV_MAX_PATH];   /* trash route: tail after the area segment */
+    char ver_area[16];               /* versions route: "versions" or "restore" */
+    char ver_fileid[128];            /* versions route: file id segment ("" at the bare root) */
+    char ver_rev[128];               /* versions route: revision segment ("" when absent) */
 } nc_route_info_t;
 
 /* Effective discovery root ("" = server root). Explicit
@@ -1086,6 +1094,13 @@ static nc_route_t nc_discovery_match(const char *root, const char *path, nc_rout
  *   uploads:  {mount}/uploads/{user}/{id}
  *   aliases:  {mount}/calendars/{user} etc. (maps to store root)
  */
+/* Versions snapshot hook: identity of the snapshot helper defined
+ * with the versions engine (after the trashbin surface); the
+ * write paths call it unconditionally and it no-ops on stores
+ * without a filesystem root. */
+static int nc_version_snapshot(dav_store_t *store, const char *store_path);
+static dav_store_t *nc_open_versions_store(dav_store_t *file_store);
+
 static nc_route_t nc_route(const dav_nextcloud_options_t *opt, const char *path,
                            nc_route_info_t *ri) {
     /* opt is dereferenced null-safely below (mount and user are both
@@ -1191,6 +1206,60 @@ static nc_route_t nc_route(const dav_nextcloud_options_t *opt, const char *path,
                          area);
                 ri->route = NC_ROUTE_TRASH;
                 return NC_ROUTE_TRASH;
+            }
+        }
+        return NC_ROUTE_NONE;
+    }
+
+    /* The versions snapshot hook is declared at file scope just
+     * above (nc_version_snapshot): the write paths below call it
+     * before their overwrites, and it no-ops without versions. */
+
+    /* versions/{user}/{versions|restore}[/...] (Tier 2): served
+     * by nc_handle_versions from a separate on-disk store; the
+     * tail carries {fileId}[/{rev}] segment(s) verbatim. */
+    if (starts_with(rest, "/versions/") >= 0) {
+        const char *userp = rest + strlen("/versions/");
+        char usr[128];
+        nc_first_segment(userp, usr, sizeof(usr));
+        const char *p2 = userp + strlen(usr);
+        bool user_ok = usr[0] && (opt->user == NULL || strcmp(usr, opt->user) == 0);
+        if (!user_ok)
+            return NC_ROUTE_NONE;
+        snprintf(ri->user, sizeof(ri->user), "%s", usr);
+        if (p2[0] == '\0' || strcmp(p2, "/") == 0) {
+            snprintf(ri->ver_area, sizeof(ri->ver_area), "%s", "versions");
+            snprintf(ri->mount, sizeof(ri->mount), "%.*s/versions/%s", (int)ml, mount, usr);
+            ri->route = NC_ROUTE_VERSIONS;
+            return NC_ROUTE_VERSIONS;
+        }
+        if (p2[0] == '/') {
+            p2++;
+            char area[16];
+            nc_first_segment(p2, area, sizeof(area));
+            const char *tail = p2 + strlen(area);
+            if (strcmp(area, "versions") == 0 || strcmp(area, "restore") == 0) {
+                char fid[128];
+                char rev[128];
+                fid[0] = '\0';
+                rev[0] = '\0';
+                if (tail[0] == '/') {
+                    const char *fp = tail + 1;
+                    nc_first_segment(fp, fid, sizeof(fid));
+                    const char *rp = fp + strlen(fid);
+                    if (rp[0] == '/') {
+                        nc_first_segment(rp + 1, rev, sizeof(rev));
+                        if (rp[1 + strlen(rev)] != '\0')
+                            rev[0] = '\0';
+                    }
+                }
+                snprintf(ri->ver_area, sizeof(ri->ver_area), "%s", area);
+                snprintf(ri->ver_fileid, sizeof(ri->ver_fileid), "%s", fid);
+                snprintf(ri->ver_rev, sizeof(ri->ver_rev), "%s", rev);
+                snprintf(ri->mount, sizeof(ri->mount), "%.*s/versions/%s/%s", (int)ml, mount, usr,
+                         area);
+                ri->route = NC_ROUTE_VERSIONS;
+                return NC_ROUTE_VERSIONS;
             }
         }
         return NC_ROUTE_NONE;
@@ -1672,6 +1741,8 @@ int dav_nextcloud_bulk_process_part(dav_store_t *store, const dav_nextcloud_opti
         msg = "cannot create parent collections";
         goto emit;
     }
+    /* version snapshot of the superseded contents (best effort) */
+    (void)nc_version_snapshot(store, tri.store_path);
     {
         dav_meta_t outm;
         dav_meta_init(&outm);
@@ -2374,9 +2445,12 @@ static int nc_comment_store_load_raw(dav_store_t *store, const char *type, const
     char chunk[8192];
     size_t r;
     bool ioerr = false;
-    while ((r = fread(chunk, 1, sizeof(chunk), f)) > 0)
-        if (ad_buf_append(&data, chunk, r) != 0)
+    while ((r = fread(chunk, 1, sizeof(chunk), f)) > 0) {
+        if (ad_buf_append(&data, chunk, r) != 0) {
             ioerr = true;
+            break;
+        }
+    }
     if (ferror(f))
         ioerr = true;
     fclose(f);
@@ -3690,6 +3764,9 @@ static void nc_discovery_caps_body(ad_buf_t *b, const dav_nextcloud_options_t *o
     (void)nc_json_escape(b, nc_productname(opt));
     (void)ad_buf_append_str(b, "\",\"extendedSupport\":false}");
     (void)ad_buf_append_str(b, "}"); /* core */
+    nc_json_obj_open(b, "files", false);
+    nc_json_field(b, "versioning", "true", true);
+    (void)ad_buf_append_str(b, "}");
     nc_json_obj_open(b, "dav", false);
     nc_json_field(b, "chunking", "\"1.0\"", true);
     nc_json_field(b, "bulkupload", "\"1.0\"", false);
@@ -3768,7 +3845,9 @@ static void nc_discovery_caps_xml(ad_buf_t *b, const dav_nextcloud_options_t *op
     nc_xml_elem(b, "edition", "");
     nc_xml_elem(b, "productname", nc_productname(opt));
     nc_xml_elem(b, "extendedSupport", "false");
-    (void)ad_buf_append_str(b, "</status></core><dav>");
+    (void)ad_buf_append_str(b, "</status></core><files>");
+    nc_xml_elem(b, "versioning", "true");
+    (void)ad_buf_append_str(b, "</files><dav>");
     nc_xml_elem(b, "chunking", "1.0");
     nc_xml_elem(b, "bulkupload", "1.0");
     nc_xml_elem(b, "public_shares_chunking", "true");
@@ -5144,6 +5223,1119 @@ static dav_err_t nc_handle_trash(dav_store_t *store, const dav_nextcloud_options
 }
 
 /* ------------------------------------------------------------------ */
+/* file versions (Tier 2, DESIGN Sec. 10)                             */
+/* ------------------------------------------------------------------ */
+
+/*
+ * A version is a copy-on-overwrite snapshot of a file's previous
+ * contents, kept under the per-file store root:
+ * <root>/.alldav.d/versions/{fileId}/{epoch}[-{k}], with one JSON
+ * sidecar per file at .alldav.d/versions/{fileId}.json recording
+ * the file's current store path (the restore target). Snapshots are
+ * taken before a files-area write replaces an existing file (PUT,
+ * chunk assembly, bulk part, MOVE/COPY destination) and before a
+ * restore replaces the current contents, so every superseded
+ * generation stays downloadable. Copies clone through the same
+ * reflink fast path as the fs store: FICLONE first where built,
+ * copy_file_range second, byte loop last. Retention keeps every
+ * snapshot (expiry scheduling is out of scope for this slice).
+ *
+ * The oc:id keys the store, so a MOVE (which carries the dead-prop
+ * sidecar) keeps its history; the location record is refreshed on
+ * every snapshot and on wrapper MOVE success. Best effort
+ * throughout: versioning never fails the write it guards, and stores
+ * without a filesystem root simply keep no versions.
+ */
+
+static bool nc_version_id_ok(const char *id) {
+    if (!id || !*id || strlen(id) > 64)
+        return false;
+    for (const char *p = id; *p; p++) {
+        char c = *p;
+        if (!((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              c == '-' || c == '_'))
+            return false;
+    }
+    return true;
+}
+
+/* "<root>/.alldav.d/versions" */
+static int nc_versions_dir(const dav_store_t *store, char *out, size_t outcap) {
+    const char *root = nc_store_root((dav_store_t *)store);
+    int n = root ? snprintf(out, outcap, "%s/.alldav.d/versions", root) : -1;
+    return (n < 0 || (size_t)n >= outcap) ? -1 : 0;
+}
+
+/* Absolute path <root>/.alldav.d/versions/{fileId}.json. */
+static int nc_version_meta_path(const dav_store_t *store, const char *file_id, char *out,
+                                size_t outcap) {
+    if (!nc_version_id_ok(file_id))
+        return -1;
+    char vdir[DAV_MAX_PATH + 512];
+    int n = (nc_versions_dir(store, vdir, sizeof(vdir)) ||
+             snprintf(out, outcap, "%s/%s.json", vdir, file_id) >= (int)outcap)
+                ? -1
+                : 0;
+    return n;
+}
+
+/* Absolute path <root>/.alldav.d/versions/{fileId}/{rev}. */
+static int nc_version_file_path(const dav_store_t *store, const char *file_id, const char *rev,
+                                char *out, size_t outcap) {
+    if (!nc_version_id_ok(file_id) || !rev || !*rev)
+        return -1;
+    char vdir[DAV_MAX_PATH + 512];
+    int n = (nc_versions_dir(store, vdir, sizeof(vdir)) ||
+             snprintf(out, outcap, "%s/%s/%s", vdir, file_id, rev) >= (int)outcap)
+                ? -1
+                : 0;
+    return n;
+}
+
+/* Parse "{epoch}[-{k}]" (epoch digits, optional collision suffix).
+ * Returns 1 with *epoch_out set when well formed, else 0. */
+static int nc_version_rev_parse(const char *rev, int64_t *epoch_out) {
+    if (!rev || !*rev)
+        return 0;
+    char *end = NULL;
+    errno = 0;
+    long long v = strtoll(rev, &end, 10);
+    if (errno != 0 || end == rev || v <= 0)
+        return 0;
+    if (*end == '-') {
+        const char *k = end + 1;
+        if (!*k)
+            return 0;
+        char *kend = NULL;
+        long kv = strtol(k, &kend, 10);
+        if (kv <= 0 || !kend || *kend != '\0')
+            return 0;
+    } else if (*end != '\0') {
+        return 0;
+    }
+    if (epoch_out)
+        *epoch_out = (int64_t)v;
+    return 1;
+}
+
+/* Clone sfd's contents into dfd via a filesystem reflink where the
+ * platform offers one (FICLONE first, copy_file_range second);
+ * either way the result is an independent copy. Mirrors the fs
+ * store helper (src/store/fs.c): 1 cloned, 0 unsupported here (the
+ * caller byte-copies), -1 genuine failure with errno preserved. */
+static int nc_clone_file_fd(int sfd, int dfd) {
+    struct stat st;
+    if (fstat(sfd, &st) != 0)
+        return -1;
+    if (st.st_size == 0)
+        return 0;
+    if (ftruncate(dfd, 0) != 0)
+        return -1;
+    if (lseek(sfd, 0, SEEK_SET) < 0 || lseek(dfd, 0, SEEK_SET) < 0)
+        return -1;
+    /* No reflink when the platform cannot: byte loop below.
+     * Otherwise prefer a true FICLONE reflink, then the kernel
+     * copy_file_range (itself a clone on filesystems that support
+     * it), then bytes. Unsupported errnos fall through. */
+#if defined(ALLDAV_HAVE_FICLONE) || defined(ALLDAV_HAVE_COPY_FILE_RANGE)
+    {
+        int cloned = 0;
+#if defined(ALLDAV_HAVE_FICLONE)
+        if (ioctl(dfd, FICLONE, sfd) == 0)
+            return 1;
+        switch (errno) {
+        case ENOSYS:
+        case ENOTTY:
+        case EOPNOTSUPP:
+        case EINVAL:
+        case EXDEV:
+        case EBADF:
+        case ETXTBSY:
+        case EPERM:
+        case EACCES:
+            break;
+        default:
+            return -1;
+        }
+        if (ftruncate(dfd, 0) != 0)
+            return -1;
+        if (lseek(sfd, 0, SEEK_SET) < 0 || lseek(dfd, 0, SEEK_SET) < 0)
+            return -1;
+#endif
+#if defined(ALLDAV_HAVE_COPY_FILE_RANGE)
+        {
+            uint64_t left = (uint64_t)st.st_size;
+            while (left > 0) {
+                size_t want = left > (uint64_t)1 << 30 ? (size_t)1 << 30 : (size_t)left;
+                ssize_t n = copy_file_range(sfd, NULL, dfd, NULL, want, 0);
+                if (n < 0) {
+                    if (errno == EINTR)
+                        continue;
+                    switch (errno) {
+                    case ENOSYS:
+                    case ENOTTY:
+                    case EOPNOTSUPP:
+                    case EINVAL:
+                    case EXDEV:
+                    case EBADF:
+                    case ETXTBSY:
+                    case EPERM:
+                    case EACCES:
+                        cloned = -1;
+                        break;
+                    default:
+                        return -1;
+                    }
+                    break;
+                }
+                if (n == 0)
+                    break;
+                left -= (uint64_t)n;
+            }
+            if (cloned == 0)
+                return 1;
+        }
+#endif
+        (void)cloned;
+        if (ftruncate(dfd, 0) != 0)
+            return -1;
+        if (lseek(sfd, 0, SEEK_SET) < 0 || lseek(dfd, 0, SEEK_SET) < 0)
+            return -1;
+        return 0;
+    }
+#else
+    (void)sfd;
+    (void)dfd;
+    return 0;
+#endif
+}
+
+/* Copy the regular file at `spath` to `dpath` (both absolute),
+ * reflink fast path first. Returns 0 ok, -1 on failure. */
+static int nc_version_copy_file(const char *spath, const char *dpath) {
+    int sfd = open(spath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (sfd < 0)
+        return -1;
+    int dfd = open(dpath, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0644);
+    if (dfd < 0) {
+        close(sfd);
+        return -1;
+    }
+    int cloned = nc_clone_file_fd(sfd, dfd);
+    if (cloned > 0) {
+        close(sfd);
+        return close(dfd) == 0 ? 0 : -1;
+    }
+    if (cloned < 0) {
+        close(sfd);
+        close(dfd);
+        return -1;
+    }
+    if (lseek(sfd, 0, SEEK_SET) < 0) {
+        close(sfd);
+        close(dfd);
+        return -1;
+    }
+    /* byte-copy fallback (also the zero-length path) */
+    char buf[65536];
+    ssize_t r;
+    int bad = 0;
+    while ((r = read(sfd, buf, sizeof(buf))) > 0) {
+        ssize_t off = 0;
+        while (off < r) {
+            ssize_t w = write(dfd, buf + off, (size_t)(r - off));
+            if (w < 0 && errno == EINTR)
+                continue;
+            if (w < 0) {
+                bad = 1;
+                break;
+            }
+            off += w;
+        }
+        if (bad)
+            break;
+    }
+    if (r < 0)
+        bad = 1;
+    close(sfd);
+    if (close(dfd) != 0)
+        bad = 1;
+    return bad ? -1 : 0;
+}
+
+/* Write the location record for one file id: {location, fileId}.
+ * Temp+rename like the trash meta. Returns 0 ok, -1 on failure. */
+static int nc_version_meta_write(dav_store_t *store, const char *file_id, const char *location) {
+    char path[DAV_MAX_PATH + 512];
+    char vdir[DAV_MAX_PATH + 512];
+    if (nc_version_meta_path(store, file_id, path, sizeof(path)) != 0 ||
+        nc_versions_dir(store, vdir, sizeof(vdir)) != 0 || nc_comment_mkdir_p(vdir) != 0)
+        return -1;
+    ad_buf_t b;
+    ad_buf_init(&b);
+    (void)ad_buf_append_str(&b, "{\"location\":\"");
+    (void)nc_json_escape(&b, location ? location : "");
+    (void)ad_buf_append_str(&b, "\",\"fileId\":\"");
+    (void)nc_json_escape(&b, file_id);
+    (void)ad_buf_append_str(&b, "\"}\n");
+    char tmp[DAV_MAX_PATH + 512];
+    int tn = snprintf(tmp, sizeof(tmp), "%s.tmp%ld", path, (long)getpid());
+    FILE *f = tn >= 0 && (size_t)tn < sizeof(tmp) ? fopen(tmp, "w") : NULL;
+    int rc = (f && (b.len == 0 || fwrite(b.data, 1, b.len, f) == b.len) && fclose(f) == 0 &&
+              rename(tmp, path) == 0)
+                 ? 0
+                 : -1;
+    if (rc != 0 && f)
+        (void)unlink(tmp);
+    ad_buf_free(&b);
+    return rc;
+}
+
+/* Read the location recorded for one file id into out (must hold a
+ * DAV_MAX_PATH path). Returns 0 ok, 1 absent/damaged, -1 IO. */
+int dav_nextcloud_version_location(dav_store_t *store, const char *file_id, char *out,
+                                   size_t outcap) {
+    if (!store || !file_id || !out || outcap == 0)
+        return -1;
+    out[0] = '\0';
+    char mpath[DAV_MAX_PATH + 512];
+    if (nc_version_meta_path(store, file_id, mpath, sizeof(mpath)) != 0)
+        return 1;
+    FILE *f = fopen(mpath, "r");
+    if (!f)
+        return errno == ENOENT ? 1 : -1;
+    ad_buf_t data;
+    ad_buf_init(&data);
+    char chunk[8192];
+    size_t r;
+    bool ioerr = false;
+    while ((r = fread(chunk, 1, sizeof(chunk), f)) > 0)
+        if (ad_buf_append(&data, chunk, r) != 0)
+            ioerr = true;
+    if (ferror(f))
+        ioerr = true;
+    fclose(f);
+    if (ioerr) {
+        ad_buf_free(&data);
+        return -1;
+    }
+    nc_json_t j = {data.data ? data.data : "", data.data ? data.data + data.len : data.data};
+    char *loc = NULL;
+    int rc = 1;
+    nc_json_ws(&j);
+    if (j.p < j.end && *j.p == '{') {
+        j.p++;
+        bool done = false;
+        nc_json_ws(&j);
+        if (j.p < j.end && *j.p == '}') {
+            j.p++;
+            done = true;
+        }
+        while (!done) {
+            nc_json_ws(&j);
+            ad_buf_t buf;
+            ad_buf_init(&buf);
+            if (nc_json_string(&j, &buf) != 0) {
+                ad_buf_free(&buf);
+                goto out;
+            }
+            char key[64];
+            snprintf(key, sizeof(key), "%s", buf.data ? buf.data : "");
+            nc_json_ws(&j);
+            if (j.p >= j.end || *j.p != ':') {
+                ad_buf_free(&buf);
+                goto out;
+            }
+            j.p++;
+            nc_json_ws(&j);
+            if (strcmp(key, "location") == 0) {
+                if (nc_json_string(&j, &buf) != 0) {
+                    ad_buf_free(&buf);
+                    goto out;
+                }
+                free(loc);
+                loc = xstrdup(buf.data ? buf.data : "");
+                if (!loc) {
+                    ad_buf_free(&buf);
+                    rc = -1;
+                    goto out;
+                }
+            } else if (nc_trash_json_skip_value(&j) != 0) {
+                ad_buf_free(&buf);
+                goto out;
+            }
+            ad_buf_free(&buf);
+            nc_json_ws(&j);
+            if (j.p < j.end && *j.p == ',') {
+                j.p++;
+                continue;
+            }
+            if (j.p < j.end && *j.p == '}') {
+                j.p++;
+                break;
+            }
+            goto out;
+        }
+        if (loc && loc[0] && strlen(loc) < outcap) {
+            snprintf(out, outcap, "%s", loc);
+            rc = 0;
+        }
+    }
+out:
+    free(loc);
+    ad_buf_free(&data);
+    return rc;
+}
+
+/* Snapshot the current contents of store_path (must be a file)
+ * into the version store under its oc:id. Best effort: returns 0
+ * when a snapshot was stored, -1 when skipped (non-fs store, no
+ * oc:id, collection, IO failure); callers never fail on -1. */
+static int nc_version_snapshot(dav_store_t *store, const char *store_path) {
+    const char *root = nc_store_root(store);
+    if (!root || !store_path || strcmp(store_path, "/") == 0)
+        return -1;
+    dav_meta_t m;
+    dav_meta_init(&m);
+    dav_err_t e = store->ops->stat(store, store_path, &m);
+    bool is_file = e == DAV_OK && m.kind == DAV_RES_FILE;
+    dav_meta_free(&m);
+    if (!is_file)
+        return -1;
+    char *id = nc_ensure_id(store, store_path);
+    if (!id || !nc_version_id_ok(id)) {
+        free(id);
+        return -1;
+    }
+    char vdir[DAV_MAX_PATH + 512];
+    char fdir[DAV_MAX_PATH + 512];
+    char src[DAV_MAX_PATH + 512];
+    int bad = nc_versions_dir(store, vdir, sizeof(vdir)) != 0 ||
+              snprintf(fdir, sizeof(fdir), "%s/%s", vdir, id) >= (int)sizeof(fdir) ||
+              nc_comment_mkdir_p(fdir) != 0 ||
+              snprintf(src, sizeof(src), "%s%s", root, store_path) >= (int)sizeof(src);
+    if (bad) {
+        free(id);
+        return -1;
+    }
+    int64_t now = (int64_t)time(NULL);
+    int rc = -1;
+    for (int k = 0; k < 1000; k++) {
+        char rev[48];
+        if (k == 0)
+            snprintf(rev, sizeof(rev), "%lld", (long long)now);
+        else
+            snprintf(rev, sizeof(rev), "%lld-%d", (long long)now, k);
+        char dst[DAV_MAX_PATH + 512];
+        if (snprintf(dst, sizeof(dst), "%s/%s", fdir, rev) >= (int)sizeof(dst))
+            break;
+        if (access(dst, F_OK) == 0)
+            continue;
+        if (nc_version_copy_file(src, dst) != 0) {
+            (void)unlink(dst);
+            break;
+        }
+        rc = 0;
+        break;
+    }
+    if (rc == 0)
+        (void)nc_version_meta_write(store, id, store_path);
+    free(id);
+    return rc;
+}
+
+/* Open (once per call; cheap) the versions store rooted at
+ * <file-root>/.alldav.d/versions. Returns NULL when the file store
+ * root is unknown (non-fs store). */
+static dav_store_t *nc_open_versions_store(dav_store_t *file_store) {
+    char vp[DAV_MAX_PATH + 512];
+    if (nc_versions_dir(file_store, vp, sizeof(vp)) != 0)
+        return NULL;
+    (void)nc_comment_mkdir_p(vp);
+    dav_err_t err = DAV_OK;
+    return dav_store_open_fs(vp, &err);
+}
+
+/* One stored version (dav_nc_version_t is nextcloud.h's public row
+ * shape). */
+typedef dav_nc_version_t nc_version_row_t;
+
+/* Names of every snapshot of one file id, ascending. Snapshots are
+ * plain files under the versions store; stray entries that do not
+ * parse as "{epoch}[-{k}]" are ignored. Returns 0 ok. */
+int dav_nextcloud_version_list(dav_store_t *store, const char *file_id, dav_nc_version_t **out,
+                               size_t *nout) {
+    if (!store || !file_id || !out || !nout)
+        return -1;
+    *out = NULL;
+    *nout = 0;
+    if (!nc_version_id_ok(file_id))
+        return 0;
+    dav_store_t *vs = nc_open_versions_store(store);
+    if (!vs)
+        return -1;
+    char dpath[DAV_MAX_PATH];
+    int n = snprintf(dpath, sizeof(dpath), "/%s", file_id);
+    dav_meta_t *kids = NULL;
+    size_t nk = 0;
+    /* a missing or unreadable snapshot directory is an empty
+     * history (callers 404 upstream on the absent dir anyway) */
+    if (n > 0 && (size_t)n < sizeof(dpath))
+        (void)vs->ops->list(vs, dpath, &kids, &nk);
+    dav_store_close(vs);
+    dav_nc_version_t *arr = NULL;
+    size_t n2 = 0, cap = 0;
+    for (size_t i = 0; i < nk; i++) {
+        const char *kn = kids[i].path;
+        if (starts_with(kn, "/") >= 0)
+            kn++;
+        const char *sl = strchr(kn, '/');
+        if (sl)
+            kn = sl + 1;
+        int64_t epoch = 0;
+        bool ok = kids[i].kind == DAV_RES_FILE && nc_version_rev_parse(kn, &epoch);
+        char *rev = ok ? xstrdup(kn) : NULL;
+        uint64_t sz = kids[i].size;
+        char *et = kids[i].etag ? xstrdup(kids[i].etag) : NULL;
+        dav_meta_free(&kids[i]);
+        if (!ok || !rev) {
+            free(rev);
+            free(et);
+            continue;
+        }
+        if (n2 == cap) {
+            size_t nc2 = cap ? cap * 2 : 16;
+            dav_nc_version_t *na = realloc(arr, nc2 * sizeof(*na));
+            if (!na) {
+                free(rev);
+                free(et);
+                return (dav_nextcloud_version_list_free(arr, n2), free(kids), -1);
+            }
+            arr = na;
+            cap = nc2;
+        }
+        arr[n2].rev = rev;
+        arr[n2].etag = et;
+        arr[n2].size = sz;
+        arr[n2].mtime = epoch;
+        n2++;
+    }
+    free(kids);
+    *out = arr;
+    *nout = n2;
+    return 0;
+}
+
+/* Resolve one snapshot: metadata for {fileId}/{rev}, 0 found, 1
+ * absent (unknown id/rev or a malformed revision name). */
+static int nc_version_resolve(dav_store_t *store, const char *file_id, const char *rev,
+                              dav_nc_version_t *out) {
+    memset(out, 0, sizeof(*out));
+    if (!store || !nc_version_id_ok(file_id) || !nc_version_rev_parse(rev, &out->mtime))
+        return 1;
+    dav_store_t *vs = nc_open_versions_store(store);
+    if (!vs)
+        return -1;
+    char spath[DAV_MAX_PATH];
+    int n = snprintf(spath, sizeof(spath), "/%s/%s", file_id, rev);
+    dav_meta_t m;
+    dav_meta_init(&m);
+    bool live = n > 0 && (size_t)n < sizeof(spath) && vs->ops->stat(vs, spath, &m) == DAV_OK &&
+                m.kind == DAV_RES_FILE;
+    if (live) {
+        out->rev = xstrdup(rev);
+        out->etag = m.etag ? xstrdup(m.etag) : NULL;
+        out->size = m.size;
+        live = out->rev != NULL && (!m.etag || out->etag != NULL);
+        if (!live)
+            dav_nextcloud_version_free(out);
+    }
+    dav_meta_free(&m);
+    dav_store_close(vs);
+    return live ? 0 : 1;
+}
+
+/* Build one version's property set (server order: id, size, etag,
+ * permissions). */
+int dav_nextcloud_version_put_response(dav_prop_list_t *all, const dav_nc_version_t *v) {
+    if (!all || !v || !v->rev)
+        return -1;
+    char num[32];
+    int ok = 1;
+    ok &= nc_comment_add_prop(all, "oc:id", "id", v->rev) == 0;
+    snprintf(num, sizeof(num), "%llu", (unsigned long long)v->size);
+    ok &= nc_comment_add_prop(all, "oc:size", "size", num) == 0;
+    if (v->etag && v->etag[0]) {
+        const char *e = v->etag;
+        size_t el = strlen(e);
+        char *u = NULL;
+        if (el >= 2 && e[0] == '"' && e[el - 1] == '"')
+            u = ad_xstrndup(e + 1, el - 2);
+        else
+            u = xstrdup(e);
+        if (u) {
+            ok &= nc_comment_add_prop(all, "oc:etag", "etag", u) == 0;
+            free(u);
+        } else {
+            ok = 0;
+        }
+    }
+    ok &= nc_comment_add_prop(all, "oc:permissions", "permissions", "RGDNVW") == 0;
+    return ok ? 0 : -1;
+}
+
+/* Render one version (or, with t NULL and a bare href, the versions
+ * collection) like nc_trash_write_response_dn: collect against the
+ * store path, strip CalDAV/CardDAV/principal props, then render at
+ * the URL-space virtual path. */
+static int nc_version_write_response_dn(ad_xmlw_t *w, const char *mount, dav_store_t *vs,
+                                        const dav_meta_t *meta, const dav_nc_version_t *v,
+                                        const ad_xml_node_t *wanted, bool propname_only,
+                                        const char *vpath, const char *displayname_override) {
+    dav_prop_list_t all;
+    dav_props_init(&all);
+    dav_meta_t cmeta = *meta;
+    const char *collect_path = vpath && vpath[0] ? vpath : "/.version-root";
+    cmeta.path = (char *)collect_path;
+    /* collect against our own synthetic metas; a failure here is
+     * an allocation error, which the write below surfaces as -1 */
+    (void)dav_collect_props(vs, mount, &cmeta, &all);
+    {
+        size_t keep = 0;
+        for (size_t i = 0; i < all.nprops; i++) {
+            const char *ns = all.props[i].ns_uri;
+            const char *lq = all.props[i].local;
+            bool caldav_local =
+                ns && (strcmp(ns, DAV_NS_CALDAV) == 0 || strcmp(ns, DAV_NS_CARDDAV) == 0);
+            bool principal_local =
+                strcmp(lq, "current-user-principal") == 0 || strcmp(lq, "principal-URL") == 0 ||
+                strcmp(lq, "principal-property-search") == 0 || strcmp(lq, "group-member-set") == 0;
+            if (caldav_local || principal_local) {
+                free(all.props[i].qname);
+                free(all.props[i].ns_uri);
+                free(all.props[i].local);
+                free(all.props[i].value);
+                continue;
+            }
+            if (keep != i)
+                all.props[keep] = all.props[i];
+            keep++;
+        }
+        all.nprops = keep;
+    }
+    if (displayname_override) {
+        for (size_t i = 0; i < all.nprops; i++) {
+            if (strcmp(all.props[i].local, "displayname") == 0) {
+                free(all.props[i].value);
+                all.props[i].value = xstrdup(displayname_override);
+                break;
+            }
+        }
+    }
+    int rc = 0;
+    if (v && dav_nextcloud_version_put_response(&all, v) != 0)
+        rc = -1;
+    if (rc == 0) {
+        if (vpath && meta->path && strcmp(vpath, meta->path) != 0) {
+            dav_meta_t vmeta = *meta;
+            vmeta.path = (char *)vpath;
+            rc = dav_write_prop_response(w, mount, &vmeta, &all, wanted, propname_only);
+        } else {
+            rc = dav_write_prop_response(w, mount, meta, &all, wanted, propname_only);
+        }
+    }
+    dav_props_free(&all);
+    return rc;
+}
+
+static int nc_version_write_response(ad_xmlw_t *w, const char *mount, dav_store_t *vs,
+                                     const dav_meta_t *meta, const dav_nc_version_t *v,
+                                     const ad_xml_node_t *wanted, bool propname_only,
+                                     const char *vpath) {
+    return nc_version_write_response_dn(w, mount, vs, meta, v, wanted, propname_only, vpath, NULL);
+}
+
+/* Shared versions-route error exit (mirrors nc_trash_fail). */
+static dav_err_t nc_version_fail(dav_response_t *resp, int status, ad_xml_tree_t *tree,
+                                 bool has_tree, dav_nc_version_t *self) {
+    if (has_tree && tree)
+        ad_xml_free(tree);
+    if (self)
+        dav_nextcloud_version_free(self);
+    resp->status = status;
+    return DAV_OK;
+}
+
+/* PROPFIND on one file's version collection (Depth 0/1) and on one
+ * version node. Depth 0 on the collection shows the file's oc:id;
+ * members carry their version props. */
+static dav_err_t nc_version_propfind_file(dav_store_t *store, const dav_request_t *req,
+                                          nc_route_info_t *ri, const char *file_id, const char *rev,
+                                          dav_response_t *resp) {
+    dav_nc_version_t self;
+    memset(&self, 0, sizeof(self));
+    bool have_self = false;
+    if (rev) {
+        int rr = nc_version_resolve(store, file_id, rev, &self);
+        if (rr > 0)
+            return dav_err_resp(resp, 404, NULL);
+        if (rr < 0)
+            return nc_version_fail(resp, 500, NULL, false, &self);
+        have_self = true;
+    }
+    const char *dh = dav_request_header(req, "Depth");
+    int depth = 1;
+    if (dh) {
+        if (strcmp(dh, "0") == 0)
+            depth = 0;
+        else if (strcmp(dh, "1") == 0)
+            depth = 1;
+        else if (strcasecmp(dh, "infinity") == 0)
+            return nc_version_fail(resp, 403, NULL, false, &self);
+        else
+            return nc_version_fail(resp, 400, NULL, false, &self);
+    }
+    ad_xml_tree_t tree;
+    memset(&tree, 0, sizeof(tree));
+    bool has_tree = false;
+    const ad_xml_node_t *prop_node = NULL;
+    bool propname_only = false;
+    bool allprop = true;
+    if (req->has_body && req->body_len > 0) {
+        if (ad_xml_parse(req->body, req->body_len, NULL, &tree, NULL) != 0)
+            return nc_version_fail(resp, 400, NULL, false, &self);
+        has_tree = true;
+        const ad_xml_node_t *root = tree.root;
+        if (!root || strcmp(root->local, "propfind") != 0)
+            return nc_version_fail(resp, 400, &tree, true, &self);
+        const ad_xml_node_t *pn = ad_xml_child(root, "prop");
+        const ad_xml_node_t *ap = ad_xml_child(root, "allprop");
+        const ad_xml_node_t *pname = ad_xml_child(root, "propname");
+        if (pn) {
+            allprop = false;
+            prop_node = pn;
+        } else if (pname) {
+            allprop = false;
+            propname_only = true;
+        } else if (ap) {
+            allprop = true;
+        }
+    }
+    dav_store_t *vs = nc_open_versions_store(store);
+    if (!vs)
+        return nc_version_fail(resp, 501, &tree, has_tree, &self);
+    char vself[DAV_MAX_PATH];
+    char spath[DAV_MAX_PATH];
+    if (rev) {
+        snprintf(vself, sizeof(vself), "/%s/%s", file_id, rev);
+        snprintf(spath, sizeof(spath), "/%s/%s", file_id, rev);
+    } else {
+        /* the collection row href carries the file id, like the
+         * request path does; members append their revision */
+        snprintf(vself, sizeof(vself), "/%s", file_id);
+        snprintf(spath, sizeof(spath), "/%s", file_id);
+    }
+    dav_meta_t meta;
+    dav_meta_init(&meta);
+    dav_err_t e = vs->ops->stat(vs, spath, &meta);
+    if (e != DAV_OK) {
+        return (dav_meta_free(&meta), dav_store_close(vs),
+                nc_version_fail(resp, 404, &tree, has_tree, &self));
+    }
+    dav_response_set_header(resp, "Content-Type", "application/xml; charset=utf-8");
+    resp->status = 207;
+    ad_xmlw_t w;
+    ad_xmlw_init(&w, &resp->body);
+    (void)ad_xmlw_raw(&w, "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
+    {
+        const char *attrs[] = {"xmlns:D", "DAV:", NULL};
+        (void)ad_xmlw_element_open(&w, "D:multistatus", attrs);
+    }
+    int failed = 0;
+    dav_nc_version_t collv;
+    memset(&collv, 0, sizeof(collv));
+    if (have_self) {
+        if (nc_version_write_response(&w, ri->mount, vs, &meta, &self, allprop ? NULL : prop_node,
+                                      propname_only && !allprop, vself) != 0)
+            failed = 1;
+    } else {
+        /* the collection row itself: oc:id is the file id */
+        collv.rev = (char *)file_id;
+        if (nc_version_write_response(&w, ri->mount, vs, &meta, &collv, allprop ? NULL : prop_node,
+                                      propname_only && !allprop, vself) != 0)
+            failed = 1;
+    }
+    if (!failed && depth == 1 && meta.kind == DAV_RES_COLLECTION && !have_self) {
+        dav_nc_version_t *list = NULL;
+        size_t n = 0;
+        if (dav_nextcloud_version_list(store, file_id, &list, &n) == 0) {
+            for (size_t i = 0; i < n; i++) {
+                char kp[DAV_MAX_PATH];
+                snprintf(kp, sizeof(kp), "/%s/%s", file_id, list[i].rev);
+                char vp[DAV_MAX_PATH];
+                snprintf(vp, sizeof(vp), "/%s/%s", file_id, list[i].rev);
+                dav_meta_t km;
+                dav_meta_init(&km);
+                if (vs->ops->stat(vs, kp, &km) == DAV_OK &&
+                    nc_version_write_response(&w, ri->mount, vs, &km, &list[i],
+                                              allprop ? NULL : prop_node, propname_only && !allprop,
+                                              vp) != 0)
+                    failed = 1;
+                dav_meta_free(&km);
+                if (failed)
+                    break;
+            }
+            dav_nextcloud_version_list_free(list, n);
+        } else {
+            failed = 1;
+        }
+    }
+    dav_meta_free(&meta);
+    dav_store_close(vs);
+    (void)davw_close(&w, "D:multistatus");
+    if (has_tree)
+        ad_xml_free(&tree);
+    if (failed || ad_xmlw_done(&w) != 0) {
+        resp->status = 500;
+        ad_buf_clear(&resp->body);
+    }
+    dav_nextcloud_version_free(&self);
+    return DAV_OK;
+}
+
+/* PROPFIND on the bare versions root and on the restore
+ * collection: synthetic collections listing the two areas (bare)
+ * or answering empty (restore). Mirrors the trash bare root. */
+static dav_err_t nc_version_propfind_root(dav_store_t *store, const dav_request_t *req,
+                                          nc_route_info_t *ri, bool bare, dav_response_t *resp) {
+    (void)store;
+    const char *dh = dav_request_header(req, "Depth");
+    int depth = 1;
+    if (dh) {
+        if (strcmp(dh, "0") == 0)
+            depth = 0;
+        else if (strcmp(dh, "1") == 0)
+            depth = 1;
+        else if (strcasecmp(dh, "infinity") == 0) {
+            resp->status = 403;
+            return DAV_OK;
+        } else {
+            resp->status = 400;
+            return DAV_OK;
+        }
+    }
+    ad_xml_tree_t tree;
+    memset(&tree, 0, sizeof(tree));
+    bool has_tree = false;
+    const ad_xml_node_t *prop_node = NULL;
+    bool propname_only = false;
+    bool allprop = true;
+    if (req->has_body && req->body_len > 0) {
+        if (ad_xml_parse(req->body, req->body_len, NULL, &tree, NULL) != 0) {
+            resp->status = 400;
+            return DAV_OK;
+        }
+        has_tree = true;
+        const ad_xml_node_t *root = tree.root;
+        if (!root || strcmp(root->local, "propfind") != 0) {
+            ad_xml_free(&tree);
+            resp->status = 400;
+            return DAV_OK;
+        }
+    }
+    dav_store_t *vs = nc_open_versions_store(store);
+    if (!vs) {
+        if (has_tree)
+            ad_xml_free(&tree);
+        resp->status = 501;
+        return DAV_OK;
+    }
+    /* selected props from the tree (replaces the dummy reads) */
+    if (has_tree) {
+        const ad_xml_node_t *root = tree.root;
+        const ad_xml_node_t *pn = ad_xml_child(root, "prop");
+        const ad_xml_node_t *pname = ad_xml_child(root, "propname");
+        const ad_xml_node_t *ap = ad_xml_child(root, "allprop");
+        if (pn) {
+            allprop = false;
+            prop_node = pn;
+        } else if (pname) {
+            allprop = false;
+            propname_only = true;
+        } else if (ap) {
+            allprop = true;
+        }
+    }
+    dav_response_set_header(resp, "Content-Type", "application/xml; charset=utf-8");
+    resp->status = 207;
+    ad_xmlw_t w;
+    ad_xmlw_init(&w, &resp->body);
+    (void)ad_xmlw_raw(&w, "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
+    {
+        const char *attrs[] = {"xmlns:D", "DAV:", NULL};
+        (void)ad_xmlw_element_open(&w, "D:multistatus", attrs);
+    }
+    int failed = 0;
+    dav_meta_t meta;
+    dav_meta_init(&meta);
+    meta.path = xstrdup("/");
+    meta.kind = DAV_RES_COLLECTION;
+    if (!meta.path)
+        failed = 1;
+    /* The self row: displayname is the user at the bare root, the
+     * area name on an area collection. Collect against a non-root
+     * sentinel path ("/" would read as a principal collection to
+     * dav_collect_props) and render at the URL-space root. */
+    if (!failed) {
+        const char *dn = bare ? ri->user : ri->ver_area;
+        dav_meta_t cmeta = meta;
+        cmeta.path = xstrdup("/.version-root");
+        if (!cmeta.path)
+            failed = 1;
+        else if (nc_version_write_response_dn(&w, ri->mount, vs, &cmeta, NULL,
+                                              allprop ? NULL : prop_node, propname_only && !allprop,
+                                              "/", dn) != 0)
+            failed |= 2; /* self-row render failed (distinct from OOM) */
+        dav_meta_free(&cmeta);
+    }
+    if (!failed && depth == 1) {
+        if (bare) {
+            const char *areas[2] = {"/versions", "/restore"};
+            for (int a = 0; a < 2 && !failed; a++) {
+                dav_meta_t am;
+                dav_meta_init(&am);
+                am.path = xstrdup(areas[a]);
+                am.kind = DAV_RES_COLLECTION;
+                if (!am.path) {
+                    failed = 1;
+                    break;
+                }
+                if (nc_version_write_response_dn(
+                        &w, ri->mount, vs, &am, NULL, allprop ? NULL : prop_node,
+                        propname_only && !allprop, areas[a], areas[a] + 1) != 0)
+                    failed = 1;
+                dav_meta_free(&am);
+            }
+        }
+    }
+    dav_meta_free(&meta);
+    dav_store_close(vs);
+    (void)davw_close(&w, "D:multistatus");
+    if (has_tree)
+        ad_xml_free(&tree);
+    if (failed || ad_xmlw_done(&w) != 0) {
+        resp->status = 500;
+        ad_buf_clear(&resp->body);
+    }
+    return DAV_OK;
+}
+
+/* Restore one version: snapshot the current contents first (the
+ * pre-restore generation stays reachable too), then copy the
+ * snapshot over the recorded location. Returns DAV_OK always with
+ * resp->status set. */
+static dav_err_t nc_version_restore_one(dav_store_t *store, const char *file_id, const char *rev,
+                                        dav_response_t *resp) {
+    dav_nc_version_t v;
+    int rr = nc_version_resolve(store, file_id, rev, &v);
+    if (rr > 0) {
+        resp->status = 404;
+        return DAV_OK;
+    }
+    if (rr < 0) {
+        resp->status = 500;
+        return DAV_OK;
+    }
+    dav_nextcloud_version_free(&v);
+    char loc[DAV_MAX_PATH];
+    int lr = dav_nextcloud_version_location(store, file_id, loc, sizeof(loc));
+    if (lr != 0) {
+        resp->status = 404;
+        return DAV_OK;
+    }
+    const char *root = nc_store_root(store);
+    if (!root) {
+        resp->status = 501;
+        return DAV_OK;
+    }
+    /* the location must still be a file (a deleted or replaced-by-
+     * collection target reads as a conflict) */
+    dav_meta_t lm;
+    dav_meta_init(&lm);
+    dav_err_t le = store->ops->stat(store, loc, &lm);
+    bool live_file = le == DAV_OK && lm.kind == DAV_RES_FILE;
+    dav_meta_free(&lm);
+    if (!live_file) {
+        resp->status = 409;
+        return DAV_OK;
+    }
+    (void)nc_version_snapshot(store, loc);
+    char src[DAV_MAX_PATH + 512];
+    char dst[DAV_MAX_PATH + 512];
+    if (nc_version_file_path(store, file_id, rev, src, sizeof(src)) != 0 ||
+        snprintf(dst, sizeof(dst), "%s%s", root, loc) >= (int)sizeof(dst)) {
+        resp->status = 500;
+        return DAV_OK;
+    }
+    if (nc_version_copy_file(src, dst) != 0) {
+        resp->status = 500;
+        return DAV_OK;
+    }
+    (void)nc_version_meta_write(store, file_id, loc);
+    resp->status = 201;
+    return DAV_OK;
+}
+
+/* Versions routes: PROPFIND collections/nodes, GET/HEAD downloads,
+ * MOVE restore, DELETE one version. Everything else is 405. */
+static dav_err_t nc_handle_versions(dav_store_t *store, const dav_nextcloud_options_t *options,
+                                    const dav_request_t *req, nc_route_info_t *ri,
+                                    dav_response_t *resp) {
+    const char *method = req->method ? req->method : "";
+    bool is_restore_area = strcmp(ri->ver_area, "restore") == 0;
+
+    /* the bare user root and the area collections have no file id;
+     * only a present-but-malformed id 404s up front */
+    if (ri->ver_fileid[0] && !nc_version_id_ok(ri->ver_fileid)) {
+        resp->status = 404;
+        return DAV_OK;
+    }
+    if (is_restore_area) {
+        if (strcmp(method, "MOVE") == 0) {
+            char dstbuf[DAV_MAX_PATH];
+            nc_route_info_t dri;
+            if (nc_parse_destination(req, dstbuf, sizeof(dstbuf)) &&
+                nc_route(options, dstbuf, &dri) == NC_ROUTE_VERSIONS &&
+                strcmp(dri.ver_area, "restore") == 0 && ri->ver_rev[0] &&
+                strcmp(dri.ver_fileid, ri->ver_fileid) == 0) {
+                return nc_version_restore_one(store, ri->ver_fileid, ri->ver_rev, resp);
+            }
+            resp->status = 400;
+            return DAV_OK;
+        }
+        if (strcmp(method, "PROPFIND") == 0 && !ri->ver_fileid[0])
+            return nc_version_propfind_root(store, req, ri, false, resp);
+        resp->status = 404;
+        return DAV_OK;
+    }
+    /* versions area */
+    if (strcmp(method, "PROPFIND") == 0) {
+        if (ri->ver_fileid[0]) {
+            return nc_version_propfind_file(store, req, ri, ri->ver_fileid,
+                                            ri->ver_rev[0] ? ri->ver_rev : NULL, resp);
+        }
+        /* bare user root lists the two areas; the versions area
+         * collection itself answers as an empty root */
+        /* bare user root: the mount ends at the user segment
+         * ({mount}/versions/{user}); the area form ends in
+         * "/versions" or "/restore" and must not list the areas */
+        size_t mlen = strlen(ri->mount);
+        bool ends_area = (mlen >= 9 && strcmp(ri->mount + mlen - 9, "/versions") == 0) ||
+                         (mlen >= 8 && strcmp(ri->mount + mlen - 8, "/restore") == 0);
+        bool bare = !ends_area;
+        return nc_version_propfind_root(store, req, ri, bare, resp);
+    }
+    if (strcmp(method, "GET") == 0 || strcmp(method, "HEAD") == 0) {
+        if (!ri->ver_rev[0]) {
+            resp->status = 405;
+            dav_response_set_header(resp, "Allow", "PROPFIND");
+            return DAV_OK;
+        }
+        dav_nc_version_t v;
+        int rr = nc_version_resolve(store, ri->ver_fileid, ri->ver_rev, &v);
+        if (rr > 0) {
+            resp->status = 404;
+            return DAV_OK;
+        }
+        if (rr < 0) {
+            resp->status = 500;
+            return DAV_OK;
+        }
+        dav_nextcloud_version_free(&v);
+        dav_store_t *vs = nc_open_versions_store(store);
+        if (!vs) {
+            resp->status = 501;
+            return DAV_OK;
+        }
+        dav_request_t r = *req;
+        char spath[DAV_MAX_PATH];
+        snprintf(spath, sizeof(spath), "/%s/%s", ri->ver_fileid, ri->ver_rev);
+        char *orig = r.path;
+        r.path = xstrdup(spath);
+        if (!r.path)
+            return (dav_store_close(vs), DAV_ERR_NOMEM);
+        (void)dav_dispatch(vs, &r, ri->mount, resp);
+        free(r.path);
+        r.path = orig;
+        dav_store_close(vs);
+        return DAV_OK;
+    }
+    if (strcmp(method, "MOVE") == 0) {
+        /* Only the restore destination is meaningful: source is a
+         * version node, Destination is {mount}/restore/{fileId}. */
+        char dstbuf[DAV_MAX_PATH];
+        nc_route_info_t dri;
+        if (ri->ver_rev[0] && nc_parse_destination(req, dstbuf, sizeof(dstbuf)) &&
+            nc_route(options, dstbuf, &dri) == NC_ROUTE_VERSIONS &&
+            strcmp(dri.ver_area, "restore") == 0 && strcmp(dri.ver_fileid, ri->ver_fileid) == 0) {
+            return nc_version_restore_one(store, ri->ver_fileid, ri->ver_rev, resp);
+        }
+        resp->status = 400;
+        return DAV_OK;
+    }
+    if (strcmp(method, "DELETE") == 0) {
+        if (!ri->ver_rev[0]) {
+            /* a whole file's history is not deletable at once */
+            resp->status = 405;
+            dav_response_set_header(resp, "Allow", "PROPFIND, GET, HEAD, MOVE, DELETE");
+            return DAV_OK;
+        }
+        dav_nc_version_t v;
+        int rr = nc_version_resolve(store, ri->ver_fileid, ri->ver_rev, &v);
+        if (rr > 0) {
+            resp->status = 404;
+            return DAV_OK;
+        }
+        if (rr < 0) {
+            resp->status = 500;
+            return DAV_OK;
+        }
+        dav_nextcloud_version_free(&v);
+        dav_store_t *vs = nc_open_versions_store(store);
+        if (!vs) {
+            resp->status = 501;
+            return DAV_OK;
+        }
+        char spath[DAV_MAX_PATH];
+        snprintf(spath, sizeof(spath), "/%s/%s", ri->ver_fileid, ri->ver_rev);
+        dav_err_t e = vs->ops->remove(vs, spath);
+        dav_store_close(vs);
+        resp->status = e == DAV_OK ? 204 : dav_status_for_err(e);
+        return DAV_OK;
+    }
+    resp->status = 405;
+    dav_response_set_header(resp, "Allow", "PROPFIND, GET, HEAD, MOVE, DELETE");
+    return DAV_OK;
+}
+
+void dav_nextcloud_version_free(dav_nc_version_t *v) {
+    if (!v)
+        return;
+    free(v->rev);
+    free(v->etag);
+    v->rev = NULL;
+    v->etag = NULL;
+}
+
+void dav_nextcloud_version_list_free(dav_nc_version_t *list, size_t n) {
+    if (!list)
+        return;
+    for (size_t i = 0; i < n; i++)
+        dav_nextcloud_version_free(&list[i]);
+    free(list);
+}
+
+/* ------------------------------------------------------------------ */
 /* dispatch                                                           */
 /* ------------------------------------------------------------------ */
 
@@ -5191,6 +6383,9 @@ dav_err_t dav_nextcloud_dispatch(dav_store_t *store, const dav_request_t *req,
     }
     if (ri.route == NC_ROUTE_TRASH) {
         return nc_handle_trash(store, options, req, &ri, resp);
+    }
+    if (ri.route == NC_ROUTE_VERSIONS) {
+        return nc_handle_versions(store, options, req, &ri, resp);
     }
     bool is_propfind = strcmp(method, "PROPFIND") == 0;
     bool is_put = strcmp(method, "PUT") == 0;
@@ -5339,6 +6534,11 @@ dav_err_t dav_nextcloud_dispatch(dav_store_t *store, const dav_request_t *req,
                          * assemble, then verify against the written
                          * body and roll back on mismatch. */
                         bool existed = nc_exists(store, dri.store_path);
+                        /* version snapshot of the superseded
+                         * contents (best effort; the checksum
+                         * rollback below leaves it restorable) */
+                        if (existed)
+                            (void)nc_version_snapshot(store, dri.store_path);
                         int st = 0;
                         if (nc_assemble(up, store, session, dri.store_path, &st) != 0) {
                             resp->status = st ? st : 500;
@@ -5508,6 +6708,11 @@ dav_err_t dav_nextcloud_dispatch(dav_store_t *store, const dav_request_t *req,
             }
         }
         bool existed = nc_exists(store, ri.store_path);
+        /* version snapshot of the superseded contents (best
+         * effort; a checksum-failure rollback below leaves the
+         * snapshot restorable) */
+        if (existed)
+            (void)nc_version_snapshot(store, ri.store_path);
         (void)dav_dispatch(store, &r, ri.mount, resp);
         free(r.path);
         r.path = orig_path;
@@ -5599,6 +6804,21 @@ dav_err_t dav_nextcloud_dispatch(dav_store_t *store, const dav_request_t *req,
         }
         bool src_existed = nc_exists(store, ri.store_path);
         char *src_checksum = src_existed ? nc_get_checksum(store, ri.store_path) : NULL;
+        /* version snapshot of a destination file the core is about
+         * to delete for the overwrite (best effort). MOVE/COPY
+         * without Overwrite: F fail instead, so nothing is taken. */
+        if (dst_ok) {
+            const char *ov = dav_request_header(req, "Overwrite");
+            if (!ov || strcmp(ov, "F") != 0) {
+                dav_meta_t dm;
+                dav_meta_init(&dm);
+                bool dst_file = store->ops->stat(store, dri.store_path, &dm) == DAV_OK &&
+                                dm.kind == DAV_RES_FILE;
+                dav_meta_free(&dm);
+                if (dst_file)
+                    (void)nc_version_snapshot(store, dri.store_path);
+            }
+        }
         (void)dav_dispatch(store, &r, ri.mount, resp);
         r.headers = saved_headers;
         (void)saved_nheaders;
@@ -5615,6 +6835,15 @@ dav_err_t dav_nextcloud_dispatch(dav_store_t *store, const dav_request_t *req,
         r.path = orig_path;
         if ((resp->status == 201 || resp->status == 204) && dst_ok) {
             if (is_move) {
+                /* keep the version location record pointing at the
+                 * new path (the oc:id travelled with the sidecar) */
+                {
+                    char *mid = nc_get_id(store, dri.store_path);
+                    if (mid) {
+                        (void)nc_version_meta_write(store, mid, dri.store_path);
+                        free(mid);
+                    }
+                }
                 /* fs sidecar moved with the resource: oc:id and
                  * oc:checksum already travel. */
                 if (src_checksum) {

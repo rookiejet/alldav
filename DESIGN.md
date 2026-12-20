@@ -434,42 +434,53 @@ Comments, Sharing - mapped below).
 filter-files), comments endpoints, public-link mount
 (`/public.php/dav/files/{token}`), fake-locker emulation for the Microsoft
 mini-redirector when locks are disabled by config (with real LOCK on, it is
-unnecessary), trashbin/versions.
+unnecessary), trashbin, versions.
 
-**Public links (decided shape, 2026-12-19):** client-created links
-require more than a static grants file, so the shape is a mutable
-server-owned grant store plus the minimal OCS Sharing API, mirroring
-how app passwords are minted. Config: `[nextcloud] public_links_file`
-(a `0600` file outside the store tree), loaded at startup and on
-SIGHUP with keep-previous-on-error like the rights file, updated by
-the daemon under lock with atomic replacement. One record per link:
-`id token owner store-path permissions created expiry password-hash
-name`, where expiry is an epoch second (no-expiry = 0). Tokens are
-128-bit secrets minted with the app-password generator, stored in
-plaintext in the `0600` file because the token *is* the URL capability
-(contrast app passwords, which are Argon2id-hashed and never stored
-recoverable). Operator surface: `alldav-admin --public-links-file F
-public-link add <path> [r|rw] | revoke <id> | list`, the symmetric
-counterpart to the `app-password` verbs. Owner surface, public links
+**Public links (decided shape, revised 2026-12-19 to a per-user
+grant store):** client-created links require more than a static
+grants file, so the shape is a mutable per-user grant store plus
+the minimal OCS Sharing API, mirroring how app passwords are
+minted and stored (per-user files under a store directory). Config:
+`[nextcloud] public_links_dir` (a directory outside the store
+tree, created `0700` by the daemon when absent). Each user has one
+grant file, `<dir>/{user}.links`, mode `0600`, written with atomic
+temp+rename under a per-file lock; the user segment is validated
+like app-password users. One record per link:
+`id<TAB>token<TAB>store-path<TAB>permissions<TAB>created<TAB>expiry<TAB>password-hash<TAB>name`,
+where expiry is an epoch second (no-expiry = 0) and the owner is
+implied by the file, never stored per record. Tokens are 128-bit
+secrets minted with the app-password generator, stored in
+plaintext in the `0600` file because the token *is* the URL
+capability (contrast app passwords, which are Argon2id-hashed and
+never stored recoverable). The public mount resolves a token by
+scanning the per-user files (the store is small; an index is a
+later optimisation only if listings prove it needed); unknown and
+expired tokens alike answer `404` there. Operator surface:
+`alldav-admin --public-links-dir D public-link add <user> <path>
+[r|rw] | revoke <user> <id> | list <user>`, the symmetric
+counterpart to the `app-password` verbs, carrying the user the
+single-file shape lacked. Owner surface, public links
 (`shareType=3`) only: `GET/POST /ocs/v2.php/apps/files_sharing/api/v1/shares`
 and `GET/PUT/DELETE .../shares/{id}` behind the `OCS-APIRequest`
-gate, authenticated as usual (the `files_sharing.public` capability
-block is advertised only with this endpoint). Expiry is part of the
-first slice, not deferred: stock desktop/Android/iOS clients set it
+gate, authenticated as usual and scoped to the caller's own grant
+file (the `files_sharing.public` capability block is advertised
+only with this endpoint). Expiry is part of the first slice, not
+deferred: stock desktop/Android/iOS clients set it
 (`expireDate=YYYY-MM-DD` on create, `PUT` to update, empty clears),
 so `POST` accepts `path`, `shareType=3`, `permissions`, `expireDate`
 and `name`; malformed or past dates are OCS errors, never silently
-permanent links; an expired token answers `404` on the public mount.
-Public mount: `/public.php/dav/files/{token}/...` confined to the
-grant root, anonymous in both adapters only when the token resolves
-to a live grant (unknown token falls through to the normal auth
-gate); read-only grants report `RG`/`RGDNV` permissions and reject
-writes with `403`. Password-protected links (upstream Basic
-`anonymous:password`) and chunking-v2/bulk public uploads follow
-once the basic flow ships; the `password-hash` column reserves the
-shape without promising it. The `public_shares_chunking` capability
-is dropped from the discovery answers until chunking actually works
-on the public mount.
+permanent links; an expired token answers `404` on the public
+mount. Public mount: `/public.php/dav/files/{token}/...` confined
+to the grant root, anonymous in both adapters only when the token
+resolves to a live grant (unknown token falls through to the
+normal auth gate); read-only grants report `RG`/`RGDNV`
+permissions and reject writes with `403`. Password-protected
+links (upstream Basic `anonymous:password`) and chunking-v2/bulk
+public uploads follow once the basic flow ships; the
+`password-hash` column reserves the shape without promising it.
+The `public_shares_chunking` capability is dropped from the
+discovery answers until chunking actually works on the public
+mount.
 
 Shipped so far from Tier 2: `oc:favorite` (dead prop) +
 `filter-files` REPORT (favorite rule, Depth-aware walk); bulk
@@ -488,9 +499,15 @@ strictly-newer datetime), PROPFIND collection/node,
 PROPPATCH and DELETE author-only, datetime properties in the
 server's RFC 7231 serialisation; storage is a per-object NDJSON
 log under `.alldav.d/comments/` with ids as line positions (no
-file-existence check on the id). Still deferred, each
-individually gated: public links, trashbin/versions (fake-locker
-is unnecessary with real LOCK on, the default). Webcal subscriptions shipped as
+file-existence check on the id); trashbin (`DELETE` in the files
+area moves the item under `.alldav.d/trashbin/`, `dav/trashbin`
+mount with restore/permanent-delete, `oc:trashbin-*` props);
+versions (copy-on-overwrite snapshots under
+`.alldav.d/versions/{fileId}/`, reflink-cloned where the
+filesystem offers it, `dav/versions` mount with download and
+restore, `files.versioning` capability advertised). Still
+deferred, each individually gated: public links (fake-locker is
+unnecessary with real LOCK on, the default). Webcal subscriptions shipped as
 Phase 6: GET on a calendar collection returns the merged feed.
 
 **Out of scope:** general OCS APIs beyond the client-discovery

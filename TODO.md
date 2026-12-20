@@ -308,25 +308,29 @@ list (gate exclusions included, since they are also targets).
   The `dav` block advertises `chunking` and `bulkupload` (both
   shipped) and nothing else is promised. Gateway to verifying
   against the real client binaries (desktop/`nextcloudcmd` first).
-- **Nextcloud Tier 2** (DESIGN Sec. 10): public-link mounts and
-  trashbin/versions remain. Each individually gated with
-  client-contract tests. `oc:favorite` + `filter-files`, bulk
-  upload (`POST /remote.php/dav/bulk`, buffered bodies only),
-  comments endpoints, client discovery, and webcal subscriptions
-  already shipped.
-- **Nextcloud public links** (DESIGN Sec. 10, shape decided
-  2026-12-19): mutable server-owned grant store
-  (`[nextcloud] public_links_file`, `0600`, lock-and-atomically
-  replaced; record = id/token/owner/path/permissions/created/
-  expiry/password-hash/name), minted by `alldav-admin public-link
-  add|revoke|list` and by owners through the minimal OCS Sharing API
+- **Nextcloud Tier 2** (DESIGN Sec. 10): public-link mounts
+  remain. Each individually gated with client-contract tests.
+  `oc:favorite` + `filter-files`, bulk upload
+  (`POST /remote.php/dav/bulk`, buffered bodies only), comments
+  endpoints, client discovery, trashbin, versions, and webcal
+  subscriptions already shipped.
+- **Nextcloud public links** (DESIGN Sec. 10, shape revised
+  2026-12-19): mutable per-user grant store
+  (`[nextcloud] public_links_dir`, `0700` dir with per-user
+  `{user}.links` files `0600`, lock-and-atomically replaced;
+  record = id/token/path/permissions/created/expiry/
+  password-hash/name, owner implied by the file), minted by
+  `alldav-admin public-link add <user> ... | revoke <user> <id> |
+  list <user>` and by owners through the minimal OCS Sharing API
   (`GET/POST/PUT/DELETE .../apps/files_sharing/api/v1/shares`,
-  `shareType=3` only, `expireDate` supported from the first slice -
-  stock clients set it). `/public.php/dav/files/{token}` served
-  anonymously only for live tokens, confined to the grant root,
-  read-only by default; expired token -> 404. Password-protected
-  links and public chunking/bulk uploads follow; drop the premature
-  `public_shares_chunking` capability until then.
+  `shareType=3` only, scoped to the caller's own file, `expireDate`
+  supported from the first slice - stock clients set it).
+  `/public.php/dav/files/{token}` served anonymously only for live
+  tokens (resolved by scanning the per-user files), confined to
+  the grant root, read-only by default; expired token -> 404.
+  Password-protected links and public chunking/bulk uploads
+  follow; drop the premature `public_shares_chunking` capability
+  until then.
 - ~~**Performance baselines.**~~ **done 2026-12-16**: dispatch
   and HTTP baselines refreshed in `docs/benchmarks.md`, including
   a same-harness Radicale 3.9.3 comparison (embedded wsgiref;

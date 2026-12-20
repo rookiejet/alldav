@@ -5225,6 +5225,1028 @@ int main(void) {
         }
     }
 
+    /* --- file versions (Tier 2) --- */
+    {
+        static const char *const dep1[] = {"Depth: 1"};
+        static const char *const dep0[] = {"Depth: 0"};
+        /* seed a file; first PUT mints the id, no snapshot yet */
+        CHECK(nc_req("PUT", "/remote.php/dav/files/alice/ver.txt", "gen-one", NULL, 0, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 201 || resp.status == 204);
+        const char *vfh = hdr(&resp, "OC-FileId");
+        CHECK(vfh != NULL && vfh[0]);
+        char vid[64];
+        snprintf(vid, sizeof(vid), "%s", vfh);
+        dav_response_free(&resp);
+        {
+            dav_nc_version_t *vl = NULL;
+            size_t vn = 0;
+            CHECK(dav_nextcloud_version_list(g_store, vid, &vl, &vn) == 0);
+            CHECK(vn == 0);
+            dav_nextcloud_version_list_free(vl, vn);
+            char loc[DAV_MAX_PATH];
+            CHECK(dav_nextcloud_version_location(g_store, vid, loc, sizeof(loc)) == 1);
+            CHECK(dav_nextcloud_version_location(g_store, "bad/id", loc, sizeof(loc)) == 1);
+            CHECK(dav_nextcloud_version_location(g_store, "", loc, sizeof(loc)) == 1);
+            CHECK(dav_nextcloud_version_location(g_store, NULL, loc, sizeof(loc)) == -1);
+        }
+        /* overwrite PUT snapshots the previous contents */
+        CHECK(nc_req("PUT", "/remote.php/dav/files/alice/ver.txt", "gen-two", NULL, 0, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 201 || resp.status == 204);
+        dav_response_free(&resp);
+        char vrev[64] = {0};
+        {
+            dav_nc_version_t *vl = NULL;
+            size_t vn = 0;
+            CHECK(dav_nextcloud_version_list(g_store, vid, &vl, &vn) == 0);
+            CHECK(vn == 1);
+            CHECK(vl[0].rev && vl[0].rev[0]);
+            CHECK(vl[0].size == 7);
+            CHECK(vl[0].mtime > 0);
+            snprintf(vrev, sizeof(vrev), "%s", vl[0].rev);
+            CHECK(dav_nextcloud_version_put_response(NULL, &vl[0]) == -1);
+            dav_prop_list_t all;
+            dav_props_init(&all);
+            CHECK(dav_nextcloud_version_put_response(&all, &vl[0]) == 0);
+            bool saw_id = false, saw_sz = false, saw_pm = false;
+            for (size_t i = 0; i < all.nprops; i++) {
+                if (strcmp(all.props[i].local, "id") == 0 && all.props[i].value &&
+                    strcmp(all.props[i].value, vl[0].rev) == 0)
+                    saw_id = true;
+                if (strcmp(all.props[i].local, "size") == 0 && all.props[i].value &&
+                    strcmp(all.props[i].value, "7") == 0)
+                    saw_sz = true;
+                if (strcmp(all.props[i].local, "permissions") == 0 && all.props[i].value &&
+                    strcmp(all.props[i].value, "RGDNVW") == 0)
+                    saw_pm = true;
+            }
+            CHECK(saw_id && saw_sz && saw_pm);
+            dav_props_free(&all);
+            dav_nextcloud_version_list_free(vl, vn);
+            char loc[DAV_MAX_PATH];
+            CHECK(dav_nextcloud_version_location(g_store, vid, loc, sizeof(loc)) == 0);
+            CHECK(strcmp(loc, "/ver.txt") == 0);
+        }
+        /* collection + node PROPFINDs through the versions mount */
+        {
+            char p[DAV_MAX_PATH + 128];
+            snprintf(p, sizeof(p), "/remote.php/dav/versions/alice/versions/%s", vid);
+            CHECK(nc_req("PROPFIND", p, NULL, dep1, 1, &resp) == DAV_OK);
+            CHECK(resp.status == 207);
+            {
+                char want[DAV_MAX_PATH + 128];
+                snprintf(want, sizeof(want), "/remote.php/dav/versions/alice/versions/%s/%s", vid,
+                         vrev);
+                CHECK(contains(&resp, want));
+            }
+            CHECK(contains(&resp, ">7<"));
+            dav_response_free(&resp);
+            CHECK(nc_req("PROPFIND", p, NULL, dep0, 1, &resp) == DAV_OK);
+            CHECK(resp.status == 207);
+            {
+                char want[160];
+                snprintf(want, sizeof(want), ">%s<", vid);
+                CHECK(contains(&resp, want));
+            }
+            dav_response_free(&resp);
+            snprintf(p, sizeof(p), "/remote.php/dav/versions/alice/versions/%s/%s", vid, vrev);
+            CHECK(nc_req("PROPFIND", p, NULL, dep0, 1, &resp) == DAV_OK);
+            CHECK(resp.status == 207);
+            {
+                char want[160];
+                snprintf(want, sizeof(want), ">%s<", vrev);
+                CHECK(contains(&resp, want));
+            }
+            dav_response_free(&resp);
+            /* GET the snapshot bytes */
+            CHECK(nc_req("GET", p, NULL, NULL, 0, &resp) == DAV_OK);
+            CHECK(resp.status == 200);
+            CHECK(contains(&resp, "gen-one"));
+            dav_response_free(&resp);
+            /* unknown revision and id 404 */
+            CHECK(nc_req("GET", "/remote.php/dav/versions/alice/versions/nosuchid42/123", NULL,
+                         NULL, 0, &resp) == DAV_OK);
+            CHECK(resp.status == 404);
+            dav_response_free(&resp);
+            char badp[DAV_MAX_PATH + 128];
+            snprintf(badp, sizeof(badp), "/remote.php/dav/versions/alice/versions/%s/999", vid);
+            CHECK(nc_req("GET", badp, NULL, NULL, 0, &resp) == DAV_OK);
+            CHECK(resp.status == 404);
+            dav_response_free(&resp);
+            CHECK(nc_req("PROPFIND", "/remote.php/dav/versions/alice/versions/nosuchid42", NULL,
+                         dep1, 1, &resp) == DAV_OK);
+            CHECK(resp.status == 404);
+            dav_response_free(&resp);
+        }
+        /* restore: current (gen-two) is snapshotted, rev copied over */
+        {
+            char src[DAV_MAX_PATH + 128], dsth[DAV_MAX_PATH + 128];
+            snprintf(src, sizeof(src), "/remote.php/dav/versions/alice/versions/%s/%s", vid, vrev);
+            snprintf(dsth, sizeof(dsth),
+                     "Destination: http://example.com/remote.php/dav/versions/alice/restore/%s",
+                     vid);
+            const char *hdrs[1] = {dsth};
+            CHECK(nc_req("MOVE", src, NULL, hdrs, 1, &resp) == DAV_OK);
+            CHECK(resp.status == 201);
+            dav_response_free(&resp);
+            CHECK(nc_req("GET", "/remote.php/dav/files/alice/ver.txt", NULL, NULL, 0, &resp) ==
+                  DAV_OK);
+            CHECK(resp.status == 200);
+            CHECK(contains(&resp, "gen-one"));
+            dav_response_free(&resp);
+            /* two snapshots now: gen-one (original) + gen-two */
+            dav_nc_version_t *vl = NULL;
+            size_t vn = 0;
+            CHECK(dav_nextcloud_version_list(g_store, vid, &vl, &vn) == 0);
+            CHECK(vn == 2);
+            dav_nextcloud_version_list_free(vl, vn);
+        }
+        /* DELETE one version permanently */
+        {
+            dav_nc_version_t *vl = NULL;
+            size_t vn = 0;
+            CHECK(dav_nextcloud_version_list(g_store, vid, &vl, &vn) == 0);
+            CHECK(vn == 2);
+            char other[64];
+            snprintf(other, sizeof(other), "%s", vl[0].rev);
+            dav_nextcloud_version_list_free(vl, vn);
+            char p[DAV_MAX_PATH + 128];
+            snprintf(p, sizeof(p), "/remote.php/dav/versions/alice/versions/%s/%s", vid, other);
+            CHECK(nc_req("DELETE", p, NULL, NULL, 0, &resp) == DAV_OK);
+            CHECK(resp.status == 204);
+            dav_response_free(&resp);
+            CHECK(nc_req("GET", p, NULL, NULL, 0, &resp) == DAV_OK);
+            CHECK(resp.status == 404);
+            dav_response_free(&resp);
+            CHECK(nc_req("DELETE", p, NULL, NULL, 0, &resp) == DAV_OK);
+            CHECK(resp.status == 404);
+            dav_response_free(&resp);
+        }
+        /* second overwrite appends another snapshot */
+        CHECK(nc_req("PUT", "/remote.php/dav/files/alice/ver.txt", "gen-three", NULL, 0, &resp) ==
+              DAV_OK);
+        dav_response_free(&resp);
+        {
+            dav_nc_version_t *vl = NULL;
+            size_t vn = 0;
+            CHECK(dav_nextcloud_version_list(g_store, vid, &vl, &vn) == 0);
+            CHECK(vn == 2);
+            dav_nextcloud_version_list_free(vl, vn);
+        }
+        /* MOVE keeps the id and the location record follows */
+        {
+            static const char *const mv[] = {
+                "Destination: http://example.com/remote.php/dav/files/alice/ver-moved.txt"};
+            CHECK(nc_req("MOVE", "/remote.php/dav/files/alice/ver.txt", NULL, mv, 1, &resp) ==
+                  DAV_OK);
+            CHECK(resp.status == 201 || resp.status == 204);
+            dav_response_free(&resp);
+            char loc[DAV_MAX_PATH];
+            CHECK(dav_nextcloud_version_location(g_store, vid, loc, sizeof(loc)) == 0);
+            CHECK(strcmp(loc, "/ver-moved.txt") == 0);
+            /* restore still lands at the new path */
+            dav_nc_version_t *vl = NULL;
+            size_t vn = 0;
+            CHECK(dav_nextcloud_version_list(g_store, vid, &vl, &vn) == 0);
+            CHECK(vn >= 1);
+            char firstrev[64];
+            snprintf(firstrev, sizeof(firstrev), "%s", vl[0].rev);
+            dav_nextcloud_version_list_free(vl, vn);
+            char src[DAV_MAX_PATH + 128], dsth[DAV_MAX_PATH + 128];
+            snprintf(src, sizeof(src), "/remote.php/dav/versions/alice/versions/%s/%s", vid,
+                     firstrev);
+            snprintf(dsth, sizeof(dsth),
+                     "Destination: http://example.com/remote.php/dav/versions/alice/restore/%s",
+                     vid);
+            const char *hdrs[1] = {dsth};
+            CHECK(nc_req("MOVE", src, NULL, hdrs, 1, &resp) == DAV_OK);
+            CHECK(resp.status == 201);
+            dav_response_free(&resp);
+            CHECK(nc_req("GET", "/remote.php/dav/files/alice/ver-moved.txt", NULL, NULL, 0,
+                         &resp) == DAV_OK);
+            CHECK(resp.status == 200);
+            dav_response_free(&resp);
+        }
+        /* COPY to a fresh path snapshots nothing; COPY over a file
+         * snapshots the destination's previous contents under the
+         * destination id */
+        {
+            static const char *const cpy[] = {
+                "Destination: http://example.com/remote.php/dav/files/alice/ver-copy.txt"};
+            CHECK(nc_req("COPY", "/remote.php/dav/files/alice/ver-moved.txt", NULL, cpy, 1,
+                         &resp) == DAV_OK);
+            CHECK(resp.status == 201 || resp.status == 204);
+            const char *cid = hdr(&resp, "OC-FileId");
+            CHECK(cid != NULL && cid[0] && strcmp(cid, vid) != 0);
+            char copyid[64];
+            snprintf(copyid, sizeof(copyid), "%s", cid);
+            dav_response_free(&resp);
+            static const char *const cvr[] = {
+                "Destination: http://example.com/remote.php/dav/files/alice/ver-copy.txt",
+                "Overwrite: T"};
+            CHECK(nc_req("COPY", "/remote.php/dav/files/alice/ver-moved.txt", NULL, cvr, 2,
+                         &resp) == DAV_OK);
+            CHECK(resp.status == 201 || resp.status == 204);
+            dav_response_free(&resp);
+            dav_nc_version_t *vl = NULL;
+            size_t vn = 0;
+            /* the first COPY minted copyid; at that point the
+             * destination had no versions yet. The second COPY
+             * (overwrite) snapshots the destination's previous
+             * contents under copyid before the copy replaces it,
+             * after which the wrapper regenerates the node's id.
+             * The snapshot therefore stays reachable under the
+             * pre-copy id. */
+            CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/ver-copy.txt", NULL, dep0, 1,
+                         &resp) == DAV_OK);
+            char did[64] = {0};
+            CHECK(extract(&resp, "P0:id", did, sizeof(did)) ||
+                  extract(&resp, "oc:id", did, sizeof(did)) ||
+                  extract(&resp, "P1:id", did, sizeof(did)) ||
+                  extract(&resp, "P2:id", did, sizeof(did)));
+            dav_response_free(&resp);
+            CHECK(did[0]);
+            CHECK(did[0]);
+            /* the live node carries the regenerated id; its
+             * (empty) history is under the new id */
+            CHECK(dav_nextcloud_version_list(g_store, did, &vl, &vn) == 0);
+            CHECK(vn == 0);
+            dav_nextcloud_version_list_free(vl, vn);
+            /* the overwritten generation is kept under copyid */
+            CHECK(dav_nextcloud_version_list(g_store, copyid, &vl, &vn) == 0);
+            CHECK(vn == 1);
+            dav_nextcloud_version_list_free(vl, vn);
+        }
+        /* chunked MOVE overwriting a file snapshots it */
+        {
+            CHECK(nc_req("PUT", "/remote.php/dav/files/alice/chunkver.txt", "chunk-v1", NULL, 0,
+                         &resp) == DAV_OK);
+            const char *chid = hdr(&resp, "OC-FileId");
+            CHECK(chid != NULL && chid[0]);
+            char chunkid[64];
+            snprintf(chunkid, sizeof(chunkid), "%s", chid);
+            dav_response_free(&resp);
+            const char *sess = "/remote.php/dav/uploads/alice/vsess";
+            static const char *const mk[] = {
+                "Destination: http://example.com/remote.php/dav/files/alice/chunkver.txt"};
+            CHECK(nc_req("MKCOL", sess, NULL, mk, 1, &resp) == DAV_OK);
+            CHECK(resp.status == 201);
+            dav_response_free(&resp);
+            CHECK(nc_req("PUT", "/remote.php/dav/uploads/alice/vsess/1", "chunk-v2", NULL, 0,
+                         &resp) == DAV_OK);
+            CHECK(resp.status == 201);
+            dav_response_free(&resp);
+            CHECK(nc_req("MOVE", "/remote.php/dav/uploads/alice/vsess/.file", NULL, mk, 1, &resp) ==
+                  DAV_OK);
+            CHECK(resp.status == 201 || resp.status == 204);
+            dav_response_free(&resp);
+            dav_nc_version_t *vl = NULL;
+            size_t vn = 0;
+            CHECK(dav_nextcloud_version_list(g_store, chunkid, &vl, &vn) == 0);
+            CHECK(vn == 1);
+            char srev[64];
+            snprintf(srev, sizeof(srev), "%s", vl[0].rev);
+            dav_nextcloud_version_list_free(vl, vn);
+            char p[DAV_MAX_PATH + 128];
+            snprintf(p, sizeof(p), "/remote.php/dav/versions/alice/versions/%s/%s", chunkid, srev);
+            CHECK(nc_req("GET", p, NULL, NULL, 0, &resp) == DAV_OK);
+            CHECK(resp.status == 200);
+            CHECK(contains(&resp, "chunk-v1"));
+            dav_response_free(&resp);
+        }
+        /* bulk overwrite snapshots too (direct part call with a
+         * verified digest; a wrong digest must snapshot nothing) */
+        {
+            CHECK(nc_req("PUT", "/remote.php/dav/files/alice/bulkver.txt", "bulk-v1", NULL, 0,
+                         &resp) == DAV_OK);
+            const char *bid = hdr(&resp, "OC-FileId");
+            CHECK(bid != NULL && bid[0]);
+            char bulkid[64];
+            snprintf(bulkid, sizeof(bulkid), "%s", bid);
+            dav_response_free(&resp);
+            dav_bulk_part_headers_t ph;
+            memset(&ph, 0, sizeof(ph));
+            ph.x_file_path = "/remote.php/dav/files/alice/bulkver.txt";
+            ph.x_file_md5 = "9089f203556629dc568c56f30d9e4896"; /* md5("bulk-v2") */
+            dav_bulk_row_t *rows = NULL;
+            size_t nrows = 0, cap = 0;
+            CHECK(dav_nextcloud_bulk_process_part(g_store, &g_nc, &ph, "bulk-v2", 7, &rows, &nrows,
+                                                  &cap) == 0);
+            CHECK(nrows == 1);
+            if (nrows == 1)
+                CHECK(!rows[0].error);
+            dav_nc_version_t *vl = NULL;
+            size_t vn = 0;
+            CHECK(dav_nextcloud_version_list(g_store, bulkid, &vl, &vn) == 0);
+            CHECK(vn == 1);
+            char brev[64];
+            snprintf(brev, sizeof(brev), "%s", vl[0].rev);
+            dav_nextcloud_version_list_free(vl, vn);
+            /* wrong digest: error row, no new snapshot */
+            ph.x_file_md5 = "00000000000000000000000000000000";
+            CHECK(dav_nextcloud_bulk_process_part(g_store, &g_nc, &ph, "bulk-v3", 7, &rows, &nrows,
+                                                  &cap) == 0);
+            CHECK(nrows == 2);
+            if (nrows == 2)
+                CHECK(rows[1].error);
+            CHECK(dav_nextcloud_version_list(g_store, bulkid, &vl, &vn) == 0);
+            CHECK(vn == 1);
+            dav_nextcloud_version_list_free(vl, vn);
+            char p[DAV_MAX_PATH + 128];
+            snprintf(p, sizeof(p), "/remote.php/dav/versions/alice/versions/%s/%s", bulkid, brev);
+            CHECK(nc_req("GET", p, NULL, NULL, 0, &resp) == DAV_OK);
+            CHECK(resp.status == 200);
+            CHECK(contains(&resp, "bulk-v1"));
+            dav_response_free(&resp);
+            for (size_t i = 0; i < nrows; i++) {
+                free(rows[i].path);
+                free(rows[i].etag);
+                free(rows[i].fileid);
+                free(rows[i].message);
+            }
+            free(rows);
+        }
+        /* negatives: bare root listing, restore-area reads, wrong
+         * user, bad depth, garbage body, restore of a deleted file */
+        CHECK(nc_req("PROPFIND", "/remote.php/dav/versions/alice", NULL, dep1, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 207);
+        CHECK(contains(&resp, "/remote.php/dav/versions/alice/versions/"));
+        CHECK(contains(&resp, "/remote.php/dav/versions/alice/restore/"));
+        dav_response_free(&resp);
+        CHECK(nc_req("PROPFIND", "/remote.php/dav/versions/alice/versions", NULL, dep1, 1, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 207);
+        dav_response_free(&resp);
+        CHECK(nc_req("PROPFIND", "/remote.php/dav/versions/alice/restore", NULL, dep0, 1, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 207);
+        dav_response_free(&resp);
+        CHECK(nc_req("GET", "/remote.php/dav/versions/alice/restore/anything", NULL, NULL, 0,
+                     &resp) == DAV_OK);
+        CHECK(resp.status == 404);
+        dav_response_free(&resp);
+        CHECK(nc_req("PROPFIND", "/remote.php/dav/versions/bob/versions", NULL, dep1, 1, &resp) ==
+              DAV_ERR_NOSUPP);
+        dav_response_free(&resp);
+        CHECK(nc_req("PUT", "/remote.php/dav/versions/alice/versions/x/1", "y", NULL, 0, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 405);
+        dav_response_free(&resp);
+        {
+            static const char *const dinf[] = {
+                "Depth: infinity",
+                "Content-Type: text/xml",
+            };
+            char p[DAV_MAX_PATH + 128];
+            snprintf(p, sizeof(p), "/remote.php/dav/versions/alice/versions/%s", vid);
+            CHECK(nc_req("PROPFIND", p, NULL, dinf, 2, &resp) == DAV_OK);
+            CHECK(resp.status == 403);
+            dav_response_free(&resp);
+            static const char *const prop_h[] = {"Depth: 1", "Content-Type: text/xml"};
+            const char *garbage = "garbage";
+            CHECK(nc_req("PROPFIND", p, garbage, prop_h, 2, &resp) == DAV_OK);
+            CHECK(resp.status == 400);
+            dav_response_free(&resp);
+            const char *sel = "<?xml version=\"1.0\"?>\n<D:propfind xmlns:D=\"DAV:\" "
+                              "xmlns:oc=\"http://nextcloud.org/ns\"><D:prop>"
+                              "<oc:size/><D:displayname/></D:prop></D:propfind>";
+            CHECK(nc_req("PROPFIND", p, sel, prop_h, 2, &resp) == DAV_OK);
+            CHECK(resp.status == 207);
+            CHECK(contains(&resp, "size"));
+            dav_response_free(&resp);
+            const char *pname = "<?xml version=\"1.0\"?>\n<D:propfind xmlns:D=\"DAV:\">"
+                                "<D:propname/></D:propfind>";
+            CHECK(nc_req("PROPFIND", p, pname, prop_h, 2, &resp) == DAV_OK);
+            CHECK(resp.status == 207);
+            CHECK(!contains(&resp, ">missions<"));
+            dav_response_free(&resp);
+            /* bad depth string */
+            static const char *const dbad[] = {"Depth: x"};
+            CHECK(nc_req("PROPFIND", p, NULL, dbad, 1, &resp) == DAV_OK);
+            CHECK(resp.status == 400);
+            dav_response_free(&resp);
+        }
+        /* restore of a file deleted after its last snapshot -> 409 */
+        {
+            CHECK(nc_req("PUT", "/remote.php/dav/files/alice/gonever.txt", "gv1", NULL, 0, &resp) ==
+                  DAV_OK);
+            const char *gid = hdr(&resp, "OC-FileId");
+            CHECK(gid != NULL && gid[0]);
+            char goneid[64];
+            snprintf(goneid, sizeof(goneid), "%s", gid);
+            dav_response_free(&resp);
+            CHECK(nc_req("PUT", "/remote.php/dav/files/alice/gonever.txt", "gv2", NULL, 0, &resp) ==
+                  DAV_OK);
+            dav_response_free(&resp);
+            dav_nc_version_t *vl = NULL;
+            size_t vn = 0;
+            CHECK(dav_nextcloud_version_list(g_store, goneid, &vl, &vn) == 0);
+            CHECK(vn == 1);
+            char grev[64];
+            snprintf(grev, sizeof(grev), "%s", vl[0].rev);
+            dav_nextcloud_version_list_free(vl, vn);
+            CHECK(nc_req("DELETE", "/remote.php/dav/files/alice/gonever.txt", NULL, NULL, 0,
+                         &resp) == DAV_OK);
+            CHECK(resp.status == 204);
+            dav_response_free(&resp);
+            char src[DAV_MAX_PATH + 128], dsth[DAV_MAX_PATH + 128];
+            snprintf(src, sizeof(src), "/remote.php/dav/versions/alice/versions/%s/%s", goneid,
+                     grev);
+            snprintf(dsth, sizeof(dsth),
+                     "Destination: http://example.com/remote.php/dav/versions/alice/restore/%s",
+                     goneid);
+            const char *hdrs[1] = {dsth};
+            CHECK(nc_req("MOVE", src, NULL, hdrs, 1, &resp) == DAV_OK);
+            CHECK(resp.status == 409);
+            dav_response_free(&resp);
+        }
+        /* cleanup snapshots created here */
+        {
+            char p[DAV_MAX_PATH + 128];
+            snprintf(p, sizeof(p), "/remote.php/dav/versions/alice/versions/%s", vid);
+            CHECK(nc_req("DELETE", p, NULL, NULL, 0, &resp) == DAV_OK);
+            CHECK(resp.status == 405);
+            dav_response_free(&resp);
+            snprintf(p, sizeof(p), "/remote.php/dav/versions/alice/versions/%s/%s", vid, vrev);
+            /* vrev may already be deleted above; only assert the
+             * collection-level shape stays consistent */
+            CHECK(nc_req("PROPFIND", p, NULL, dep0, 1, &resp) == DAV_OK);
+            dav_response_free(&resp);
+        }
+    }
+
+    /* --- versions coverage tranche: malformed metas, root shapes,
+       and the byte-copy snapshot path --- */
+    {
+        static const char *const dep1[] = {"Depth: 1"};
+        static const char *const dep0[] = {"Depth: 0"};
+        char vdir[1024];
+        snprintf(vdir, sizeof(vdir), "%s/.alldav.d/versions", g_dir);
+        char cmd[4096];
+        /* hand-craft a snapshot directory with junk + a real rev */
+        int cna =
+            snprintf(cmd, sizeof(cmd),
+                     "mkdir -p %s/covjunk && printf x > %s/covjunk/junk && printf y > "
+                     "%s/covjunk/1700000000 && printf z > %s/covjunk/1700000000-2 && printf w > "
+                     "%s/covjunk/12x && mkdir -p %s/covjunk/1700000001",
+                     vdir, vdir, vdir, vdir, vdir, vdir);
+        CHECK(cna > 0 && (size_t)cna < sizeof(cmd));
+        CHECK(system(cmd) == 0);
+        {
+            dav_nc_version_t *vl = NULL;
+            size_t vn = 0;
+            CHECK(dav_nextcloud_version_list(g_store, "covjunk", &vl, &vn) == 0);
+            CHECK(vn == 2);
+            if (vn == 2) {
+                CHECK(vl[0].size == 1);
+                CHECK(vl[0].mtime == 1700000000);
+                CHECK(vl[1].mtime == 1700000000);
+                CHECK(vl[0].etag == NULL || vl[0].etag[0] == '"');
+            }
+            dav_nextcloud_version_list_free(vl, vn);
+            dav_nextcloud_version_list_free(NULL, 0);
+            dav_nextcloud_version_free(NULL);
+            CHECK(dav_nextcloud_version_list(NULL, "x", &vl, &vn) == -1);
+            CHECK(dav_nextcloud_version_list(g_store, NULL, &vl, &vn) == -1);
+            CHECK(dav_nextcloud_version_list(g_store, "x", NULL, &vn) == -1);
+            CHECK(dav_nextcloud_version_list(g_store, "x", &vl, NULL) == -1);
+            CHECK(dav_nextcloud_version_list(g_store, "bad/id", &vl, &vn) == 0);
+            CHECK(vn == 0 && vl == NULL);
+            CHECK(dav_nextcloud_version_put_response(NULL, NULL) == -1);
+            dav_prop_list_t all;
+            dav_props_init(&all);
+            dav_nc_version_t bare;
+            memset(&bare, 0, sizeof(bare));
+            CHECK(dav_nextcloud_version_put_response(&all, &bare) == -1);
+            /* unquoted etag + empty etag shapes */
+            bare.rev = "42";
+            bare.etag = "plainetag";
+            bare.size = 3;
+            CHECK(dav_nextcloud_version_put_response(&all, &bare) == 0);
+            bare.etag = "";
+            CHECK(dav_nextcloud_version_put_response(&all, &bare) == 0);
+            bare.etag = NULL;
+            CHECK(dav_nextcloud_version_put_response(&all, &bare) == 0);
+            dav_props_free(&all);
+        }
+        /* location reader: damaged shapes read as absent */
+        {
+            static const struct {
+                const char *id;
+                const char *body;
+            } badmetas[] = {
+                {"covbad1", "not json"},
+                {"covbad2", "{}"},
+                {"covbad3", "{\"location\":5}"},
+                {"covbad4", "{\"locatio\""},
+                {"covbad5", "{\"location}"},
+                {"covbad6", "{\"location\":\"/x\""},
+                {"covbad7", "{\"other\":\"v\",\"location\":\"/y.txt\",\"fileId\":\"covbad7\"}"},
+                {"covbad8", "{\"location\":\"\"}"},
+                {"covbad9", "{\"location\":\"/z.txt\",\"num\":42}"},
+            };
+            for (size_t i = 0; i < sizeof(badmetas) / sizeof(badmetas[0]); i++) {
+                char mp[1024], mc[4096];
+                int mn = snprintf(mp, sizeof(mp), "%s/%s.json", vdir, badmetas[i].id);
+                CHECK(mn > 0 && (size_t)mn < sizeof(mp));
+                int cn = snprintf(mc, sizeof(mc), "printf '%%s' '%s' > %s", badmetas[i].body, mp);
+                CHECK(cn > 0 && (size_t)cn < sizeof(mc));
+                /* the bodies contain no single quotes */
+                CHECK(system(mc) == 0);
+                char loc[DAV_MAX_PATH];
+                int lr = dav_nextcloud_version_location(g_store, badmetas[i].id, loc, sizeof(loc));
+                if (i == 6) {
+                    CHECK(lr == 0);
+                    CHECK(strcmp(loc, "/y.txt") == 0);
+                } else if (i == 8) {
+                    CHECK(lr == 0);
+                    CHECK(strcmp(loc, "/z.txt") == 0);
+                } else {
+                    CHECK(lr == 1);
+                }
+            }
+            /* tiny output buffer: a long location does not fit */
+            char tiny[4];
+            CHECK(dav_nextcloud_version_location(g_store, "covbad7", tiny, sizeof(tiny)) == 1);
+            CHECK(dav_nextcloud_version_location(NULL, "covbad7", tiny, sizeof(tiny)) == -1);
+            char loc[DAV_MAX_PATH];
+            CHECK(dav_nextcloud_version_location(g_store, "covbad7", NULL, sizeof(loc)) == -1);
+            CHECK(dav_nextcloud_version_location(g_store, "covbad7", loc, 0) == -1);
+        }
+        /* restore-area MOVE validation shapes */
+        {
+            CHECK(nc_req("GET", "/remote.php/dav/versions/alice/versions/covjunk", NULL, NULL, 0,
+                         &resp) == DAV_OK);
+            CHECK(resp.status == 405);
+            dav_response_free(&resp);
+            CHECK(nc_req("HEAD", "/remote.php/dav/versions/alice/versions/covjunk/1700000000", NULL,
+                         NULL, 0, &resp) == DAV_OK);
+            CHECK(resp.status == 200);
+            dav_response_free(&resp);
+            static const char *const badloc[] = {"Destination: http://example.com/not-the-mount/x"};
+            CHECK(nc_req("MOVE", "/remote.php/dav/versions/alice/versions/covjunk/1700000000", NULL,
+                         badloc, 1, &resp) == DAV_OK);
+            CHECK(resp.status == 400);
+            dav_response_free(&resp);
+            /* restore area with a rev in the source tail is a MOVE
+             * only form; GET on it 404s */
+            CHECK(nc_req("GET", "/remote.php/dav/versions/alice/restore/covjunk/1700000000", NULL,
+                         NULL, 0, &resp) == DAV_OK);
+            CHECK(resp.status == 404);
+            dav_response_free(&resp);
+            /* malformed file id segment 404s before dispatch */
+            CHECK(nc_req("PROPFIND", "/remote.php/dav/versions/alice/versions/bad.id", NULL, dep1,
+                         1, &resp) == DAV_OK);
+            CHECK(resp.status == 404);
+            dav_response_free(&resp);
+            /* bare root + area collections + depth/body edges */
+            CHECK(nc_req("PROPFIND", "/remote.php/dav/versions/alice", NULL, dep0, 1, &resp) ==
+                  DAV_OK);
+            CHECK(resp.status == 207);
+            dav_response_free(&resp);
+            static const char *const dinf[] = {"Depth: infinity"};
+            CHECK(nc_req("PROPFIND", "/remote.php/dav/versions/alice", NULL, dinf, 1, &resp) ==
+                  DAV_OK);
+            CHECK(resp.status == 403);
+            dav_response_free(&resp);
+            static const char *const dbad[] = {"Depth: x"};
+            CHECK(nc_req("PROPFIND", "/remote.php/dav/versions/alice/versions", NULL, dbad, 1,
+                         &resp) == DAV_OK);
+            CHECK(resp.status == 400);
+            dav_response_free(&resp);
+            static const char *const prop_h[] = {"Depth: 1", "Content-Type: text/xml"};
+            CHECK(nc_req("PROPFIND", "/remote.php/dav/versions/alice/versions", "garbage", prop_h,
+                         2, &resp) == DAV_OK);
+            CHECK(resp.status == 400);
+            dav_response_free(&resp);
+            const char *sel = "<?xml version=\"1.0\"?>\n<D:propfind xmlns:D=\"DAV:\">"
+                              "<D:prop><D:displayname/></D:prop></D:propfind>";
+            CHECK(nc_req("PROPFIND", "/remote.php/dav/versions/alice", sel, prop_h, 2, &resp) ==
+                  DAV_OK);
+            CHECK(resp.status == 207);
+            CHECK(contains(&resp, "displayname"));
+            dav_response_free(&resp);
+            const char *ap = "<?xml version=\"1.0\"?>\n<D:propfind xmlns:D=\"DAV:\">"
+                             "<D:allprop/></D:propfind>";
+            CHECK(nc_req("PROPFIND", "/remote.php/dav/versions/alice/versions", ap, prop_h, 2,
+                         &resp) == DAV_OK);
+            CHECK(resp.status == 207);
+            dav_response_free(&resp);
+            /* node PROPFIND on a hand-crafted rev + unknown rev */
+            CHECK(nc_req("PROPFIND", "/remote.php/dav/versions/alice/versions/covjunk/1700000000",
+                         NULL, dep0, 1, &resp) == DAV_OK);
+            CHECK(resp.status == 207);
+            dav_response_free(&resp);
+            CHECK(nc_req("PROPFIND", "/remote.php/dav/versions/alice/versions/covjunk/999", NULL,
+                         dep0, 1, &resp) == DAV_OK);
+            CHECK(resp.status == 404);
+            dav_response_free(&resp);
+            CHECK(nc_req("PROPFIND", "/remote.php/dav/versions/alice/versions/covjunk/1700000000",
+                         "garbage", prop_h, 2, &resp) == DAV_OK);
+            CHECK(resp.status == 400);
+            dav_response_free(&resp);
+        }
+        /* empty-file snapshot: the zero-length clone fallthrough */
+        {
+            CHECK(nc_req("PUT", "/remote.php/dav/files/alice/emptyver.txt", "", NULL, 0, &resp) ==
+                  DAV_OK);
+            CHECK(resp.status == 201 || resp.status == 204);
+            const char *eid = hdr(&resp, "OC-FileId");
+            CHECK(eid != NULL && eid[0]);
+            char emptyid[64];
+            snprintf(emptyid, sizeof(emptyid), "%s", eid);
+            dav_response_free(&resp);
+            CHECK(nc_req("PUT", "/remote.php/dav/files/alice/emptyver.txt", "now-nonempty", NULL, 0,
+                         &resp) == DAV_OK);
+            CHECK(resp.status == 201 || resp.status == 204);
+            dav_response_free(&resp);
+            dav_nc_version_t *vl = NULL;
+            size_t vn = 0;
+            CHECK(dav_nextcloud_version_list(g_store, emptyid, &vl, &vn) == 0);
+            CHECK(vn == 1);
+            if (vn == 1)
+                CHECK(vl[0].size == 0);
+            dav_nextcloud_version_list_free(vl, vn);
+        }
+        /* restore of an unknown rev / unknown location -> 404 */
+        {
+            static const char *const dst[] = {
+                "Destination: http://example.com/remote.php/dav/versions/alice/restore/covjunk"};
+            CHECK(nc_req("MOVE", "/remote.php/dav/versions/alice/versions/covjunk/424242", NULL,
+                         dst, 1, &resp) == DAV_OK);
+            CHECK(resp.status == 404);
+            dav_response_free(&resp);
+            /* known rev but no location record anywhere */
+            CHECK(nc_req("MOVE", "/remote.php/dav/versions/alice/versions/covjunk/1700000000", NULL,
+                         dst, 1, &resp) == DAV_OK);
+            CHECK(resp.status == 404);
+            dav_response_free(&resp);
+        }
+        /* fabricated store without an fs root: every surface fails
+         * soft (no crash, versioning skipped) */
+        {
+            dav_store_t fake;
+            memset(&fake, 0, sizeof(fake));
+            dav_nc_version_t *vl = NULL;
+            size_t vn = 0;
+            CHECK(dav_nextcloud_version_list(&fake, "abc123", &vl, &vn) == -1);
+            char loc[DAV_MAX_PATH];
+            CHECK(dav_nextcloud_version_location(&fake, "abc123", loc, sizeof(loc)) == 1);
+            dav_request_t req;
+            dav_request_init(&req);
+            req.method = "PROPFIND";
+            req.path = strdup("/remote.php/dav/versions/alice/versions/abc123");
+            CHECK(req.path != NULL);
+            CHECK(dav_request_set_header(&req, "Depth", "1") == 0);
+            dav_response_t fres;
+            dav_response_init(&fres);
+            CHECK(dav_nextcloud_dispatch(&fake, &req, &g_nc, &fres) == DAV_OK);
+            CHECK(fres.status == 501);
+            dav_response_free(&fres);
+            dav_request_free(&req);
+        }
+        /* permission-denied snapshot: unreadable version dir makes
+         * the snapshot copy fail soft (write still succeeds) */
+        if (geteuid() != 0) {
+            CHECK(nc_req("PUT", "/remote.php/dav/files/alice/permver.txt", "pv1", NULL, 0, &resp) ==
+                  DAV_OK);
+            dav_response_free(&resp);
+            char pdir[1024];
+            /* find the minted id via PROPFIND */
+            CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/permver.txt", NULL, dep0, 1,
+                         &resp) == DAV_OK);
+            char pid2[64] = {0};
+            CHECK(extract(&resp, "P0:id", pid2, sizeof(pid2)) ||
+                  extract(&resp, "oc:id", pid2, sizeof(pid2)) ||
+                  extract(&resp, "P1:id", pid2, sizeof(pid2)) ||
+                  extract(&resp, "P2:id", pid2, sizeof(pid2)));
+            dav_response_free(&resp);
+            int pn = snprintf(pdir, sizeof(pdir), "%s/%s", vdir, pid2);
+            CHECK(pn > 0 && (size_t)pn < sizeof(pdir));
+            int cn2 = snprintf(cmd, sizeof(cmd), "mkdir -p %s && chmod 0555 %s", pdir, pdir);
+            CHECK(cn2 > 0 && (size_t)cn2 < sizeof(cmd));
+            CHECK(system(cmd) == 0);
+            CHECK(nc_req("PUT", "/remote.php/dav/files/alice/permver.txt", "pv2", NULL, 0, &resp) ==
+                  DAV_OK);
+            CHECK(resp.status == 201 || resp.status == 204);
+            dav_response_free(&resp);
+            snprintf(cmd, sizeof(cmd), "chmod 0755 %s", pdir);
+            CHECK(system(cmd) == 0);
+            /* the overwrite itself succeeded; no snapshot landed */
+            dav_nc_version_t *vl = NULL;
+            size_t vn = 0;
+            CHECK(dav_nextcloud_version_list(g_store, pid2, &vl, &vn) == 0);
+            CHECK(vn == 0);
+            dav_nextcloud_version_list_free(vl, vn);
+        }
+        /* snapshot of a collection / the root is a no-op */
+        CHECK(nc_req("PUT", "/remote.php/dav/files/alice/tdir", "nope", NULL, 0, &resp) == DAV_OK);
+        dav_response_free(&resp);
+    }
+
+    /* --- versions coverage tranche 2: root body shapes, restore
+       source form, collection-rev deletes, junk revs --- */
+    {
+        static const char *const dep1[] = {"Depth: 1"};
+        static const char *const dep0[] = {"Depth: 0"};
+        static const char *const prop_h[] = {"Depth: 1", "Content-Type: text/xml"};
+        char vdir[1024];
+        snprintf(vdir, sizeof(vdir), "%s/.alldav.d/versions", g_dir);
+        char cmd[4096];
+        /* a directory where a rev file would be, plus rev junk */
+        int cnc = snprintf(cmd, sizeof(cmd),
+                           "mkdir -p %s/covjunk/1700000002 && printf q > %s/covjunk/1700000003- && "
+                           "printf q > %s/covjunk/1700000004-x && printf q > %s/covjunk/0 && "
+                           "printf q > %s/covjunk/-5",
+                           vdir, vdir, vdir, vdir, vdir);
+        CHECK(cnc > 0 && (size_t)cnc < sizeof(cmd));
+        CHECK(system(cmd) == 0);
+        {
+            dav_nc_version_t *vl = NULL;
+            size_t vn = 0;
+            CHECK(dav_nextcloud_version_list(g_store, "covjunk", &vl, &vn) == 0);
+            /* only the two well-formed file revs count */
+            CHECK(vn == 2);
+            dav_nextcloud_version_list_free(vl, vn);
+        }
+        /* root PROPFIND: non-propfind root element -> 400 */
+        {
+            const char *nx = "<?xml version=\"1.0\"?>\n<D:notaprofind xmlns:D=\"DAV:\"/>";
+            CHECK(nc_req("PROPFIND", "/remote.php/dav/versions/alice", nx, prop_h, 2, &resp) ==
+                  DAV_OK);
+            CHECK(resp.status == 400);
+            dav_response_free(&resp);
+            const char *pname = "<?xml version=\"1.0\"?>\n<D:propfind xmlns:D=\"DAV:\">"
+                                "<D:propname/></D:propfind>";
+            CHECK(nc_req("PROPFIND", "/remote.php/dav/versions/alice", pname, prop_h, 2, &resp) ==
+                  DAV_OK);
+            CHECK(resp.status == 207);
+            CHECK(!contains(&resp, "displayname>"));
+            dav_response_free(&resp);
+            const char *sel = "<?xml version=\"1.0\"?>\n<D:propfind xmlns:D=\"DAV:\" "
+                              "xmlns:oc=\"http://nextcloud.org/ns\"><D:prop><oc:id/>"
+                              "<D:displayname/></D:prop></D:propfind>";
+            CHECK(nc_req("PROPFIND", "/remote.php/dav/versions/alice/versions", sel, prop_h, 2,
+                         &resp) == DAV_OK);
+            CHECK(resp.status == 207);
+            dav_response_free(&resp);
+            /* file-collection PROPFIND with an allprop body */
+            const char *ap = "<?xml version=\"1.0\"?>\n<D:propfind xmlns:D=\"DAV:\">"
+                             "<D:allprop/></D:propfind>";
+            CHECK(nc_req("PROPFIND", "/remote.php/dav/versions/alice/versions/covjunk", ap, prop_h,
+                         2, &resp) == DAV_OK);
+            CHECK(resp.status == 207);
+            dav_response_free(&resp);
+            /* non-propfind body on the file collection -> 400 */
+            CHECK(nc_req("PROPFIND", "/remote.php/dav/versions/alice/versions/covjunk", nx, prop_h,
+                         2, &resp) == DAV_OK);
+            CHECK(resp.status == 400);
+            dav_response_free(&resp);
+        }
+        /* restore via the restore-area source path (MOVE whose
+         * request path is already under restore/{fileId}/{rev}) */
+        {
+            /* a real file with a snapshot, for a successful restore */
+            CHECK(nc_req("PUT", "/remote.php/dav/files/alice/restsrc.txt", "rs-one", NULL, 0,
+                         &resp) == DAV_OK);
+            const char *rid = hdr(&resp, "OC-FileId");
+            CHECK(rid != NULL && rid[0]);
+            char restid[64];
+            snprintf(restid, sizeof(restid), "%s", rid);
+            dav_response_free(&resp);
+            CHECK(nc_req("PUT", "/remote.php/dav/files/alice/restsrc.txt", "rs-two", NULL, 0,
+                         &resp) == DAV_OK);
+            dav_response_free(&resp);
+            dav_nc_version_t *vl = NULL;
+            size_t vn = 0;
+            CHECK(dav_nextcloud_version_list(g_store, restid, &vl, &vn) == 0);
+            CHECK(vn == 1);
+            char rrev[64];
+            snprintf(rrev, sizeof(rrev), "%s", vl[0].rev);
+            dav_nextcloud_version_list_free(vl, vn);
+            char src[DAV_MAX_PATH + 128], dsth[DAV_MAX_PATH + 128];
+            snprintf(src, sizeof(src), "/remote.php/dav/versions/alice/restore/%s/%s", restid,
+                     rrev);
+            snprintf(dsth, sizeof(dsth),
+                     "Destination: http://example.com/remote.php/dav/versions/alice/restore/%s",
+                     restid);
+            const char *hdrs[1] = {dsth};
+            CHECK(nc_req("MOVE", src, NULL, hdrs, 1, &resp) == DAV_OK);
+            CHECK(resp.status == 201);
+            dav_response_free(&resp);
+            CHECK(nc_req("GET", "/remote.php/dav/files/alice/restsrc.txt", NULL, NULL, 0, &resp) ==
+                  DAV_OK);
+            CHECK(resp.status == 200);
+            CHECK(contains(&resp, "rs-one"));
+            dav_response_free(&resp);
+            /* restore-area MOVE with a mismatched destination id */
+            snprintf(dsth, sizeof(dsth),
+                     "Destination: http://example.com/remote.php/dav/versions/alice/restore/"
+                     "other99");
+            const char *hdrs2[1] = {dsth};
+            CHECK(nc_req("MOVE", src, NULL, hdrs2, 1, &resp) == DAV_OK);
+            CHECK(resp.status == 400);
+            dav_response_free(&resp);
+            /* other verbs on the restore area 404 */
+            CHECK(nc_req("DELETE", src, NULL, NULL, 0, &resp) == DAV_OK);
+            CHECK(resp.status == 404);
+            dav_response_free(&resp);
+        }
+        /* DELETE shapes: directory rev 404s (resolve wants a file),
+         * unknown rev 404, collection delete 405 already covered */
+        {
+            char p[DAV_MAX_PATH + 128];
+            snprintf(p, sizeof(p), "/remote.php/dav/versions/alice/versions/covjunk/1700000002");
+            CHECK(nc_req("DELETE", p, NULL, NULL, 0, &resp) == DAV_OK);
+            CHECK(resp.status == 404);
+            dav_response_free(&resp);
+            CHECK(nc_req("GET", p, NULL, NULL, 0, &resp) == DAV_OK);
+            CHECK(resp.status == 404);
+            dav_response_free(&resp);
+            /* MOVE with no Destination at all -> 400 */
+            snprintf(p, sizeof(p), "/remote.php/dav/versions/alice/versions/covjunk/1700000000");
+            CHECK(nc_req("MOVE", p, NULL, NULL, 0, &resp) == DAV_OK);
+            CHECK(resp.status == 400);
+            dav_response_free(&resp);
+        }
+        /* version-file junk under a real file id is ignored, and a
+         * snapshot of a named pipe / dir-shaped source is skipped:
+         * PUT onto the collection path fails in core, no snapshot */
+        CHECK(nc_req("MKCOL", "/remote.php/dav/files/alice/vdir2", NULL, NULL, 0, &resp) == DAV_OK);
+        dav_response_free(&resp);
+        /* GET collection (no rev) -> 405 with Allow */
+        CHECK(nc_req("GET", "/remote.php/dav/versions/alice/versions/covjunk", NULL, NULL, 0,
+                     &resp) == DAV_OK);
+        CHECK(resp.status == 405);
+        CHECK(hdr(&resp, "Allow") != NULL);
+        dav_response_free(&resp);
+        /* PUT/POST on the versions area -> 405 */
+        CHECK(nc_req("POST", "/remote.php/dav/versions/alice/versions/covjunk/1700000000", "x",
+                     NULL, 0, &resp) == DAV_OK);
+        CHECK(resp.status == 405);
+        dav_response_free(&resp);
+        (void)dep1;
+        (void)dep0;
+    }
+
+    /* --- versions coverage tranche 3: fake-store error branches,
+       directory meta sidecar, read-only restore target --- */
+    {
+        static const char *const dep1[] = {"Depth: 1"};
+        static const char *const prop_h[] = {"Depth: 1", "Content-Type: text/xml"};
+        /* fabricated store: resolve fails soft to 500 on every verb */
+        {
+            dav_store_t fake;
+            memset(&fake, 0, sizeof(fake));
+            static const char *const paths[][2] = {
+                {"PROPFIND", "/remote.php/dav/versions/alice/versions/abc123/1700000000"},
+                {"GET", "/remote.php/dav/versions/alice/versions/abc123/1700000000"},
+                {"DELETE", "/remote.php/dav/versions/alice/versions/abc123/1700000000"},
+            };
+            for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+                dav_request_t req;
+                dav_request_init(&req);
+                req.method = paths[i][0];
+                req.path = strdup(paths[i][1]);
+                CHECK(req.path != NULL);
+                CHECK(dav_request_set_header(&req, "Depth", "1") == 0);
+                dav_response_t fres;
+                dav_response_init(&fres);
+                CHECK(dav_nextcloud_dispatch(&fake, &req, &g_nc, &fres) == DAV_OK);
+                CHECK(fres.status == 500);
+                dav_response_free(&fres);
+                dav_request_free(&req);
+            }
+            /* restore MOVE through the fake store -> 500 */
+            {
+                dav_request_t req;
+                dav_request_init(&req);
+                req.method = "MOVE";
+                req.path = strdup("/remote.php/dav/versions/alice/versions/abc123/1700000000");
+                CHECK(req.path != NULL);
+                CHECK(dav_request_set_header(
+                          &req, "Destination",
+                          "http://example.com/remote.php/dav/versions/alice/restore/abc123") == 0);
+                dav_response_t fres;
+                dav_response_init(&fres);
+                CHECK(dav_nextcloud_dispatch(&fake, &req, &g_nc, &fres) == DAV_OK);
+                CHECK(fres.status == 500);
+                dav_response_free(&fres);
+                dav_request_free(&req);
+            }
+            /* root PROPFIND with a parseable body on a store with
+             * no versions root -> 501 */
+            {
+                dav_request_t req;
+                dav_request_init(&req);
+                req.method = "PROPFIND";
+                req.path = strdup("/remote.php/dav/versions/alice");
+                CHECK(req.path != NULL);
+                CHECK(dav_request_set_header(&req, "Depth", "1") == 0);
+                const char *body = "<?xml version=\"1.0\"?>\n<D:propfind xmlns:D=\"DAV:\">"
+                                   "<D:propname/></D:propfind>";
+                req.body = body;
+                req.body_len = strlen(body);
+                req.has_body = true;
+                dav_response_t fres;
+                dav_response_init(&fres);
+                CHECK(dav_nextcloud_dispatch(&fake, &req, &g_nc, &fres) == DAV_OK);
+                CHECK(fres.status == 501);
+                dav_response_free(&fres);
+                dav_request_free(&req);
+            }
+            /* file PROPFIND (collection) on the fake store -> 501 */
+            {
+                dav_request_t req;
+                dav_request_init(&req);
+                req.method = "PROPFIND";
+                req.path = strdup("/remote.php/dav/versions/alice/versions/abc123");
+                CHECK(req.path != NULL);
+                CHECK(dav_request_set_header(&req, "Depth", "1") == 0);
+                dav_response_t fres;
+                dav_response_init(&fres);
+                CHECK(dav_nextcloud_dispatch(&fake, &req, &g_nc, &fres) == DAV_OK);
+                CHECK(fres.status == 501);
+                dav_response_free(&fres);
+                dav_request_free(&req);
+            }
+        }
+        char vdir[1024];
+        snprintf(vdir, sizeof(vdir), "%s/.alldav.d/versions", g_dir);
+        char cmd[2048];
+        /* a directory where the meta JSON would be: read fails */
+        snprintf(cmd, sizeof(cmd), "mkdir -p %s/covdirmeta.json", vdir);
+        CHECK(system(cmd) == 0);
+        {
+            char loc[DAV_MAX_PATH];
+            int lr = dav_nextcloud_version_location(g_store, "covdirmeta", loc, sizeof(loc));
+            CHECK(lr == -1);
+        }
+        /* root PROPFIND selections on the real store */
+        {
+            const char *pname = "<?xml version=\"1.0\"?>\n<D:propfind xmlns:D=\"DAV:\">"
+                                "<D:propname/></D:propfind>";
+            CHECK(nc_req("PROPFIND", "/remote.php/dav/versions/alice", pname, prop_h, 2, &resp) ==
+                  DAV_OK);
+            CHECK(resp.status == 207);
+            dav_response_free(&resp);
+            const char *ap = "<?xml version=\"1.0\"?>\n<D:propfind xmlns:D=\"DAV:\">"
+                             "<D:allprop/></D:propfind>";
+            CHECK(nc_req("PROPFIND", "/remote.php/dav/versions/alice", ap, prop_h, 2, &resp) ==
+                  DAV_OK);
+            CHECK(resp.status == 207);
+            dav_response_free(&resp);
+            const char *sel = "<?xml version=\"1.0\"?>\n<D:propfind xmlns:D=\"DAV:\">"
+                              "<D:prop><D:displayname/></D:prop></D:propfind>";
+            CHECK(nc_req("PROPFIND", "/remote.php/dav/versions/alice/restore", sel, prop_h, 2,
+                         &resp) == DAV_OK);
+            CHECK(resp.status == 207);
+            dav_response_free(&resp);
+        }
+        /* restore onto a read-only live file: copy fails -> 500,
+         * and the live contents are untouched */
+        if (geteuid() != 0) {
+            CHECK(nc_req("PUT", "/remote.php/dav/files/alice/rover.txt", "ro-one", NULL, 0,
+                         &resp) == DAV_OK);
+            const char *roid = hdr(&resp, "OC-FileId");
+            CHECK(roid != NULL && roid[0]);
+            char roidbuf[64];
+            snprintf(roidbuf, sizeof(roidbuf), "%s", roid);
+            dav_response_free(&resp);
+            CHECK(nc_req("PUT", "/remote.php/dav/files/alice/rover.txt", "ro-two", NULL, 0,
+                         &resp) == DAV_OK);
+            dav_response_free(&resp);
+            dav_nc_version_t *vl = NULL;
+            size_t vn = 0;
+            CHECK(dav_nextcloud_version_list(g_store, roidbuf, &vl, &vn) == 0);
+            CHECK(vn == 1);
+            char rorev[64];
+            snprintf(rorev, sizeof(rorev), "%s", vl[0].rev);
+            dav_nextcloud_version_list_free(vl, vn);
+            char live[1024];
+            snprintf(live, sizeof(live), "%s/rover.txt", g_dir);
+            CHECK(chmod(live, 0444) == 0);
+            char src[DAV_MAX_PATH + 128], dsth[DAV_MAX_PATH + 128];
+            snprintf(src, sizeof(src), "/remote.php/dav/versions/alice/versions/%s/%s", roidbuf,
+                     rorev);
+            snprintf(dsth, sizeof(dsth),
+                     "Destination: http://example.com/remote.php/dav/versions/alice/restore/%s",
+                     roidbuf);
+            const char *hdrs[1] = {dsth};
+            CHECK(nc_req("MOVE", src, NULL, hdrs, 1, &resp) == DAV_OK);
+            CHECK(resp.status == 500);
+            dav_response_free(&resp);
+            CHECK(chmod(live, 0644) == 0);
+            CHECK(nc_req("GET", "/remote.php/dav/files/alice/rover.txt", NULL, NULL, 0, &resp) ==
+                  DAV_OK);
+            CHECK(resp.status == 200);
+            CHECK(contains(&resp, "ro-two"));
+            dav_response_free(&resp);
+        }
+        (void)dep1;
+    }
+
     dav_store_close(g_store);
     fprintf(stderr, "test_nextcloud: ok\n");
     return 0;

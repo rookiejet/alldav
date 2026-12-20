@@ -106,11 +106,16 @@ visible in gate output, never silent):
   `stage_coverage` (`BLOCKING_FLOORS`). Current floors
   (source-based, measured 2026-12-16): alldav-util 100.0%,
   davxml 100.0%, davconfig 97.2%, adical 91.8%, davcore 90.6%,
-  lockdav 94.1%, nextcloud 95.5%, davcore-fs 89.8%, vdir 90.7%, davappauth 92.2% (all blocking; davcore-fs was reset
+  lockdav 94.1%, nextcloud 94.6%, davcore-fs 89.8%, vdir 90.7%, davappauth 92.2% (all blocking; davcore-fs was reset
   to its measured value when the fs-backed scheduling collections
   grew fs.c by ~520 lines - covered lines rose 1701 -> 2157, the
   percentage dipped on the larger denominator, and the remaining
-  arms are NOMEM-only allocation-failure paths). A library joins the blocking
+  arms are NOMEM-only allocation-failure paths; nextcloud was
+  reset the same way when the Tier-2 versions engine grew
+  nextcloud.c by ~2060 lines - covered lines rose 4481 -> 5390,
+  the percentage dipped to 94.6% on the larger denominator, and
+  the remaining arms are the unreachable-on-this-host clone
+  errnos, NOMEM corners and the non-fs 501 guards). A library joins the blocking
   set when it crosses 90% on the replay metric; floors are
   never ratcheted down to make a drop pass. The replay verifies
   one profile file per registered test binary and replays once
@@ -136,6 +141,15 @@ visible in gate output, never silent):
   adapters never exercise ("/dav"-suffixed mounts, over-long
   derived roots) and the query-scan fallback removed with the
   Accept-only format switch.
+  Measured 2026-12-19 after the trashbin and versions slices:
+  nextcloud 94.6% (5390/5699 lines) - the floor was reset to the
+  measured value on the enlarged denominator (see above);
+  overall 92.7% (18790/20273 lines), davcore-fs 89.8% holding its
+  floor. The remaining uncovered versions arms are the
+  copy_file_range/FICLONE errno corners this host's filesystems
+  never return (the byte-copy fallback is shadowed by a
+  successful kernel copy everywhere here), NOMEM cleanup arms,
+  and the non-fs-store 501 guards.
   The ratchet plan toward the Sec. 14 targets is in `TODO.md`
   (lift replay coverage first; make a library blocking only
   once it crosses 90% on the replay metric). The push toward

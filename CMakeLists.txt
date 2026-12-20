@@ -307,6 +307,14 @@ if(ALLDAV_USE_NEXTCLOUD AND OpenSSL_FOUND)
   target_include_directories(nextcloud PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
   target_link_libraries(nextcloud PUBLIC davcore OpenSSL::Crypto)
   target_compile_definitions(nextcloud PRIVATE ALLDAV_HAVE_LIBCRYPTO=1)
+  # Version snapshots clone through the same reflink fast path as
+  # the fs store (FICLONE where available, copy_file_range else).
+  if(ALLDAV_HAVE_FICLONE)
+    target_compile_definitions(nextcloud PRIVATE ALLDAV_HAVE_FICLONE=1)
+  endif()
+  if(ALLDAV_HAVE_COPY_FILE_RANGE)
+    target_compile_definitions(nextcloud PRIVATE ALLDAV_HAVE_COPY_FILE_RANGE=1)
+  endif()
   # Bulk-upload part cap (parts per request, default 2048 in
   # nextcloud.c). ALLDAV_BULK_MAX_PARTS overrides it; when tests
   # are built the lib compiles with a small cap so the unit suite

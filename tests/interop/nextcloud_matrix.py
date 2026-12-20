@@ -28,6 +28,10 @@ desktop/Android clients use:
      deletion-time), MOVE restore with oc:id preserved,
      permanent DELETE of an item, DELETE collection empties,
      root refused.
+ 10. Versions: overwrite PUT snapshots the previous bytes under
+     the file's oc:id, versions PROPFIND advertises the rev,
+     GET downloads the snapshot, MOVE restore brings the bytes
+     back (and snapshots the current), unknown rev 404.
 
 Run: python3 tests/interop/nextcloud_matrix.py
 Requires: build/alldavd-standalone and build/alldavd-h2o.
@@ -539,6 +543,60 @@ def run_adapter(label, binary, port, workdir):
         # the files root itself cannot be trashed
         st, hd2, _ = req(port, "DELETE", f"{NC}/files/{USER}")
         check(st == 403, f"{p} DELETE files root -> 403 (got {st})")
+        # 10. versions: overwrite snapshot + restore round trip
+        p = f"{label}: nc-versions"
+        ver_root = f"{NC}/versions/{USER}"
+        st, hd2, _ = req(port, "PUT", f"{NC}/files/{USER}/verdoc.txt", b"ver-one")
+        check(st in (201, 204), f"{p} seed PUT -> 201/204 (got {st})")
+        st, hd2, body = req(port, "PROPFIND", f"{NC}/files/{USER}/verdoc.txt",
+                            headers={"Depth": "0"})
+        ver_id = ""
+        m = _re.search(r"<[^>]*:?id>([^<]+)</[^>]*:?id>", body.decode("utf-8", "replace"))
+        if m:
+            ver_id = m.group(1)
+        check(bool(ver_id), f"{p} verdoc.txt oc:id present (got {ver_id!r})")
+        # overwrite: the previous generation becomes a version
+        st, hd2, _ = req(port, "PUT", f"{NC}/files/{USER}/verdoc.txt", b"ver-two-longer")
+        check(st in (201, 204), f"{p} overwrite PUT -> 201/204 (got {st})")
+
+        def _version_rev(t, fid):
+            for h in _hrefs(t):
+                seg = h.rstrip("/").rsplit("/", 1)[-1]
+                head = seg.split("-", 1)[0]
+                parts = [p for p in h.split("/") if p]
+                if "/versions/" in h and len(parts) >= 7 and parts[-2] == fid and head.isdigit():
+                    return seg
+            return ""
+
+        st, hd2, body = req(port, "PROPFIND", f"{ver_root}/versions/{ver_id}",
+                            headers={"Depth": "1"})
+        text = body.decode("utf-8", "replace")
+        check(st == 207, f"{p} versions PROPFIND -> 207 (got {st})")
+        vrev = _version_rev(text, ver_id)
+        check(bool(vrev), f"{p} snapshot listed (hrefs {_hrefs(text)!r})")
+        if vrev:
+            st, hd2, body = req(port, "GET", f"{ver_root}/versions/{ver_id}/{vrev}")
+            check(st == 200 and body == b"ver-one",
+                  f"{p} snapshot bytes are the first generation (got {st} {body!r})")
+            # restore brings those bytes back as the live file
+            st, hd2, _ = req(port, "MOVE", f"{ver_root}/versions/{ver_id}/{vrev}",
+                             headers={"Destination":
+                                      f"http://127.0.0.1:{port}{ver_root}/restore/{ver_id}"})
+            check(st in (201, 204), f"{p} restore MOVE -> 201/204 (got {st})")
+            st, hd2, body = req(port, "GET", f"{NC}/files/{USER}/verdoc.txt")
+            check(st == 200 and body == b"ver-one",
+                  f"{p} live file restored to first generation (got {st} {body!r})")
+            # the restore itself snapshotted the second generation
+            st, hd2, body = req(port, "PROPFIND", f"{ver_root}/versions/{ver_id}",
+                                headers={"Depth": "1"})
+            check(st == 207, f"{p} versions PROPFIND after restore -> 207 (got {st})")
+            revs = [h.rstrip("/").rsplit("/", 1)[-1] for h in _hrefs(body.decode("utf-8", "replace"))
+                    if f"/versions/{ver_id}/" in h]
+            check(len(revs) >= 2,
+                  f"{p} pre-restore generation kept too (revs {revs!r})")
+            st, hd2, _ = req(port, "GET", f"{ver_root}/versions/{ver_id}/9999999999")
+            check(st == 404, f"{p} unknown revision -> 404 (got {st})")
+
     finally:
         proc.terminate()
         try:

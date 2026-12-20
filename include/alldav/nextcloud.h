@@ -231,6 +231,38 @@ int dav_nextcloud_trash_list(dav_store_t *store, dav_nc_trash_item_t **out, size
  * all. Returns 0 ok, -1 on failure. */
 int dav_nextcloud_trash_put_response(dav_prop_list_t *all, const dav_nc_trash_item_t *t);
 
+/* One stored file version (Tier-2 versions,
+ * {mount}/versions/{user}/versions/{fileId}[/{rev}]): the
+ * snapshot taken before a write replaced the file's contents.
+ * rev is the snapshot name ("{epoch}[-{k}]"), size its byte
+ * length, mtime the snapshot epoch, etag its quoted etag. All
+ * strings are owned by the struct. */
+typedef struct {
+    char *rev;
+    char *etag;
+    uint64_t size;
+    int64_t mtime;
+} dav_nc_version_t;
+
+void dav_nextcloud_version_free(dav_nc_version_t *v);
+void dav_nextcloud_version_list_free(dav_nc_version_t *list, size_t n);
+
+/* Read the current store path recorded for one file id (the restore
+ * target). Returns 0 ok, 1 absent (no record or damaged), -1 on
+ * IO/OOM/argument failure. */
+int dav_nextcloud_version_location(dav_store_t *store, const char *file_id, char *out,
+                                   size_t outcap);
+
+/* All snapshots of one file id, ascending by revision name.
+ * Returns 0 ok (*out may be NULL when empty) or -1 on IO/OOM. */
+int dav_nextcloud_version_list(dav_store_t *store, const char *file_id, dav_nc_version_t **out,
+                               size_t *nout);
+
+/* Build the version property set (oc:id = the revision, oc:size,
+ * oc:etag, oc:permissions; server order) into all. Returns 0 ok,
+ * -1 on failure. */
+int dav_nextcloud_version_put_response(dav_prop_list_t *all, const dav_nc_version_t *v);
+
 /* Render one D:response element for a comment (href + 200 propstat
  * honouring the wanted prop node / propname-only selection).
  * object_id is the collection object; mount is the collection
