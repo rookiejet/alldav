@@ -5958,6 +5958,16 @@ int main(void) {
                 CHECK(dav_nextcloud_clone_bytes(sfd, dfd) == 0);
                 CHECK(close(sfd) == 0);
                 CHECK(close(dfd) == 0);
+                /* non-empty byte loop: the fallback over the
+                 * 24-byte payload (empty sources never enter the
+                 * write loop) */
+                sfd = open(sp, O_RDONLY);
+                CHECK(sfd >= 0);
+                dfd = open(dp, O_WRONLY | O_TRUNC);
+                CHECK(dfd >= 0);
+                CHECK(dav_nextcloud_clone_bytes(sfd, dfd) == 0);
+                CHECK(close(sfd) == 0);
+                CHECK(close(dfd) == 0);
                 /* bad fds fail soft */
                 CHECK(dav_nextcloud_clone_bytes(-1, -1) == -1);
                 CHECK(dav_nextcloud_clone_mech(-1, -1, 0) == -1);
