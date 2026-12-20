@@ -48,13 +48,14 @@ include(CheckIncludeFile)
 # where available (FreeBSD always may attempt a filesystem clone).
 # Both are runtime-optional - the copy falls back to a byte copy on
 # any "not supported here" errno - so a missed probe only costs speed.
-# Declaration probe: check_symbol_exists tests the declaration
-# as written against <unistd.h> with the default feature macros,
-# matching how the clone call sites are compiled (they define no
-# BSD visibility macros of their own, so __BSD_VISIBLE stays off
-# on FreeBSD and the declaration is hidden there - correctly
-# reported as absent, leaving the byte-copy path).
+# Declaration probe, run with the same feature macros the clone
+# call sites define (_GNU_SOURCE/_DEFAULT_SOURCE), so a hidden
+# declaration cannot produce a false positive: on FreeBSD the
+# clone files define no _POSIX_C_SOURCE-only visibility, and
+# __BSD_VISIBLE tracks _DEFAULT_SOURCE there.
+set(CMAKE_REQUIRED_DEFINITIONS "-D_GNU_SOURCE=1 -D_DEFAULT_SOURCE=1")
 check_symbol_exists(copy_file_range "unistd.h" ALLDAV_HAVE_COPY_FILE_RANGE)
+set(CMAKE_REQUIRED_DEFINITIONS)
 check_include_file("linux/fs.h" ALLDAV_HAVE_LINUX_FS_H)
 if(ALLDAV_HAVE_LINUX_FS_H)
   check_symbol_exists(FICLONE "linux/fs.h;sys/ioctl.h" ALLDAV_HAVE_FICLONE)

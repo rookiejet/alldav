@@ -1,8 +1,7 @@
+#define _GNU_SOURCE 1
 #define _POSIX_C_SOURCE 200809L
-#ifndef __FreeBSD__
 #define _DEFAULT_SOURCE 1
 #define _XOPEN_SOURCE 700
-#endif
 
 /*
  * Nextcloud Tier-1 file-sync compatibility (DESIGN s9-s10).
