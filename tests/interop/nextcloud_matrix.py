@@ -721,6 +721,64 @@ def run_adapter(label, binary, port, workdir):
         check(st == 200 and b'"files_sharing"' in body and b'"public"' in body,
               f"{p} caps files_sharing.public advertised (got {st})")
 
+        # 11b. password-protected link (Basic anonymous:<pw>)
+        p = f"{label}: nc-publinks-pw"
+        form = urllib.parse.urlencode(
+            {"path": "/shareddoc", "shareType": "3", "permissions": "1",
+             "password": "matrixpass"})
+        st, hd2, body = req(port, "POST", shares, form.encode(), dict(
+            ocs, **{"Content-Type": "application/x-www-form-urlencoded"}))
+        check(st == 200, f"{p} OCS create (protected) -> 200 (got {st})")
+        pwshare = {}
+        if st == 200:
+            try:
+                pwshare = json.loads(body.decode())["ocs"]["data"]
+            except Exception as exc:  # noqa: BLE001
+                check(False, f"{p} create JSON parses ({exc})")
+        check(pwshare.get("has_password") is True,
+              f"{p} has_password true (got {pwshare.get('has_password')!r})")
+        check(b"matrixpass" not in body, f"{p} plaintext never echoed")
+        check(b"pbkdf2" not in body, f"{p} hash record never echoed")
+        pwtok = ""
+        if "/public.php/s/" in pwshare.get("url", ""):
+            pwtok = pwshare["url"].rsplit("/public.php/s/", 1)[1]
+        pwmount = f"/public.php/dav/files/{pwtok}" if pwtok else "/public.php/dav/files/x"
+        # no credentials -> 401 challenge
+        st, hd2, _ = req(port, "GET", f"{pwmount}/one.txt")
+        check(st == 401, f"{p} anon GET without password -> 401 (got {st})")
+        check("public" in hd2.get("www-authenticate", ""),
+              f"{p} 401 carries the public realm (got {hd2.get('www-authenticate')!r})")
+        # wrong password -> 401
+        import base64 as _b64
+        bad = "Basic " + _b64.b64encode(b"anonymous:wrong").decode()
+        st, hd2, _ = req(port, "GET", f"{pwmount}/one.txt", headers={"Authorization": bad})
+        check(st == 401, f"{p} wrong password -> 401 (got {st})")
+        # correct password -> 200 (user half ignored, upstream shape)
+        good = "Basic " + _b64.b64encode(b"anonymous:matrixpass").decode()
+        st, hd2, body = req(port, "GET", f"{pwmount}/one.txt", headers={"Authorization": good})
+        check(st == 200 and body == b"one",
+              f"{p} correct password -> bytes (got {st})")
+        # a different user name with the right password also passes
+        other = "Basic " + _b64.b64encode(b"whoever:matrixpass").decode()
+        st, hd2, _ = req(port, "GET", f"{pwmount}/one.txt", headers={"Authorization": other})
+        check(st == 200, f"{p} user half ignored (got {st})")
+        # clear via PUT; mount is anonymous again
+        pwid = str(pwshare.get("id", ""))
+        if pwid:
+            form = urllib.parse.urlencode({"password": ""})
+            st, hd2, body = req(port, "PUT", f"{shares}/{pwid}", form.encode(), dict(
+                ocs, **{"Content-Type": "application/x-www-form-urlencoded"}))
+            check(st == 200 and b'"has_password":false' in body,
+                  f"{p} PUT clears protection (got {st})")
+        st, hd2, body = req(port, "GET", f"{pwmount}/one.txt")
+        check(st == 200 and body == b"one", f"{p} mount anonymous after clear (got {st})")
+        # caps advertise password support
+        st, hd2, body = req(
+            port, "GET", "/ocs/v2.php/cloud/capabilities",
+            headers={"OCS-APIRequest": "true", "Accept": "application/json"})
+        check(st == 200 and b'"password":true' in body,
+              f"{p} caps files_sharing.public.password true (got {st})")
+
     finally:
         proc.terminate()
         try:

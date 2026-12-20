@@ -317,9 +317,9 @@ list (gate exclusions included, since they are also targets).
   (`oc:favorite` + `filter-files`, bulk upload
   (`POST /remote.php/dav/bulk`, buffered bodies only), comments
   endpoints, client discovery, trashbin, versions, public
-  links, and webcal subscriptions); password-protected links
-  and public chunking/bulk uploads remain as follow-ups, each
-  individually gated with client-contract tests.
+  links (incl. password-protected links), and webcal
+  subscriptions); public chunking/bulk uploads remain as a
+  follow-up, individually gated with client-contract tests.
 - **Nextcloud public links** (DESIGN Sec. 10, shape revised
   2026-12-19): **shipped** - mutable per-user grant store
   (`[nextcloud] public_links_dir`, `0700` dir with per-user
@@ -334,9 +334,16 @@ list (gate exclusions included, since they are also targets).
   slice - stock clients set it; unknown token -> 404, expired ->
   404). Served anonymously in both adapters only for live
   tokens, confined to the grant root (sub-store rooted at the
-  grant path); read-only default. Follow-ups: password-protected
-  links (password-hash column reserved) and public chunking/bulk
-  uploads (`public_shares_chunking` now answers false).
+  grant path); read-only default. Password-protected links
+  shipped with it: PBKDF2-HMAC-SHA256 record in the
+  password-hash column (plaintext never stored), `password`
+  field on OCS create/update (empty clears), mount enforces
+  Basic `anonymous:<password>` with a 401 challenge,
+  `has_password` in share documents,
+  `files_sharing.public.password` true, and
+  `alldav-admin public-link add --password`. Remaining
+  follow-up: public chunking/bulk uploads
+  (`public_shares_chunking` now answers false).
 - ~~**Performance baselines.**~~ **done 2026-12-16**: dispatch
   and HTTP baselines refreshed in `docs/benchmarks.md`, including
   a same-harness Radicale 3.9.3 comparison (embedded wsgiref;

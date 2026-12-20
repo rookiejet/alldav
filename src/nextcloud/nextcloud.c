@@ -3837,7 +3837,7 @@ static void nc_discovery_caps_body(ad_buf_t *b, const dav_nextcloud_options_t *o
         nc_json_obj_open(b, "files_sharing", false);
         nc_json_obj_open(b, "public", true);
         nc_json_field(b, "enabled", "true", true);
-        nc_json_field(b, "password", "false", false);
+        nc_json_field(b, "password", "true", false);
         nc_json_field(b, "supports_upload_only", "false", false);
         (void)ad_buf_append_str(b, "}}");
     }
@@ -3925,7 +3925,7 @@ static void nc_discovery_caps_xml(ad_buf_t *b, const dav_nextcloud_options_t *op
     if (nc_public_dir(opt)) {
         (void)ad_buf_append_str(b, "<files_sharing><public>");
         nc_xml_elem(b, "enabled", "true");
-        nc_xml_elem(b, "password", "false");
+        nc_xml_elem(b, "password", "true");
         nc_xml_elem(b, "supports_upload_only", "false");
         (void)ad_buf_append_str(b, "</public></files_sharing>");
     }
@@ -6412,6 +6412,65 @@ static bool nc_public_token_charset(const char *tok) {
     return true;
 }
 
+/* Decode the password half of an "Authorization: Basic ..." value.
+ * Returns a malloc'd password (possibly empty) or NULL when the
+ * header is absent/malformed. The user half is ignored: upstream
+ * accepts any user name ("anonymous") with the link password. */
+static char *nc_public_basic_password(const dav_request_t *req) {
+    const char *auth = dav_request_header(req, "Authorization");
+    if (!auth || strncasecmp(auth, "Basic ", 6) != 0)
+        return NULL;
+    const char *b64 = auth + 6;
+    static const char tbl[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t cap = strlen(b64) * 3 / 4 + 4;
+    char *decoded = malloc(cap);
+    if (!decoded)
+        return NULL;
+    size_t dn = 0;
+    uint32_t acc = 0;
+    int nbits = 0;
+    for (const char *q = b64; *q; q++) {
+        if (*q == '=')
+            break;
+        const char *hit = strchr(tbl, *q);
+        if (!hit) {
+            free(decoded);
+            return NULL;
+        }
+        acc = (acc << 6) | (uint32_t)(hit - tbl);
+        nbits += 6;
+        if (nbits >= 8) {
+            nbits -= 8;
+            if (dn + 1 >= cap) {
+                free(decoded);
+                return NULL;
+            }
+            decoded[dn++] = (char)((acc >> nbits) & 0xFF);
+        }
+    }
+    decoded[dn] = '\0';
+    /* the candidate is the part after the first ':' (whole string
+     * when the credentials carry no colon) */
+    char *colon = strchr(decoded, ':');
+    char *pw = colon ? xstrdup(colon + 1) : xstrdup(decoded);
+    free(decoded);
+    return pw;
+}
+
+/* True when the request carries the password for a protected
+ * grant (Basic, user part ignored). */
+static bool nc_public_password_ok(const dav_request_t *req, const dav_nc_public_link_t *link) {
+    if (!dav_nextcloud_public_link_protected(link))
+        return true;
+    char *pw = nc_public_basic_password(req);
+    if (!pw)
+        return false;
+    bool ok = dav_nextcloud_public_password_verify(link->password_hash, pw);
+    memset(pw, 0, strlen(pw));
+    free(pw);
+    return ok;
+}
+
 /* Anonymous mount handler: ri carries the token (pub_token)
  * and the tail below it (store_path, "/" for the grant root
  * itself). The grant root is served from a sub-store rooted at
@@ -6433,6 +6492,15 @@ static dav_err_t nc_handle_public(dav_store_t *store, const dav_nextcloud_option
     }
     if (rr != DAV_NC_PUB_OK) {
         resp->status = 500;
+        return DAV_OK;
+    }
+    /* Password-protected grant: the candidate rides the Basic
+     * password slot; missing/wrong answers 401 + challenge so
+     * clients prompt and retry (upstream behavior). */
+    if (dav_nextcloud_public_link_protected(&link) && !nc_public_password_ok(req, &link)) {
+        dav_nextcloud_public_link_free(&link);
+        resp->status = 401;
+        dav_response_set_header(resp, "WWW-Authenticate", "Basic realm=\"public\"");
         return DAV_OK;
     }
     const char *method = req->method ? req->method : "";
@@ -6790,7 +6858,9 @@ static void nc_share_json(ad_buf_t *b, const dav_nc_public_link_t *l, bool first
         (void)nc_json_escape(b, l->name);
         (void)ad_buf_append_str(b, "\"");
     }
-    (void)ad_buf_append_str(b, ",\"item_type\":\"file\",\"item_source\":\"");
+    (void)ad_buf_append_str(b, ",\"item_type\":\"file\",\"has_password\":");
+    (void)ad_buf_append_str(b, dav_nextcloud_public_link_protected(l) ? "true" : "false");
+    (void)ad_buf_append_str(b, ",\"item_source\":\"");
     (void)nc_json_escape(b, l->id ? l->id : "");
     (void)ad_buf_append_str(b, "\"");
     if (l->expiry > 0) {
@@ -6822,7 +6892,9 @@ static void nc_share_xml(ad_buf_t *b, const dav_nc_public_link_t *l) {
         (void)nc_xml_text_append(b, l->name);
         (void)ad_buf_append_str(b, "</name>");
     }
-    (void)ad_buf_append_str(b, "<item_type>file</item_type><item_source>");
+    (void)ad_buf_append_str(b, "<item_type>file</item_type><has_password>");
+    (void)ad_buf_append_str(b, dav_nextcloud_public_link_protected(l) ? "true" : "false");
+    (void)ad_buf_append_str(b, "</has_password><item_source>");
     (void)nc_xml_text_append(b, l->id ? l->id : "");
     (void)ad_buf_append_str(b, "</item_source>");
     if (l->expiry > 0) {
@@ -6917,6 +6989,7 @@ static dav_err_t nc_handle_shares(dav_store_t *store, const dav_nextcloud_option
         const char *perms_s = nc_form_get(f, nf, "permissions");
         const char *expire = nc_form_get(f, nf, "expireDate");
         const char *name = nc_form_get(f, nf, "name");
+        const char *password = nc_form_get(f, nf, "password");
         int64_t expiry = 0;
         int bad = path == NULL || path[0] == '\0' || stype == NULL || strcmp(stype, "3") != 0;
         char norm[DAV_MAX_PATH];
@@ -6936,7 +7009,7 @@ static dav_err_t nc_handle_shares(dav_store_t *store, const dav_nextcloud_option
             perms = pv == 31 ? "rw" : "r";
         }
         dav_nc_public_link_t nl;
-        int rc = dav_nextcloud_public_add(dir, caller, norm, perms, expiry, name, &nl);
+        int rc = dav_nextcloud_public_add(dir, caller, norm, perms, expiry, name, password, &nl);
         nc_form_free(f, nf);
         if (rc != DAV_NC_PUB_OK) {
             nc_ocs_error(resp, wants_json, rc == DAV_NC_PUB_ERR_INVALID ? 400 : 500,
@@ -6966,6 +7039,7 @@ static dav_err_t nc_handle_shares(dav_store_t *store, const dav_nextcloud_option
         const char *expire = nc_form_get(f, nf, "expireDate");
         const char *perms_s = nc_form_get(f, nf, "permissions");
         const char *name = nc_form_get(f, nf, "name");
+        const char *password = nc_form_get(f, nf, "password");
         int64_t expiry = -2;
         int bad = 0;
         if (expire) {
@@ -6998,7 +7072,7 @@ static dav_err_t nc_handle_shares(dav_store_t *store, const dav_nextcloud_option
             return DAV_OK;
         }
         dav_nextcloud_public_link_free(&cur);
-        int rc = dav_nextcloud_public_update(dir, caller, id, name, perms, expiry);
+        int rc = dav_nextcloud_public_update(dir, caller, id, name, perms, expiry, password);
         nc_form_free(f, nf);
         if (rc == DAV_NC_PUB_ERR_NOTFOUND) {
             nc_ocs_error(resp, wants_json, 404, 404, "share not found");
@@ -7053,7 +7127,10 @@ static dav_err_t nc_handle_shares(dav_store_t *store, const dav_nextcloud_option
 
 /* Public-mount probe for the adapters: true when path names a
  * live grant under the configured store (the token segment is
- * resolved against the grant files; no store access). */
+ * resolved against the grant files; no store access). A
+ * password-protected grant still probes true: the adapters
+ * bypass their gate so the mount handler can answer the 401
+ * challenge itself (it verifies the Basic password). */
 bool dav_nextcloud_is_public_request(const char *path, const dav_nextcloud_options_t *options) {
     if (!path || !options || !nc_public_dir(options))
         return false;

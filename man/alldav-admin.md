@@ -49,12 +49,15 @@ times (hashes are never displayed).
 : List credentials for *user* (id, label, created, last used).
 
 **public-link add** *user* *path* [**--rw**] [**--expires** *epoch*]
-[**--name** *label*]
+[**--name** *label*] [**--password** *pw*]
 : Mint a public-link grant for *user*'s store *path* (read-only
   by default; `--rw` grants read-write). Prints the link id and
   the token-bearing mount URL once. The token is stored in the
   grant file because it is the capability the URL carries, like
-  a session cookie value; revoke drops the record.
+  a session cookie value; revoke drops the record. With
+  `--password`, the mount additionally requires that password
+  (HTTP Basic, user name ignored); only a PBKDF2 hash of it is
+  stored.
 
 **public-link revoke** *user* *id*
 : Delete the grant with this id. The public mount stops

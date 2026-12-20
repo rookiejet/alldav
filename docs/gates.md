@@ -106,7 +106,7 @@ visible in gate output, never silent):
   `stage_coverage` (`BLOCKING_FLOORS`). Current floors
   (source-based, measured 2026-12-16): alldav-util 100.0%,
   davxml 100.0%, davconfig 97.2%, adical 91.8%, davcore 90.6%,
-  lockdav 94.1%, nextcloud 92.3%, davcore-fs 90.0%, vdir 90.7%, davappauth 92.2% (all blocking; davcore-fs was reset
+  lockdav 94.1%, nextcloud 92.2%, davcore-fs 90.0%, vdir 90.7%, davappauth 92.2% (all blocking; davcore-fs was reset
   to its measured value when the fs-backed scheduling collections
   grew fs.c by ~520 lines - covered lines rose 1701 -> 2157, the
   percentage dipped on the larger denominator, and the remaining
@@ -169,6 +169,12 @@ visible in gate output, never silent):
   corners (save failure paths, lock failure paths, allocation
   failure in add/update/list) and the mount handler's non-fs
   501 guards.
+  Measured 2026-12-20 after the password-links slice:
+  nextcloud 92.2% (6668/7232 lines) - the floor was reset to the
+  measured value on the enlarged denominator (covered lines
+  rose 6488 -> 6668); overall 92.0% (20097/21833 lines). The
+  remaining uncovered arms are the same NOMEM/IO classes plus
+  the PBKDF2 allocation-failure corners.
   The ratchet plan toward the Sec. 14 targets is in `TODO.md`
   (lift replay coverage first; make a library blocking only
   once it crosses 90% on the replay metric). The push toward

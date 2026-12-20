@@ -6429,8 +6429,8 @@ int main(void) {
 
         /* ---- store API: add, resolve, list, update, revoke ---- */
         dav_nc_public_link_t pl;
-        CHECK(dav_nextcloud_public_add(pdir, "alice", "/pubfile.txt", "r", 0, "My Link", &pl) ==
-              DAV_NC_PUB_OK);
+        CHECK(dav_nextcloud_public_add(pdir, "alice", "/pubfile.txt", "r", 0, "My Link", NULL,
+                                       &pl) == DAV_NC_PUB_OK);
         CHECK(pl.token && strlen(pl.token) == 22);
         CHECK(pl.id && pl.id[0]);
         CHECK(pl.owner && strcmp(pl.owner, "alice") == 0);
@@ -6469,15 +6469,15 @@ int main(void) {
         CHECK(dav_nextcloud_public_resolve_id(pdir, "bob", id_ro, (int64_t)time(NULL), &r1) ==
               DAV_NC_PUB_ERR_NOTFOUND);
         /* bad user / bad path -> INVALID */
-        CHECK(dav_nextcloud_public_add(pdir, "../x", "/pubfile.txt", "r", 0, NULL, &pl) ==
+        CHECK(dav_nextcloud_public_add(pdir, "../x", "/pubfile.txt", "r", 0, NULL, NULL, &pl) ==
               DAV_NC_PUB_ERR_INVALID);
-        CHECK(dav_nextcloud_public_add(pdir, "alice", "relative", "r", 0, NULL, &pl) ==
+        CHECK(dav_nextcloud_public_add(pdir, "alice", "relative", "r", 0, NULL, NULL, &pl) ==
               DAV_NC_PUB_ERR_INVALID);
-        CHECK(dav_nextcloud_public_add(pdir, "alice", "/../escape", "r", 0, NULL, &pl) ==
+        CHECK(dav_nextcloud_public_add(pdir, "alice", "/../escape", "r", 0, NULL, NULL, &pl) ==
               DAV_NC_PUB_ERR_INVALID);
         /* expired grant resolves NOTFOUND by both keys */
         int64_t past = (int64_t)time(NULL) - 60;
-        CHECK(dav_nextcloud_public_add(pdir, "alice", "/pubfile.txt", "r", past, NULL, &pl) ==
+        CHECK(dav_nextcloud_public_add(pdir, "alice", "/pubfile.txt", "r", past, NULL, NULL, &pl) ==
               DAV_NC_PUB_OK);
         char tok_x[128], id_x[128];
         snprintf(tok_x, sizeof(tok_x), "%s", pl.token);
@@ -6495,16 +6495,18 @@ int main(void) {
         CHECK(strcmp(pdl[0].id, id_ro) == 0);
         dav_nextcloud_public_links_free(pdl, pdn);
         /* update permissions; unknown id -> NOTFOUND */
-        CHECK(dav_nextcloud_public_update(pdir, "alice", "nope", NULL, "rw", 0) ==
+        CHECK(dav_nextcloud_public_update(pdir, "alice", "nope", NULL, "rw", 0, NULL) ==
               DAV_NC_PUB_ERR_NOTFOUND);
-        CHECK(dav_nextcloud_public_update(pdir, "alice", id_ro, NULL, "rw", 0) == DAV_NC_PUB_OK);
+        CHECK(dav_nextcloud_public_update(pdir, "alice", id_ro, NULL, "rw", 0, NULL) ==
+              DAV_NC_PUB_OK);
         CHECK(dav_nextcloud_public_resolve_id(pdir, "alice", id_ro, (int64_t)time(NULL), &r1) ==
               DAV_NC_PUB_OK);
         CHECK(strcmp(r1.permissions, "rw") == 0);
         CHECK(strcmp(dav_nextcloud_public_link_permissions(&r1, true), "RGDNVWK") == 0);
         CHECK(strcmp(dav_nextcloud_public_link_permissions(&r1, false), "RGDNVW") == 0);
         dav_nextcloud_public_link_free(&r1);
-        CHECK(dav_nextcloud_public_update(pdir, "alice", id_ro, NULL, "r", 0) == DAV_NC_PUB_OK);
+        CHECK(dav_nextcloud_public_update(pdir, "alice", id_ro, NULL, "r", 0, NULL) ==
+              DAV_NC_PUB_OK);
         /* revoke; second revoke -> NOTFOUND */
         CHECK(dav_nextcloud_public_revoke(pdir, "alice", id_ro) == DAV_NC_PUB_OK);
         CHECK(dav_nextcloud_public_revoke(pdir, "alice", id_ro) == DAV_NC_PUB_ERR_NOTFOUND);
@@ -6800,7 +6802,8 @@ int main(void) {
         {
             dav_nc_public_link_t xl;
             CHECK(dav_nextcloud_public_add(pdir, "alice", "/pubfile.txt", "r",
-                                           (int64_t)time(NULL) - 10, NULL, &xl) == DAV_NC_PUB_OK);
+                                           (int64_t)time(NULL) - 10, NULL, NULL,
+                                           &xl) == DAV_NC_PUB_OK);
             char u[600];
             snprintf(u, sizeof(u), "/public.php/dav/files/%s", xl.token);
             dav_nextcloud_public_link_free(&xl);
@@ -6816,8 +6819,8 @@ int main(void) {
         /* file grant: GET works, sub-path 404s; OCS DELETE kills it */
         {
             dav_nc_public_link_t fl;
-            CHECK(dav_nextcloud_public_add(pdir, "alice", "/pubfile.txt", "r", 0, NULL, &fl) ==
-                  DAV_NC_PUB_OK);
+            CHECK(dav_nextcloud_public_add(pdir, "alice", "/pubfile.txt", "r", 0, NULL, NULL,
+                                           &fl) == DAV_NC_PUB_OK);
             char u[600];
             snprintf(u, sizeof(u), "/public.php/dav/files/%s", fl.token);
             dav_request_init(&q);
@@ -6885,14 +6888,260 @@ int main(void) {
             dav_request_free(&q);
         }
 
+        /* ---- password-protected links ---- */
+        {
+            /* hashing round trip + record hygiene */
+            char *rec = dav_nextcloud_public_password_hash("hunter2");
+            CHECK(rec != NULL);
+            CHECK(strncmp(rec, "pbkdf2-sha256$210000$", 21) == 0);
+            CHECK(strstr(rec, "hunter2") == NULL); /* never plaintext */
+            CHECK(dav_nextcloud_public_password_verify(rec, "hunter2"));
+            CHECK(!dav_nextcloud_public_password_verify(rec, "hunter3"));
+            CHECK(!dav_nextcloud_public_password_verify(rec, ""));
+            CHECK(!dav_nextcloud_public_password_verify(rec, NULL));
+            CHECK(!dav_nextcloud_public_password_verify("", "hunter2"));
+            CHECK(!dav_nextcloud_public_password_verify("garbage", "hunter2"));
+            CHECK(!dav_nextcloud_public_password_verify("pbkdf2-sha256$abc$x$y", "hunter2"));
+            CHECK(dav_nextcloud_public_password_hash("") == NULL);
+            CHECK(dav_nextcloud_public_password_hash(NULL) == NULL);
+            /* salts differ: same password, different records */
+            char *rec2 = dav_nextcloud_public_password_hash("hunter2");
+            CHECK(rec2 != NULL && strcmp(rec, rec2) != 0);
+            CHECK(dav_nextcloud_public_password_verify(rec2, "hunter2"));
+            free(rec2);
+            /* mint a protected link on the folder via the store */
+            dav_nc_public_link_t pw_l;
+            CHECK(dav_nextcloud_public_add(pdir, "alice", "/pubdir", "r", 0, "Locked", "opensesame",
+                                           &pw_l) == DAV_NC_PUB_OK);
+            CHECK(dav_nextcloud_public_link_protected(&pw_l));
+            CHECK(pw_l.password_hash && strstr(pw_l.password_hash, "opensesame") == NULL);
+            char pw_tok[128], pw_id[128], u[600];
+            snprintf(pw_tok, sizeof(pw_tok), "%s", pw_l.token);
+            snprintf(pw_id, sizeof(pw_id), "%s", pw_l.id);
+            dav_nextcloud_public_link_free(&pw_l);
+            /* the grant file stores only the hash record */
+            {
+                char gp[1024];
+                snprintf(gp, sizeof(gp), "%s/alice.links", pdir);
+                FILE *gf = fopen(gp, "r");
+                CHECK(gf != NULL);
+                char *line = NULL;
+                size_t lc = 0;
+                bool saw_hash = false, saw_plain = false;
+                ssize_t ll;
+                while ((ll = getline(&line, &lc, gf)) >= 0) {
+                    if (strstr(line, "pbkdf2-sha256$210000$"))
+                        saw_hash = true;
+                    if (strstr(line, "opensesame"))
+                        saw_plain = true;
+                }
+                free(line);
+                fclose(gf);
+                CHECK(saw_hash);
+                CHECK(!saw_plain);
+            }
+            /* mount: no credentials -> 401 + challenge */
+            snprintf(u, sizeof(u), "/public.php/dav/files/%s/one.txt", pw_tok);
+            dav_request_init(&q);
+            q.method = M;
+            q.path = strdup(u);
+            dav_response_init(&pr);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
+            CHECK(pr.status == 401);
+            CHECK(hdr(&pr, "WWW-Authenticate") != NULL &&
+                  strstr(hdr(&pr, "WWW-Authenticate"), "Basic realm=\"public\"") != NULL);
+            dav_response_free(&pr);
+            dav_request_free(&q);
+            /* mount: wrong password -> 401 */
+            dav_request_init(&q);
+            q.method = M;
+            q.path = strdup(u);
+            CHECK(dav_request_set_header(&q, "Authorization", "Basic YW5vbnltb3VzOndyb25n") == 0);
+            dav_response_init(&pr);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
+            CHECK(pr.status == 401);
+            dav_response_free(&pr);
+            dav_request_free(&q);
+            /* mount: garbage Basic -> 401 (never a crash) */
+            dav_request_init(&q);
+            q.method = M;
+            q.path = strdup(u);
+            CHECK(dav_request_set_header(&q, "Authorization", "Basic !!!") == 0);
+            dav_response_init(&pr);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
+            CHECK(pr.status == 401);
+            dav_response_free(&pr);
+            dav_request_free(&q);
+            /* mount: correct password ("anonymous:opensesame",
+             * base64) -> 200, bytes flow */
+            dav_request_init(&q);
+            q.method = M;
+            q.path = strdup(u);
+            CHECK(dav_request_set_header(&q, "Authorization",
+                                         "Basic YW5vbnltb3VzOm9wZW5zZXNhbWU=") == 0);
+            dav_response_init(&pr);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
+            CHECK(pr.status == 200);
+            dav_response_free(&pr);
+            dav_request_free(&q);
+            /* mount: wrong user half still passes (user ignored) */
+            dav_request_init(&q);
+            q.method = M;
+            q.path = strdup(u);
+            CHECK(dav_request_set_header(&q, "Authorization", "Basic d2hvZXZlcjpvcGVuc2VzYW1l") ==
+                  0);
+            dav_response_init(&pr);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
+            CHECK(pr.status == 200);
+            dav_response_free(&pr);
+            dav_request_free(&q);
+            /* adapter probe agrees the token is live (the 401
+             * challenge is the handler's job) */
+            CHECK(dav_nextcloud_is_public_request(u, &popt));
+            /* update: NULL keeps the password */
+            CHECK(dav_nextcloud_public_update(pdir, "alice", pw_id, NULL, NULL, -2, NULL) ==
+                  DAV_NC_PUB_OK);
+            dav_nc_public_link_t chk;
+            CHECK(dav_nextcloud_public_resolve_id(pdir, "alice", pw_id, (int64_t)time(NULL),
+                                                  &chk) == DAV_NC_PUB_OK);
+            CHECK(dav_nextcloud_public_link_protected(&chk));
+            dav_nextcloud_public_link_free(&chk);
+            /* update: "" clears protection */
+            CHECK(dav_nextcloud_public_update(pdir, "alice", pw_id, NULL, NULL, -2, "") ==
+                  DAV_NC_PUB_OK);
+            CHECK(dav_nextcloud_public_resolve_id(pdir, "alice", pw_id, (int64_t)time(NULL),
+                                                  &chk) == DAV_NC_PUB_OK);
+            CHECK(!dav_nextcloud_public_link_protected(&chk));
+            dav_nextcloud_public_link_free(&chk);
+            /* mount is anonymous again */
+            dav_request_init(&q);
+            q.method = M;
+            q.path = strdup(u);
+            dav_response_init(&pr);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
+            CHECK(pr.status == 200);
+            dav_response_free(&pr);
+            dav_request_free(&q);
+            free(rec);
+        }
+        /* OCS password lifecycle: create protected, flag in the
+         * document, clear via PUT */
+        {
+            char ip[512];
+            const char *b = "path=%2Fpubfile.txt&shareType=3&permissions=1&password=ocspass";
+            dav_request_init(&q);
+            q.method = "POST";
+            q.path = strdup("/ocs/v2.php/apps/files_sharing/api/v1/shares");
+            q.body = b;
+            q.body_len = strlen(b);
+            q.has_body = true;
+            CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+            CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+            dav_response_init(&pr);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
+            CHECK(pr.status == 200);
+            CHECK(contains(&pr, "\"has_password\":true"));
+            CHECK(!contains(&pr, "ocspass")); /* plaintext never echoed */
+            CHECK(!contains(&pr, "pbkdf2"));  /* neither is the record */
+            const char *tokp = strstr(pr.body.data, "/public.php/s/");
+            CHECK(tokp != NULL);
+            tokp += strlen("/public.php/s/");
+            char ocspw_tok[128];
+            size_t tl3 = 0;
+            while (tokp[tl3] && tokp[tl3] != '"' && tl3 < sizeof(ocspw_tok) - 1) {
+                ocspw_tok[tl3] = tokp[tl3];
+                tl3++;
+            }
+            ocspw_tok[tl3] = '\0';
+            const char *idi = strstr(pr.body.data, "\"id\":\"");
+            CHECK(idi != NULL);
+            idi += strlen("\"id\":\"");
+            char ocspw_id[128];
+            size_t il3 = 0;
+            while (idi[il3] && idi[il3] != '"' && il3 < sizeof(ocspw_id) - 1) {
+                ocspw_id[il3] = idi[il3];
+                il3++;
+            }
+            ocspw_id[il3] = '\0';
+            dav_response_free(&pr);
+            dav_request_free(&q);
+            /* the mount challenges without the password */
+            char u2[600];
+            snprintf(u2, sizeof(u2), "/public.php/dav/files/%s", ocspw_tok);
+            dav_request_init(&q);
+            q.method = M;
+            q.path = strdup(u2);
+            dav_response_init(&pr);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
+            CHECK(pr.status == 401);
+            dav_response_free(&pr);
+            dav_request_free(&q);
+            /* PUT password= (empty) clears; has_password flips */
+            snprintf(ip, sizeof(ip), "/ocs/v2.php/apps/files_sharing/api/v1/shares/%s", ocspw_id);
+            const char *b2 = "password=";
+            dav_request_init(&q);
+            q.method = "PUT";
+            q.path = strdup(ip);
+            q.body = b2;
+            q.body_len = strlen(b2);
+            q.has_body = true;
+            CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+            CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+            dav_response_init(&pr);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
+            CHECK(pr.status == 200);
+            CHECK(contains(&pr, "\"has_password\":false"));
+            dav_response_free(&pr);
+            dav_request_free(&q);
+            /* and PUT with a fresh password re-protects */
+            const char *b3 = "password=newpass42";
+            dav_request_init(&q);
+            q.method = "PUT";
+            q.path = strdup(ip);
+            q.body = b3;
+            q.body_len = strlen(b3);
+            q.has_body = true;
+            CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+            CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+            dav_response_init(&pr);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
+            CHECK(pr.status == 200);
+            CHECK(contains(&pr, "\"has_password\":true"));
+            dav_response_free(&pr);
+            dav_request_free(&q);
+            /* XML document carries the flag too */
+            dav_request_init(&q);
+            q.method = M;
+            q.path = strdup(ip);
+            CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+            dav_response_init(&pr);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
+            CHECK(pr.status == 200);
+            CHECK(contains(&pr, "<has_password>true</has_password>"));
+            dav_response_free(&pr);
+            dav_request_free(&q);
+            /* caps advertise password support now */
+            dav_request_init(&q);
+            q.method = M;
+            q.path = strdup("/ocs/v2.php/cloud/capabilities");
+            CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+            CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+            dav_response_init(&pr);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
+            CHECK(pr.status == 200);
+            CHECK(contains(&pr, "\"password\":true"));
+            dav_response_free(&pr);
+            dav_request_free(&q);
+        }
+
         /* ---- store edges: nested dir creation, malformed rows,
          * absent-user reads, validation corners ---- */
         {
             char deep[1024];
             snprintf(deep, sizeof(deep), "%s/deep/a/b", pdir);
             dav_nc_public_link_t dl;
-            CHECK(dav_nextcloud_public_add(deep, "carol", "/pubfile.txt", NULL, 0, NULL, &dl) ==
-                  DAV_NC_PUB_OK);
+            CHECK(dav_nextcloud_public_add(deep, "carol", "/pubfile.txt", NULL, 0, NULL, NULL,
+                                           &dl) == DAV_NC_PUB_OK);
             struct stat st;
             CHECK(stat(deep, &st) == 0 && S_ISDIR(st.st_mode));
             CHECK((st.st_mode & 0777) == 0700);
@@ -6901,12 +7150,12 @@ int main(void) {
             char longdir[1200];
             memset(longdir, 'x', sizeof(longdir) - 1);
             longdir[sizeof(longdir) - 1] = '\0';
-            CHECK(dav_nextcloud_public_add(longdir, "carol", "/pubfile.txt", NULL, 0, NULL, &dl) ==
-                  DAV_NC_PUB_ERR_IO);
+            CHECK(dav_nextcloud_public_add(longdir, "carol", "/pubfile.txt", NULL, 0, NULL, NULL,
+                                           &dl) == DAV_NC_PUB_ERR_IO);
             char notdir[1024];
             snprintf(notdir, sizeof(notdir), "%s/alice.links", pdir);
-            CHECK(dav_nextcloud_public_add(notdir, "carol", "/pubfile.txt", NULL, 0, NULL, &dl) ==
-                  DAV_NC_PUB_ERR_IO);
+            CHECK(dav_nextcloud_public_add(notdir, "carol", "/pubfile.txt", NULL, 0, NULL, NULL,
+                                           &dl) == DAV_NC_PUB_ERR_IO);
             /* absent user: list empty-ok, revoke/resolve NOTFOUND */
             dav_nc_public_link_t *el = NULL;
             size_t en = 99;
@@ -6925,10 +7174,10 @@ int main(void) {
             CHECK(dav_nextcloud_public_resolve_id(pdir, ".hidden", "0123abcd", (int64_t)time(NULL),
                                                   &r1) == DAV_NC_PUB_ERR_INVALID);
             CHECK(dav_nextcloud_public_add(pdir, "alice", "/pubfile.txt", NULL, 0, "bad\tname",
+                                           NULL, &dl) == DAV_NC_PUB_ERR_INVALID);
+            CHECK(dav_nextcloud_public_add(pdir, "alice", "/pubfile.txt", NULL, -5, NULL, NULL,
                                            &dl) == DAV_NC_PUB_ERR_INVALID);
-            CHECK(dav_nextcloud_public_add(pdir, "alice", "/pubfile.txt", NULL, -5, NULL, &dl) ==
-                  DAV_NC_PUB_ERR_INVALID);
-            CHECK(dav_nextcloud_public_update(pdir, "alice", id_x, "bad\tname", NULL, -5) ==
+            CHECK(dav_nextcloud_public_update(pdir, "alice", id_x, "bad\tname", NULL, -5, NULL) ==
                   DAV_NC_PUB_ERR_INVALID);
             /* malformed rows in a grant file are skipped, live
              * rows still resolve */
@@ -6961,13 +7210,13 @@ int main(void) {
             CHECK(dav_nextcloud_public_list(pdir, "erin", &el, &en) == DAV_NC_PUB_OK && en == 0);
             dav_nextcloud_public_links_free(el, en);
             dav_nc_public_link_t rl2;
-            CHECK(dav_nextcloud_public_add(pdir, "alice", "/pubfile.txt", "r", 0, "Before", &rl2) ==
-                  DAV_NC_PUB_OK);
+            CHECK(dav_nextcloud_public_add(pdir, "alice", "/pubfile.txt", "r", 0, "Before", NULL,
+                                           &rl2) == DAV_NC_PUB_OK);
             char id_ro2[128];
             snprintf(id_ro2, sizeof(id_ro2), "%s", rl2.id);
             dav_nextcloud_public_link_free(&rl2);
             /* update with a name takes effect on a live link */
-            CHECK(dav_nextcloud_public_update(pdir, "alice", id_ro2, "Renamed", "r", -2) ==
+            CHECK(dav_nextcloud_public_update(pdir, "alice", id_ro2, "Renamed", "r", -2, NULL) ==
                   DAV_NC_PUB_OK);
             CHECK(dav_nextcloud_public_resolve_id(pdir, "alice", id_ro2, (int64_t)time(NULL),
                                                   &r1) == DAV_NC_PUB_OK);
@@ -7016,8 +7265,8 @@ int main(void) {
             const dav_nextcloud_options_t princ_opt = {
                 "/remote.php/dav", NULL, 0, NULL, NULL, pdir};
             dav_nc_public_link_t bob_l;
-            CHECK(dav_nextcloud_public_add(pdir, "bob", "/pubfile.txt", "r", 0, NULL, &bob_l) ==
-                  DAV_NC_PUB_OK);
+            CHECK(dav_nextcloud_public_add(pdir, "bob", "/pubfile.txt", "r", 0, NULL, NULL,
+                                           &bob_l) == DAV_NC_PUB_OK);
             dav_nextcloud_public_link_free(&bob_l);
             dav_request_init(&q);
             q.method = M;
@@ -7044,8 +7293,8 @@ int main(void) {
             /* root-level file grant (path in the store root):
              * GET works, downloads carry the owner header */
             dav_nc_public_link_t root_l;
-            CHECK(dav_nextcloud_public_add(pdir, "alice", "/pubfile.txt", "rw", 0, NULL, &root_l) ==
-                  DAV_NC_PUB_OK);
+            CHECK(dav_nextcloud_public_add(pdir, "alice", "/pubfile.txt", "rw", 0, NULL, NULL,
+                                           &root_l) == DAV_NC_PUB_OK);
             char u[600];
             snprintf(u, sizeof(u), "/public.php/dav/files/%s", root_l.token);
             dav_request_init(&q);
@@ -7062,7 +7311,7 @@ int main(void) {
             dav_request_free(&q);
             /* rw grant folder root reports the collection set */
             dav_nc_public_link_t fld_l;
-            CHECK(dav_nextcloud_public_add(pdir, "alice", "/pubdir", "rw", 0, NULL, &fld_l) ==
+            CHECK(dav_nextcloud_public_add(pdir, "alice", "/pubdir", "rw", 0, NULL, NULL, &fld_l) ==
                   DAV_NC_PUB_OK);
             snprintf(ip, sizeof(ip), "/ocs/v2.php/apps/files_sharing/api/v1/shares/%s", fld_l.id);
             const char *bb = "permissions=31";
@@ -7090,17 +7339,17 @@ int main(void) {
             dav_nextcloud_public_link_free(&fld_l);
             dav_nextcloud_public_link_free(&root_l);
             /* store validation corners reached via update */
-            CHECK(dav_nextcloud_public_update(pdir, "alice", "bad id!", NULL, NULL, -2) ==
+            CHECK(dav_nextcloud_public_update(pdir, "alice", "bad id!", NULL, NULL, -2, NULL) ==
                   DAV_NC_PUB_ERR_INVALID);
-            CHECK(dav_nextcloud_public_update(NULL, "alice", "0123abcd", NULL, NULL, -2) ==
+            CHECK(dav_nextcloud_public_update(NULL, "alice", "0123abcd", NULL, NULL, -2, NULL) ==
                   DAV_NC_PUB_ERR_INVALID);
             /* revoke of a grant whose file was removed mid-flight
              * is still just NOTFOUND */
             CHECK(dav_nextcloud_public_revoke(pdir, "nobody71", "0123abcd") ==
                   DAV_NC_PUB_ERR_NOTFOUND);
             /* add with NULL out: succeeds, record persists */
-            CHECK(dav_nextcloud_public_add(pdir, "alice", "/pubfile.txt", NULL, 0, NULL, NULL) ==
-                  DAV_NC_PUB_OK);
+            CHECK(dav_nextcloud_public_add(pdir, "alice", "/pubfile.txt", NULL, 0, NULL, NULL,
+                                           NULL) == DAV_NC_PUB_OK);
             /* resolve with an over-long token reads INVALID */
             char longtok[200];
             memset(longtok, 'a', sizeof(longtok) - 1);

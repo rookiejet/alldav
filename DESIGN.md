@@ -470,7 +470,8 @@ scanning the per-user files (the store is small; an index is a
 later optimisation only if listings prove it needed); unknown and
 expired tokens alike answer `404` there. Operator surface:
 `alldav-admin --store-dir D public-link add <user> <path>
-[--rw] [--expires <epoch>] [--name <label>] | revoke <user> <id> |
+[--rw] [--expires <epoch>] [--name <label>] [--password <pw>] |
+revoke <user> <id> |
 list <user>`, the symmetric counterpart to the `app-password`
 verbs over the same store dir, carrying the user the
 single-file shape lacked. Owner surface, public links
@@ -489,9 +490,21 @@ to the grant root, anonymous in both adapters only when the token
 resolves to a live grant (unknown token falls through to the
 normal auth gate); read-only grants report `RG`/`RGDNV`
 permissions and reject writes with `403`. Password-protected
-links (upstream Basic `anonymous:password`) and chunking-v2/bulk
-public uploads are follow-ups; the `password-hash` column
-reserves the shape without promising it. The
+links shipped with the same slice: the `password` form field on
+create/update (empty clears on update), stored only as a
+PBKDF2-HMAC-SHA256 record (`pbkdf2-sha256$210000$<salt>$<dk>`,
+128-bit salt from OpenSSL RAND, constant-time verify; the
+iteration count rides the record so the cost can rise later),
+and enforced on the mount as upstream does - the candidate
+rides the Basic password slot (`anonymous:<password>`; the
+user half is ignored), missing or wrong answers `401` with a
+`Basic realm="public"` challenge. The adapter probe still
+bypasses the auth gate for a live token so that challenge
+comes from the mount handler, which owns the check. Share
+documents answer `has_password`, never the hash or plaintext,
+and the `files_sharing.public.password` capability answers
+`true` when the store is configured. Chunking-v2/bulk public
+uploads remain a follow-up. The
 `public_shares_chunking` capability answers `false` in the
 discovery documents until chunking works on the public mount
 (advertising `true` would promise a feature that is not there).
@@ -527,8 +540,8 @@ restore, `files.versioning` capability advertised); public links
 (per-user grant store under `[nextcloud] public_links_dir`, the
 `shareType=3` OCS surface and the anonymous mount above, enabled
 only when the directory is configured). Still deferred, each
-individually gated: password-protected links and public chunking
-(fake-locker is unnecessary with real LOCK on, the default).
+individually gated: public chunking (fake-locker is
+unnecessary with real LOCK on, the default).
 Webcal subscriptions shipped as
 Phase 6: GET on a calendar collection returns the merged feed.
 

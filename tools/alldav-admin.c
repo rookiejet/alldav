@@ -22,8 +22,8 @@
  * Public links (DESIGN Sec. 10) live in the same store dir:
  *
  *   alldav-admin --store-dir DIR public-link add <user> <path> [--rw] [--expires <epoch>] [--name
- * <label>] alldav-admin --store-dir DIR public-link revoke <user> <id> alldav-admin --store-dir DIR
- * public-link list <user>
+ * <label>] [--password <pw>] alldav-admin --store-dir DIR public-link revoke <user> <id>
+ *   alldav-admin --store-dir DIR public-link list <user>
  *
  * `add` mints a grant and prints the token-bearing URL path once;
  * the token is stored (it is the capability the URL carries, like
@@ -40,7 +40,8 @@ static void usage(FILE *out) {
                  "  app-password add <user> <label>\n"
                  "  app-password revoke <user> <id>\n"
                  "  app-password list <user>\n"
-                 "  public-link add <user> <path> [--rw] [--expires <epoch>] [--name <label>]\n"
+                 "  public-link add <user> <path> [--rw] [--expires <epoch>] [--name <label>] "
+                 "[--password <pw>]\n"
                  "  public-link revoke <user> <id>\n"
                  "  public-link list <user>\n");
 }
@@ -63,6 +64,7 @@ static int public_link_main(const char *store_dir, int argc, char **argv, int i)
         i += 2;
         const char *perms = "r";
         const char *name = NULL;
+        const char *password = NULL;
         int64_t expiry = 0;
         for (; i < argc; i++) {
             if (strcmp(argv[i], "--rw") == 0) {
@@ -71,13 +73,16 @@ static int public_link_main(const char *store_dir, int argc, char **argv, int i)
                 expiry = (int64_t)strtoll(argv[++i], NULL, 10);
             } else if (strcmp(argv[i], "--name") == 0 && i + 1 < argc) {
                 name = argv[++i];
+            } else if (strcmp(argv[i], "--password") == 0 && i + 1 < argc) {
+                password = argv[++i];
             } else {
                 usage(stderr);
                 return 2;
             }
         }
         dav_nc_public_link_t link;
-        int rc = dav_nextcloud_public_add(store_dir, user, path, perms, expiry, name, &link);
+        int rc =
+            dav_nextcloud_public_add(store_dir, user, path, perms, expiry, name, password, &link);
         if (rc != DAV_NC_PUB_OK) {
             fprintf(stderr, "alldav-admin: public-link add failed (err %d)\n", rc);
             return 1;
@@ -87,6 +92,7 @@ static int public_link_main(const char *store_dir, int argc, char **argv, int i)
         printf("url: /public.php/dav/files/%s\n", link.token);
         printf("path: %s\n", link.path);
         printf("permissions: %s\n", link.permissions);
+        printf("password: %s\n", dav_nextcloud_public_link_protected(&link) ? "set" : "none");
         dav_nextcloud_public_link_free(&link);
         return 0;
     }

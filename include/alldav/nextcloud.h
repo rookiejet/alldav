@@ -297,15 +297,16 @@ int dav_nextcloud_comment_report_render(ad_buf_t *body, const char *mount, const
 
 /* One public-link grant. All strings are owned by the struct.
  * permissions is the stored form ("r" or "rw"); expiry is epoch
- * seconds (0 = no expiry); password_hash is reserved (empty
- * until password-protected links ship). */
+ * seconds (0 = no expiry); password_hash is empty for an
+ * unprotected link, else a "pbkdf2-sha256$<iters>$<salt-b64>$<dk-b64>"
+ * record (see dav_nextcloud_public_password_hash). */
 typedef struct {
     char *id;            /* 16 hex chars, stable per link */
     char *token;         /* 22-char base64url secret (the URL capability) */
     char *owner;         /* implied by the grant file; stamped on resolve */
     char *path;          /* normalised absolute store path */
     char *permissions;   /* "r" or "rw" */
-    char *password_hash; /* reserved, empty in this slice */
+    char *password_hash; /* PBKDF2 record, empty = unprotected */
     char *name;          /* display name, may be empty */
     int64_t created;
     int64_t expiry; /* 0 = none */
@@ -323,20 +324,39 @@ const char *dav_nextcloud_public_link_permissions(const dav_nc_public_link_t *l,
 bool dav_nextcloud_public_link_live(const dav_nc_public_link_t *l, int64_t now);
 
 /* Mint a link for (user, path). perms "rw" grants read-write,
- * anything else read-only; expiry 0 = none; name may be NULL.
- * On success *out (when given) owns the new record. dir is
- * created (0700) when absent. */
+ * anything else read-only; expiry 0 = none; name may be NULL;
+ * password may be NULL/empty for an unprotected link, else it
+ * is hashed (PBKDF2-HMAC-SHA256) into the grant record - the
+ * plaintext is never stored. On success *out (when given) owns
+ * the new record (its password_hash is the stored record form).
+ * dir is created (0700) when absent. */
 int dav_nextcloud_public_add(const char *dir, const char *user, const char *path, const char *perms,
-                             int64_t expiry, const char *name, dav_nc_public_link_t *out);
+                             int64_t expiry, const char *name, const char *password,
+                             dav_nc_public_link_t *out);
 
 /* Revoke one link by id within the user's file. */
 int dav_nextcloud_public_revoke(const char *dir, const char *user, const char *id);
 
-/* Update name/permissions/expiry of one link: NULL/empty name or
- * perms keep the stored values; expiry -2 keeps the stored
- * value, -1 clears to none, >= 0 sets a new expiry. */
+/* Update name/permissions/expiry/password of one link:
+ * NULL/empty name or perms keep the stored values; expiry -2
+ * keeps the stored value, -1 clears to none, >= 0 sets a new
+ * expiry; password NULL keeps the stored hash, "" clears it
+ * (link becomes unprotected), any other value sets a new hash. */
 int dav_nextcloud_public_update(const char *dir, const char *user, const char *id, const char *name,
-                                const char *perms, int64_t expiry);
+                                const char *perms, int64_t expiry, const char *password);
+
+/* True when the link is password-protected (non-empty hash). */
+bool dav_nextcloud_public_link_protected(const dav_nc_public_link_t *l);
+
+/* Hash a plaintext password into the stored record form
+ * ("pbkdf2-sha256$<iters>$<salt>$<dk>", base64url fields).
+ * Returns a malloc'd string or NULL on failure. */
+char *dav_nextcloud_public_password_hash(const char *password);
+
+/* Constant-time check of a plaintext candidate against a
+ * stored record from dav_nextcloud_public_password_hash.
+ * False for empty/malformed records. */
+bool dav_nextcloud_public_password_verify(const char *record, const char *password);
 
 /* All of one user's links (owner stamped), ascending file order.
  * *out may be NULL when empty. */

@@ -19,8 +19,10 @@
  * is epoch seconds (0 = no expiry). Tokens are 128-bit secrets
  * stored in plaintext because the token *is* the URL capability
  * (contrast app passwords in src/auth/apppw.c, Argon2id-hashed
- * and never recoverable). The password-hash column is reserved
- * (empty until password-protected links ship).
+ * and never recoverable). Link passwords, by contrast, are
+ * PBKDF2-HMAC-SHA256 records ("pbkdf2-sha256$<iters>$<salt>$<dk>"):
+ * the plaintext is never stored, and a leaked grant file still
+ * forces an offline dictionary attack per link.
  *
  * Every read-modify-write holds an flock() on the grant file
  * itself (plus the atomic temp+rename save), so the daemon and
@@ -32,6 +34,9 @@
 
 #include "alldav/nextcloud.h"
 #include "alldav/util.h"
+
+#include <openssl/evp.h>
+#include <openssl/rand.h>
 
 #include <dirent.h>
 #include <errno.h>
@@ -94,6 +99,136 @@ static bool ncpl_valid_store_path(const char *path) {
         return false;
     char norm[DAV_MAX_PATH];
     return dav_normalize_path(path, norm, sizeof(norm)) == 0 && strcmp(norm, path) == 0;
+}
+
+/* ------------------------------------------------------------------ */
+/* Link passwords: PBKDF2-HMAC-SHA256 records                          */
+/* ------------------------------------------------------------------ */
+
+/* Record form: pbkdf2-sha256$<iterations>$<salt-b64url>$<dk-b64url>
+ * with a 128-bit salt and a 256-bit derived key. The iteration
+ * count is stored in the record so the cost can be raised later
+ * without invalidating existing links. */
+
+#define NCPL_PBKDF2_ITERS 210000
+#define NCPL_PBKDF2_SALT_LEN 16
+#define NCPL_PBKDF2_DK_LEN 32
+
+static const char ncpl_b64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+static void ncpl_b64_encode(const unsigned char *in, size_t len, char *out) {
+    size_t o = 0;
+    for (size_t i = 0; i + 3 <= len; i += 3) {
+        uint32_t v = ((uint32_t)in[i] << 16) | ((uint32_t)in[i + 1] << 8) | in[i + 2];
+        out[o++] = ncpl_b64[(v >> 18) & 63];
+        out[o++] = ncpl_b64[(v >> 12) & 63];
+        out[o++] = ncpl_b64[(v >> 6) & 63];
+        out[o++] = ncpl_b64[v & 63];
+    }
+    size_t rem = len % 3;
+    if (rem == 1) {
+        uint32_t v = (uint32_t)in[len - 1] << 16;
+        out[o++] = ncpl_b64[(v >> 18) & 63];
+        out[o++] = ncpl_b64[(v >> 12) & 63];
+    } else if (rem == 2) {
+        uint32_t v = ((uint32_t)in[len - 2] << 16) | ((uint32_t)in[len - 1] << 8);
+        out[o++] = ncpl_b64[(v >> 18) & 63];
+        out[o++] = ncpl_b64[(v >> 12) & 63];
+        out[o++] = ncpl_b64[(v >> 6) & 63];
+    }
+    out[o] = '\0';
+}
+
+/* Decode a base64url field (no padding). Returns the byte count
+ * or -1 on malformed input / insufficient capacity. */
+static int ncpl_b64_decode(const char *in, unsigned char *out, size_t outcap) {
+    uint32_t acc = 0;
+    int nbits = 0;
+    size_t o = 0;
+    for (const char *p = in; *p; p++) {
+        const char *hit = strchr(ncpl_b64, *p);
+        if (!hit)
+            return -1;
+        acc = (acc << 6) | (uint32_t)(hit - ncpl_b64);
+        nbits += 6;
+        if (nbits >= 8) {
+            nbits -= 8;
+            if (o >= outcap)
+                return -1;
+            out[o++] = (unsigned char)((acc >> nbits) & 0xFF);
+        }
+    }
+    return (int)o;
+}
+
+char *dav_nextcloud_public_password_hash(const char *password) {
+    if (!password || !password[0])
+        return NULL;
+    unsigned char salt[NCPL_PBKDF2_SALT_LEN];
+    if (RAND_bytes(salt, sizeof(salt)) != 1)
+        return NULL;
+    unsigned char dk[NCPL_PBKDF2_DK_LEN];
+    if (PKCS5_PBKDF2_HMAC(password, (int)strlen(password), salt, sizeof(salt), NCPL_PBKDF2_ITERS,
+                          EVP_sha256(), NCPL_PBKDF2_DK_LEN, dk) != 1)
+        return NULL;
+    char salt_b64[32], dk_b64[48];
+    ncpl_b64_encode(salt, sizeof(salt), salt_b64);
+    ncpl_b64_encode(dk, sizeof(dk), dk_b64);
+    char head[64];
+    snprintf(head, sizeof(head), "pbkdf2-sha256$%d$", NCPL_PBKDF2_ITERS);
+    size_t need = strlen(head) + strlen(salt_b64) + 1 + strlen(dk_b64) + 1;
+    char *rec = malloc(need);
+    if (!rec)
+        return NULL;
+    snprintf(rec, need, "%s%s$%s", head, salt_b64, dk_b64);
+    return rec;
+}
+
+bool dav_nextcloud_public_password_verify(const char *record, const char *password) {
+    if (!record || !record[0] || !password)
+        return false;
+    /* split into exactly 4 $-fields */
+    char buf[256];
+    size_t rl = strlen(record);
+    if (rl >= sizeof(buf))
+        return false;
+    memcpy(buf, record, rl + 1);
+    char *f[4];
+    int nf = 0;
+    char *p = buf;
+    f[nf++] = p;
+    while (nf < 4) {
+        char *t = strchr(p, '$');
+        if (!t)
+            break;
+        *t = '\0';
+        f[nf++] = t + 1;
+        p = t + 1;
+    }
+    if (nf != 4 || strcmp(f[0], "pbkdf2-sha256") != 0)
+        return false;
+    if (!f[1][0])
+        return false;
+    for (const char *q = f[1]; *q; q++)
+        if (*q < '0' || *q > '9')
+            return false;
+    long iters = strtol(f[1], NULL, 10);
+    if (iters < 1 || iters > 10000000L)
+        return false;
+    unsigned char salt[NCPL_PBKDF2_SALT_LEN];
+    unsigned char want[NCPL_PBKDF2_DK_LEN];
+    if (ncpl_b64_decode(f[2], salt, sizeof(salt)) != (int)sizeof(salt) ||
+        ncpl_b64_decode(f[3], want, sizeof(want)) != (int)sizeof(want))
+        return false;
+    unsigned char got[NCPL_PBKDF2_DK_LEN];
+    if (PKCS5_PBKDF2_HMAC(password, (int)strlen(password), salt, sizeof(salt), (int)iters,
+                          EVP_sha256(), NCPL_PBKDF2_DK_LEN, got) != 1)
+        return false;
+    /* constant-time compare */
+    unsigned char diff = 0;
+    for (size_t i = 0; i < sizeof(got); i++)
+        diff |= (unsigned char)(got[i] ^ want[i]);
+    return diff == 0;
 }
 
 static int ncpl_ensure_dir(const char *dir) {
@@ -399,6 +534,10 @@ const char *dav_nextcloud_public_link_permissions(const dav_nc_public_link_t *l,
     return ncpl_perm_string(l, is_collection);
 }
 
+bool dav_nextcloud_public_link_protected(const dav_nc_public_link_t *l) {
+    return l && l->password_hash && l->password_hash[0];
+}
+
 bool dav_nextcloud_public_link_live(const dav_nc_public_link_t *l, int64_t now) {
     if (!l || !l->token || !l->token[0])
         return false;
@@ -406,21 +545,35 @@ bool dav_nextcloud_public_link_live(const dav_nc_public_link_t *l, int64_t now) 
 }
 
 int dav_nextcloud_public_add(const char *dir, const char *user, const char *path, const char *perms,
-                             int64_t expiry, const char *name, dav_nc_public_link_t *out) {
+                             int64_t expiry, const char *name, const char *password,
+                             dav_nc_public_link_t *out) {
     if (out)
         memset(out, 0, sizeof(*out));
     if (!dir || !ncpl_valid_user(user) || !ncpl_valid_store_path(path) ||
-        !ncpl_valid_field(name ? name : "", 128) || expiry < 0)
+        !ncpl_valid_field(name ? name : "", 128) || expiry < 0 ||
+        (password && !ncpl_valid_field(password, 256)))
         return DAV_NC_PUB_ERR_INVALID;
+    /* hash outside the file lock: PBKDF2 is deliberately slow */
+    char *pw_hash = NULL;
+    if (password && password[0]) {
+        pw_hash = dav_nextcloud_public_password_hash(password);
+        if (!pw_hash)
+            return DAV_NC_PUB_ERR_IO;
+    }
     const char *want = (perms && strcmp(perms, "rw") == 0) ? "rw" : "r";
-    if (ncpl_ensure_dir(dir) != 0)
+    if (ncpl_ensure_dir(dir) != 0) {
+        free(pw_hash);
         return DAV_NC_PUB_ERR_IO;
+    }
     char *pathf = ncpl_user_path(dir, user);
-    if (!pathf)
+    if (!pathf) {
+        free(pw_hash);
         return DAV_NC_PUB_ERR_NOMEM;
+    }
     int lockfd = ncpl_lock_user_file(pathf);
     if (lockfd < 0) {
         free(pathf);
+        free(pw_hash);
         return DAV_NC_PUB_ERR_IO;
     }
     ncpl_entry_t *arr = NULL;
@@ -430,6 +583,7 @@ int dav_nextcloud_public_add(const char *dir, const char *user, const char *path
     if (lr < 0) {
         close(lockfd);
         free(pathf);
+        free(pw_hash);
         return DAV_NC_PUB_ERR_IO;
     }
     ncpl_entry_t neu;
@@ -450,7 +604,7 @@ int dav_nextcloud_public_add(const char *dir, const char *user, const char *path
         neu.pub.token = ad_xstrdup(tok);
         neu.pub.path = ad_xstrdup(path);
         neu.pub.permissions = ad_xstrdup(want);
-        neu.pub.password_hash = ad_xstrdup("");
+        neu.pub.password_hash = ad_xstrdup(pw_hash ? pw_hash : "");
         neu.pub.name = ad_xstrdup(name ? name : "");
         neu.pub.created = (int64_t)time(NULL);
         neu.pub.expiry = expiry;
@@ -493,6 +647,7 @@ int dav_nextcloud_public_add(const char *dir, const char *user, const char *path
             free(neu.pub.name);
         }
     }
+    free(pw_hash);
     ncpl_entries_free(arr, n);
     close(lockfd);
     free(pathf);
@@ -542,21 +697,33 @@ int dav_nextcloud_public_revoke(const char *dir, const char *user, const char *i
     return rc;
 }
 
-/* Update name/permissions/expiry of one of the user's links
- * (empty name / NULL expiry keep the stored values; expiry -1
- * clears to no-expiry, >= 0 sets). Returns DAV_NC_PUB_OK,
- * NOTFOUND, INVALID or IO. */
+/* Update name/permissions/expiry/password of one of the
+ * user's links (empty name / NULL expiry keep the stored
+ * values; expiry -1 clears to no-expiry, >= 0 sets; password
+ * NULL keeps, "" clears, otherwise a new hash is stored).
+ * Returns DAV_NC_PUB_OK, NOTFOUND, INVALID or IO. */
 int dav_nextcloud_public_update(const char *dir, const char *user, const char *id, const char *name,
-                                const char *perms, int64_t expiry) {
+                                const char *perms, int64_t expiry, const char *password) {
     if (!dir || !ncpl_valid_user(user) || !ncpl_valid_id(id) ||
-        (name && !ncpl_valid_field(name, 128)) || expiry < -2)
+        (name && !ncpl_valid_field(name, 128)) || expiry < -2 ||
+        (password && !ncpl_valid_field(password, 256)))
         return DAV_NC_PUB_ERR_INVALID;
+    /* hash outside the file lock: PBKDF2 is deliberately slow */
+    char *pw_hash = NULL;
+    if (password && password[0]) {
+        pw_hash = dav_nextcloud_public_password_hash(password);
+        if (!pw_hash)
+            return DAV_NC_PUB_ERR_IO;
+    }
     char *pathf = ncpl_user_path(dir, user);
-    if (!pathf)
+    if (!pathf) {
+        free(pw_hash);
         return DAV_NC_PUB_ERR_NOMEM;
+    }
     int lockfd = ncpl_lock_user_file(pathf);
     if (lockfd < 0) {
         free(pathf);
+        free(pw_hash);
         return DAV_NC_PUB_ERR_IO;
     }
     ncpl_entry_t *arr = NULL;
@@ -565,11 +732,13 @@ int dav_nextcloud_public_update(const char *dir, const char *user, const char *i
     if (lr == 1) {
         close(lockfd);
         free(pathf);
+        free(pw_hash);
         return DAV_NC_PUB_ERR_NOTFOUND;
     }
     if (lr < 0) {
         close(lockfd);
         free(pathf);
+        free(pw_hash);
         return DAV_NC_PUB_ERR_IO;
     }
     int rc = DAV_NC_PUB_ERR_NOTFOUND;
@@ -594,6 +763,17 @@ int dav_nextcloud_public_update(const char *dir, const char *user, const char *i
             free(arr[i].pub.permissions);
             arr[i].pub.permissions = v;
         }
+        if (password) {
+            /* validated above: "" clears, a hash was computed */
+            char *v = pw_hash ? pw_hash : ad_xstrdup("");
+            if (!v) {
+                rc = DAV_NC_PUB_ERR_NOMEM;
+                break;
+            }
+            pw_hash = NULL; /* ownership moved into the record */
+            free(arr[i].pub.password_hash);
+            arr[i].pub.password_hash = v;
+        }
         if (expiry >= 0)
             arr[i].pub.expiry = expiry;
         else if (expiry == -1)
@@ -602,6 +782,7 @@ int dav_nextcloud_public_update(const char *dir, const char *user, const char *i
         rc = ncpl_save(pathf, arr, n) == 0 ? DAV_NC_PUB_OK : DAV_NC_PUB_ERR_IO;
         break;
     }
+    free(pw_hash); /* still-owned when no arm consumed it */
     ncpl_entries_free(arr, n);
     close(lockfd);
     free(pathf);
