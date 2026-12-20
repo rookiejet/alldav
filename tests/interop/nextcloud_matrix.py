@@ -21,8 +21,10 @@ desktop/Android clients use:
      PROPPATCH readMarker/message, DELETE author rules, 415/400s.
   8. Client discovery: /.well-known/nextcloud 301 -> DAV mount,
      /status.php JSON (anon), /ocs/v{1,2}.php/cloud/capabilities
-     JSON (Accept) and XML (default) with the dav capability block;
-     missing OCS-APIRequest -> 412; discovery POST -> 405.
+     JSON (Accept) and XML (default) with the dav capability block,
+     /ocs/v1.php/cloud/user identity document (the real client's
+     post-login fetch); missing OCS-APIRequest -> 412; discovery
+     POST -> 405.
   9. Trashbin: files DELETE -> trash (gone from files area),
      trashbin PROPFIND props (filename / original-location /
      deletion-time), MOVE restore with oc:id preserved,
@@ -180,7 +182,7 @@ def run_adapter(label, binary, port, workdir):
         # 3. GET echoes stored checksum + id
         st, hd, body = req(port, "GET", f"{NC}/files/{USER}/hello.txt")
         check(st == 200 and body == b"hello", f"{p} GET hello.txt content")
-        check(hd.get("oc-checksum") == "md5:5d41402abc4b2a76b9719d911017c592",
+        check(hd.get("oc-checksum") == "MD5:5d41402abc4b2a76b9719d911017c592",
               f"{p} GET OC-Checksum header")
         check(hd.get("oc-fileid") == file_id, f"{p} GET OC-FileId stable")
         # PROPFIND member props
@@ -277,7 +279,7 @@ def run_adapter(label, binary, port, workdir):
               f"{p} bulk file1 GET content (got {st} {len(body)} bytes)")
         st, hd, body = req(port, "GET", f"{NC}/files/{USER}/bulk/two.txt")
         check(st == 200 and body == data2, f"{p} bulk file2 GET content (got {st})")
-        check(hd.get("oc-checksum") == f"md5:{md5_2}",
+        check(hd.get("oc-checksum") == f"MD5:{md5_2}",
               f"{p} bulk file2 stored OC-Checksum (got {hd.get('oc-checksum')!r})")
         st, _, _ = req(port, "GET", f"{NC}/files/{USER}/bulk/bad.txt")
         check(st == 404, f"{p} bulk bad file not stored (got {st})")
@@ -450,6 +452,27 @@ def run_adapter(label, binary, port, workdir):
               f"{p} caps version string (got {data.get('version')!r})")
         check(data.get("capabilities", {}).get("core", {}).get("status", {}).get("installed") is True,
               f"{p} caps core.status installed:true")
+
+        # cloud/user: the identity document the real desktop
+        # client fetches after login (JSON with Accept, XML else)
+        st, hd2, body = req(port, "GET", "/ocs/v1.php/cloud/user",
+                            headers={"OCS-APIRequest": "true",
+                                     "Accept": "application/json"})
+        check(st == 200, f"{p} cloud/user JSON -> 200 (got {st})")
+        try:
+            userdoc = json.loads(body.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            userdoc = {}
+        udata = userdoc.get("ocs", {}).get("data", {})
+        check(udata.get("id") == USER, f"{p} cloud/user id == {USER} (got {udata!r})")
+        check(udata.get("displayname") == USER, f"{p} cloud/user displayname == {USER}")
+        st, hd2, body = req(port, "GET", "/ocs/v1.php/cloud/user",
+                            headers={"OCS-APIRequest": "true"})
+        text = body.decode("utf-8", "replace")
+        check(st == 200 and f"<id>{USER}</id>" in text,
+              f"{p} cloud/user XML -> id (got {st})")
+        st, hd2, _ = req(port, "GET", "/ocs/v1.php/cloud/user")
+        check(st == 412, f"{p} cloud/user without OCS header -> 412 (got {st})")
         # capabilities XML is the default without Accept/format
         st, hd2, body = req(port, "GET", "/ocs/v1.php/cloud/capabilities",
                             headers={"OCS-APIRequest": "true"})

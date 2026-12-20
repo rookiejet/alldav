@@ -771,7 +771,7 @@ static bool nc_put_post(dav_store_t *store, const dav_request_t *req, dav_respon
             char hex[256];
             char norm[288];
             if (nc_parse_checksum(cs, &a, hex, sizeof(hex)) == 0) {
-                snprintf(norm, sizeof(norm), "%s:%s", nc_alg_name(a, false), hex);
+                snprintf(norm, sizeof(norm), "%s:%s", nc_alg_name(a, true), hex);
                 (void)nc_set_checksum(store, store_path, norm);
             }
         } else {
@@ -995,6 +995,10 @@ typedef enum {
     NC_ROUTE_DISC_WELLKNOWN,
     NC_ROUTE_DISC_STATUS,
     NC_ROUTE_DISC_CAPS,
+    /* GET /ocs/v{1,2}.php/cloud/user: the identity document the
+     * desktop client fetches right after login to learn the DAV
+     * user id (Account::slotCredentialsFetched). */
+    NC_ROUTE_DISC_USER,
     /* public-link mount (/public.php/dav/files/{token}/...) and
      * the OCS shares surface (shareType=3 only). */
     NC_ROUTE_PUBLIC,
@@ -1069,6 +1073,8 @@ static nc_route_t nc_discovery_match(const char *root, const char *path, nc_rout
         {"/status.php", NC_ROUTE_DISC_STATUS},
         {"/ocs/v1.php/cloud/capabilities", NC_ROUTE_DISC_CAPS},
         {"/ocs/v2.php/cloud/capabilities", NC_ROUTE_DISC_CAPS},
+        {"/ocs/v1.php/cloud/user", NC_ROUTE_DISC_USER},
+        {"/ocs/v2.php/cloud/user", NC_ROUTE_DISC_USER},
         {"/ocs/v2.php/apps/files_sharing/api/v1/shares", NC_ROUTE_SHARES},
         {"/ocs/v1.php/apps/files_sharing/api/v1/shares", NC_ROUTE_SHARES},
     };
@@ -4005,6 +4011,63 @@ static dav_err_t nc_handle_discovery(const dav_request_t *req, nc_route_info_t *
         dav_response_set_header(resp, "Access-Control-Allow-Origin", "*");
         nc_discovery_status_body(&resp->body, options);
         return DAV_OK;
+    case NC_ROUTE_DISC_USER: {
+        /* The client's post-login identity fetch: Ok (via the
+         * CSRF gate) and caller-scoped, the login name is the
+         * id field the client adopts as its DAV user. XML
+         * default (the real server answers XML here unless the
+         * client asks for JSON). 404 when no caller can be
+         * determined, mirroring the shares surface. */
+        const char *ocs = dav_request_header(req, "OCS-APIRequest");
+        const char *caller = NULL;
+        if (options && options->user && options->user[0])
+            caller = options->user;
+        else if (req->principal && req->principal[0])
+            caller = req->principal;
+        if (!ocs || strcasecmp(ocs, "true") != 0) {
+            resp->status = 412;
+            dav_response_set_header(resp, "Content-Type", "application/json; charset=utf-8");
+            (void)ad_buf_append_str(&resp->body,
+                                    "{\"ocs\":{\"meta\":{\"status\":\"error\","
+                                    "\"statuscode\":998,\"message\":\"CSRF check failed\"},"
+                                    "\"data\":[]}}");
+            return DAV_OK;
+        }
+        if (!caller) {
+            resp->status = 404;
+            dav_response_set_header(resp, "Content-Type", "application/json; charset=utf-8");
+            (void)ad_buf_append_str(&resp->body,
+                                    "{\"ocs\":{\"meta\":{\"status\":\"error\","
+                                    "\"statuscode\":404,"
+                                    "\"message\":\"You don\u2019t have access to this resource.\"},"
+                                    "\"data\":[]}}");
+            return DAV_OK;
+        }
+        resp->status = 200;
+        if (nc_request_wants_json(req)) {
+            dav_response_set_header(resp, "Content-Type", "application/json; charset=utf-8");
+            (void)ad_buf_append_str(&resp->body,
+                                    "{\"ocs\":{\"meta\":{\"status\":\"ok\","
+                                    "\"statuscode\":100,\"message\":\"OK\"},\"data\":{\"id\":\"");
+            (void)nc_json_escape(&resp->body, caller);
+            (void)ad_buf_append_str(&resp->body, "\",\"displayname\":\"");
+            (void)nc_json_escape(&resp->body, caller);
+            /* close data object, ocs object: three braces */
+            (void)ad_buf_append_str(&resp->body, "\"}}}");
+        } else {
+            dav_response_set_header(resp, "Content-Type", "application/xml; charset=utf-8");
+            (void)ad_buf_append_str(&resp->body,
+                                    "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+                                    "<ocs><meta><status>ok</status><statuscode>100</statuscode>"
+                                    "<message>OK</message><totalitems></totalitems>"
+                                    "<itemsperpage></itemsperpage></meta><data><id>");
+            (void)nc_xml_text_append(&resp->body, caller);
+            (void)ad_buf_append_str(&resp->body, "</id><displayname>");
+            (void)nc_xml_text_append(&resp->body, caller);
+            (void)ad_buf_append_str(&resp->body, "</displayname></data></ocs>");
+        }
+        return DAV_OK;
+    }
     case NC_ROUTE_DISC_CAPS:
         /* OCS gate: without the OCS-APIRequest header the real
          * server rejects with 412; the desktop client sends it on
@@ -7043,7 +7106,7 @@ dav_err_t dav_nextcloud_dispatch(dav_store_t *store, const dav_request_t *req,
 
     const char *method = req->method;
     if (ri.route == NC_ROUTE_DISC_WELLKNOWN || ri.route == NC_ROUTE_DISC_STATUS ||
-        ri.route == NC_ROUTE_DISC_CAPS) {
+        ri.route == NC_ROUTE_DISC_CAPS || ri.route == NC_ROUTE_DISC_USER) {
         return nc_handle_discovery(req, &ri, options, resp);
     }
     if (ri.route == NC_ROUTE_BULK) {
@@ -7604,7 +7667,12 @@ dav_err_t dav_nextcloud_dispatch(dav_store_t *store, const dav_request_t *req,
                 char hex[256];
                 char norm[288];
                 if (nc_parse_checksum(cs, &a, hex, sizeof(hex)) == 0) {
-                    snprintf(norm, sizeof(norm), "%s:%s", nc_alg_name(a, false), hex);
+                    /* The wire form carries the algorithm in
+                     * upper case ("SHA1:...", "MD5:..."): the
+                     * stock client matches the type against
+                     * upper-case constants and rejects a
+                     * lower-case type as unknown. */
+                    snprintf(norm, sizeof(norm), "%s:%s", nc_alg_name(a, true), hex);
                     dav_response_set_header(resp, "OC-Checksum", norm);
                 }
                 free(cs);

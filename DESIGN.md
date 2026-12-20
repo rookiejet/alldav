@@ -428,6 +428,19 @@ Comments, Sharing - mapped below).
   (both endpoints shipped) plus the server's search-capability
   booleans; nothing else is promised, so clients take their
   documented fallbacks for absent features. GET/HEAD only (405).
+`/ocs/v1.php|v2.php/cloud/user` (same gate and format rules)
+answers the identity document the desktop client fetches right
+after login to adopt its DAV user id: `data.id`/`displayname`
+are the authenticated caller (the pinned `[nextcloud] user` or
+the adapter-stamped principal), `404` when no caller can be
+determined. Verified against the stock desktop client
+(`nextcloudcmd`) over real HTTP on both adapters (upload +
+download sync round trips) in
+`tests/interop/nextcloudcmd_smoke.sh`; that run is also what
+pinned the `OC-Checksum` header's algorithm casing to the
+client's upper-case constants (`MD5:`/`SHA1:`/...) - a
+lower-case type is rejected by the client as an unknown
+checksum type and the download is blacklisted.
 
 **Tier 2 - later, individually gated:** bulk upload (`POST
 /remote.php/dav/bulk`), `REPORT` search/favorites (`oc:favorite`,

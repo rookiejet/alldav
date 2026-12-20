@@ -306,8 +306,13 @@ list (gate exclusions included, since they are also targets).
   anonymously on both adapters when `[nextcloud] enabled` is set,
   so stock desktop/Android/iOS installs can connect and sync.
   The `dav` block advertises `chunking` and `bulkupload` (both
-  shipped) and nothing else is promised. Gateway to verifying
-  against the real client binaries (desktop/`nextcloudcmd` first).
+  shipped) and nothing else is promised. **Real-client
+  verification done 2026-12-20**: `nextcloudcmd` (stock desktop
+  client, CLI) syncs up and down against both adapters
+  (`tests/interop/nextcloudcmd_smoke.sh`); that run added the
+  `/ocs/v1.php/cloud/user` identity endpoint clients fetch
+  after login and pinned the `OC-Checksum` header casing to
+  the client's upper-case algorithm constants.
 - **Nextcloud Tier 2** (DESIGN Sec. 10): shipped
   (`oc:favorite` + `filter-files`, bulk upload
   (`POST /remote.php/dav/bulk`, buffered bodies only), comments

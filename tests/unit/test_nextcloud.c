@@ -387,7 +387,7 @@ int main(void) {
               DAV_OK);
         CHECK(resp.status == 200);
         CHECK(hdr(&resp, "OC-Checksum") &&
-              strcmp(hdr(&resp, "OC-Checksum"), "md5:5d41402abc4b2a76b9719d911017c592") == 0);
+              strcmp(hdr(&resp, "OC-Checksum"), "MD5:5d41402abc4b2a76b9719d911017c592") == 0);
         dav_response_free(&resp);
     }
 
@@ -1341,7 +1341,7 @@ int main(void) {
               DAV_OK);
         CHECK(resp.status == 200);
         const char *cs = hdr(&resp, "OC-Checksum");
-        CHECK(cs && strcmp(cs, "md5:5d41402abc4b2a76b9719d911017c592") == 0);
+        CHECK(cs && strcmp(cs, "MD5:5d41402abc4b2a76b9719d911017c592") == 0);
         dav_response_free(&resp);
 
         /* sidecar rename blocked (read-only .alldav.d): the wrapper
@@ -1368,7 +1368,7 @@ int main(void) {
               DAV_OK);
         CHECK(resp.status == 200);
         cs = hdr(&resp, "OC-Checksum");
-        CHECK(cs && strcmp(cs, "md5:5d41402abc4b2a76b9719d911017c592") == 0);
+        CHECK(cs && strcmp(cs, "MD5:5d41402abc4b2a76b9719d911017c592") == 0);
         dav_response_free(&resp);
     }
 
@@ -1814,7 +1814,7 @@ int main(void) {
         CHECK(resp.status == 200);
         CHECK(contains(&resp, "world!"));
         CHECK(hdr(&resp, "OC-Checksum") &&
-              strcmp(hdr(&resp, "OC-Checksum"), "md5:08cf82251c975a5e9734699fadf5e9c0") == 0);
+              strcmp(hdr(&resp, "OC-Checksum"), "MD5:08cf82251c975a5e9734699fadf5e9c0") == 0);
         dav_response_free(&resp);
 
         /* overwrite via bulk (replace content, fresh mtime) */
@@ -3629,6 +3629,8 @@ int main(void) {
         CHECK(dav_nextcloud_is_discovery_request("/status.php", &g_nc));
         CHECK(dav_nextcloud_is_discovery_request("/ocs/v1.php/cloud/capabilities", &g_nc));
         CHECK(dav_nextcloud_is_discovery_request("/ocs/v2.php/cloud/capabilities", &g_nc));
+        CHECK(dav_nextcloud_is_discovery_request("/ocs/v1.php/cloud/user", &g_nc));
+        CHECK(dav_nextcloud_is_discovery_request("/ocs/v2.php/cloud/user", &g_nc));
         CHECK(!dav_nextcloud_is_discovery_request("/.well-known/nextcloud/", &g_nc));
         CHECK(!dav_nextcloud_is_discovery_request("/status.php/x", &g_nc));
         CHECK(!dav_nextcloud_is_discovery_request("/remote.php/dav/files/alice/", &g_nc));
@@ -3754,6 +3756,63 @@ int main(void) {
             CHECK(nc_req("GET", "/ocs/v2.php/cloud/capabilities", NULL, badh, 1, &resp) == DAV_OK);
             CHECK(resp.status == 412);
             dav_response_free(&resp);
+        }
+
+        /* cloud/user: the post-login identity fetch (real desktop
+         * client). JSON with Accept, XML by default, 412 without
+         * the gate, 404 with no caller. */
+        {
+            static const char *const uj[] = {"OCS-APIRequest: true", "Accept: application/json"};
+            static const char *const ux[] = {"OCS-APIRequest: true"};
+            CHECK(nc_req("GET", "/ocs/v1.php/cloud/user", NULL, uj, 2, &resp) == DAV_OK);
+            CHECK(resp.status == 200);
+            CHECK(contains(&resp, "\"statuscode\":100"));
+            CHECK(contains(&resp, "\"id\":\"alice\""));
+            CHECK(contains(&resp, "\"displayname\":\"alice\""));
+            dav_response_free(&resp);
+            CHECK(nc_req("GET", "/ocs/v2.php/cloud/user", NULL, ux, 1, &resp) == DAV_OK);
+            CHECK(resp.status == 200);
+            CHECK(contains(&resp, "<id>alice</id>"));
+            CHECK(contains(&resp, "<displayname>alice</displayname>"));
+            dav_response_free(&resp);
+            /* POST is not a discovery verb */
+            CHECK(nc_req("POST", "/ocs/v1.php/cloud/user", NULL, uj, 2, &resp) == DAV_OK);
+            CHECK(resp.status == 405);
+            dav_response_free(&resp);
+            /* gate */
+            CHECK(nc_req("GET", "/ocs/v1.php/cloud/user", NULL, NULL, 0, &resp) == DAV_OK);
+            CHECK(resp.status == 412);
+            CHECK(contains(&resp, "\"statuscode\":998"));
+            dav_response_free(&resp);
+            /* no caller (user unset, no principal) -> 404 */
+            {
+                const dav_nextcloud_options_t nouser = {
+                    "/remote.php/dav", NULL, 0, NULL, NULL, NULL};
+                dav_request_t q;
+                dav_request_init(&q);
+                q.method = "GET";
+                q.path = strdup("/ocs/v1.php/cloud/user");
+                CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+                dav_response_init(&resp);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &nouser, &resp) == DAV_OK);
+                CHECK(resp.status == 404);
+                CHECK(contains(&resp, "\"statuscode\":404"));
+                dav_response_free(&resp);
+                dav_request_free(&q);
+                /* principal-scoped caller */
+                dav_request_init(&q);
+                q.method = "GET";
+                q.path = strdup("/ocs/v1.php/cloud/user");
+                q.principal = strdup("carol");
+                CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+                CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+                dav_response_init(&resp);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &nouser, &resp) == DAV_OK);
+                CHECK(resp.status == 200);
+                CHECK(contains(&resp, "\"id\":\"carol\""));
+                dav_response_free(&resp);
+                dav_request_free(&q);
+            }
         }
         /* format selection arms: query string fallback (the unit
          * harness passes the full target), non-json Accept falls
