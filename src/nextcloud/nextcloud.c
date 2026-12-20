@@ -37,10 +37,6 @@
 #include <strings.h>
 #include <sys/stat.h>
 #include <time.h>
-#ifdef ALLDAV_HAVE_FICLONE
-#include <linux/fs.h>
-#include <sys/ioctl.h>
-#endif
 #include <unistd.h>
 
 /* Internal core surface shared with libdavcore (not installed). */
@@ -5315,121 +5311,11 @@ static int nc_version_rev_parse(const char *rev, int64_t *epoch_out) {
     return 1;
 }
 
-static int nc_clone_file_fd_mech(int sfd, int dfd, int mech);
-
-/* Errnos that mean "cloning is not available here" (filesystem,
- * kernel, or mount), as opposed to a genuine copy failure. */
-static bool nc_clone_unsupported(int e) {
-    return e == ENOSYS || e == ENOTTY || e == EOPNOTSUPP || e == EINVAL || e == EXDEV ||
-           e == EBADF || e == ETXTBSY || e == EPERM || e == EACCES;
-}
-
-/* Perform only the requested clone mechanisms, in order, so the
- * callers (and their tests) can drive each fast path separately:
- * 0 = copy_file_range, 1 = FICLONE. Each step is followed by a
- * normalize (truncate + rewind) whenever a previous mechanism was
- * refused as unsupported, so no partial bytes survive into the
- * next attempt. Returns 1 cloned, 0 unsupported here (caller
- * byte-copies), -1 genuine failure (errno preserved). */
-static int nc_clone_try(int sfd, int dfd, uint64_t size, int mech) {
-    (void)size; /* copy_file_range bounds itself at EOF */
-#if defined(ALLDAV_HAVE_FICLONE)
-    if (mech == 1) {
-        if (ioctl(dfd, FICLONE, sfd) == 0)
-            return 1;
-        return nc_clone_unsupported(errno) ? 0 : -1;
-    }
-#else
-    (void)mech;
-#endif
-#if defined(ALLDAV_HAVE_COPY_FILE_RANGE)
-    if (mech == 0) {
-        uint64_t left = size;
-        while (left > 0) {
-            size_t want = left > (uint64_t)1 << 30 ? (size_t)1 << 30 : (size_t)left;
-            ssize_t n = copy_file_range(sfd, NULL, dfd, NULL, want, 0);
-            if (n < 0) {
-                if (errno == EINTR)
-                    continue;
-                return nc_clone_unsupported(errno) ? 0 : -1;
-            }
-            if (n == 0)
-                break; /* EOF reached early: treat as complete */
-            left -= (uint64_t)n;
-        }
-        return 1;
-    }
-#else
-    (void)mech;
-#endif
-    return 0;
-}
-
-static int nc_clone_reset(int sfd, int dfd) {
-    if (ftruncate(dfd, 0) != 0)
-        return -1;
-    if (lseek(sfd, 0, SEEK_SET) < 0 || lseek(dfd, 0, SEEK_SET) < 0)
-        return -1;
-    return 0;
-}
-
-/* Clone sfd's contents into dfd via a filesystem reflink where the
- * platform offers one (FICLONE first, copy_file_range second);
- * either way the result is an independent copy. Mirrors the fs
- * store helper (src/store/fs.c): 1 cloned, 0 unsupported here (the
- * caller byte-copies), -1 genuine failure with errno preserved. */
-static int nc_clone_file_fd(int sfd, int dfd) {
-    int rc = nc_clone_file_fd_mech(sfd, dfd, -1);
-    return rc;
-}
-
-/* Mechanism-selectable clone core: mech < 0 tries every compiled
- * fast path in order (FICLONE, then copy_file_range); mech 0/1
- * forces exactly one (used by tests to drive each path on hosts
- * where only one of them succeeds). */
-static int nc_clone_file_fd_mech(int sfd, int dfd, int mech) {
-    struct stat st;
-    if (fstat(sfd, &st) != 0)
-        return -1;
-    if (st.st_size == 0)
-        return 0;
-    if (ftruncate(dfd, 0) != 0)
-        return -1;
-    if (lseek(sfd, 0, SEEK_SET) < 0 || lseek(dfd, 0, SEEK_SET) < 0)
-        return -1;
-    if (mech < 0) {
-#if defined(ALLDAV_HAVE_FICLONE)
-        int r = nc_clone_try(sfd, dfd, (uint64_t)st.st_size, 1);
-        if (r != 0)
-            return r;
-        mech = 0; /* FICLONE refused: fall through to the next path */
-#else
-        mech = 0;
-#endif
-    }
-    {
-        int r = nc_clone_try(sfd, dfd, (uint64_t)st.st_size, mech);
-        if (r == 0 && nc_clone_reset(sfd, dfd) != 0)
-            return -1;
-        return r;
-    }
-}
-
-static int nc_version_copy_bytes(int sfd, int dfd);
-
-/* Test/fuzz surface: run the clone core with one forced
- * mechanism (0 = copy_file_range, 1 = FICLONE, -1 = automatic),
- * and run the byte-copy loop directly. Hosts where only one fast
- * path succeeds must still exercise the others; both wrappers
- * report the helper result (1 cloned, 0 unsupported, -1 failure). */
-int dav_nextcloud_clone_mech(int sfd, int dfd, int mech) {
-    return nc_clone_file_fd_mech(sfd, dfd, mech);
-}
-
-int dav_nextcloud_clone_bytes(int sfd, int dfd) { return nc_version_copy_bytes(sfd, dfd); }
-
-/* Copy the regular file at `spath` to `dpath` (both absolute),
- * reflink fast path first. Returns 0 ok, -1 on failure. */
+/* Copy the regular file at `spath` to `dpath` (both absolute)
+ * via the fs store clone fast path (FICLONE, then
+ * copy_file_range, then byte copy; dav_clone_file_fd /
+ * dav_copy_bytes_fd in src/store/fs.c). Returns 0 ok, -1 on
+ * failure. */
 static int nc_version_copy_file(const char *spath, const char *dpath) {
     int sfd = open(spath, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (sfd < 0)
@@ -5439,7 +5325,7 @@ static int nc_version_copy_file(const char *spath, const char *dpath) {
         close(sfd);
         return -1;
     }
-    int cloned = nc_clone_file_fd(sfd, dfd);
+    int cloned = dav_clone_file_fd(sfd, dfd);
     if (cloned > 0) {
         close(sfd);
         return close(dfd) == 0 ? 0 : -1;
@@ -5454,39 +5340,11 @@ static int nc_version_copy_file(const char *spath, const char *dpath) {
         close(dfd);
         return -1;
     }
-    /* byte-copy fallback (also the zero-length path) */
-    int rc = nc_version_copy_bytes(sfd, dfd);
+    int rc = dav_copy_bytes_fd(sfd, dfd);
     close(sfd);
     if (close(dfd) != 0)
         rc = -1;
     return rc;
-}
-
-/* Byte-copy sfd (rewound) into dfd (truncated, at 0). Returns 0
- * ok, -1 on failure. Factored out so tests can drive the fallback
- * on hosts where a kernel clone always succeeds first. */
-static int nc_version_copy_bytes(int sfd, int dfd) {
-    char buf[65536];
-    ssize_t r;
-    int bad = 0;
-    while ((r = read(sfd, buf, sizeof(buf))) > 0) {
-        ssize_t off = 0;
-        while (off < r) {
-            ssize_t w = write(dfd, buf + off, (size_t)(r - off));
-            if (w < 0 && errno == EINTR)
-                continue;
-            if (w < 0) {
-                bad = 1;
-                break;
-            }
-            off += w;
-        }
-        if (bad)
-            break;
-    }
-    if (r < 0)
-        bad = 1;
-    return bad ? -1 : 0;
 }
 
 /* Write the location record for one file id: {location, fileId}.

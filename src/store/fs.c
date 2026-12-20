@@ -1,5 +1,6 @@
 #define _GNU_SOURCE 1
 #define _DEFAULT_SOURCE 1
+#include "../core/internal.h"
 #include "alldav/dav.h"
 #include "alldav/lock.h"
 #include "alldav/vdir.h"
@@ -984,7 +985,7 @@ static bool clone_unsupported_errno(int e) {
  * 0 unsupported here (caller byte-copies), -1 genuine failure
  * (errno preserved). Zero-length sources are left to the caller:
  * an empty truncation is already the correct result. */
-static int clone_file_fd(int sfd, int dfd) {
+int dav_clone_file_fd(int sfd, int dfd) {
     struct stat st;
     if (fstat(sfd, &st) != 0)
         return -1;
@@ -1066,7 +1067,7 @@ static int copy_file_fd(int spfd, const char *sname, int dpfd, const char *dname
      * ride the same store copy). Unsupported filesystems fall
      * through to the byte loop below on a truncated destination. */
     {
-        int cloned = clone_file_fd(sfd, dfd);
+        int cloned = dav_clone_file_fd(sfd, dfd);
         if (cloned > 0) {
             close(sfd);
             if (close(dfd) != 0)
@@ -1078,7 +1079,7 @@ static int copy_file_fd(int spfd, const char *sname, int dpfd, const char *dname
             close(dfd);
             return -1;
         }
-        /* clone_file_fd left both fds positioned for the byte loop
+        /* dav_clone_file_fd left both fds positioned for the byte loop
          * (source at 0, destination truncated at 0); rewind the
          * source defensively in case a probe moved it. */
         if (lseek(sfd, 0, SEEK_SET) < 0) {
@@ -1087,6 +1088,17 @@ static int copy_file_fd(int spfd, const char *sname, int dpfd, const char *dname
             return -1;
         }
     }
+    int rc = dav_copy_bytes_fd(sfd, dfd);
+    close(sfd);
+    if (close(dfd) != 0)
+        rc = -1;
+    return rc;
+}
+
+/* Byte-copy sfd (at 0) into dfd (truncated, at 0): the fallback
+ * shared by the fs store copy and the Nextcloud version
+ * snapshots. Returns 0 ok, -1 on failure. */
+int dav_copy_bytes_fd(int sfd, int dfd) {
     char buf[65536];
     ssize_t r;
     int bad = 0;
@@ -1106,9 +1118,6 @@ static int copy_file_fd(int spfd, const char *sname, int dpfd, const char *dname
             break;
     }
     if (r < 0)
-        bad = 1;
-    close(sfd);
-    if (close(dfd) != 0)
         bad = 1;
     return bad ? -1 : 0;
 }

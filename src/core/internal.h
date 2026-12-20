@@ -75,4 +75,14 @@ int dav_if_header_wellformed(const char *v);
 dav_err_t dav_report_handle(dav_store_t *store, const dav_request_t *req, dav_response_t *resp,
                             const char *mount);
 
+/* Filesystem clone fast path (fs.c): try to clone sfd's contents
+ * into dfd (already created/truncated, positioned at 0) via a
+ * filesystem reflink. Returns 1 cloned, 0 unsupported here
+ * (caller byte-copies), -1 genuine failure. Zero-length sources
+ * return 0 (an empty truncation is already correct). Also
+ * exposed for tests: the byte-copy loop both call sites share
+ * (sfd rewound, dfd truncated at 0; 0 ok, -1 on failure). */
+int dav_clone_file_fd(int sfd, int dfd);
+int dav_copy_bytes_fd(int sfd, int dfd);
+
 #endif
