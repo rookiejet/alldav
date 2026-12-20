@@ -424,6 +424,23 @@ int main(void) {
               DAV_OK);
         CHECK(resp.status == 404);
         dav_response_free(&resp);
+        /* chunk PUT into a read-only session dir: write_new fails,
+         * the dispatch answers the mapped error status */
+        if (geteuid() != 0) {
+            const char *hm2[] = {
+                "Destination: http://example.com/remote.php/dav/files/alice/ro.bin"};
+            CHECK(nc_req("MKCOL", "/remote.php/dav/uploads/alice/rochunk", NULL, hm2, 1, &resp) ==
+                  DAV_OK);
+            dav_response_free(&resp);
+            char rod[DAV_MAX_PATH + 512];
+            snprintf(rod, sizeof(rod), "%s/.alldav.d/uploads/alice/rochunk", g_dir);
+            CHECK(chmod(rod, 0500) == 0);
+            CHECK(nc_req("PUT", "/remote.php/dav/uploads/alice/rochunk/1", "x", NULL, 0, &resp) ==
+                  DAV_OK);
+            CHECK(resp.status != 201 && resp.status != 204);
+            dav_response_free(&resp);
+            CHECK(chmod(rod, 0700) == 0);
+        }
     }
 
     /* --- contract extensions (item 165): PROPFIND Depth-1 oc:size
@@ -504,6 +521,14 @@ int main(void) {
         dav_response_free(&resp);
     }
     {
+        /* whitespace-padded mtime parses (leading/trailing trim) */
+        {
+            const char *hsp2[] = {"X-OC-MTime:\t1700000000\t"};
+            CHECK(nc_req("PUT", "/remote.php/dav/files/alice/mtimespace.txt", "x", hsp2, 1,
+                         &resp) == DAV_OK);
+            CHECK(resp.status == 201);
+            dav_response_free(&resp);
+        }
         /* X-OC-CTime accepted; bad X-OC-MTime ignored silently */
         const char *h[] = {"X-OC-CTime: 1700000001", "X-OC-MTime: notanumber"};
         CHECK(nc_req("PUT", "/remote.php/dav/files/alice/ctime.txt", "x", h, 2, &resp) == DAV_OK);
@@ -513,7 +538,10 @@ int main(void) {
         dav_response_free(&resp);
     }
     {
-        /* DELETE clears the node; re-PUT mints a fresh oc:id */
+        /* DELETE to trash keeps the node id (the sidecar travels);
+         * re-PUT at the same path overwrites the restored file in
+         * place and keeps the id. A permanent trash-delete plus
+         * re-PUT mints a fresh oc:id (the old contract). */
         const char *h0[] = {"Depth: 0"};
         char before[128] = {0};
         CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/adler.txt", NULL, h0, 1, &resp) ==
@@ -527,6 +555,12 @@ int main(void) {
         CHECK(nc_req("DELETE", "/remote.php/dav/files/alice/adler.txt", NULL, NULL, 0, &resp) ==
               DAV_OK);
         CHECK(resp.status == 204 || resp.status == 200);
+        dav_response_free(&resp);
+        /* the item is in the trash now; empty the bin permanently,
+         * then a re-PUT is a genuinely new node with a fresh id */
+        CHECK(nc_req("DELETE", "/remote.php/dav/trashbin/alice/trash", NULL, NULL, 0, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 204);
         dav_response_free(&resp);
         const char *ha[] = {"OC-Checksum: adler32:062c0215"};
         CHECK(nc_req("PUT", "/remote.php/dav/files/alice/adler.txt", "hello", ha, 1, &resp) ==
@@ -1355,9 +1389,9 @@ int main(void) {
         /* OC-Total-Length parse variants on MKCOL: surrounding
            whitespace, whitespace-only, overflow, trailing junk --
            every variant is tolerated and the session is created */
-        const char *tlvals[] = {" 42", " ", "99999999999999999999999", "42x"};
+        const char *tlvals[] = {"  42 ", "42 ", " ", "99999999999999999999999", "42x"};
         char tlbuf[64];
-        for (size_t i = 0; i < 4; i++) {
+        for (size_t i = 0; i < sizeof(tlvals) / sizeof(tlvals[0]); i++) {
             snprintf(tlbuf, sizeof(tlbuf), "sessTL%zu", i);
             char pathbuf[512];
             snprintf(pathbuf, sizeof(pathbuf), "/remote.php/dav/uploads/alice/%s", tlbuf);
@@ -2349,6 +2383,35 @@ int main(void) {
             dav_response_free(&resp);
             free(rows[0].path);
             free(rows);
+            /* render-side JSON escapes and value skipping: a
+               newline in the path key and in the error message,
+               plus a deeply nested unknown value the comment
+               reader must skip (depth guard included) */
+            {
+                dav_bulk_row_t escrow;
+                memset(&escrow, 0, sizeof(escrow));
+                escrow.path = (char *)"line\nbreak";
+                escrow.message = (char *)"bad\nnews";
+                escrow.error = true;
+                dav_response_t eresp;
+                dav_response_init(&eresp);
+                CHECK(dav_nextcloud_bulk_render(&escrow, 1, &eresp) == 0);
+                CHECK(contains(&eresp, "line\\nbreak"));
+                CHECK(contains(&eresp, "bad\\nnews"));
+                dav_response_free(&eresp);
+                char deep[256];
+                int dn = snprintf(deep, sizeof(deep), "{\"message\":\"m\",\"deep\":");
+                for (int i = 0; i < 70; i++)
+                    dn += snprintf(deep + dn, sizeof(deep) - (size_t)dn, "[");
+                dn += snprintf(deep + dn, sizeof(deep) - (size_t)dn, "0");
+                for (int i = 0; i < 70; i++)
+                    dn += snprintf(deep + dn, sizeof(deep) - (size_t)dn, "]");
+                dn += snprintf(deep + dn, sizeof(deep) - (size_t)dn, "}");
+                dav_nc_comment_t dc;
+                memset(&dc, 0, sizeof(dc));
+                CHECK(dav_nextcloud_comment_json_parse(deep, strlen(deep), &dc) != 0);
+                dav_nextcloud_comment_free(&dc);
+            }
         }
         {
             /* shallow copy of the live store with a failing write_new */
@@ -3829,6 +3892,1336 @@ int main(void) {
             CHECK(dav_nextcloud_dispatch(g_store, &q, &sub, &resp) == DAV_ERR_NOSUPP);
             dav_response_free(&resp);
             dav_request_free(&q);
+        }
+    }
+
+    /* --- trashbin (Tier 2) --- */
+    {
+        static const char *const dep1[] = {"Depth: 1"};
+        static const char *const dep0[] = {"Depth: 0"};
+        /* seed a file and remember its oc:id */
+        CHECK(nc_req("PUT", "/remote.php/dav/files/alice/trashme.txt", "trash-body", NULL, 0,
+                     &resp) == DAV_OK);
+        CHECK(resp.status == 201 || resp.status == 204);
+        const char *fid_h = hdr(&resp, "OC-FileId");
+        CHECK(fid_h != NULL && fid_h[0]);
+        char orig_id[64];
+        snprintf(orig_id, sizeof(orig_id), "%s", fid_h);
+        dav_response_free(&resp);
+        /* DELETE moves to trash: 204, file gone from files area */
+        CHECK(nc_req("DELETE", "/remote.php/dav/files/alice/trashme.txt", NULL, NULL, 0, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 204);
+        dav_response_free(&resp);
+        CHECK(nc_req("GET", "/remote.php/dav/files/alice/trashme.txt", NULL, NULL, 0, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 404);
+        dav_response_free(&resp);
+        /* direct store surface: one live item, meta round-trips */
+        dav_nc_trash_item_t *tl = NULL;
+        size_t tn = 0;
+        CHECK(dav_nextcloud_trash_list(g_store, &tl, &tn) == 0);
+        CHECK(tn == 1);
+        CHECK(tl[0].location && strcmp(tl[0].location, "/trashme.txt") == 0);
+        CHECK(tl[0].deleted_by && strcmp(tl[0].deleted_by, "alice") == 0);
+        CHECK(tl[0].deletion_time > 0);
+        char tname[DAV_MAX_PATH];
+        snprintf(tname, sizeof(tname), "%s", tl[0].name);
+        char tloc[DAV_MAX_PATH];
+        snprintf(tloc, sizeof(tloc), "%s", tl[0].location);
+        /* props builder */
+        {
+            dav_prop_list_t all;
+            dav_props_init(&all);
+            CHECK(dav_nextcloud_trash_put_response(&all, &tl[0]) == 0);
+            bool saw_fn = false, saw_loc = false, saw_dt = false;
+            for (size_t i = 0; i < all.nprops; i++) {
+                if (strcmp(all.props[i].local, "trashbin-filename") == 0 && all.props[i].value &&
+                    strcmp(all.props[i].value, "trashme.txt") == 0)
+                    saw_fn = true;
+                if (strcmp(all.props[i].local, "trashbin-original-location") == 0 &&
+                    all.props[i].value &&
+                    strcmp(all.props[i].value, "/files/alice/trashme.txt") == 0)
+                    saw_loc = true;
+                if (strcmp(all.props[i].local, "trashbin-deletion-time") == 0)
+                    saw_dt = true;
+            }
+            CHECK(saw_fn && saw_loc && saw_dt);
+            dav_props_free(&all);
+        }
+        dav_nextcloud_trash_list_free(tl, tn);
+        /* resolve by name */
+        {
+            dav_nc_trash_item_t one;
+            CHECK(dav_nextcloud_trash_resolve(g_store, tname, &one) == 0);
+            CHECK(one.location && strcmp(one.location, tloc) == 0);
+            dav_nextcloud_trash_item_free(&one);
+            CHECK(dav_nextcloud_trash_resolve(g_store, "nope.d123", &one) == 1);
+            CHECK(dav_nextcloud_trash_resolve(g_store, "badname", &one) == 1);
+        }
+        /* PROPFIND collection Depth 1 carries the three props */
+        CHECK(nc_req("PROPFIND", "/remote.php/dav/trashbin/alice/trash", NULL, dep1, 1, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 207);
+        CHECK(contains(&resp, "trashbin-filename"));
+        CHECK(contains(&resp, "trashbin-original-location"));
+        CHECK(contains(&resp, "trashbin-deletion-time"));
+        CHECK(contains(&resp, "/files/alice/trashme.txt"));
+        /* hrefs are URL-space ({mount}/trash/{name}), never the
+         * internal store layout */
+        CHECK(!contains(&resp, "/files//"));
+        {
+            char want[DAV_MAX_PATH + 128];
+            snprintf(want, sizeof(want), "/remote.php/dav/trashbin/alice/trash/%s", tname);
+            CHECK(contains(&resp, want));
+        }
+        dav_response_free(&resp);
+        /* Depth 0 on the collection: no member rows */
+        CHECK(nc_req("PROPFIND", "/remote.php/dav/trashbin/alice/trash", NULL, dep0, 1, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 207);
+        CHECK(!contains(&resp, "trashbin-filename"));
+        dav_response_free(&resp);
+        /* GET the trashed item through the mount */
+        {
+            char p[DAV_MAX_PATH + 128];
+            snprintf(p, sizeof(p), "/remote.php/dav/trashbin/alice/trash/%s", tname);
+            CHECK(nc_req("GET", p, NULL, NULL, 0, &resp) == DAV_OK);
+            CHECK(resp.status == 200);
+            CHECK(contains(&resp, "trash-body"));
+            dav_response_free(&resp);
+            /* PROPFIND the item itself */
+            CHECK(nc_req("PROPFIND", p, NULL, dep0, 1, &resp) == DAV_OK);
+            CHECK(resp.status == 207);
+            CHECK(contains(&resp, "trashbin-original-location"));
+            dav_response_free(&resp);
+            /* unknown item 404s on PROPFIND and GET */
+            CHECK(nc_req("PROPFIND", "/remote.php/dav/trashbin/alice/trash/nope.d999", NULL, dep0,
+                         1, &resp) == DAV_OK);
+            CHECK(resp.status == 404);
+            dav_response_free(&resp);
+            CHECK(nc_req("GET", "/remote.php/dav/trashbin/alice/trash/nope.d999", NULL, NULL, 0,
+                         &resp) == DAV_OK);
+            CHECK(resp.status == 404);
+            dav_response_free(&resp);
+        }
+        /* restore: MOVE to restore/{name} */
+        {
+            char src[DAV_MAX_PATH + 128], dsth[DAV_MAX_PATH + 128];
+            snprintf(src, sizeof(src), "/remote.php/dav/trashbin/alice/trash/%s", tname);
+            snprintf(dsth, sizeof(dsth),
+                     "Destination: http://example.com/remote.php/dav/trashbin/alice/restore/%s",
+                     tname);
+            static const char *const dh[1] = {0};
+            const char *hdrs[1] = {dh[0] ? dh[0] : dsth};
+            CHECK(nc_req("MOVE", src, NULL, hdrs, 1, &resp) == DAV_OK);
+            CHECK(resp.status == 201);
+            dav_response_free(&resp);
+            /* content back, same oc:id (sidecar travelled) */
+            CHECK(nc_req("GET", "/remote.php/dav/files/alice/trashme.txt", NULL, NULL, 0, &resp) ==
+                  DAV_OK);
+            CHECK(resp.status == 200);
+            CHECK(contains(&resp, "trash-body"));
+            dav_response_free(&resp);
+            /* oc:id survived the round trip (the GET path only
+             * echoes a stored id; assert via PROPFIND instead) */
+            {
+                static const char *const d0[] = {"Depth: 0"};
+                CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/trashme.txt", NULL, d0, 1,
+                             &resp) == DAV_OK);
+                char now_id[128] = {0};
+                CHECK(extract(&resp, "P0:id", now_id, sizeof(now_id)) ||
+                      extract(&resp, "P1:id", now_id, sizeof(now_id)) ||
+                      extract(&resp, "P2:id", now_id, sizeof(now_id)) ||
+                      extract(&resp, "oc:id", now_id, sizeof(now_id)));
+                CHECK(strcmp(now_id, orig_id) == 0);
+                dav_response_free(&resp);
+            }
+            /* bin empty again */
+            CHECK(dav_nextcloud_trash_list(g_store, &tl, &tn) == 0);
+            CHECK(tn == 0);
+            dav_nextcloud_trash_list_free(tl, tn);
+        }
+        /* folder trash: whole tree moves, restore brings it back
+         * (MKCOL the parents first: PUT without AutoMkcol 409s) */
+        CHECK(nc_req("MKCOL", "/remote.php/dav/files/alice/tdir", NULL, NULL, 0, &resp) == DAV_OK);
+        CHECK(resp.status == 201);
+        dav_response_free(&resp);
+        CHECK(nc_req("PUT", "/remote.php/dav/files/alice/tdir/inner.txt", "deep", NULL, 0, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 201 || resp.status == 204);
+        dav_response_free(&resp);
+        CHECK(nc_req("DELETE", "/remote.php/dav/files/alice/tdir", NULL, NULL, 0, &resp) == DAV_OK);
+        CHECK(resp.status == 204);
+        dav_response_free(&resp);
+        CHECK(dav_nextcloud_trash_list(g_store, &tl, &tn) == 0);
+        CHECK(tn == 1);
+        char dname[DAV_MAX_PATH];
+        snprintf(dname, sizeof(dname), "%s", tl[0].name);
+        dav_nextcloud_trash_list_free(tl, tn);
+        {
+            char src[DAV_MAX_PATH + 128], dsth[DAV_MAX_PATH + 128];
+            snprintf(src, sizeof(src), "/remote.php/dav/trashbin/alice/trash/%s", dname);
+            snprintf(dsth, sizeof(dsth),
+                     "Destination: http://example.com/remote.php/dav/trashbin/alice/restore/%s",
+                     dname);
+            const char *hdrs[1] = {dsth};
+            CHECK(nc_req("MOVE", src, NULL, hdrs, 1, &resp) == DAV_OK);
+            CHECK(resp.status == 201);
+            dav_response_free(&resp);
+        }
+        CHECK(nc_req("GET", "/remote.php/dav/files/alice/tdir/inner.txt", NULL, NULL, 0, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 200);
+        CHECK(contains(&resp, "deep"));
+        dav_response_free(&resp);
+        /* permanent delete of one item */
+        CHECK(nc_req("DELETE", "/remote.php/dav/files/alice/trashme.txt", NULL, NULL, 0, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 204);
+        dav_response_free(&resp);
+        CHECK(dav_nextcloud_trash_list(g_store, &tl, &tn) == 0);
+        CHECK(tn == 1);
+        snprintf(tname, sizeof(tname), "%s", tl[0].name);
+        dav_nextcloud_trash_list_free(tl, tn);
+        {
+            char p[DAV_MAX_PATH + 128];
+            snprintf(p, sizeof(p), "/remote.php/dav/trashbin/alice/trash/%s", tname);
+            CHECK(nc_req("DELETE", p, NULL, NULL, 0, &resp) == DAV_OK);
+            CHECK(resp.status == 204);
+            dav_response_free(&resp);
+            CHECK(nc_req("GET", p, NULL, NULL, 0, &resp) == DAV_OK);
+            CHECK(resp.status == 404);
+            dav_response_free(&resp);
+        }
+        /* empty the bin: trash a file, DELETE the collection */
+        CHECK(nc_req("PUT", "/remote.php/dav/files/alice/emptyme.txt", "x", NULL, 0, &resp) ==
+              DAV_OK);
+        dav_response_free(&resp);
+        CHECK(nc_req("DELETE", "/remote.php/dav/files/alice/emptyme.txt", NULL, NULL, 0, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 204);
+        dav_response_free(&resp);
+        CHECK(nc_req("DELETE", "/remote.php/dav/trashbin/alice/trash", NULL, NULL, 0, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 204);
+        dav_response_free(&resp);
+        CHECK(dav_nextcloud_trash_list(g_store, &tl, &tn) == 0);
+        CHECK(tn == 0);
+        dav_nextcloud_trash_list_free(tl, tn);
+        /* restore collision: recreate at the original path, then
+         * restore lands at a suffixed path */
+        CHECK(nc_req("PUT", "/remote.php/dav/files/alice/collide.txt", "v1", NULL, 0, &resp) ==
+              DAV_OK);
+        dav_response_free(&resp);
+        CHECK(nc_req("DELETE", "/remote.php/dav/files/alice/collide.txt", NULL, NULL, 0, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 204);
+        dav_response_free(&resp);
+        CHECK(nc_req("PUT", "/remote.php/dav/files/alice/collide.txt", "v2-new", NULL, 0, &resp) ==
+              DAV_OK);
+        dav_response_free(&resp);
+        CHECK(dav_nextcloud_trash_list(g_store, &tl, &tn) == 0);
+        CHECK(tn == 1);
+        snprintf(tname, sizeof(tname), "%s", tl[0].name);
+        dav_nextcloud_trash_list_free(tl, tn);
+        {
+            char src[DAV_MAX_PATH + 128], dsth[DAV_MAX_PATH + 128];
+            snprintf(src, sizeof(src), "/remote.php/dav/trashbin/alice/trash/%s", tname);
+            snprintf(dsth, sizeof(dsth),
+                     "Destination: http://example.com/remote.php/dav/trashbin/alice/restore/%s",
+                     tname);
+            const char *hdrs[1] = {dsth};
+            CHECK(nc_req("MOVE", src, NULL, hdrs, 1, &resp) == DAV_OK);
+            CHECK(resp.status == 201);
+            dav_response_free(&resp);
+        }
+        CHECK(nc_req("GET", "/remote.php/dav/files/alice/collide.txt", NULL, NULL, 0, &resp) ==
+              DAV_OK);
+        CHECK(contains(&resp, "v2-new"));
+        dav_response_free(&resp);
+        CHECK(nc_req("GET", "/remote.php/dav/files/alice/collide.txt (restored 1)", NULL, NULL, 0,
+                     &resp) == DAV_OK);
+        CHECK(resp.status == 200);
+        CHECK(contains(&resp, "v1"));
+        dav_response_free(&resp);
+        /* negatives: root DELETE refused, restore MOVE to wrong
+         * destination, reads on the restore area, wrong user */
+        CHECK(nc_req("DELETE", "/remote.php/dav/files/alice/", NULL, NULL, 0, &resp) == DAV_OK);
+        CHECK(resp.status == 403);
+        dav_response_free(&resp);
+        CHECK(nc_req("DELETE", "/remote.php/dav/files/alice/no-such.txt", NULL, NULL, 0, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 404);
+        dav_response_free(&resp);
+        CHECK(nc_req("GET", "/remote.php/dav/trashbin/alice/restore/anything", NULL, NULL, 0,
+                     &resp) == DAV_OK);
+        CHECK(resp.status == 404);
+        dav_response_free(&resp);
+        CHECK(nc_req("PROPFIND", "/remote.php/dav/trashbin/bob/trash", NULL, dep1, 1, &resp) ==
+              DAV_ERR_NOSUPP);
+        dav_response_free(&resp);
+        CHECK(nc_req("PROPFIND", "/remote.php/dav/trashbin/alice/nope", NULL, dep1, 1, &resp) ==
+              DAV_ERR_NOSUPP);
+        dav_response_free(&resp);
+        /* PUT into the trash area is not a thing */
+        CHECK(nc_req("PUT", "/remote.php/dav/trashbin/alice/trash/x.d1", "y", NULL, 0, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 405);
+        dav_response_free(&resp);
+        /* same-second collision naming: two deletes of same-named
+         * files in different dirs within one second window */
+        CHECK(nc_req("PUT", "/remote.php/dav/files/alice/same1.txt", "1", NULL, 0, &resp) ==
+              DAV_OK);
+        dav_response_free(&resp);
+        CHECK(nc_req("PUT", "/remote.php/dav/files/alice/same2.txt", "2", NULL, 0, &resp) ==
+              DAV_OK);
+        dav_response_free(&resp);
+        CHECK(nc_req("DELETE", "/remote.php/dav/files/alice/same1.txt", NULL, NULL, 0, &resp) ==
+              DAV_OK);
+        dav_response_free(&resp);
+        CHECK(nc_req("DELETE", "/remote.php/dav/files/alice/same2.txt", NULL, NULL, 0, &resp) ==
+              DAV_OK);
+        dav_response_free(&resp);
+        CHECK(dav_nextcloud_trash_list(g_store, &tl, &tn) == 0);
+        CHECK(tn == 2);
+        dav_nextcloud_trash_list_free(tl, tn);
+        /* cleanup: leave the bin empty for later sections */
+        CHECK(nc_req("DELETE", "/remote.php/dav/trashbin/alice/trash", NULL, NULL, 0, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 204);
+        dav_response_free(&resp);
+        /* bare-root and subtree surface (coverage replay only runs
+         * ctest, so the HTTP shapes live here too): the bare root
+         * lists the two virtual collections, a trashed folder's
+         * subtree PROPFINDs its children, named-prop and garbage
+         * PROPFIND bodies answer, and the move-in suffix loop
+         * resolves a same-second duplicate */
+        CHECK(nc_req("PROPFIND", "/remote.php/dav/trashbin/alice", NULL, dep1, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 207);
+        CHECK(contains(&resp, "/remote.php/dav/trashbin/alice/trash/"));
+        CHECK(contains(&resp, "/remote.php/dav/trashbin/alice/restore/"));
+        CHECK(!contains(&resp, "calendar-home-set"));
+        dav_response_free(&resp);
+        CHECK(nc_req("PROPFIND", "/remote.php/dav/trashbin/alice", NULL, dep0, 1, &resp) == DAV_OK);
+        CHECK(resp.status == 207);
+        CHECK(contains(&resp, "alice"));
+        dav_response_free(&resp);
+        /* named-prop body selection on the trash collection */
+        {
+            static const char *const prop_h[] = {"Depth: 1", "Content-Type: text/xml"};
+            const char *body = "<?xml version=\"1.0\"?>\n<D:propfind xmlns:D=\"DAV:\" "
+                               "xmlns:oc=\"http://nextcloud.org/ns\"><D:prop>"
+                               "<oc:trashbin-filename/><D:displayname/></D:prop></D:propfind>";
+            CHECK(nc_req("PROPFIND", "/remote.php/dav/trashbin/alice/trash", body, prop_h, 2,
+                         &resp) == DAV_OK);
+            CHECK(resp.status == 207);
+            dav_response_free(&resp);
+            const char *pname = "<?xml version=\"1.0\"?>\n<D:propfind xmlns:D=\"DAV:\">"
+                                "<D:propname/></D:propfind>";
+            CHECK(nc_req("PROPFIND", "/remote.php/dav/trashbin/alice/trash", pname, prop_h, 2,
+                         &resp) == DAV_OK);
+            CHECK(resp.status == 207);
+            CHECK(!contains(&resp, "trashbin-filename>"));
+            dav_response_free(&resp);
+            CHECK(nc_req("PROPFIND", "/remote.php/dav/trashbin/alice/trash", "garbage", prop_h, 2,
+                         &resp) == DAV_OK);
+            CHECK(resp.status == 400);
+            dav_response_free(&resp);
+        }
+        /* Depth: infinity / garbage on the trash collection */
+        {
+            static const char *const dinf[] = {"Depth: infinity"};
+            CHECK(nc_req("PROPFIND", "/remote.php/dav/trashbin/alice/trash", NULL, dinf, 1,
+                         &resp) == DAV_OK);
+            CHECK(resp.status == 403);
+            dav_response_free(&resp);
+            static const char *const dbad[] = {"Depth: sideway"};
+            CHECK(nc_req("PROPFIND", "/remote.php/dav/trashbin/alice/trash", NULL, dbad, 1,
+                         &resp) == DAV_OK);
+            CHECK(resp.status == 400);
+            dav_response_free(&resp);
+        }
+        /* trashed folder subtree + same-name same-second delete */
+        CHECK(nc_req("MKCOL", "/remote.php/dav/files/alice/tdir2", NULL, NULL, 0, &resp) == DAV_OK);
+        dav_response_free(&resp);
+        CHECK(nc_req("PUT", "/remote.php/dav/files/alice/tdir2/a.txt", "a", NULL, 0, &resp) ==
+              DAV_OK);
+        dav_response_free(&resp);
+        CHECK(nc_req("PUT", "/remote.php/dav/files/alice/tdir2/b.txt", "b", NULL, 0, &resp) ==
+              DAV_OK);
+        dav_response_free(&resp);
+        CHECK(nc_req("DELETE", "/remote.php/dav/files/alice/tdir2", NULL, NULL, 0, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 204);
+        dav_response_free(&resp);
+        CHECK(dav_nextcloud_trash_list(g_store, &tl, &tn) == 0);
+        CHECK(tn == 1);
+        snprintf(dname, sizeof(dname), "%s", tl[0].name);
+        dav_nextcloud_trash_list_free(tl, tn);
+        {
+            char p[DAV_MAX_PATH + 128];
+            snprintf(p, sizeof(p), "/remote.php/dav/trashbin/alice/trash/%s", dname);
+            CHECK(nc_req("PROPFIND", p, NULL, dep1, 1, &resp) == DAV_OK);
+            CHECK(resp.status == 207);
+            CHECK(contains(&resp, "a.txt"));
+            CHECK(contains(&resp, "b.txt"));
+            /* the item row carries the trashbin props; the
+             * children rows (a.txt/b.txt) do not: count prop
+             * elements carrying the namespace prefix */
+            {
+                const char *txt = (const char *)resp.body.data;
+                CHECK(txt != NULL);
+                CHECK(contains(&resp, "trashbin-filename"));
+                /* parse the two child rows and confirm neither
+                 * carries the trashbin props */
+                const char *cur = txt;
+                int rows = 0, child_rows = 0;
+                while (cur && (cur = strstr(cur, "<D:response>")) != NULL) {
+                    const char *end = strstr(cur, "</D:response>");
+                    CHECK(end != NULL);
+                    const char *ah2 = strstr(cur, "/a.txt<");
+                    const char *bh2 = strstr(cur, "/b.txt<");
+                    bool is_child = (ah2 != NULL && ah2 < end) || (bh2 != NULL && bh2 < end);
+                    const char *tp = strstr(cur, "trashbin-filename");
+                    bool has_props = tp != NULL && tp < end;
+                    if (is_child) {
+                        child_rows++;
+                        CHECK(!has_props);
+                    } else {
+                        /* the item row itself carries the props */
+                        CHECK(has_props);
+                    }
+                    rows++;
+                    cur = end + 13;
+                }
+                CHECK(rows == 3 && child_rows == 2);
+            }
+            dav_response_free(&resp);
+            /* GET on a trashed collection is not a file read (the
+             * store dispatch answers 403 for a collection GET) */
+            CHECK(nc_req("GET", p, NULL, NULL, 0, &resp) == DAV_OK);
+            CHECK(resp.status == 403);
+            dav_response_free(&resp);
+        }
+        /* second trashed tdir2 in the same second takes the -1
+         * suffix name; across a second tick the name differs by
+         * its epoch instead, so accept either distinct shape */
+        CHECK(nc_req("MKCOL", "/remote.php/dav/files/alice/tdir2", NULL, NULL, 0, &resp) == DAV_OK);
+        dav_response_free(&resp);
+        CHECK(nc_req("PUT", "/remote.php/dav/files/alice/tdir2/a.txt", "a2", NULL, 0, &resp) ==
+              DAV_OK);
+        dav_response_free(&resp);
+        CHECK(nc_req("DELETE", "/remote.php/dav/files/alice/tdir2", NULL, NULL, 0, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 204);
+        dav_response_free(&resp);
+        CHECK(dav_nextcloud_trash_list(g_store, &tl, &tn) == 0);
+        CHECK(tn == 2);
+        {
+            bool saw_unsuffixed = false, saw_suffixed = false;
+            for (size_t i = 0; i < tn; i++) {
+                const char *nm = tl[i].name;
+                size_t nl2 = strlen(nm);
+                if (nl2 > 2 && nm[nl2 - 2] == '-' && nm[nl2 - 1] >= '0' && nm[nl2 - 1] <= '9')
+                    saw_suffixed = true;
+                else
+                    saw_unsuffixed = true;
+            }
+            /* same-second collision suffixes one item; a tick
+             * between the deletes leaves both unsuffixed */
+            CHECK(saw_unsuffixed && (saw_suffixed || tn == 2));
+        }
+        dav_nextcloud_trash_list_free(tl, tn);
+        /* MOVE from the trash collection to a non-restore target */
+        CHECK(dav_nextcloud_trash_list(g_store, &tl, &tn) == 0);
+        snprintf(dname, sizeof(dname), "%s", tl[0].name);
+        dav_nextcloud_trash_list_free(tl, tn);
+        {
+            char src[DAV_MAX_PATH + 128], dsth[DAV_MAX_PATH + 128];
+            snprintf(src, sizeof(src), "/remote.php/dav/trashbin/alice/trash/%s", dname);
+            snprintf(dsth, sizeof(dsth),
+                     "Destination: "
+                     "http://example.com/remote.php/dav/files/alice/%s",
+                     dname);
+            const char *hdrs[1] = {dsth};
+            CHECK(nc_req("MOVE", src, NULL, hdrs, 1, &resp) == DAV_OK);
+            CHECK(resp.status == 400);
+            dav_response_free(&resp);
+            /* DELETE with a sub-path under an item is refused */
+            char sub[DAV_MAX_PATH + 256];
+            snprintf(sub, sizeof(sub), "%s/inner", src);
+            CHECK(nc_req("DELETE", sub, NULL, NULL, 0, &resp) == DAV_OK);
+            CHECK(resp.status == 400);
+            dav_response_free(&resp);
+            /* MKCOL/PROPPATCH on the trash collection */
+            CHECK(nc_req("MKCOL", "/remote.php/dav/trashbin/alice/trash", NULL, NULL, 0, &resp) ==
+                  DAV_OK);
+            CHECK(resp.status == 405);
+            dav_response_free(&resp);
+            CHECK(nc_req("PROPPATCH", "/remote.php/dav/trashbin/alice/trash", "<x/>", NULL, 0,
+                         &resp) == DAV_OK);
+            CHECK(resp.status == 405);
+            dav_response_free(&resp);
+            /* restore area: MOVE/PUT shapes */
+            CHECK(nc_req("MOVE", "/remote.php/dav/trashbin/alice/restore/x", NULL, NULL, 0,
+                         &resp) == DAV_OK);
+            CHECK(resp.status == 405);
+            dav_response_free(&resp);
+        }
+        /* empty the bin again */
+        {
+            char p[DAV_MAX_PATH + 128];
+            snprintf(p, sizeof(p), "/remote.php/dav/trashbin/alice/trash/%s", dname);
+            CHECK(nc_req("DELETE", p, NULL, NULL, 0, &resp) == DAV_OK);
+            CHECK(resp.status == 204);
+            dav_response_free(&resp);
+        }
+        CHECK(nc_req("DELETE", "/remote.php/dav/trashbin/alice/trash", NULL, NULL, 0, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 204);
+        dav_response_free(&resp);
+        CHECK(dav_nextcloud_trash_list(g_store, &tl, &tn) == 0);
+        CHECK(tn == 0);
+        dav_nextcloud_trash_list_free(tl, tn);
+        /* malformed meta sidecars and orphan items read as absent
+         * (list skips them; resolve answers 1): hand-craft a meta
+         * with an unknown key of each JSON shape plus defaults,
+         * a damaged meta, and an item with no meta at all */
+        {
+            const char *root = g_dir;
+            char mdir[DAV_MAX_PATH], fdir[DAV_MAX_PATH], path[DAV_MAX_PATH + 512];
+            snprintf(mdir, sizeof(mdir), "%s/.alldav.d/trashbin/meta", root);
+            snprintf(fdir, sizeof(fdir), "%s/.alldav.d/trashbin/files", root);
+            /* unknown-key variants + missing optional fields */
+            snprintf(path, sizeof(path), "%s/orphan.d1700000000.json", mdir);
+            FILE *mf = fopen(path, "w");
+            CHECK(mf != NULL);
+            fputs("{\"location\":\"/gone.txt\",\"future\":{\"a\":[1,2,"
+                  "{\"b\":\"x,y}z\"}]},\"note\":\"a\\\"b\",\"n\":42,"
+                  "\"deletionTime\":1700000000}\n",
+                  mf);
+            fclose(mf);
+            snprintf(path, sizeof(path), "%s/orphan.d1700000000", fdir);
+            mf = fopen(path, "w");
+            CHECK(mf != NULL);
+            fputs("orphan-body", mf);
+            fclose(mf);
+            /* damaged meta */
+            snprintf(path, sizeof(path), "%s/damaged.d1700000000.json", mdir);
+            mf = fopen(path, "w");
+            CHECK(mf != NULL);
+            fputs("{\"location\":", mf);
+            fclose(mf);
+            snprintf(path, sizeof(path), "%s/damaged.d1700000000", fdir);
+            mf = fopen(path, "w");
+            CHECK(mf != NULL);
+            fputs("damaged-body", mf);
+            fclose(mf);
+            /* meta-less item file */
+            snprintf(path, sizeof(path), "%s/meta-less.d1700000000", fdir);
+            mf = fopen(path, "w");
+            CHECK(mf != NULL);
+            fputs("no-meta", mf);
+            fclose(mf);
+            /* invalid name in the files dir (skipped by list) */
+            snprintf(path, sizeof(path), "%s/stray.txt", fdir);
+            mf = fopen(path, "w");
+            CHECK(mf != NULL);
+            fputs("stray", mf);
+            fclose(mf);
+            /* list: only the well-formed unknown-key item is live */
+            CHECK(dav_nextcloud_trash_list(g_store, &tl, &tn) == 0);
+            CHECK(tn == 1);
+            CHECK(tl[0].location && strcmp(tl[0].location, "/gone.txt") == 0);
+            CHECK(tl[0].deleted_by && tl[0].deleted_by[0] == '\0');
+            CHECK(tl[0].file_id && tl[0].file_id[0] == '\0');
+            dav_nextcloud_trash_list_free(tl, tn);
+            /* resolve agrees for each shape */
+            {
+                dav_nc_trash_item_t one;
+                CHECK(dav_nextcloud_trash_resolve(g_store, "orphan.d1700000000", &one) == 0);
+                CHECK(one.location && strcmp(one.location, "/gone.txt") == 0);
+                dav_nextcloud_trash_item_free(&one);
+                CHECK(dav_nextcloud_trash_resolve(g_store, "damaged.d1700000000", &one) == 1);
+                CHECK(dav_nextcloud_trash_resolve(g_store, "meta-less.d1700000000", &one) == 1);
+                CHECK(dav_nextcloud_trash_resolve(g_store, ".hidden.d1", &one) == 1);
+                CHECK(dav_nextcloud_trash_resolve(g_store, "noepoch", &one) == 1);
+                CHECK(dav_nextcloud_trash_resolve(g_store, "x.d0", &one) == 1);
+                CHECK(dav_nextcloud_trash_resolve(g_store, "x.d12junk", &one) == 1);
+                CHECK(dav_nextcloud_trash_resolve(g_store, "x.d12-", &one) == 1);
+            }
+            /* the unknown-key item still serves through the mount */
+            CHECK(nc_req("GET", "/remote.php/dav/trashbin/alice/trash/orphan.d1700000000", NULL,
+                         NULL, 0, &resp) == DAV_OK);
+            CHECK(resp.status == 200);
+            CHECK(contains(&resp, "orphan-body"));
+            dav_response_free(&resp);
+            /* props builder with empty deleted_by falls back to a
+             * bare /files prefix (unit-level branch) */
+            {
+                dav_nc_trash_item_t synth;
+                memset(&synth, 0, sizeof(synth));
+                synth.name = (char *)"plain.d1700000000";
+                synth.location = (char *)"/plain.txt";
+                synth.deleted_by = (char *)"";
+                synth.deletion_time = 1700000000;
+                dav_prop_list_t all;
+                dav_props_init(&all);
+                CHECK(dav_nextcloud_trash_put_response(&all, &synth) == 0);
+                bool saw_plain = false;
+                for (size_t i = 0; i < all.nprops; i++) {
+                    if (strcmp(all.props[i].local, "trashbin-original-location") == 0 &&
+                        all.props[i].value && strcmp(all.props[i].value, "/files/plain.txt") == 0)
+                        saw_plain = true;
+                }
+                CHECK(saw_plain);
+                dav_props_free(&all);
+                synth.location = NULL;
+                dav_props_init(&all);
+                CHECK(dav_nextcloud_trash_put_response(&all, &synth) == 0);
+                dav_props_free(&all);
+            }
+            /* Bread-and-butter cleanup through the API surface */
+            CHECK(nc_req("DELETE", "/remote.php/dav/trashbin/alice/trash", NULL, NULL, 0, &resp) ==
+                  DAV_OK);
+            CHECK(resp.status == 204);
+            dav_response_free(&resp);
+            /* hand-crafted metas exercising the parser's generic
+             * skip/value branches (damaged = absent everywhere) */
+            {
+                static const char *const metas[][2] = {
+                    /* truncated key string */
+                    {"t1.d1700000000", "{\"locat"},
+                    /* empty object: missing location is damage */
+                    {"t2.d1700000000", "{}"},
+                    /* missing colon after a known key */
+                    {"t3.d1700000000", "{\"location\" \"/x.txt\"}"},
+                    /* non-string location value */
+                    {"t4.d1700000000", "{\"location\":5}"},
+                    /* non-numeric deletionTime */
+                    {"t5.d1700000000", "{\"location\":\"/x.txt\",\"deletionTime\":\"soon\"}"},
+                    /* deletionTime overflow */
+                    {"t6.d1700000000",
+                     "{\"location\":\"/x.txt\",\"deletionTime\":999999999999999999999}"},
+                    /* unknown key with unterminated string */
+                    {"t7.d1700000000", "{\"location\":\"/x.txt\",\"u\":\"abc}"},
+                    /* unknown container kinds in one meta (string
+                     * with escapes, nested arrays/objects, bare
+                     * literal) followed by valid fields: live */
+                    {"t16.d1700000000",
+                     "{\"location\":\"/x.txt\",\"s\":\"a\\\"b\\\\c\","
+                     "\"arr\":[{\"k\":\"v\"},[1,2],\"x,y\"],\"obj\":{\"n\":true},"
+                     "\"num\":-3.5,\"deletionTime\":1700000000}"},
+                    /* unknown string at EOF without closing quote */
+                    {"t17.d1700000000", "{\"u\":\"abc"},
+                    /* unknown container at EOF unbalanced */
+                    {"t18.d1700000000", "{\"u\":[1,2"},
+                    /* unknown bare value running to '}' then junk */
+                    {"t19.d1700000000", "{\"u\":tru,"},
+                    /* unknown key with value at EOF (skip hits end) */
+                    {"t20.d1700000000", "{\"u\":"},
+                    /* non-object document and empty file */
+                    {"t24.d1700000000", "[1,2]"},
+                    {"t25.d1700000000", ""},
+                    {"t26.d1700000000", "  \n  "},
+                    /* known key with non-string value, numeric
+                     * deletionTime with trailing junk, missing
+                     * colon on a later key */
+                    {"t27.d1700000000", "{\"deletedBy\":true}"},
+                    {"t28.d1700000000", "{\"location\":\"/x.txt\",\"deletionTime\":12x}"},
+                    /* valid location then EOF where ','/'}' expected */
+                    {"t21.d1700000000", "{\"location\":\"/x.txt\""},
+                    /* escape inside a skipped string: backslash then
+                     * quote keeps the string open to a later close,
+                     * with a second backslash pair: still live when
+                     * known fields follow */
+                    {"t22.d1700000000", "{\"s\":\"a\\\\\\\"b\",\"location\":\"/x.txt\","
+                                        "\"deletionTime\":1700000000}"},
+                    /* empty string and empty containers as unknowns */
+                    {"t23.d1700000000", "{\"location\":\"/x.txt\",\"e\":\"\",\"o\":{},\"a\":[],"
+                                        "\"deletionTime\":1700000001}"},
+                    /* unknown key with unbalanced container */
+                    {"t8.d1700000000", "{\"location\":\"/x.txt\",\"u\":[1,2}"},
+                    /* unknown key then EOF */
+                    {"t9.d1700000000", "{\"location\":\"/x.txt\",\"u\":1"},
+                    /* lone invalid name shapes */
+                    {"t10.d", ""},
+                    {"t11.d99999999999999999999999999", ""},
+                    {"t12.d5-0", ""},
+                    {"t13.d5-x", ""},
+                    {".t14.d5", ""},
+                    {"t15.d5junk", ""},
+                };
+                for (size_t mi = 0; mi < sizeof(metas) / sizeof(metas[0]); mi++) {
+                    snprintf(path, sizeof(path), "%s/%s.json", mdir, metas[mi][0]);
+                    mf = fopen(path, "w");
+                    CHECK(mf != NULL);
+                    fputs(metas[mi][1], mf);
+                    fclose(mf);
+                    snprintf(path, sizeof(path), "%s/%s", fdir, metas[mi][0]);
+                    mf = fopen(path, "w");
+                    CHECK(mf != NULL);
+                    fputs("x", mf);
+                    fclose(mf);
+                    dav_nc_trash_item_t one;
+                    int rr = dav_nextcloud_trash_resolve(g_store, metas[mi][0], &one);
+                    if (strcmp(metas[mi][0], "t16.d1700000000") == 0 ||
+                        strcmp(metas[mi][0], "t22.d1700000000") == 0 ||
+                        strcmp(metas[mi][0], "t23.d1700000000") == 0) {
+                        /* every unknown-kind value skips cleanly and
+                         * the known fields land */
+                        CHECK(rr == 0);
+                        CHECK(one.location && strcmp(one.location, "/x.txt") == 0);
+                        CHECK(one.deletion_time == 1700000000 || one.deletion_time == 1700000001);
+                        dav_nextcloud_trash_item_free(&one);
+                    } else {
+                        CHECK(rr == 1);
+                    }
+                }
+                /* meta with all-string values but no deletionTime:
+                 * location present, deletion_time defaults 0 ->
+                 * damage by the parser's rule */
+                snprintf(path, sizeof(path), "%s/notime.d1700000000.json", mdir);
+                mf = fopen(path, "w");
+                CHECK(mf != NULL);
+                fputs("{\"location\":\"/x.txt\"}", mf);
+                fclose(mf);
+                snprintf(path, sizeof(path), "%s/notime.d1700000000", fdir);
+                mf = fopen(path, "w");
+                CHECK(mf != NULL);
+                fputs("x", mf);
+                fclose(mf);
+                {
+                    dav_nc_trash_item_t one;
+                    CHECK(dav_nextcloud_trash_resolve(g_store, "notime.d1700000000", &one) == 1);
+                }
+                /* a meta that is a directory: fopen succeeds on
+                 * POSIX but the first fread fails with EISDIR, so
+                 * resolve reports the IO error (-1), never a live
+                 * item */
+                {
+                    char dpath[DAV_MAX_PATH + 512];
+                    snprintf(dpath, sizeof(dpath), "%s/dmeta.d1700000000.json", mdir);
+                    CHECK(mkdir(dpath, 0755) == 0);
+                    snprintf(path, sizeof(path), "%s/dmeta.d1700000000", fdir);
+                    mf = fopen(path, "w");
+                    CHECK(mf != NULL);
+                    fputs("x", mf);
+                    fclose(mf);
+                    dav_nc_trash_item_t one;
+                    CHECK(dav_nextcloud_trash_resolve(g_store, "dmeta.d1700000000", &one) == -1);
+                }
+                /* NULL-argument guards on the public surface */
+                {
+                    dav_nc_trash_item_t one;
+                    CHECK(dav_nextcloud_trash_resolve(NULL, "x.d1", &one) == -1);
+                    CHECK(dav_nextcloud_trash_resolve(g_store, NULL, &one) == -1);
+                    dav_nc_trash_item_t *arr = NULL;
+                    size_t nn = 0;
+                    CHECK(dav_nextcloud_trash_list(NULL, &arr, &nn) == -1);
+                    CHECK(dav_nextcloud_trash_list(g_store, NULL, &nn) == -1);
+                    CHECK(dav_nextcloud_trash_list(g_store, &arr, NULL) == -1);
+                    dav_nextcloud_trash_item_free(NULL);
+                    dav_nextcloud_trash_list_free(NULL, 0);
+                    CHECK(dav_nextcloud_trash_put_response(NULL, NULL) == -1);
+                    dav_prop_list_t all;
+                    dav_props_init(&all);
+                    CHECK(dav_nextcloud_trash_put_response(&all, NULL) == -1);
+                    dav_props_free(&all);
+                }
+                /* suffix parse in the props builder: a name whose
+                 * ".d" segment is not a valid epoch keeps the
+                 * location basename; a "-k" suffix strips */
+                {
+                    dav_nc_trash_item_t synth;
+                    memset(&synth, 0, sizeof(synth));
+                    synth.location = (char *)"/sub/dir/file.txt";
+                    synth.deleted_by = (char *)"alice";
+                    synth.deletion_time = 1700000000;
+                    dav_prop_list_t all;
+                    /* name with no .d epoch: filename from location */
+                    synth.name = (char *)"plainname";
+                    dav_props_init(&all);
+                    CHECK(dav_nextcloud_trash_put_response(&all, &synth) == 0);
+                    bool saw_fn = false;
+                    for (size_t i = 0; i < all.nprops; i++)
+                        if (strcmp(all.props[i].local, "trashbin-filename") == 0 &&
+                            all.props[i].value && strcmp(all.props[i].value, "file.txt") == 0)
+                            saw_fn = true;
+                    CHECK(saw_fn);
+                    dav_props_free(&all);
+                    /* ".data" prefix: .d followed by non-digit */
+                    synth.name = (char *)"file.data";
+                    dav_props_init(&all);
+                    CHECK(dav_nextcloud_trash_put_response(&all, &synth) == 0);
+                    saw_fn = false;
+                    for (size_t i = 0; i < all.nprops; i++)
+                        if (strcmp(all.props[i].local, "trashbin-filename") == 0 &&
+                            all.props[i].value && strcmp(all.props[i].value, "file.data") == 0)
+                            saw_fn = true;
+                    /* ".data": 'a' is not a digit, so the strip loop
+                     * must not fire; filename stays the location
+                     * basename unless a valid .d<epoch> tail exists */
+                    CHECK(!saw_fn);
+                    dav_props_free(&all);
+                    /* collision suffix "-2" strips cleanly */
+                    synth.name = (char *)"file.txt.d1700000000-2";
+                    dav_props_init(&all);
+                    CHECK(dav_nextcloud_trash_put_response(&all, &synth) == 0);
+                    saw_fn = false;
+                    for (size_t i = 0; i < all.nprops; i++)
+                        if (strcmp(all.props[i].local, "trashbin-filename") == 0 &&
+                            all.props[i].value && strcmp(all.props[i].value, "file.txt") == 0)
+                            saw_fn = true;
+                    CHECK(saw_fn);
+                    dav_props_free(&all);
+                    synth.name = NULL;
+                    dav_props_init(&all);
+                    CHECK(dav_nextcloud_trash_put_response(&all, &synth) == 0);
+                    dav_props_free(&all);
+                }
+                /* restore collision x2: both the recorded path and
+                 * "(restored 1)" are taken, so restore lands at
+                 * "(restored 2)" (covers the collision loop's
+                 * continue-with-next-k path) */
+                CHECK(nc_req("PUT", "/remote.php/dav/files/alice/coll2.txt", "old", NULL, 0,
+                             &resp) == DAV_OK);
+                dav_response_free(&resp);
+                CHECK(nc_req("DELETE", "/remote.php/dav/files/alice/coll2.txt", NULL, NULL, 0,
+                             &resp) == DAV_OK);
+                CHECK(resp.status == 204);
+                dav_response_free(&resp);
+                CHECK(nc_req("PUT", "/remote.php/dav/files/alice/coll2.txt", "newer", NULL, 0,
+                             &resp) == DAV_OK);
+                dav_response_free(&resp);
+                CHECK(nc_req("PUT", "/remote.php/dav/files/alice/coll2.txt (restored 1)", "r1",
+                             NULL, 0, &resp) == DAV_OK);
+                dav_response_free(&resp);
+                CHECK(dav_nextcloud_trash_list(g_store, &tl, &tn) == 0);
+                CHECK(tn >= 1);
+                {
+                    char cname[DAV_MAX_PATH];
+                    cname[0] = '\0';
+                    for (size_t i = 0; i < tn; i++)
+                        if (tl[i].location && strcmp(tl[i].location, "/coll2.txt") == 0)
+                            snprintf(cname, sizeof(cname), "%s", tl[i].name);
+                    CHECK(cname[0] != '\0');
+                    char src[DAV_MAX_PATH + 128], dsth[DAV_MAX_PATH + 128];
+                    snprintf(src, sizeof(src), "/remote.php/dav/trashbin/alice/trash/%s", cname);
+                    snprintf(dsth, sizeof(dsth),
+                             "Destination: "
+                             "http://example.com/remote.php/dav/trashbin/alice/restore/%s",
+                             cname);
+                    const char *hdrs[1] = {dsth};
+                    CHECK(nc_req("MOVE", src, NULL, hdrs, 1, &resp) == DAV_OK);
+                    CHECK(resp.status == 201);
+                    dav_response_free(&resp);
+                }
+                dav_nextcloud_trash_list_free(tl, tn);
+                CHECK(nc_req("GET", "/remote.php/dav/files/alice/coll2.txt (restored 2)", NULL,
+                             NULL, 0, &resp) == DAV_OK);
+                CHECK(resp.status == 200);
+                CHECK(contains(&resp, "old"));
+                dav_response_free(&resp);
+                /* name parser surface (epoch/base extraction and
+                 * the rejection shapes the meta parser relies on) */
+                {
+                    char base[128];
+                    int64_t ep = 0;
+                    CHECK(dav_nextcloud_trash_name_parse("file.txt.d1700000000", base, sizeof(base),
+                                                         &ep) == 1);
+                    CHECK(strcmp(base, "file.txt") == 0);
+                    CHECK(ep == 1700000000);
+                    CHECK(dav_nextcloud_trash_name_parse("file.txt.d1700000000-3", base,
+                                                         sizeof(base), &ep) == 1);
+                    CHECK(strcmp(base, "file.txt") == 0);
+                    CHECK(ep == 1700000000);
+                    CHECK(dav_nextcloud_trash_name_parse("x.d42", NULL, 0, &ep) == 1);
+                    CHECK(ep == 42);
+                    CHECK(dav_nextcloud_trash_name_parse("x.d42", base, sizeof(base), NULL) == 1);
+                    CHECK(dav_nextcloud_trash_name_parse("x.d42", base, 1, NULL) == 0);
+                    CHECK(dav_nextcloud_trash_name_parse(NULL, base, sizeof(base), &ep) == 0);
+                    CHECK(dav_nextcloud_trash_name_parse("", base, sizeof(base), &ep) == 0);
+                    CHECK(dav_nextcloud_trash_name_parse(".x.d42", base, sizeof(base), &ep) == 0);
+                    CHECK(dav_nextcloud_trash_name_parse("nodot", base, sizeof(base), &ep) == 0);
+                    CHECK(dav_nextcloud_trash_name_parse("x.d", base, sizeof(base), &ep) == 0);
+                    CHECK(dav_nextcloud_trash_name_parse("x.d0", base, sizeof(base), &ep) == 0);
+                    CHECK(dav_nextcloud_trash_name_parse("x.d-5", base, sizeof(base), &ep) == 0);
+                    CHECK(dav_nextcloud_trash_name_parse("x.d99999999999999999999999", base,
+                                                         sizeof(base), &ep) == 0);
+                    CHECK(dav_nextcloud_trash_name_parse("x.d5-", base, sizeof(base), &ep) == 0);
+                    CHECK(dav_nextcloud_trash_name_parse("x.d5-0", base, sizeof(base), &ep) == 0);
+                    CHECK(dav_nextcloud_trash_name_parse("x.d5-junk", base, sizeof(base), &ep) ==
+                          0);
+                    CHECK(dav_nextcloud_trash_name_parse("x.d5junk", base, sizeof(base), &ep) == 0);
+                    /* first ".d" wins: a base containing ".d" splits
+                     * at the first one whose tail parses */
+                    CHECK(dav_nextcloud_trash_name_parse("a.d5.d42", base, sizeof(base), &ep) == 0);
+                }
+                /* PROPFIND on an item whose store entry vanished
+                 * after resolve (stat fails -> 404 row) and on a
+                 * non-propfind XML root (400) */
+                {
+                    /* orphan item still on disk from the earlier
+                     * hand-crafted set? recreate one cleanly */
+                    snprintf(path, sizeof(path), "%s/ghost.d1700000000.json", mdir);
+                    mf = fopen(path, "w");
+                    CHECK(mf != NULL);
+                    fputs("{\"location\":\"/ghost.txt\","
+                          "\"deletionTime\":1700000000}\n",
+                          mf);
+                    fclose(mf);
+                    snprintf(path, sizeof(path), "%s/ghost.d1700000000", fdir);
+                    mf = fopen(path, "w");
+                    CHECK(mf != NULL);
+                    fputs("ghost", mf);
+                    fclose(mf);
+                    /* remove the item file only: resolve now says
+                     * absent, PROPFIND answers 404 */
+                    CHECK(unlink(path) == 0);
+                    CHECK(nc_req("PROPFIND",
+                                 "/remote.php/dav/trashbin/alice/trash/ghost.d1700000000", NULL,
+                                 dep0, 1, &resp) == DAV_OK);
+                    CHECK(resp.status == 404);
+                    dav_response_free(&resp);
+                    /* GET on the same ghost item: resolve absent 404 */
+                    CHECK(nc_req("GET", "/remote.php/dav/trashbin/alice/trash/ghost.d1700000000",
+                                 NULL, NULL, 0, &resp) == DAV_OK);
+                    CHECK(resp.status == 404);
+                    dav_response_free(&resp);
+                    /* allprop selection on the trash collection */
+                    {
+                        static const char *const prop_h[] = {"Depth: 0", "Content-Type: text/xml"};
+                        const char *allprop =
+                            "<?xml version=\"1.0\"?>\n<D:propfind xmlns:D=\"DAV:\">"
+                            "<D:allprop/></D:propfind>";
+                        CHECK(nc_req("PROPFIND", "/remote.php/dav/trashbin/alice/trash", allprop,
+                                     prop_h, 2, &resp) == DAV_OK);
+                        CHECK(resp.status == 207);
+                        dav_response_free(&resp);
+                        const char *badroot =
+                            "<?xml version=\"1.0\"?>\n<D:banana xmlns:D=\"DAV:\"/>";
+                        CHECK(nc_req("PROPFIND", "/remote.php/dav/trashbin/alice/trash", badroot,
+                                     prop_h, 2, &resp) == DAV_OK);
+                        CHECK(resp.status == 400);
+                        dav_response_free(&resp);
+                        /* GET on the trash collection itself (no
+                         * item) is a refused read with Allow */
+                        CHECK(nc_req("GET", "/remote.php/dav/trashbin/alice/trash", NULL, NULL, 0,
+                                     &resp) == DAV_OK);
+                        CHECK(resp.status == 405);
+                        dav_response_free(&resp);
+                        /* restore of a missing item: MOVE without a
+                         * Destination is refused (400 shape) */
+                        CHECK(nc_req("MOVE",
+                                     "/remote.php/dav/trashbin/alice/trash/ghost.d1700000000", NULL,
+                                     NULL, 0, &resp) == DAV_OK);
+                        CHECK(resp.status == 400);
+                        dav_response_free(&resp);
+                        /* restore via a proper Destination header
+                         * shape is covered by the main flow above;
+                         * here the ghost item is absent, so the
+                         * resolve inside restore answers 404 */
+                        {
+                            char src2[DAV_MAX_PATH], dsth2[DAV_MAX_PATH];
+                            snprintf(src2, sizeof(src2),
+                                     "/remote.php/dav/trashbin/alice/trash/ghost.d1700000000");
+                            snprintf(dsth2, sizeof(dsth2),
+                                     "Destination: "
+                                     "http://example.com/remote.php/dav/trashbin/alice/restore/"
+                                     "ghost.d1700000000");
+                            const char *hdrs2[1] = {dsth2};
+                            CHECK(nc_req("MOVE", src2, NULL, hdrs2, 1, &resp) == DAV_OK);
+                            CHECK(resp.status == 404);
+                            dav_response_free(&resp);
+                        }
+                        /* PROPPATCH on a trash item */
+                        CHECK(nc_req("PROPPATCH",
+                                     "/remote.php/dav/trashbin/alice/trash/ghost.d1700000000",
+                                     "<x/>", NULL, 0, &resp) == DAV_OK);
+                        CHECK(resp.status == 405);
+                        dav_response_free(&resp);
+                    }
+                }
+                /* sidecar relocate EXDEV fallback: point the trash
+                 * sidecar parent (.alldav.d under files/) at
+                 * /dev/shm (a different mount) so rename() across
+                 * mounts fails EXDEV and the copy fallback runs;
+                 * the item must still trash and restore with its
+                 * content (and sidecar bytes) intact */
+                {
+                    CHECK(nc_req("PUT", "/remote.php/dav/files/alice/exdev.txt", "exdev-body", NULL,
+                                 0, &resp) == DAV_OK);
+                    dav_response_free(&resp);
+                    /* dead prop so the sidecar relocate exercises
+                     * its cross-device copy fallback */
+                    {
+                        const char *ppx =
+                            "<?xml version=\"1.0\"?><D:propertyupdate xmlns:D=\"DAV:\">"
+                            "<D:set><D:prop><X:a xmlns:X=\"urn:x\">xv</X:a></D:prop></D:set>"
+                            "</D:propertyupdate>";
+                        CHECK(nc_req("PROPPATCH", "/remote.php/dav/files/alice/exdev.txt", ppx,
+                                     NULL, 0, &resp) == DAV_OK);
+                        dav_response_free(&resp);
+                    }
+                    CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/exdev.txt", NULL, dep0, 1,
+                                 &resp) == DAV_OK);
+                    dav_response_free(&resp);
+                    char edst[DAV_MAX_PATH + 512];
+                    snprintf(edst, sizeof(edst), "%s/.alldav.d/trashbin/files/.alldav.d", g_dir);
+                    char ecmd[DAV_MAX_PATH * 3];
+                    char xdir[512];
+                    snprintf(xdir, sizeof(xdir), "/dev/shm/alldav-nc-xdev-%ld", (long)getpid());
+                    snprintf(ecmd, sizeof(ecmd), "rm -rf %s %s && mkdir %s && ln -s %s %s", edst,
+                             xdir, xdir, xdir, edst);
+                    if (geteuid() != 0 && system(ecmd) == 0) {
+                        CHECK(nc_req("DELETE", "/remote.php/dav/files/alice/exdev.txt", NULL, NULL,
+                                     0, &resp) == DAV_OK);
+                        CHECK(resp.status == 204);
+                        dav_response_free(&resp);
+                        dav_nc_trash_item_t *el = NULL;
+                        size_t en = 0;
+                        CHECK(dav_nextcloud_trash_list(g_store, &el, &en) == 0);
+                        char ename[DAV_MAX_PATH];
+                        ename[0] = '\0';
+                        for (size_t i = 0; i < en; i++)
+                            if (el[i].location && strcmp(el[i].location, "/exdev.txt") == 0)
+                                snprintf(ename, sizeof(ename), "%s", el[i].name);
+                        dav_nextcloud_trash_list_free(el, en);
+                        CHECK(ename[0] != '\0');
+                        char esrc[DAV_MAX_PATH], edsth[DAV_MAX_PATH];
+                        snprintf(esrc, sizeof(esrc), "/remote.php/dav/trashbin/alice/trash/%s",
+                                 ename);
+                        snprintf(edsth, sizeof(edsth),
+                                 "Destination: "
+                                 "http://example.com/remote.php/dav/trashbin/alice/restore/%s",
+                                 ename);
+                        const char *ehdrs[1] = {edsth};
+                        CHECK(nc_req("MOVE", esrc, NULL, ehdrs, 1, &resp) == DAV_OK);
+                        CHECK(resp.status == 201);
+                        dav_response_free(&resp);
+                        CHECK(nc_req("GET", "/remote.php/dav/files/alice/exdev.txt", NULL, NULL, 0,
+                                     &resp) == DAV_OK);
+                        CHECK(resp.status == 200);
+                        CHECK(contains(&resp, "exdev-body"));
+                        dav_response_free(&resp);
+                        snprintf(ecmd, sizeof(ecmd), "rm %s; rm -rf %s", edst, xdir);
+                        CHECK(system(ecmd) == 0);
+                    }
+                }
+                /* meta-write failure rollback: make the meta dir
+                 * read-only so nc_trash_meta_write fails (fopen of
+                 * the temp sidecar fails) after the item rename;
+                 * the item must roll back home and DELETE falls
+                 * through to permanent delete, leaving no trash */
+                if (geteuid() != 0) {
+                    CHECK(nc_req("PUT", "/remote.php/dav/files/alice/rollback.txt", "rb-body", NULL,
+                                 0, &resp) == DAV_OK);
+                    dav_response_free(&resp);
+                    char mro[DAV_MAX_PATH + 512];
+                    snprintf(mro, sizeof(mro), "%s/.alldav.d/trashbin/meta", g_dir);
+                    CHECK(chmod(mro, 0500) == 0);
+                    CHECK(nc_req("DELETE", "/remote.php/dav/files/alice/rollback.txt", NULL, NULL,
+                                 0, &resp) == DAV_OK);
+                    CHECK(chmod(mro, 0700) == 0);
+                    /* permanent-delete fallback removed it either way */
+                    CHECK(resp.status == 204);
+                    dav_response_free(&resp);
+                    CHECK(nc_req("GET", "/remote.php/dav/files/alice/rollback.txt", NULL, NULL, 0,
+                                 &resp) == DAV_OK);
+                    CHECK(resp.status == 404);
+                    dav_response_free(&resp);
+                    dav_nc_trash_item_t *rl = NULL;
+                    size_t rn = 0;
+                    CHECK(dav_nextcloud_trash_list(g_store, &rl, &rn) == 0);
+                    for (size_t i = 0; i < rn; i++)
+                        CHECK(!(rl[i].location && strcmp(rl[i].location, "/rollback.txt") == 0));
+                    dav_nextcloud_trash_list_free(rl, rn);
+                    /* restore-rename failure: trash a file, then
+                     * make its recorded parent a regular file so
+                     * ensure_parents+rename fail on restore */
+                    CHECK(nc_req("PUT", "/remote.php/dav/files/alice/rfail.txt", "rf", NULL, 0,
+                                 &resp) == DAV_OK);
+                    dav_response_free(&resp);
+                    CHECK(nc_req("DELETE", "/remote.php/dav/files/alice/rfail.txt", NULL, NULL, 0,
+                                 &resp) == DAV_OK);
+                    CHECK(resp.status == 204);
+                    dav_response_free(&resp);
+                    dav_nc_trash_item_t *rfl = NULL;
+                    size_t rfn = 0;
+                    CHECK(dav_nextcloud_trash_list(g_store, &rfl, &rfn) == 0);
+                    char rfname[DAV_MAX_PATH];
+                    rfname[0] = '\0';
+                    for (size_t i = 0; i < rfn; i++)
+                        if (rfl[i].location && strcmp(rfl[i].location, "/rfail.txt") == 0)
+                            snprintf(rfname, sizeof(rfname), "%s", rfl[i].name);
+                    dav_nextcloud_trash_list_free(rfl, rfn);
+                    CHECK(rfname[0] != '\0');
+                    {
+                        char rsrc[DAV_MAX_PATH + 128], rdsth[DAV_MAX_PATH + 128];
+                        snprintf(rsrc, sizeof(rsrc), "/remote.php/dav/trashbin/alice/trash/%s",
+                                 rfname);
+                        snprintf(rdsth, sizeof(rdsth),
+                                 "Destination: "
+                                 "http://example.com/remote.php/dav/trashbin/alice/restore/%s",
+                                 rfname);
+                        const char *rhdrs[1] = {rdsth};
+                        /* destination parent (store root) stays
+                         * writable, so restore normally succeeds;
+                         * then trash again and block by replacing
+                         * the destination path with a directory */
+                        CHECK(nc_req("MOVE", rsrc, NULL, rhdrs, 1, &resp) == DAV_OK);
+                        CHECK(resp.status == 201);
+                        dav_response_free(&resp);
+                        CHECK(nc_req("DELETE", "/remote.php/dav/files/alice/rfail.txt", NULL, NULL,
+                                     0, &resp) == DAV_OK);
+                        dav_response_free(&resp);
+                        dav_nc_trash_item_t *rfl2 = NULL;
+                        size_t rfn2 = 0;
+                        CHECK(dav_nextcloud_trash_list(g_store, &rfl2, &rfn2) == 0);
+                        char rfname2[DAV_MAX_PATH];
+                        rfname2[0] = '\0';
+                        for (size_t i = 0; i < rfn2; i++)
+                            if (rfl2[i].location && strcmp(rfl2[i].location, "/rfail.txt") == 0)
+                                snprintf(rfname2, sizeof(rfname2), "%s", rfl2[i].name);
+                        dav_nextcloud_trash_list_free(rfl2, rfn2);
+                        CHECK(rfname2[0] != '\0');
+                        char rblock[DAV_MAX_PATH + 512];
+                        snprintf(rblock, sizeof(rblock), "%s/rfail.txt", g_dir);
+                        CHECK(mkdir(rblock, 0755) == 0);
+                        char rsrc2[DAV_MAX_PATH + 128], rdsth2[DAV_MAX_PATH + 128];
+                        snprintf(rsrc2, sizeof(rsrc2), "/remote.php/dav/trashbin/alice/trash/%s",
+                                 rfname2);
+                        snprintf(rdsth2, sizeof(rdsth2),
+                                 "Destination: "
+                                 "http://example.com/remote.php/dav/trashbin/alice/restore/%s",
+                                 rfname2);
+                        const char *rhdrs2[1] = {rdsth2};
+                        CHECK(nc_req("MOVE", rsrc2, NULL, rhdrs2, 1, &resp) == DAV_OK);
+                        /* collision branch: "(restored 1)" is free */
+                        CHECK(resp.status == 201);
+                        dav_response_free(&resp);
+                        CHECK(rmdir(rblock) == 0);
+                    }
+                }
+                /* empty-bin list failure: unreadable files/ makes
+                 * nc_trash_empty answer 500 through its list gate;
+                 * propfind depth-1 on the collection takes the
+                 * failed branch too (207 with no members, or 500) */
+                if (geteuid() != 0) {
+                    char fro[DAV_MAX_PATH + 512];
+                    snprintf(fro, sizeof(fro), "%s/.alldav.d/trashbin/files", g_dir);
+                    CHECK(chmod(fro, 0000) == 0);
+                    CHECK(nc_req("DELETE", "/remote.php/dav/trashbin/alice/trash", NULL, NULL, 0,
+                                 &resp) == DAV_OK);
+                    CHECK(resp.status == 500);
+                    dav_response_free(&resp);
+                    CHECK(nc_req("PROPFIND", "/remote.php/dav/trashbin/alice/trash", NULL, dep1, 1,
+                                 &resp) == DAV_OK);
+                    CHECK(resp.status == 207 || resp.status == 500);
+                    dav_response_free(&resp);
+                    CHECK(chmod(fro, 0700) == 0);
+                }
+                /* meta as a directory: fopen succeeds, read fails
+                 * with EISDIR; resolve reports the IO error */
+                {
+                    char dpath[DAV_MAX_PATH + 512];
+                    snprintf(dpath, sizeof(dpath), "%s/dmeta.d1700000001.json", mdir);
+                    CHECK(mkdir(dpath, 0755) == 0);
+                    snprintf(path, sizeof(path), "%s/dmeta.d1700000001", fdir);
+                    mf = fopen(path, "w");
+                    CHECK(mf != NULL);
+                    fputs("x", mf);
+                    fclose(mf);
+                    dav_nc_trash_item_t one;
+                    CHECK(dav_nextcloud_trash_resolve(g_store, "dmeta.d1700000001", &one) == -1);
+                }
+                /* propfind on an item subtree entry below the item
+                 * row itself (covers the child-row rendering and
+                 * its slash truncation): thrash a folder, then
+                 * Depth:1 the item and Depth:0 a child path */
+                {
+                    CHECK(nc_req("MKCOL", "/remote.php/dav/files/alice/tdirX", NULL, NULL, 0,
+                                 &resp) == DAV_OK);
+                    dav_response_free(&resp);
+                    CHECK(nc_req("PUT", "/remote.php/dav/files/alice/tdirX/inner.txt", "in", NULL,
+                                 0, &resp) == DAV_OK);
+                    dav_response_free(&resp);
+                    CHECK(nc_req("DELETE", "/remote.php/dav/files/alice/tdirX", NULL, NULL, 0,
+                                 &resp) == DAV_OK);
+                    CHECK(resp.status == 204);
+                    dav_response_free(&resp);
+                    dav_nc_trash_item_t *xl = NULL;
+                    size_t xn = 0;
+                    CHECK(dav_nextcloud_trash_list(g_store, &xl, &xn) == 0);
+                    char xname[DAV_MAX_PATH];
+                    xname[0] = '\0';
+                    for (size_t i = 0; i < xn; i++)
+                        if (xl[i].location && strcmp(xl[i].location, "/tdirX") == 0)
+                            snprintf(xname, sizeof(xname), "%s", xl[i].name);
+                    dav_nextcloud_trash_list_free(xl, xn);
+                    CHECK(xname[0] != '\0');
+                    char xp[DAV_MAX_PATH];
+                    snprintf(xp, sizeof(xp), "/remote.php/dav/trashbin/alice/trash/%s", xname);
+                    CHECK(nc_req("PROPFIND", xp, NULL, dep1, 1, &resp) == DAV_OK);
+                    CHECK(resp.status == 207);
+                    CHECK(contains(&resp, "inner.txt"));
+                    dav_response_free(&resp);
+                    snprintf(xp, sizeof(xp), "/remote.php/dav/trashbin/alice/trash/%s/inner.txt",
+                             xname);
+                    CHECK(nc_req("PROPFIND", xp, NULL, dep0, 1, &resp) == DAV_OK);
+                    CHECK(resp.status == 207);
+                    dav_response_free(&resp);
+                    /* restore the folder so the final sweep below
+                     * sees a clean bin */
+                    char xsrc[DAV_MAX_PATH + 128], xdst[DAV_MAX_PATH + 128];
+                    snprintf(xsrc, sizeof(xsrc), "/remote.php/dav/trashbin/alice/trash/%s", xname);
+                    snprintf(xdst, sizeof(xdst),
+                             "Destination: "
+                             "http://example.com/remote.php/dav/trashbin/alice/restore/%s",
+                             xname);
+                    const char *xhdrs[1] = {xdst};
+                    CHECK(nc_req("MOVE", xsrc, NULL, xhdrs, 1, &resp) == DAV_OK);
+                    CHECK(resp.status == 201);
+                    dav_response_free(&resp);
+                    CHECK(nc_req("DELETE", "/remote.php/dav/files/alice/tdirX", NULL, NULL, 0,
+                                 &resp) == DAV_OK);
+                    CHECK(resp.status == 204);
+                    dav_response_free(&resp);
+                }
+                /* final sweep: every hand-crafted orphan empties */
+                CHECK(nc_req("DELETE", "/remote.php/dav/trashbin/alice/trash", NULL, NULL, 0,
+                             &resp) == DAV_OK);
+                CHECK(resp.status == 204);
+                dav_response_free(&resp);
+                /* nested child PROPFIND below a trashed folder item
+                 * (the slash-truncation + child-row rendering), and
+                 * a directory meta driving resolve to -1 through
+                 * the dispatch layer (500 shape) */
+                {
+                    /* hand-crafted folder item with a child */
+                    snprintf(path, sizeof(path), "%s/nest.d1700000002", fdir);
+                    char ncmd[DAV_MAX_PATH * 2];
+                    snprintf(ncmd, sizeof(ncmd), "mkdir -p %s", path);
+                    CHECK(system(ncmd) == 0);
+                    snprintf(path, sizeof(path), "%s/nest.d1700000002/inner.txt", fdir);
+                    mf = fopen(path, "w");
+                    CHECK(mf != NULL);
+                    fputs("inner-body", mf);
+                    fclose(mf);
+                    snprintf(path, sizeof(path), "%s/nest.d1700000002.json", mdir);
+                    mf = fopen(path, "w");
+                    CHECK(mf != NULL);
+                    fputs("{\"location\":\"/nest\",\"deletionTime\":1700000002}\n", mf);
+                    fclose(mf);
+                    CHECK(nc_req("PROPFIND",
+                                 "/remote.php/dav/trashbin/alice/trash/nest.d1700000002", NULL,
+                                 dep1, 1, &resp) == DAV_OK);
+                    CHECK(resp.status == 207);
+                    CHECK(contains(&resp, "inner.txt"));
+                    dav_response_free(&resp);
+                    CHECK(nc_req("PROPFIND",
+                                 "/remote.php/dav/trashbin/alice/trash/nest.d1700000002/inner.txt",
+                                 NULL, dep0, 1, &resp) == DAV_OK);
+                    CHECK(resp.status == 207);
+                    dav_response_free(&resp);
+                    CHECK(nc_req("GET",
+                                 "/remote.php/dav/trashbin/alice/trash/nest.d1700000002/inner.txt",
+                                 NULL, NULL, 0, &resp) == DAV_OK);
+                    CHECK(resp.status == 200);
+                    CHECK(contains(&resp, "inner-body"));
+                    dav_response_free(&resp);
+                    /* directory meta read through dispatch: 500 */
+                    CHECK(nc_req("PROPFIND",
+                                 "/remote.php/dav/trashbin/alice/trash/dmeta.d1700000001", NULL,
+                                 dep0, 1, &resp) == DAV_OK);
+                    CHECK(resp.status == 500);
+                    dav_response_free(&resp);
+                    CHECK(nc_req("GET", "/remote.php/dav/trashbin/alice/trash/dmeta.d1700000001",
+                                 NULL, NULL, 0, &resp) == DAV_OK);
+                    CHECK(resp.status == 500);
+                    dav_response_free(&resp);
+                    /* restore a missing item and delete a missing
+                     * item: both resolve-absent shapes */
+                    {
+                        char gsrc[DAV_MAX_PATH], gdst[DAV_MAX_PATH];
+                        snprintf(gsrc, sizeof(gsrc),
+                                 "/remote.php/dav/trashbin/alice/trash/gone.d1700000000");
+                        snprintf(gdst, sizeof(gdst),
+                                 "Destination: "
+                                 "http://example.com/remote.php/dav/trashbin/alice/restore/"
+                                 "gone.d1700000000");
+                        const char *ghdrs[1] = {gdst};
+                        CHECK(nc_req("MOVE", gsrc, NULL, ghdrs, 1, &resp) == DAV_OK);
+                        CHECK(resp.status == 404);
+                        dav_response_free(&resp);
+                        CHECK(nc_req("DELETE", gsrc, NULL, NULL, 0, &resp) == DAV_OK);
+                        CHECK(resp.status == 404);
+                        dav_response_free(&resp);
+                    }
+                    /* sweep this hand-crafted item away */
+                    CHECK(nc_req("DELETE", "/remote.php/dav/trashbin/alice/trash", NULL, NULL, 0,
+                                 &resp) == DAV_OK);
+                    CHECK(resp.status == 204);
+                    dav_response_free(&resp);
+                }
+                /* isolated store: an unreadable trashbin root makes
+                 * list/propfind/empty fail cleanly (500/501 shapes)
+                 * without crashing; restore and sweep agree */
+                if (geteuid() != 0) {
+                    char dir3[256];
+                    strcpy(dir3, "/tmp/alldav-nc-trashperm-XXXXXX");
+                    CHECK(mkdtemp(dir3) != NULL);
+                    dav_err_t e3 = DAV_OK;
+                    dav_store_t *ts3 = dav_store_open_fs(dir3, &e3);
+                    CHECK(ts3 != NULL);
+                    char p3[1024];
+                    snprintf(p3, sizeof(p3), "%s/.alldav.d/trashbin", dir3);
+                    char cmd3[3072];
+                    snprintf(cmd3, sizeof(cmd3), "mkdir -p %s/files %s/meta", p3, p3);
+                    CHECK(system(cmd3) == 0);
+                    snprintf(p3, sizeof(p3), "%s/.alldav.d/trashbin/files", dir3);
+                    CHECK(chmod(p3, 0000) == 0);
+                    dav_nc_trash_item_t *arr3 = NULL;
+                    size_t n3 = 0;
+                    CHECK(dav_nextcloud_trash_list(ts3, &arr3, &n3) == -1);
+                    /* dispatch through the wrapper must not crash */
+                    dav_request_t req3;
+                    dav_request_init(&req3);
+                    req3.method = "PROPFIND";
+                    req3.path = strdup("/remote.php/dav/trashbin/alice/trash");
+                    CHECK(req3.path != NULL);
+                    CHECK(dav_request_set_header(&req3, "Depth", "1") == 0);
+                    dav_response_t resp3;
+                    dav_response_init(&resp3);
+                    dav_err_t fe3 = dav_nextcloud_dispatch(ts3, &req3, &g_nc, &resp3);
+                    CHECK(fe3 == DAV_OK);
+                    CHECK(resp3.status == 207 || resp3.status == 500);
+                    dav_response_free(&resp3);
+                    dav_request_free(&req3);
+                    /* DELETE (empty the bin) on the unreadable root:
+                     * list fails inside empty, which answers 500 */
+                    {
+                        dav_request_t dreq;
+                        dav_request_init(&dreq);
+                        dreq.method = "DELETE";
+                        dreq.path = strdup("/remote.php/dav/trashbin/alice/trash");
+                        CHECK(dreq.path != NULL);
+                        dav_response_t dresp;
+                        dav_response_init(&dresp);
+                        CHECK(dav_nextcloud_dispatch(ts3, &dreq, &g_nc, &dresp) == DAV_OK);
+                        CHECK(dresp.status == 500);
+                        dav_response_free(&dresp);
+                        dav_request_free(&dreq);
+                    }
+                    snprintf(p3, sizeof(p3), "%s/.alldav.d/trashbin/files", dir3);
+                    CHECK(chmod(p3, 0700) == 0);
+                    dav_store_close(ts3);
+                    snprintf(cmd3, sizeof(cmd3), "rm -rf %s", dir3);
+                    CHECK(system(cmd3) == 0);
+                }
+            }
         }
     }
 

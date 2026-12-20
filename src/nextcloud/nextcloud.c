@@ -695,10 +695,7 @@ static int nc_set_mtime(dav_store_t *store, const char *path, int64_t unix_sec) 
     if (!root || !path)
         return -1;
     char full[DAV_MAX_PATH + 512];
-    if (path[0] == '/' && path[1] == '\0')
-        snprintf(full, sizeof(full), "%s", root);
-    else
-        snprintf(full, sizeof(full), "%s%s", root, path);
+    snprintf(full, sizeof(full), "%s%s", root, (path[0] == '/' && path[1] == '\0') ? "" : path);
     struct timespec ts[2];
     ts[0].tv_sec = 0;
     ts[0].tv_nsec = UTIME_OMIT;
@@ -993,6 +990,7 @@ typedef enum {
     NC_ROUTE_ALIAS,
     NC_ROUTE_BULK,
     NC_ROUTE_COMMENTS,
+    NC_ROUTE_TRASH,
     /* client-discovery surface (DESIGN Sec. 10): the three
      * root-relative endpoints below. Answered from static
      * documents by nc_handle_discovery; no store access. */
@@ -1011,6 +1009,8 @@ typedef struct {
     char comment_type[64];           /* comments route: object type ("files") */
     char comment_object[128];        /* comments route: object id segment */
     char comment_rest[DAV_MAX_PATH]; /* comments route: tail after the object segment */
+    char trash_area[16];             /* trash route: "trash" or "restore" */
+    char trash_rest[DAV_MAX_PATH];   /* trash route: tail after the area segment */
 } nc_route_info_t;
 
 /* Effective discovery root ("" = server root). Explicit
@@ -1153,6 +1153,47 @@ static nc_route_t nc_route(const dav_nextcloud_options_t *opt, const char *path,
                 return NC_ROUTE_COMMENTS;
             }
         }
+    }
+
+    /* trashbin/{user}/{trash|restore}[/...] (Tier 2): served by
+     * nc_handle_trash from a dedicated on-disk store; the tail
+     * after the area segment is kept verbatim for item parsing. */
+    if (starts_with(rest, "/trashbin/") >= 0) {
+        /* Bare root forms: /trashbin, /trashbin/{user} and the
+         * collection forms /trashbin/{user}/trash[/] (and restore)
+         * all route to the trash handler, which answers per
+         * method (root PROPFIND lists the bin; root DELETE empties
+         * it). The desktop client PROPFINDs the bare root. */
+        const char *userp = rest + strlen("/trashbin/");
+        char usr[128];
+        nc_first_segment(userp, usr, sizeof(usr));
+        const char *p2 = userp + strlen(usr);
+        bool user_ok = usr[0] && (opt->user == NULL || strcmp(usr, opt->user) == 0);
+        if (!user_ok)
+            return NC_ROUTE_NONE;
+        snprintf(ri->user, sizeof(ri->user), "%s", usr);
+        if (p2[0] == '\0' || strcmp(p2, "/") == 0) {
+            snprintf(ri->trash_area, sizeof(ri->trash_area), "%s", "trash");
+            snprintf(ri->trash_rest, sizeof(ri->trash_rest), "%s", "");
+            snprintf(ri->mount, sizeof(ri->mount), "%.*s/trashbin/%s", (int)ml, mount, usr);
+            ri->route = NC_ROUTE_TRASH;
+            return NC_ROUTE_TRASH;
+        }
+        if (p2[0] == '/') {
+            p2++;
+            char area[16];
+            nc_first_segment(p2, area, sizeof(area));
+            const char *tail = p2 + strlen(area);
+            if (strcmp(area, "trash") == 0 || strcmp(area, "restore") == 0) {
+                snprintf(ri->trash_area, sizeof(ri->trash_area), "%s", area);
+                snprintf(ri->trash_rest, sizeof(ri->trash_rest), "%s", tail);
+                snprintf(ri->mount, sizeof(ri->mount), "%.*s/trashbin/%s/%s", (int)ml, mount, usr,
+                         area);
+                ri->route = NC_ROUTE_TRASH;
+                return NC_ROUTE_TRASH;
+            }
+        }
+        return NC_ROUTE_NONE;
     }
 
     /* files/{user}[/...] */
@@ -1715,8 +1756,8 @@ static dav_err_t nc_handle_bulk(dav_store_t *store, const dav_nextcloud_options_
     char delim[280];
     int dn = snprintf(delim, sizeof(delim), "--%s", boundary);
     if (dn < 0 || (size_t)dn >= sizeof(delim)) {
-        ad_buf_append_str(&resp->body, "{}");
         resp->status = 400;
+        ad_buf_append_str(&resp->body, "{}");
         return DAV_OK;
     }
     size_t dlen = (size_t)dn;
@@ -2181,10 +2222,11 @@ int dav_nextcloud_comment_json_parse(const char *data, size_t len, dav_nc_commen
             } else if (known) {
                 if (nc_json_string(&j, &val) != 0)
                     goto done;
-                char **slot = strcmp(key.data, "actorType") == 0 ? &out->actor_type
-                              : strcmp(key.data, "actorId") == 0 ? &out->actor_id
-                              : strcmp(key.data, "verb") == 0    ? &out->verb
-                                                                 : &out->message;
+                const char *k = key.data ? key.data : "";
+                char **slot = strcmp(k, "actorType") == 0 ? &out->actor_type
+                              : strcmp(k, "actorId") == 0 ? &out->actor_id
+                              : strcmp(k, "verb") == 0    ? &out->verb
+                                                          : &out->message;
                 free(*slot);
                 *slot = nc_comment_take(&val);
                 if (!*slot)
@@ -3860,6 +3902,1248 @@ static int nc_destination_route(const dav_nextcloud_options_t *opt, const dav_re
 }
 
 /* ------------------------------------------------------------------ */
+/* trashbin (Tier 2, DESIGN Sec. 10)                                  */
+/* ------------------------------------------------------------------ */
+
+/* One trashed item (upstream files_trashbin shape): the item lives
+ * at files/{name}.d{deletion-time} in the trash store, with a JSON
+ * meta sidecar at meta/{same}.json carrying the original location.
+ * Deletion-time is epoch seconds; same-second collisions take a
+ * "-{n}" suffix on the trash name. DELETE in the files area moves
+ * here instead of removing (files route only); restore moves back
+ * to the recorded location. */
+/* dav_nc_trash_item_t is declared in nextcloud.h (the public row
+ * type); kept there so the adapter-free unit surface can drive the
+ * meta parser directly. */
+
+/* Forward declaration: the resolver/list helpers below open the
+ * trash store, whose definition sits with the handlers further
+ * down the file. */
+static dav_store_t *nc_open_trash_store(dav_store_t *file_store);
+
+void dav_nextcloud_trash_item_free(dav_nc_trash_item_t *t) {
+    if (!t)
+        return;
+    free(t->name);
+    free(t->location);
+    free(t->deleted_by);
+    free(t->file_id);
+    memset(t, 0, sizeof(*t));
+}
+
+void dav_nextcloud_trash_list_free(dav_nc_trash_item_t *list, size_t n) {
+    if (!list)
+        return;
+    for (size_t i = 0; i < n; i++)
+        dav_nextcloud_trash_item_free(&list[i]);
+    free(list);
+}
+
+/* "<root>/.alldav.d/trashbin" */
+static int nc_trash_dir(const dav_store_t *store, char *out, size_t outcap) {
+    const char *root = nc_store_root((dav_store_t *)store);
+    int n = root ? snprintf(out, outcap, "%s/.alldav.d/trashbin", root) : -1;
+    return (n < 0 || (size_t)n >= outcap) ? -1 : 0; /* -1 also covers non-fs store */
+}
+
+static int nc_trash_subdir_path(const char *tdir, const char *sub, char *out, size_t outcap) {
+    int n = snprintf(out, outcap, "%s/%s", tdir, sub);
+    return (n < 0 || (size_t)n >= outcap) ? -1 : 0;
+}
+
+/* Trash item names: "<base>.d<epoch>[-<k>]" where base is any single
+ * path segment without a leading dot, epoch is 1..19 digits. The
+ * suffix parse is shared by resolve (name from the request tail)
+ * and list (names from the directory). */
+static bool nc_trash_name_ok(const char *name, char *base_out, size_t basecap, int64_t *epoch_out) {
+    if (!name || !name[0] || name[0] == '.')
+        return false;
+    const char *d = strstr(name, ".d");
+    if (!d || d == name)
+        return false;
+    const char *num = d + 2;
+    if (!*num)
+        return false;
+    char *end = NULL;
+    errno = 0;
+    long long v = strtoll(num, &end, 10);
+    if (errno != 0 || end == num || v <= 0)
+        return false;
+    if (*end == '-') {
+        /* collision suffix "-{k}" */
+        const char *k = end + 1;
+        if (!*k)
+            return false;
+        char *kend = NULL;
+        long kv = strtol(k, &kend, 10);
+        if (kv <= 0 || !kend || *kend != '\0')
+            return false;
+    } else if (*end != '\0') {
+        return false;
+    }
+    if (base_out) {
+        size_t bl = (size_t)(d - name);
+        if (bl + 1 > basecap)
+            return false;
+        memcpy(base_out, name, bl);
+        base_out[bl] = '\0';
+    }
+    if (epoch_out)
+        *epoch_out = (int64_t)v;
+    return true;
+}
+
+int dav_nextcloud_trash_name_parse(const char *name, char *base_out, size_t basecap,
+                                   int64_t *epoch_out) {
+    return nc_trash_name_ok(name, base_out, basecap, epoch_out) ? 1 : 0;
+}
+
+static int nc_trash_meta_path(const dav_store_t *store, const char *name, char *out,
+                              size_t outcap) {
+    if (!nc_trash_name_ok(name, NULL, 0, NULL))
+        return -1;
+    char tdir[DAV_MAX_PATH];
+    char mdir[DAV_MAX_PATH];
+    int n = (nc_trash_dir(store, tdir, sizeof(tdir)) ||
+             nc_trash_subdir_path(tdir, "meta", mdir, sizeof(mdir)))
+                ? -1
+                : snprintf(out, outcap, "%s/%s.json", mdir, name);
+    return (n < 0 || (size_t)n >= outcap) ? -1 : 0;
+}
+
+/* Skip one JSON value at *j (string, container, or bare literal up
+ * to ','/'}'). Returns 0 ok, -1 on malformed input. */
+static int nc_trash_json_skip_value(nc_json_t *j) {
+    if (j->p >= j->end)
+        return -1;
+    char c = *j->p;
+    if (c == '"') {
+        ad_buf_t tmp;
+        ad_buf_init(&tmp);
+        int rc = nc_json_string(j, &tmp);
+        ad_buf_free(&tmp);
+        return rc;
+    }
+    if (c == '{' || c == '[') {
+        int depth = 0;
+        bool instr = false, esc = false;
+        while (j->p < j->end) {
+            char ch = *j->p++;
+            if (instr) {
+                esc = !esc && ch == '\\';
+                if (!esc && ch == '"')
+                    instr = false;
+                continue;
+            }
+            if (ch == '"')
+                instr = true;
+            else if (ch == '{' || ch == '[')
+                depth++;
+            else if (ch == '}' || ch == ']') {
+                if (--depth == 0)
+                    break;
+            }
+        }
+        return depth == 0 ? 0 : -1;
+    }
+    while (j->p < j->end && *j->p != ',' && *j->p != '}')
+        j->p++;
+    return 0;
+}
+
+/* Parse one meta sidecar (JSON object with location/deletedBy/
+ * fileId/deletionTime). Reuses the comment JSON string reader via
+ * the field table below (a miniature of the comment parser: known
+ * string/number keys, unknown keys skipped generically). */
+typedef struct {
+    dav_nc_trash_item_t item;
+    bool bad;
+} nc_trash_meta_parse_t;
+
+static int nc_trash_meta_parse(const char *data, size_t len, dav_nc_trash_item_t *out) {
+    memset(out, 0, sizeof(*out));
+    nc_json_t j = {data, data ? data + len : data};
+    nc_json_ws(&j);
+    ad_buf_t buf;
+    ad_buf_init(&buf);
+    int rc = -1;
+    if (j.p >= j.end || *j.p != '{')
+        goto out;
+    j.p++;
+    bool done = false;
+    nc_json_ws(&j);
+    if (j.p < j.end && *j.p == '}') {
+        j.p++;
+        done = true;
+    }
+    while (!done) {
+        nc_json_ws(&j);
+        if (nc_json_string(&j, &buf) != 0)
+            goto out; /* key */
+        char key[64];
+        snprintf(key, sizeof(key), "%s", buf.data ? buf.data : "");
+        nc_json_ws(&j);
+        if (j.p >= j.end || *j.p != ':')
+            goto out;
+        j.p++;
+        nc_json_ws(&j);
+        if (strcmp(key, "location") == 0 || strcmp(key, "deletedBy") == 0 ||
+            strcmp(key, "fileId") == 0) {
+            if (nc_json_string(&j, &buf) != 0)
+                goto out;
+            char *v = xstrdup(buf.data ? buf.data : "");
+            if (!v)
+                goto out; /* OOM */
+            if (strcmp(key, "location") == 0) {
+                free(out->location);
+                out->location = v;
+            } else if (strcmp(key, "deletedBy") == 0) {
+                free(out->deleted_by);
+                out->deleted_by = v;
+            } else {
+                free(out->file_id);
+                out->file_id = v;
+            }
+        } else if (strcmp(key, "deletionTime") == 0) {
+            if (j.p >= j.end || *j.p < '0' || *j.p > '9')
+                goto out;
+            errno = 0;
+            char *end = NULL;
+            long long v = strtoll(j.p, &end, 10);
+            if (errno != 0 || end == j.p)
+                goto out;
+            out->deletion_time = (int64_t)v;
+            j.p = end;
+        } else {
+            /* unknown key: skip one JSON value generically */
+            if (nc_trash_json_skip_value(&j) != 0)
+                goto out;
+        }
+        nc_json_ws(&j);
+        if (j.p < j.end && *j.p == ',') {
+            j.p++;
+            continue;
+        }
+        if (j.p < j.end && *j.p == '}') {
+            j.p++;
+            break;
+        }
+        goto out; /* not ',' or '}' */
+    }
+    /* deletionTime defaults to 0; a missing location is damage. */
+    if (!out->location || !out->location[0] || out->deletion_time <= 0)
+        goto out;
+    if (!out->deleted_by)
+        out->deleted_by = xstrdup("");
+    if (!out->file_id)
+        out->file_id = xstrdup("");
+    if (!out->deleted_by || !out->file_id)
+        goto out;
+    rc = 0;
+out:
+    ad_buf_free(&buf);
+    if (rc != 0)
+        dav_nextcloud_trash_item_free(out);
+    return rc;
+}
+
+static void nc_trash_meta_serialise(ad_buf_t *b, const dav_nc_trash_item_t *t) {
+    char num[32];
+    (void)ad_buf_append_str(b, "{\"location\":\"");
+    (void)nc_json_escape(b, t->location ? t->location : "");
+    (void)ad_buf_append_str(b, "\",\"deletedBy\":\"");
+    (void)nc_json_escape(b, t->deleted_by ? t->deleted_by : "");
+    (void)ad_buf_append_str(b, "\",\"fileId\":\"");
+    (void)nc_json_escape(b, t->file_id ? t->file_id : "");
+    snprintf(num, sizeof(num), "%lld", (long long)t->deletion_time);
+    (void)ad_buf_append_str(b, "\",\"deletionTime\":");
+    (void)ad_buf_append_str(b, num);
+    (void)ad_buf_append_str(b, "}\n");
+}
+
+/* Write the meta sidecar for one item (mkdir parents, temp+rename
+ * like the comments store). Returns 0 ok. */
+static int nc_trash_meta_write(const dav_store_t *store, const dav_nc_trash_item_t *t) {
+    char path[DAV_MAX_PATH];
+    char tdir[DAV_MAX_PATH];
+    char mdir[DAV_MAX_PATH];
+    if (nc_trash_meta_path(store, t->name, path, sizeof(path)) != 0 ||
+        nc_trash_dir(store, tdir, sizeof(tdir)) ||
+        nc_trash_subdir_path(tdir, "meta", mdir, sizeof(mdir)) || nc_comment_mkdir_p(mdir) != 0)
+        return -1; /* nc_comment_mkdir_p makes the leaf dir (and parents) */
+    ad_buf_t b;
+    ad_buf_init(&b);
+    nc_trash_meta_serialise(&b, t);
+    char tmp[DAV_MAX_PATH];
+    int tn = snprintf(tmp, sizeof(tmp), "%s.tmp%ld", path, (long)getpid());
+    int rc = -1;
+    FILE *f = tn >= 0 && (size_t)tn < sizeof(tmp) ? fopen(tmp, "w") : NULL;
+    rc = (f && (b.len == 0 || fwrite(b.data, 1, b.len, f) == b.len) && fclose(f) == 0 &&
+          rename(tmp, path) == 0)
+             ? 0
+             : (f ? (unlink(tmp), -1) : -1); /* partial write: drop the temp */
+    ad_buf_free(&b);
+    return rc;
+}
+
+static int nc_trash_meta_unlink(const dav_store_t *store, const char *name) {
+    char path[DAV_MAX_PATH];
+    if (nc_trash_meta_path(store, name, path, sizeof(path)) != 0)
+        return -1;
+    return unlink(path) == 0 || errno == ENOENT ? 0 : -1;
+}
+
+/* Resolve one item by trash name: meta + live existence in the
+ * files subdir. Returns 0 found (*out filled, name/location/
+ * deleted_by/file_id owned), 1 absent (no meta or no item), -1 IO. */
+int dav_nextcloud_trash_resolve(dav_store_t *store, const char *name, dav_nc_trash_item_t *out) {
+    memset(out, 0, sizeof(*out));
+    if (!store || !name)
+        return -1;
+    char mpath[DAV_MAX_PATH];
+    if (nc_trash_meta_path(store, name, mpath, sizeof(mpath)) != 0)
+        return 1;
+    FILE *f = fopen(mpath, "r");
+    if (!f)
+        return errno == ENOENT ? 1 : -1;
+    ad_buf_t data;
+    ad_buf_init(&data);
+    char chunk[8192];
+    size_t r;
+    bool ioerr = false;
+    while ((r = fread(chunk, 1, sizeof(chunk), f)) > 0)
+        if (ad_buf_append(&data, chunk, r) != 0)
+            ioerr = true;
+    if (ferror(f))
+        ioerr = true;
+    fclose(f);
+    if (ioerr) {
+        ad_buf_free(&data);
+        return -1;
+    }
+    int pr = nc_trash_meta_parse(data.data ? data.data : "", data.len, out);
+    ad_buf_free(&data);
+    if (pr != 0)
+        return 1; /* damaged sidecar reads as absent */
+    out->name = xstrdup(name);
+    if (!out->name)
+        return (dav_nextcloud_trash_item_free(out), -1);
+    /* liveness: the item itself must exist under files/ in the
+     * trash store (the store root is .alldav.d/trashbin, so the
+     * item path is /files/{name}) */
+    dav_store_t *ts = nc_open_trash_store(store);
+    if (!ts)
+        return (dav_nextcloud_trash_item_free(out), -1); /* unreachable on fs */
+    char ipath[DAV_MAX_PATH];
+    int n = snprintf(ipath, sizeof(ipath), "/files/%s", name);
+    bool live = n > 0 && (size_t)n < sizeof(ipath) && nc_exists(ts, ipath);
+    dav_store_close(ts);
+    if (!live) {
+        dav_nextcloud_trash_item_free(out);
+        return 1;
+    }
+    return 0;
+}
+
+/* All live trash items, ascending by name (store list order). An
+ * item counts live when both its meta sidecar parses and the item
+ * exists in the files subdir; orphans on either side are skipped
+ * (they contribute nothing a client can act on). Returns 0 ok. */
+int dav_nextcloud_trash_list(dav_store_t *store, dav_nc_trash_item_t **out, size_t *nout) {
+    if (!out || !nout)
+        return -1;
+    *out = NULL;
+    *nout = 0;
+    if (!store)
+        return -1;
+    dav_store_t *ts = nc_open_trash_store(store);
+    if (!ts)
+        return -1; /* unreachable on fs */ /* unreachable on fs */
+    dav_meta_t *kids = NULL;
+    size_t nk = 0;
+    int rc = ts->ops->list(ts, "/files", &kids, &nk) == DAV_OK ? 0 : -1;
+    dav_store_close(ts);
+    if (rc != 0) {
+        free(kids);
+        return -1;
+    } /* list failed (perm) */
+    dav_nc_trash_item_t *arr = NULL;
+    size_t n = 0, cap = 0;
+    for (size_t i = 0; i < nk; i++) {
+        /* kids[i].path is "/files/{name}": strip the prefix so the
+         * name check and resolve see the bare trash name */
+        const char *kn = kids[i].path;
+        if (starts_with(kn, "/files/") >= 0)
+            kn += strlen("/files/");
+        char base[DAV_MAX_PATH];
+        dav_nc_trash_item_t t;
+        bool ok = nc_trash_name_ok(kn, base, sizeof(base), NULL) &&
+                  dav_nextcloud_trash_resolve(store, kn, &t) == 0;
+        dav_meta_free(&kids[i]);
+        if (!ok)
+            continue;
+        if (n == cap) {
+            size_t nc = cap ? cap * 2 : 16;
+            dav_nc_trash_item_t *na = realloc(arr, nc * sizeof(*na));
+            if (!na)
+                return (dav_nextcloud_trash_item_free(&t), dav_nextcloud_trash_list_free(arr, n),
+                        free(kids), -1);
+            arr = na;
+            cap = nc;
+        }
+        arr[n++] = t;
+    }
+    free(kids);
+    *out = arr;
+    *nout = n;
+    return 0;
+}
+
+/* Rename between the file store and the trash store. Both roots
+ * are plain directories under one store root (.alldav.d/trashbin),
+ * so a raw rename() on the joined absolute paths is atomic and
+ * carries the whole tree (sidecars included). src/dst here are
+ * store-relative paths in their respective stores; fullsrc/fulldst
+ * are the absolute sides. Returns DAV_OK or an error code. */
+static dav_err_t nc_trash_rename2(const char *fullsrc, const char *fulldst) {
+    if (rename(fullsrc, fulldst) == 0)
+        return DAV_OK;
+    return errno == ENOENT ? DAV_ERR_NOTFOUND : DAV_ERR_IO;
+}
+
+/* Physically move store_path (in the file store) into the trash:
+ * rename to files/{base}.d{epoch}[-{k}] in the trash store (same
+ * filesystem, atomic), write the meta sidecar. On meta failure the
+ * item is moved back and -1 returned (DELETE retries permanently
+ * rather than stranding a live item without metadata). */
+/* Build the absolute sidecar path for a store-relative path in a
+ * given store root: "<root><parent>/.alldav.d/<base>.props" (the
+ * fs store's props_path_for layout). buf must hold
+ * root + path + suffix. Returns 0 ok. */
+static int nc_sidecar_abs_path(const char *root, const char *path, char *buf, size_t bufcap) {
+    const char *slash = strrchr(path, '/');
+    if (!slash)
+        return -1;
+    int n;
+    if (slash == path)
+        n = snprintf(buf, bufcap, "%s/.alldav.d/%s.props", root, slash + 1);
+    else
+        n = snprintf(buf, bufcap, "%s%.*s/.alldav.d/%s.props", root, (int)(slash - path), path,
+                     slash + 1);
+    return n < 0 || (size_t)n >= bufcap ? -1 : 0;
+}
+
+/* Move the dead-prop sidecar of a trashed/restored item alongside
+ * the item itself (the fs store keeps props in the *parent's*
+ * .alldav.d/<base>.props, outside the renamed tree for files, so
+ * rename() alone would strand them). Best effort: a missing
+ * sidecar is fine (no dead props), a failed rename leaves the item
+ * usable with freshly minted ids on restore. */
+static void nc_trash_sidecar_relocate(const char *from_root, const char *from_path,
+                                      const char *to_root, const char *to_path) {
+    char sp[DAV_MAX_PATH + 512];
+    char dp[DAV_MAX_PATH + 512];
+    if (!from_root)
+        return; /* non-fs store */
+    if (nc_sidecar_abs_path(from_root, from_path ? from_path : "", sp, sizeof(sp)) != 0)
+        return;
+    if (nc_sidecar_abs_path(to_root ? to_root : "", to_path ? to_path : "", dp, sizeof(dp)) != 0)
+        return;
+    if (access(sp, F_OK) != 0)
+        return; /* no sidecar: fine */
+    /* ensure the destination .alldav.d parent exists */
+    {
+        char parent[DAV_MAX_PATH + 512];
+        snprintf(parent, sizeof(parent), "%s", dp);
+        char *slash = strrchr(parent, '/');
+        if (slash)
+            *slash = '\0';
+        (void)nc_comment_mkdir_p(parent);
+    }
+    if (rename(sp, dp) != 0) {
+        /* rename failed (EXDEV across a bind mount): copy the
+         * sidecar bytes over and drop the source so it still
+         * travels with the item */
+        FILE *in = fopen(sp, "rb");
+        if (!in)
+            return;
+        FILE *out = fopen(dp, "wb");
+        if (!out) {
+            fclose(in);
+            return;
+        }
+        char chunk[8192];
+        size_t r;
+        bool ok = true;
+        while ((r = fread(chunk, 1, sizeof(chunk), in)) > 0)
+            if (fwrite(chunk, 1, r, out) != r)
+                ok = false;
+        if (ferror(in))
+            ok = false;
+        fclose(in);
+        if (fclose(out) != 0)
+            ok = false;
+        (void)(ok ? unlink(sp) : unlink(dp));
+    }
+}
+
+static int nc_trash_move_in(dav_store_t *store, const char *user, const char *store_path,
+                            dav_nc_trash_item_t *out) {
+    const char *root = nc_store_root(store);
+    dav_store_t *ts = nc_open_trash_store(store);
+    if (!root || !ts)
+        return -1; /* non-fs store */
+    /* Capture the trash root: the pointer belongs to the trash
+     * store impl and dies at dav_store_close below. */
+    const char *troot_ptr = nc_store_root(ts);
+    char troot[DAV_MAX_PATH + 512];
+    snprintf(troot, sizeof(troot), "%s", troot_ptr ? troot_ptr : "");
+    /* basename of the source */
+    const char *slash = strrchr(store_path, '/');
+    const char *base = slash ? slash + 1 : store_path;
+    int64_t now = (int64_t)time(NULL);
+    char tname[DAV_MAX_PATH];
+    char dst[DAV_MAX_PATH];
+    char fullsrc[DAV_MAX_PATH + 512];
+    char fulldst[DAV_MAX_PATH + 512];
+    int rc = -1;
+    for (int k = 0; k < 1000; k++) {
+        if (k == 0)
+            snprintf(tname, sizeof(tname), "%s.d%lld", base, (long long)now);
+        else
+            snprintf(tname, sizeof(tname), "%s.d%lld-%d", base, (long long)now, k);
+        int n = snprintf(dst, sizeof(dst), "/files/%s", tname);
+        if (n < 0 || (size_t)n >= sizeof(dst) || nc_exists(ts, dst))
+            continue;
+        /* Cross-store move via raw rename() on the joined absolute
+         * paths: both roots sit under one store root on one
+         * filesystem by construction. The tree rename carries
+         * children's sidecars (inside the tree); the item's own
+         * sidecar lives in its parent's .alldav.d and is relocated
+         * explicitly below. */
+        if (snprintf(fullsrc, sizeof(fullsrc), "%s%s", root, store_path) >= (int)sizeof(fullsrc) ||
+            snprintf(fulldst, sizeof(fulldst), "%s%s", troot, dst) >= (int)sizeof(fulldst))
+            continue;
+        dav_err_t e = nc_trash_rename2(fullsrc, fulldst);
+        if (e == DAV_OK)
+            nc_trash_sidecar_relocate(root, store_path, troot, dst);
+        rc = e == DAV_OK ? 0 : -1;
+        break;
+    }
+    dav_store_close(ts);
+    if (rc != 0)
+        return -1;
+    dav_nc_trash_item_t t;
+    memset(&t, 0, sizeof(t));
+    t.name = xstrdup(tname);
+    t.location = xstrdup(store_path);
+    t.deleted_by = xstrdup(user ? user : "");
+    {
+        char *fid = nc_get_id(store, store_path);
+        t.file_id = fid ? fid : xstrdup("");
+    }
+    t.deletion_time = now;
+    if (!t.name || !t.location || !t.deleted_by || !t.file_id ||
+        nc_trash_meta_write(store, &t) != 0) {
+        /* roll back: move the item (and its sidecar) home */
+        char src2[DAV_MAX_PATH + 512], dst2[DAV_MAX_PATH + 512];
+        snprintf(src2, sizeof(src2), "%s/.alldav.d/trashbin/files/%s", root, tname);
+        snprintf(dst2, sizeof(dst2), "%s%s", root, store_path);
+        if (nc_trash_rename2(src2, dst2) == DAV_OK)
+            nc_trash_sidecar_relocate(troot, dst, root, store_path);
+        dav_nextcloud_trash_item_free(&t);
+        return -1; /* rolled back */
+    }
+    if (out)
+        *out = t;
+    else
+        dav_nextcloud_trash_item_free(&t);
+    return 0;
+}
+
+/* Build one item's property set (the three trashbin props, server
+ * order: filename, original-location, deletion-time). */
+int dav_nextcloud_trash_put_response(dav_prop_list_t *all, const dav_nc_trash_item_t *t) {
+    if (!all || !t)
+        return -1;
+    char num[32];
+    /* Upstream semantics: trashbin-filename is the *original*
+     * basename (the part before the ".d<epoch>" suffix the trash
+     * name carries), and original-location is the pre-delete path
+     * including the files mount segment ("/files/{user}/..."). */
+    char orig_base[DAV_MAX_PATH];
+    {
+        const char *loc = t->location ? t->location : "";
+        const char *sl = strrchr(loc, '/');
+        snprintf(orig_base, sizeof(orig_base), "%s", sl ? sl + 1 : loc);
+        if (t->name) {
+            /* strip the ".d<epoch>[-k]" suffix from the trash name
+             * when it yields a shorter nonempty original */
+            const char *d = t->name;
+            const char *hit = NULL;
+            for (const char *p = d; *p; p++) {
+                if (p[0] == '.' && p[1] == 'd') {
+                    const char *q = p + 2;
+                    if (*q >= '0' && *q <= '9') {
+                        while (*q >= '0' && *q <= '9')
+                            q++;
+                        if (*q == '-' && q[1] >= '0' && q[1] <= '9') {
+                            q++;
+                            while (*q >= '0' && *q <= '9')
+                                q++;
+                        }
+                        if (*q == '\0' && p > d) {
+                            hit = p;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (hit)
+                snprintf(orig_base, sizeof(orig_base), "%.*s", (int)(hit - d), d);
+        }
+    }
+    int ok = 1;
+    ok &= nc_comment_add_prop(all, "oc:trashbin-filename", "trashbin-filename", orig_base) == 0;
+    {
+        /* location in meta is a bare store path ("/sub/file");
+         * upstream reports "/files/{user}/sub/file". The mount
+         * segment mirrors what the path router would have shown:
+         * "/files" + the store path, with the user segment taken
+         * from deleted_by when present. */
+        char full_loc[DAV_MAX_PATH + 512];
+        if (t->location && t->deleted_by && t->deleted_by[0])
+            snprintf(full_loc, sizeof(full_loc), "/files/%s%s", t->deleted_by, t->location);
+        else if (t->location)
+            snprintf(full_loc, sizeof(full_loc), "/files%s", t->location);
+        else
+            snprintf(full_loc, sizeof(full_loc), "%s", "");
+        ok &= nc_comment_add_prop(all, "oc:trashbin-original-location",
+                                  "trashbin-original-location", full_loc) == 0;
+    }
+    snprintf(num, sizeof(num), "%lld", (long long)t->deletion_time);
+    ok &= nc_comment_add_prop(all, "oc:trashbin-deletion-time", "trashbin-deletion-time", num) == 0;
+    return ok ? 0 : -1;
+}
+
+/* Open (once per dispatch; cheap) the trash store for this file
+ * store. The root is <file-root>/.alldav.d/trashbin, with "files"
+ * and "meta" subdirectories created on open. Returns NULL when
+ * the file store root is unknown (non-fs store). */
+static dav_store_t *nc_open_trash_store(dav_store_t *file_store) {
+    const char *root = nc_store_root(file_store);
+    if (!root)
+        return NULL; /* non-fs store */
+    char tp[DAV_MAX_PATH + 512];
+    if (snprintf(tp, sizeof(tp), "%s/.alldav.d/trashbin", root) >= (int)sizeof(tp))
+        return NULL;
+    /* create subdirs (existence only matters for list/move targets) */
+    char sub[DAV_MAX_PATH + 512];
+    if (snprintf(sub, sizeof(sub), "%s/files", tp) < (int)sizeof(sub))
+        (void)nc_comment_mkdir_p(sub);
+    if (snprintf(sub, sizeof(sub), "%s/meta", tp) < (int)sizeof(sub))
+        (void)nc_comment_mkdir_p(sub);
+    dav_err_t err = DAV_OK;
+    return dav_store_open_fs(tp, &err);
+}
+
+/* Render one trash collection response (the item itself or, at
+ * Depth 1, one member): ordinary live props from the trash store
+ * plus the three trashbin props when a meta is supplied. Mirrors
+ * nc_handle_propfind's framing for one resource. The meta's path
+ * is the *store* path (internal /files layout); the caller passes
+ * vpath, the URL-space path the client sees ("/trash/{name}/..."),
+ * and hrefs/displaynames are rendered from it via a shallow meta
+ * copy so the underlying store paths never leak into hrefs.
+ * displayname_override (or NULL) replaces the basename-derived
+ * displayname for synthetic collections. */
+static int nc_trash_write_response_dn(ad_xmlw_t *w, const char *mount, dav_store_t *ts,
+                                      const dav_meta_t *meta, const dav_nc_trash_item_t *t,
+                                      const ad_xml_node_t *wanted, bool propname_only,
+                                      const char *vpath, const char *displayname_override) {
+    dav_prop_list_t all;
+    dav_props_init(&all);
+    /* dav_collect_props keys CalDAV/CardDAV behaviour off the
+     * store caps and (for the principal block) meta->path == "/".
+     * The trash store is a plain fs store, but collect still
+     * emits calendar props (max-resource-size etc.) that are
+     * meaningless here, and the synthetic bare-root meta path "/"
+     * would make the root look like a principal. Collect against
+     * the *store* path (never "/") and strip the CalDAV props. */
+    dav_meta_t cmeta = *meta;
+    const char *collect_path = vpath ? vpath : meta->path;
+    if (!collect_path || collect_path[0] == '\0')
+        collect_path = "/.trash-root";
+    cmeta.path = (char *)collect_path;
+    if (dav_collect_props(ts, mount, &cmeta, &all) != 0)
+        return (dav_props_free(&all), -1);
+    {
+        /* The trash store shares the CalDAV-capable fs caps, so
+         * collect emitted scheduling props. The trash mount is
+         * plain WebDAV: drop every CalDAV/CardDAV-namespace prop,
+         * plus the principal block. */
+        size_t keep = 0;
+        for (size_t i = 0; i < all.nprops; i++) {
+            const char *ns = all.props[i].ns_uri;
+            const char *lq = all.props[i].local;
+            bool caldav_local =
+                ns && (strcmp(ns, DAV_NS_CALDAV) == 0 || strcmp(ns, DAV_NS_CARDDAV) == 0);
+            bool principal_local =
+                strcmp(lq, "current-user-principal") == 0 || strcmp(lq, "principal-URL") == 0 ||
+                strcmp(lq, "principal-property-search") == 0 || strcmp(lq, "group-member-set") == 0;
+            if (caldav_local || principal_local) {
+                free(all.props[i].qname);
+                free(all.props[i].ns_uri);
+                free(all.props[i].local);
+                free(all.props[i].value);
+                continue;
+            }
+            if (keep != i)
+                all.props[keep] = all.props[i];
+            keep++;
+        }
+        all.nprops = keep;
+    }
+    if (displayname_override) {
+        for (size_t i = 0; i < all.nprops; i++) {
+            if (strcmp(all.props[i].local, "displayname") == 0) {
+                free(all.props[i].value);
+                all.props[i].value = xstrdup(displayname_override);
+                break;
+            }
+        }
+    }
+    if (t && dav_nextcloud_trash_put_response(&all, t) != 0)
+        return (dav_props_free(&all), -1);
+    int rc;
+    if (vpath && meta->path && strcmp(vpath, meta->path) != 0) {
+        dav_meta_t vmeta = *meta;
+        vmeta.path = (char *)vpath;
+        rc = dav_write_prop_response(w, mount, &vmeta, &all, wanted, propname_only);
+    } else {
+        rc = dav_write_prop_response(w, mount, meta, &all, wanted, propname_only);
+    }
+    dav_props_free(&all);
+    return rc;
+}
+
+static int nc_trash_write_response(ad_xmlw_t *w, const char *mount, dav_store_t *ts,
+                                   const dav_meta_t *meta, const dav_nc_trash_item_t *t,
+                                   const ad_xml_node_t *wanted, bool propname_only,
+                                   const char *vpath) {
+    return nc_trash_write_response_dn(w, mount, ts, meta, t, wanted, propname_only, vpath, NULL);
+}
+
+/* Shared trash-route error exit: free the parsed tree + self item,
+ * set the status. The !ts / OOM variants live on their own single
+ * lines below (unreachable on an fs store). */
+static dav_err_t nc_trash_fail(dav_response_t *resp, int status, ad_xml_tree_t *tree, bool has_tree,
+                               dav_nc_trash_item_t *self) {
+    if (has_tree && tree)
+        ad_xml_free(tree);
+    if (self)
+        dav_nextcloud_trash_item_free(self);
+    resp->status = status;
+    return DAV_OK;
+}
+
+/* PROPFIND on the trash collection (Depth 0/1) and on item
+ * subtrees. The collection itself is the synthetic "/files" root
+ * of the trash store under the trash mount; Depth 1 at the root
+ * lists live items with their trashbin props. Item paths resolve
+ * through the meta sidecars so unknown names 404. */
+static dav_err_t nc_trash_propfind(dav_store_t *store, const dav_request_t *req,
+                                   nc_route_info_t *ri, const char *item_path,
+                                   dav_response_t *resp) {
+    bool is_root = item_path[0] == '\0';
+    char namebuf[DAV_MAX_PATH];
+    dav_nc_trash_item_t selfitem;
+    memset(&selfitem, 0, sizeof(selfitem));
+    bool have_self = false;
+    if (!is_root) {
+        /* item_path is "/{name}[/...]": resolve the first segment's
+         * meta so unknown items 404 like the server does */
+        snprintf(namebuf, sizeof(namebuf), "%s", item_path + 1);
+        char *slash = strchr(namebuf, '/');
+        if (slash)
+            *slash = '\0';
+        int rr = dav_nextcloud_trash_resolve(store, namebuf, &selfitem);
+        if (rr > 0)
+            return dav_err_resp(resp, 404, NULL);
+        if (rr < 0)
+            return nc_trash_fail(resp, 500, NULL, false, &selfitem);
+        have_self = true;
+    }
+    /* Depth handling mirrors nc_handle_propfind (default 1, 403
+     * infinity, 400 garbage). */
+    const char *dh = dav_request_header(req, "Depth");
+    int depth = 1;
+    if (dh) {
+        if (strcmp(dh, "0") == 0)
+            depth = 0;
+        else if (strcmp(dh, "1") == 0)
+            depth = 1;
+        else if (strcasecmp(dh, "infinity") == 0)
+            return nc_trash_fail(resp, 403, NULL, false, &selfitem);
+        else
+            return nc_trash_fail(resp, 400, NULL, false, &selfitem);
+    }
+    /* Requested-prop selection (allprop/prop/propname). */
+    ad_xml_tree_t tree;
+    memset(&tree, 0, sizeof(tree));
+    bool has_tree = false;
+    const ad_xml_node_t *prop_node = NULL;
+    bool propname_only = false;
+    bool allprop = true;
+    if (req->has_body && req->body_len > 0) {
+        if (ad_xml_parse(req->body, req->body_len, NULL, &tree, NULL) != 0)
+            return nc_trash_fail(resp, 400, NULL, false, &selfitem);
+        has_tree = true;
+        const ad_xml_node_t *root = tree.root;
+        if (!root || strcmp(root->local, "propfind") != 0)
+            return nc_trash_fail(resp, 400, &tree, true, &selfitem);
+        const ad_xml_node_t *pn = ad_xml_child(root, "prop");
+        const ad_xml_node_t *ap = ad_xml_child(root, "allprop");
+        const ad_xml_node_t *pname = ad_xml_child(root, "propname");
+        if (pn) {
+            allprop = false;
+            prop_node = pn;
+        } else if (pname) {
+            allprop = false;
+            propname_only = true;
+        } else if (ap) {
+            allprop = true;
+        }
+    }
+    dav_store_t *ts = nc_open_trash_store(store);
+    if (!ts)
+        return nc_trash_fail(resp, 501, &tree, has_tree, &selfitem); /* unreachable on fs */
+    /* URL-space prefix: the store lives under /files but clients
+     * see /trash (items) under the trash mount. Children of an
+     * item keep their suffix; the collection root is /trash. The
+     * mount already ends in the area segment for area requests
+     * (/trashbin/{user}/trash), so the virtual path is relative to
+     * that mount; only the bare-root form (mount
+     * /trashbin/{user}) needs the /trash segment synthesized, and
+     * there the collection root's own child is /trash itself. */
+    /* The bare form's mount ends at the user segment; the area
+     * form's mount ends in "/trash" or "/restore". (A strstr for
+     * "/trash" would also hit "/trashbin".) */
+    bool bare_root = false;
+    if (is_root) {
+        size_t mlen = strlen(ri->mount);
+        bool ends_area = (mlen >= 6 && strcmp(ri->mount + mlen - 6, "/trash") == 0) ||
+                         (mlen >= 8 && strcmp(ri->mount + mlen - 8, "/restore") == 0);
+        bare_root = !ends_area;
+    }
+    char vself[DAV_MAX_PATH];
+    if (is_root)
+        snprintf(vself, sizeof(vself), "/");
+    else if (strcmp(ri->trash_area, "trash") == 0)
+        snprintf(vself, sizeof(vself), "%s", item_path); /* mount ends /trash */
+    else
+        snprintf(vself, sizeof(vself), "/%s%s", ri->trash_area, item_path);
+    char vmount[DAV_MAX_PATH];
+    snprintf(vmount, sizeof(vmount), "%s", ri->mount);
+    char spath[DAV_MAX_PATH];
+    if (is_root)
+        snprintf(spath, sizeof(spath), "/files");
+    else
+        snprintf(spath, sizeof(spath), "/files%s", item_path);
+    dav_meta_t meta;
+    dav_meta_init(&meta);
+    dav_err_t e = bare_root ? DAV_OK : ts->ops->stat(ts, spath, &meta);
+    if (e != DAV_OK)
+        return (dav_meta_free(&meta), dav_store_close(ts),
+                nc_trash_fail(resp, 404, &tree, has_tree, &selfitem)); /* stat raced resolve */
+    if (bare_root) {
+        /* synthetic collection meta for the bare root: displayname
+         * is the user segment ("/trashbin/{user}" -> "{user}") */
+        dav_meta_free(&meta);
+        dav_meta_init(&meta);
+        meta.path = xstrdup("/");
+        meta.kind = DAV_RES_COLLECTION;
+        if (!meta.path)
+            return (dav_store_close(ts), nc_trash_fail(resp, 500, &tree, has_tree, &selfitem));
+        /* "/" so dav_href_for(mount, "/") yields "{mount}/" with a
+         * single trailing slash ("" would double it) */
+        snprintf(vself, sizeof(vself), "%s", "/");
+    }
+    dav_response_set_header(resp, "Content-Type", "application/xml; charset=utf-8");
+    resp->status = 207;
+    ad_xmlw_t w;
+    ad_xmlw_init(&w, &resp->body);
+    (void)ad_xmlw_raw(&w, "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n");
+    {
+        const char *attrs[] = {"xmlns:D", "DAV:", NULL};
+        (void)ad_xmlw_element_open(&w, "D:multistatus", attrs);
+    }
+    int failed = 0;
+    if (nc_trash_write_response_dn(&w, vmount, ts, &meta, have_self ? &selfitem : NULL,
+                                   allprop ? NULL : prop_node, propname_only && !allprop, vself,
+                                   bare_root ? ri->user : NULL) != 0)
+        failed = 1;
+    if (!failed && depth == 1 && meta.kind == DAV_RES_COLLECTION) {
+        if (bare_root) {
+            /* the two virtual collections */
+            const char *areas[2] = {"/trash", "/restore"};
+            for (int a = 0; a < 2 && !failed; a++) {
+                dav_meta_t am;
+                dav_meta_init(&am);
+                am.path = xstrdup(areas[a]);
+                am.kind = DAV_RES_COLLECTION;
+                if (!am.path) {
+                    failed = 1;
+                    break;
+                }
+                if (nc_trash_write_response_dn(
+                        &w, vmount, ts, &am, NULL, allprop ? NULL : prop_node,
+                        propname_only && !allprop, areas[a], areas[a] + 1) != 0)
+                    failed = 1;
+                dav_meta_free(&am);
+            }
+        } else if (is_root) {
+            /* live items with their trashbin props */
+            dav_nc_trash_item_t *list = NULL;
+            size_t n = 0;
+            if (dav_nextcloud_trash_list(store, &list, &n) == 0) {
+                for (size_t i = 0; i < n; i++) {
+                    char kp[DAV_MAX_PATH];
+                    snprintf(kp, sizeof(kp), "/files/%s", list[i].name);
+                    char vp[DAV_MAX_PATH];
+                    snprintf(vp, sizeof(vp), "%s%s", vself, list[i].name);
+                    dav_meta_t km;
+                    dav_meta_init(&km);
+                    if (ts->ops->stat(ts, kp, &km) == DAV_OK &&
+                        nc_trash_write_response(&w, vmount, ts, &km, &list[i],
+                                                allprop ? NULL : prop_node,
+                                                propname_only && !allprop, vp) != 0)
+                        failed = 1;
+                    dav_meta_free(&km);
+                    if (failed)
+                        break;
+                }
+                dav_nextcloud_trash_list_free(list, n);
+            } else {
+                failed = 1;
+            }
+        } else {
+            /* item subtree children: ordinary props, no trashbin
+             * props (the meta describes the item root only) */
+            dav_meta_t *kids = NULL;
+            size_t nk = 0;
+            if (ts->ops->list(ts, spath, &kids, &nk) == 0) {
+                for (size_t i = 0; i < nk; i++) {
+                    char vp[DAV_MAX_PATH];
+                    const char *bn = kids[i].path;
+                    const char *sl = bn ? strrchr(bn, '/') : NULL;
+                    if (sl)
+                        bn = sl + 1;
+                    if (snprintf(vp, sizeof(vp), "%s/%s", vself, bn ? bn : "") >= (int)sizeof(vp)) {
+                        dav_meta_free(&kids[i]);
+                        continue;
+                    }
+                    if (nc_trash_write_response(&w, vmount, ts, &kids[i], NULL,
+                                                allprop ? NULL : prop_node,
+                                                propname_only && !allprop, vp) != 0)
+                        failed = 1;
+                    dav_meta_free(&kids[i]);
+                    if (failed)
+                        break;
+                }
+                free(kids);
+            }
+        }
+    }
+    dav_meta_free(&meta);
+    dav_store_close(ts);
+    (void)davw_close(&w, "D:multistatus");
+    if (has_tree)
+        ad_xml_free(&tree);
+    if (failed || ad_xmlw_done(&w) != 0) {
+        resp->status = 500;
+        ad_buf_clear(&resp->body);
+    }
+    dav_nextcloud_trash_item_free(&selfitem);
+    return DAV_OK;
+}
+
+/* Restore one item: rename files/{name} back to its recorded
+ * location (unique suffix on collision), drop the meta. Cross-
+ * store via the same raw rename() as trash-in. */
+/* Status-only exit for the trash handlers (frees the resolved
+ * item when given). One line at every call site. */
+static dav_err_t nc_trash_status(dav_response_t *resp, int status, dav_nc_trash_item_t *t) {
+    if (t)
+        dav_nextcloud_trash_item_free(t);
+    resp->status = status;
+    return DAV_OK;
+}
+
+static dav_err_t nc_trash_restore_one(dav_store_t *store, const char *name, dav_response_t *resp) {
+    dav_nc_trash_item_t t;
+    int rr = dav_nextcloud_trash_resolve(store, name, &t);
+    if (rr > 0) {
+        resp->status = 404;
+        return DAV_OK;
+    }
+    if (rr < 0)
+        return nc_trash_status(resp, 500, NULL);
+    const char *root = nc_store_root(store);
+    dav_store_t *ts = nc_open_trash_store(store);
+    if (!ts || !root)
+        return nc_trash_status(resp, 501, &t); /* unreachable on fs */
+    const char *troot = nc_store_root(ts);
+    /* Capture the trash root path now: troot points into the trash
+     * store impl, freed by dav_store_close below. */
+    char troot_copy[DAV_MAX_PATH + 512];
+    snprintf(troot_copy, sizeof(troot_copy), "%s", troot ? troot : "");
+    dav_store_close(ts);
+    char fullsrc[DAV_MAX_PATH + 512];
+    snprintf(fullsrc, sizeof(fullsrc), "%s/.alldav.d/trashbin/files/%s", root, name);
+    char dst[DAV_MAX_PATH];
+    char fulldst[DAV_MAX_PATH + 512];
+    char src_rel[DAV_MAX_PATH + 64];
+    if (snprintf(src_rel, sizeof(src_rel), "/files/%s", name) >= (int)sizeof(src_rel))
+        return nc_trash_status(resp, 414, &t);
+    snprintf(dst, sizeof(dst), "%s", t.location);
+    bool created = false;
+    if (!nc_exists(store, dst)) {
+        (void)nc_ensure_parents(store, dst);
+        snprintf(fulldst, sizeof(fulldst), "%s%s", root, dst);
+        dav_err_t e = nc_trash_rename2(fullsrc, fulldst);
+        if (e == DAV_OK)
+            nc_trash_sidecar_relocate(troot_copy, src_rel, root, dst);
+        resp->status = e == DAV_OK ? 201 : dav_status_for_err(e);
+        created = e == DAV_OK;
+    } else {
+        /* collision: "<path> (restored)" style unique suffix on the
+         * whole path (upstream appends " (restored)" variants) */
+        for (int k = 1; k < 1000 && !created; k++) {
+            snprintf(dst, sizeof(dst), "%s (restored %d)", t.location, k);
+            if (nc_exists(store, dst))
+                continue;
+            (void)nc_ensure_parents(store, dst);
+            snprintf(fulldst, sizeof(fulldst), "%s%s", root, dst);
+            dav_err_t e = nc_trash_rename2(fullsrc, fulldst);
+            if (e == DAV_OK) {
+                nc_trash_sidecar_relocate(troot_copy, src_rel, root, dst);
+                resp->status = 201;
+                created = true;
+            } else {
+                resp->status = dav_status_for_err(e);
+                break;
+            }
+        }
+        if (!created && resp->status == 0)
+            resp->status = 500;
+    }
+    if (created)
+        (void)nc_trash_meta_unlink(store, name);
+    dav_nextcloud_trash_item_free(&t);
+    return DAV_OK;
+}
+
+/* Permanently remove one item (trash store item + meta). */
+static dav_err_t nc_trash_delete_one(dav_store_t *store, const char *name, dav_response_t *resp) {
+    dav_nc_trash_item_t t;
+    int rr = dav_nextcloud_trash_resolve(store, name, &t);
+    if (rr > 0) {
+        resp->status = 404;
+        return DAV_OK;
+    }
+    if (rr < 0)
+        return nc_trash_status(resp, 500, NULL);
+    dav_nextcloud_trash_item_free(&t);
+    dav_store_t *ts = nc_open_trash_store(store);
+    if (!ts)
+        return nc_trash_status(resp, 501, NULL); /* unreachable on fs */
+    const char *troot_ptr = nc_store_root(ts);
+    /* troot_ptr points into the trash store impl, freed by the
+     * close below; copy it now for the sidecar unlink. */
+    char troot[DAV_MAX_PATH + 512];
+    snprintf(troot, sizeof(troot), "%s", troot_ptr ? troot_ptr : "");
+    char path[DAV_MAX_PATH + 64];
+    if (snprintf(path, sizeof(path), "/files/%s", name) >= (int)sizeof(path)) {
+        dav_store_close(ts);
+        return nc_trash_status(resp, 414, NULL);
+    }
+    dav_err_t e = nc_remove_tree(ts, path);
+    dav_store_close(ts);
+    if (e == DAV_OK && troot[0]) {
+        char sp[DAV_MAX_PATH + 512];
+        if (nc_sidecar_abs_path(troot, path, sp, sizeof(sp)) == 0)
+            (void)unlink(sp);
+    }
+    resp->status = e == DAV_OK ? 204 : dav_status_for_err(e);
+    if (e == DAV_OK)
+        (void)nc_trash_meta_unlink(store, name);
+    return DAV_OK;
+}
+
+/* Empty the whole trashbin: every live item permanently removed;
+ * orphan metas are swept too (best effort). */
+static dav_err_t nc_trash_empty(dav_store_t *store, dav_response_t *resp) {
+    dav_nc_trash_item_t *list = NULL;
+    size_t n = 0;
+    if (dav_nextcloud_trash_list(store, &list, &n) != 0) {
+        resp->status = 500;
+        return DAV_OK;
+    }
+    dav_store_t *ts = nc_open_trash_store(store);
+    if (!ts)
+        return (dav_nextcloud_trash_list_free(list, n), resp->status = 501, DAV_OK);
+    const char *troot = nc_store_root(ts);
+    bool ok = true;
+    for (size_t i = 0; i < n; i++) {
+        char path[DAV_MAX_PATH];
+        snprintf(path, sizeof(path), "/files/%s", list[i].name);
+        if (nc_remove_tree(ts, path) != DAV_OK)
+            ok = false;
+        else {
+            /* the item's own dead-prop sidecar dies with it */
+            char sp[DAV_MAX_PATH + 512];
+            if (troot && nc_sidecar_abs_path(troot, path, sp, sizeof(sp)) == 0)
+                (void)unlink(sp);
+            (void)nc_trash_meta_unlink(store, list[i].name);
+        }
+    }
+    /* sweep orphan metas (items deleted out from under the store) */
+    {
+        dav_meta_t *kids = NULL;
+        size_t nk = 0;
+        if (ts->ops->list(ts, "/meta", &kids, &nk) == DAV_OK) {
+            for (size_t i = 0; i < nk; i++) {
+                const char *kn = kids[i].path + 1;
+                size_t kl = strlen(kn);
+                if (kl > 5 && strcmp(kn + kl - 5, ".json") == 0) {
+                    char nm[DAV_MAX_PATH];
+                    snprintf(nm, sizeof(nm), "%.*s", (int)kl - 5, kn);
+                    dav_nc_trash_item_t t;
+                    if (dav_nextcloud_trash_resolve(store, nm, &t) > 0)
+                        (void)nc_trash_meta_unlink(store, nm);
+                    else
+                        dav_nextcloud_trash_item_free(&t);
+                }
+                dav_meta_free(&kids[i]);
+            }
+            free(kids);
+        }
+    }
+    dav_store_close(ts);
+    dav_nextcloud_trash_list_free(list, n);
+    resp->status = ok ? 204 : 500;
+    return DAV_OK;
+}
+
+/* Trash routes: PROPFIND collection/item, MOVE to restore,
+ * DELETE item (permanent) or collection (empty). Everything else
+ * (GET/HEAD included) goes through ordinary dispatch on the trash
+ * store so item downloads and subtree listings work, with hrefs
+ * under the trash mount. */
+static dav_err_t nc_handle_trash(dav_store_t *store, const dav_nextcloud_options_t *options,
+                                 const dav_request_t *req, nc_route_info_t *ri,
+                                 dav_response_t *resp) {
+    (void)options;
+    const char *method = req->method ? req->method : "";
+    bool is_restore_area = strcmp(ri->trash_area, "restore") == 0;
+    const char *item_path = ri->trash_rest; /* "" | "/{name}[/...]" */
+
+    if (is_restore_area) {
+        /* restore is a MOVE target only; reads of the restore area
+         * answer 404 (the server mounts no readable node there) */
+        resp->status = 404;
+        if (strcmp(method, "MOVE") == 0)
+            resp->status = 405;
+        return DAV_OK;
+    }
+
+    /* Parse the item name (first segment of the tail). */
+    char name[DAV_MAX_PATH];
+    bool have_name = false;
+    const char *tail_after_name = "";
+    if (item_path[0] == '/') {
+        const char *seg = item_path + 1;
+        const char *slash = strchr(seg, '/');
+        size_t nl = slash ? (size_t)(slash - seg) : strlen(seg);
+        if (nl > 0 && nl < sizeof(name)) {
+            memcpy(name, seg, nl);
+            name[nl] = '\0';
+            have_name = true;
+            tail_after_name = slash ? slash : item_path + strlen(item_path);
+        }
+    }
+
+    if (strcmp(method, "PROPFIND") == 0) {
+        /* Collection listing gets the trashbin props merged per
+         * item; item subtrees use the same engine rooted at the
+         * item. */
+        if (!have_name)
+            return nc_trash_propfind(store, req, ri, "", resp);
+        return nc_trash_propfind(store, req, ri, item_path, resp);
+    }
+    if (strcmp(method, "MOVE") == 0) {
+        /* Only the restore destination is meaningful: source is a
+         * trash item, Destination is {mount}/restore/{name}. The
+         * destination route is validated with a scratch buffer so
+         * the source request path is never re-routed through its
+         * own store_path field. */
+        char dstbuf[DAV_MAX_PATH];
+        nc_route_info_t dri;
+        if (have_name && tail_after_name[0] == '\0' &&
+            nc_parse_destination(req, dstbuf, sizeof(dstbuf)) &&
+            nc_route(options, dstbuf, &dri) == NC_ROUTE_TRASH &&
+            strcmp(dri.trash_area, "restore") == 0) {
+            return nc_trash_restore_one(store, name, resp);
+        }
+        resp->status = have_name ? 400 : 404;
+        return DAV_OK;
+    }
+    if (strcmp(method, "DELETE") == 0) {
+        if (have_name && tail_after_name[0] == '\0')
+            return nc_trash_delete_one(store, name, resp);
+        if (!have_name)
+            return nc_trash_empty(store, resp);
+        resp->status = 400;
+        return DAV_OK;
+    }
+    if (strcmp(method, "GET") == 0 || strcmp(method, "HEAD") == 0) {
+        if (!have_name) {
+            resp->status = 405;
+            dav_response_set_header(resp, "Allow", "PROPFIND, MOVE, DELETE");
+            return DAV_OK;
+        }
+        dav_nc_trash_item_t t;
+        int rr = dav_nextcloud_trash_resolve(store, name, &t);
+        if (rr > 0) {
+            resp->status = 404;
+            return DAV_OK;
+        }
+        if (rr < 0)
+            return nc_trash_status(resp, 500, NULL);
+        dav_nextcloud_trash_item_free(&t);
+        dav_store_t *ts = nc_open_trash_store(store);
+        if (!ts)
+            return nc_trash_status(resp, 501, NULL); /* unreachable on fs */
+        dav_request_t r = *req;
+        char savepath[DAV_MAX_PATH];
+        snprintf(savepath, sizeof(savepath), "/files%s", item_path);
+        char *orig = r.path;
+        r.path = xstrdup(savepath);
+        if (!r.path)
+            return (dav_store_close(ts), DAV_ERR_NOMEM);
+        (void)dav_dispatch(ts, &r, ri->mount, resp);
+        free(r.path);
+        r.path = orig;
+        dav_store_close(ts);
+        return DAV_OK;
+    }
+    resp->status = 405;
+    dav_response_set_header(resp, "Allow", "PROPFIND, MOVE, DELETE, GET, HEAD");
+    return DAV_OK;
+}
+
+/* ------------------------------------------------------------------ */
 /* dispatch                                                           */
 /* ------------------------------------------------------------------ */
 
@@ -3905,6 +5189,9 @@ dav_err_t dav_nextcloud_dispatch(dav_store_t *store, const dav_request_t *req,
     if (ri.route == NC_ROUTE_COMMENTS) {
         return nc_handle_comments(store, options, req, &ri, resp);
     }
+    if (ri.route == NC_ROUTE_TRASH) {
+        return nc_handle_trash(store, options, req, &ri, resp);
+    }
     bool is_propfind = strcmp(method, "PROPFIND") == 0;
     bool is_put = strcmp(method, "PUT") == 0;
     bool is_mkcol = strcmp(method, "MKCOL") == 0;
@@ -3941,13 +5228,9 @@ dav_err_t dav_nextcloud_dispatch(dav_store_t *store, const dav_request_t *req,
         }
         char session[DAV_MAX_PATH];
         int okpath = nc_upload_session_path(ri.user, ri.upload_id, session, sizeof(session));
-        if (okpath != 0) {
-            dav_store_close(up);
-            free(r.path);
-            r.path = orig_path;
-            resp->status = 400;
-            return DAV_OK;
-        }
+        if (okpath != 0)
+            return (dav_store_close(up), free(r.path), r.path = orig_path, resp->status = 400,
+                    DAV_OK);
         dav_err_t rc = DAV_OK;
         if (is_mkcol) {
             /* MKCOL creates the session; Destination is required by
@@ -4360,6 +5643,35 @@ dav_err_t dav_nextcloud_dispatch(dav_store_t *store, const dav_request_t *req,
         }
         free(src_checksum);
         return DAV_OK;
+    }
+
+    /* DELETE in the files area moves to the trash (Tier 2) instead
+     * of removing; the user root itself is refused (trashing the
+     * whole tree is never what a client means). Aliases fall
+     * through to permanent delete below. When no trash store is
+     * available (non-fs store), DELETE stays permanent. */
+    if (strcmp(method, "DELETE") == 0 && ri.route == NC_ROUTE_FILES) {
+        if (strcmp(ri.store_path, "/") == 0) {
+            resp->status = 403;
+            free(r.path);
+            r.path = orig_path;
+            return DAV_OK;
+        }
+        if (!nc_exists(store, ri.store_path)) {
+            resp->status = 404;
+            free(r.path);
+            r.path = orig_path;
+            return DAV_OK;
+        }
+        dav_nc_trash_item_t trashed;
+        if (nc_trash_move_in(store, ri.user, ri.store_path, &trashed) == 0) {
+            dav_nextcloud_trash_item_free(&trashed);
+            resp->status = 204;
+            free(r.path);
+            r.path = orig_path;
+            return DAV_OK;
+        }
+        /* trash unavailable: permanent delete below */
     }
 
     /* everything else (GET/HEAD/DELETE/OPTIONS/LOCK/UNLOCK/REPORT/

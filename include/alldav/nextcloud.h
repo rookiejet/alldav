@@ -196,6 +196,41 @@ int dav_nextcloud_comment_put_response(dav_prop_list_t *all, const dav_nc_commen
 int dav_nextcloud_comment_collection_put_response(dav_prop_list_t *all, const char *user,
                                                   int64_t read_marker);
 
+/* One trashed item (Tier-2 trashbin, {mount}/trashbin/{user}/trash).
+ * name is the trash store item name ("<base>.d<epoch>[-<k>]"),
+ * location the original store path (with the leading "/files/"
+ * mount prefix upstream carries), deletion_time epoch seconds.
+ * All strings are owned by the struct. */
+typedef struct {
+    char *name;
+    char *location;
+    char *deleted_by;
+    char *file_id;
+    int64_t deletion_time;
+} dav_nc_trash_item_t;
+
+void dav_nextcloud_trash_item_free(dav_nc_trash_item_t *t);
+void dav_nextcloud_trash_list_free(dav_nc_trash_item_t *list, size_t n);
+
+/* Parse a trash item name ("<base>.d<epoch>[-<k>]"). Returns 1
+ * and fills base_out/epoch_out (either may be NULL) when the
+ * name is well formed, else 0. */
+int dav_nextcloud_trash_name_parse(const char *name, char *base_out, size_t basecap,
+                                   int64_t *epoch_out);
+
+/* Resolve one trash item by name. Returns 0 found (*out filled),
+ * 1 absent (missing/damaged meta or missing item), -1 on IO. */
+int dav_nextcloud_trash_resolve(dav_store_t *store, const char *name, dav_nc_trash_item_t *out);
+
+/* All live trash items (meta parses + item exists), ascending by
+ * name. Returns 0 ok (*out may be NULL when empty) or -1 on IO. */
+int dav_nextcloud_trash_list(dav_store_t *store, dav_nc_trash_item_t **out, size_t *nout);
+
+/* Build the three trashbin properties for one item (oc:trashbin-
+ * filename/-original-location/-deletion-time, server order) into
+ * all. Returns 0 ok, -1 on failure. */
+int dav_nextcloud_trash_put_response(dav_prop_list_t *all, const dav_nc_trash_item_t *t);
+
 /* Render one D:response element for a comment (href + 200 propstat
  * honouring the wanted prop node / propname-only selection).
  * object_id is the collection object; mount is the collection

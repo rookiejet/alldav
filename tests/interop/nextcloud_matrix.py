@@ -23,6 +23,11 @@ desktop/Android clients use:
      /status.php JSON (anon), /ocs/v{1,2}.php/cloud/capabilities
      JSON (Accept) and XML (default) with the dav capability block;
      missing OCS-APIRequest -> 412; discovery POST -> 405.
+  9. Trashbin: files DELETE -> trash (gone from files area),
+     trashbin PROPFIND props (filename / original-location /
+     deletion-time), MOVE restore with oc:id preserved,
+     permanent DELETE of an item, DELETE collection empties,
+     root refused.
 
 Run: python3 tests/interop/nextcloud_matrix.py
 Requires: build/alldavd-standalone and build/alldavd-h2o.
@@ -444,6 +449,96 @@ def run_adapter(label, binary, port, workdir):
         # discovery documents are GET/HEAD only
         st, hd2, _ = req(port, "POST", "/status.php")
         check(st == 405, f"{p} POST /status.php -> 405 (got {st})")
+        # 9. trashbin: DELETE on the files mount moves to trash
+        p = f"{label}: nc-trashbin"
+        trash_root = f"{NC}/trashbin/{USER}"
+        st, hd2, _ = req(port, "PUT", f"{NC}/files/{USER}/junk.txt", b"junk-bytes")
+        check(st in (201, 204), f"{p} seed PUT -> 201/204 (got {st})")
+        # remember its oc:id for the restore round-trip check
+        st, hd2, body = req(port, "PROPFIND", f"{NC}/files/{USER}/junk.txt",
+                            headers={"Depth": "0"})
+        junk_id = ""
+        text_id = body.decode("utf-8", "replace")
+        import re as _re
+        m = _re.search(r"<[^>]*:?id>([^<]+)</[^>]*:?id>", text_id)
+        if m:
+            junk_id = m.group(1)
+        check(bool(junk_id), f"{p} junk.txt oc:id present (got {junk_id!r})")
+        st, hd2, _ = req(port, "DELETE", f"{NC}/files/{USER}/junk.txt")
+        check(st == 204, f"{p} files DELETE -> 204 (got {st})")
+        st, hd2, _ = req(port, "GET", f"{NC}/files/{USER}/junk.txt")
+        check(st == 404, f"{p} trashed file gone from files area (got {st})")
+        # trash listing carries the three oc:trashbin-* props.
+        # Upstream serves the items under the trash/ collection
+        # beneath the bare trashbin root, so list there.
+        st, hd2, body = req(port, "PROPFIND", f"{trash_root}/trash",
+                            headers={"Depth": "1"})
+        text = body.decode("utf-8", "replace")
+        check(st == 207, f"{p} trashbin PROPFIND depth-1 -> 207 (got {st})")
+
+        def _hrefs(t):
+            # response-level hrefs only (prop values may nest hrefs,
+            # e.g. principal links; match within D:response blocks)
+            out = []
+            for blk in _re.findall(r"<D:response>(.*?)</D:response>", t, _re.S):
+                m = _re.search(r"<D:href>([^<]*)</D:href>", blk)
+                if m:
+                    out.append(m.group(1))
+            return out
+
+        def _trash_item(t):
+            for h in _hrefs(t):
+                seg = h.rstrip("/").rsplit("/", 1)[-1]
+                if ".d" in seg and "/trash/" in h:
+                    return seg
+            return ""
+
+        tname = _trash_item(text)
+        check(bool(tname), f"{p} trash item listed (hrefs {_hrefs(text)!r})")
+        check("trashbin-filename" in text and ">junk.txt<" in text,
+              f"{p} oc:trashbin-filename = junk.txt")
+        check("trashbin-original-location" in text and ">/files/alice/junk.txt<" in text,
+              f"{p} oc:trashbin-original-location recorded")
+        check("trashbin-deletion-time" in text, f"{p} oc:trashbin-deletion-time present")
+        # restore via MOVE to the restore collection; oc:id survives
+        if tname:
+            st, hd2, _ = req(port, "MOVE", f"{trash_root}/trash/{tname}",
+                             headers={"Destination":
+                                      f"http://127.0.0.1:{port}{trash_root}/restore/{tname}"})
+            check(st in (201, 204), f"{p} restore MOVE -> 201/204 (got {st})")
+            st, hd2, body = req(port, "GET", f"{NC}/files/{USER}/junk.txt")
+            check(st == 200 and body == b"junk-bytes",
+                  f"{p} restored content (got {st})")
+            st, hd2, body = req(port, "PROPFIND", f"{NC}/files/{USER}/junk.txt",
+                                headers={"Depth": "0"})
+            text2 = body.decode("utf-8", "replace")
+            check(junk_id and f">{junk_id}<" in text2,
+                  f"{p} oc:id preserved across trash round trip ({junk_id!r})")
+        # permanent delete from the trash collection
+        st, hd2, _ = req(port, "DELETE", f"{NC}/files/{USER}/junk.txt")
+        check(st == 204, f"{p} second files DELETE -> 204 (got {st})")
+        st, hd2, body = req(port, "PROPFIND", f"{trash_root}/trash",
+                            headers={"Depth": "1"})
+        tname2 = _trash_item(body.decode("utf-8", "replace"))
+        if tname2:
+            st, hd2, _ = req(port, "DELETE", f"{trash_root}/trash/{tname2}")
+            check(st == 204, f"{p} permanent item DELETE -> 204 (got {st})")
+            st, hd2, _ = req(port, "GET", f"{trash_root}/trash/{tname2}")
+            check(st == 404, f"{p} permanently deleted item gone (got {st})")
+        # DELETE on the trash root empties the bin
+        st, hd2, _ = req(port, "PUT", f"{NC}/files/{USER}/junk2.txt", b"x")
+        check(st in (201, 204), f"{p} seed2 PUT (got {st})")
+        req(port, "DELETE", f"{NC}/files/{USER}/junk2.txt")
+        st, hd2, _ = req(port, "DELETE", trash_root)
+        check(st == 204, f"{p} trash root DELETE empties -> 204 (got {st})")
+        st, hd2, body = req(port, "PROPFIND", f"{trash_root}/trash",
+                            headers={"Depth": "1"})
+        leftovers = [h for h in _hrefs(body.decode("utf-8", "replace"))
+                     if "/trash/" in h and ".d" in h]
+        check(not leftovers, f"{p} bin empty after root DELETE ({leftovers!r})")
+        # the files root itself cannot be trashed
+        st, hd2, _ = req(port, "DELETE", f"{NC}/files/{USER}")
+        check(st == 403, f"{p} DELETE files root -> 403 (got {st})")
     finally:
         proc.terminate()
         try:

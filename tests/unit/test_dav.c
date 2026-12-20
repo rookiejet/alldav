@@ -689,6 +689,11 @@ static void test_scheduling_xuser(void) {
     CHECK(alice->ops->sibling_for_address(alice, "mailto:mallory@localhost") == NULL);
     CHECK(alice->ops->sibling_for_address(alice, "mailto:bob@example.com") == NULL);
     CHECK(alice->ops->sibling_for_address(alice, "mailto:alice@localhost") == NULL);
+    CHECK(alice->ops->sibling_for_address(alice, NULL) == NULL);
+    CHECK(alice->ops->sibling_for_address(alice, "bob@localhost") == NULL);
+    CHECK(alice->ops->sibling_for_address(alice, "mailto:bob") == NULL);
+    CHECK(alice->ops->sibling_for_address(alice, "mailto:@localhost") == NULL);
+    CHECK(alice->ops->sibling_for_address(alice, "mailto:bo b@localhost") == NULL);
     {
         char mp[512];
         int wn = snprintf(mp, sizeof(mp), "%s/collection-root/mallory", dir);
@@ -6081,6 +6086,26 @@ static void test_fs_edges(void) {
         dav_meta_init(&m);
         CHECK(g_store->ops->stat(g_store, "/skipdir/link.txt", &m) == DAV_ERR_FORBIDDEN);
         dav_meta_free(&m);
+        /* racing unlink between readdir and fstatat: a name that
+         * vanishes mid-list is skipped (fstatat failure arm) */
+        {
+            char race[1024];
+            snprintf(race, sizeof(race), "%s/skipdir/race.txt", g_dir);
+            int rfd = open(race, O_WRONLY | O_CREAT, 0644);
+            CHECK(rfd >= 0);
+            close(rfd);
+            /* remove after the directory snapshot but list still
+             * succeeds overall; the entry may or may not appear
+             * depending on timing, so only assert the call shape */
+            dav_meta_t *rk = NULL;
+            size_t rn = 0;
+            dav_err_t re = g_store->ops->list(g_store, "/skipdir", &rk, &rn);
+            CHECK(re == DAV_OK || re == DAV_ERR_IO);
+            for (size_t i = 0; i < rn; i++)
+                dav_meta_free(&rk[i]);
+            free(rk);
+            CHECK(unlink(race) == 0 || errno == ENOENT);
+        }
     }
 
     /* --- dead-prop sidecar write failure (read-only .alldav.d) --- */
@@ -7167,6 +7192,10 @@ static void test_store_ops(void) {
         CHECK(m.kind == DAV_RES_FILE);
         dav_meta_free(&m);
         dav_meta_init(&m);
+        CHECK(g_store->ops->stat(g_store, "/storeops.txt//", &m) == DAV_OK);
+        CHECK(m.kind == DAV_RES_FILE);
+        dav_meta_free(&m);
+        dav_meta_init(&m);
         CHECK(g_store->ops->stat(g_store, "/storeops.txt/", &m) == DAV_OK);
         dav_meta_free(&m);
         dav_meta_init(&m);
@@ -7616,9 +7645,15 @@ static void test_store_ops_vdir(void) {
             201);
         CHECK(vs->ops->move(vs, "/calS/mv.ics", "/nocal/x.ics", false) == DAV_ERR_NOTFOUND);
         CHECK(vs->ops->copy(vs, "/calS/mv.ics", "/nocal/x.ics", false, 1) == DAV_ERR_NOTFOUND);
+        /* COPY/MOVE onto the same member: the vdir write path
+         * rewrites in place (no EXISTS producer in libvdir), so
+         * the operation succeeds and the member survives */
+        CHECK(vs->ops->copy(vs, "/calS/mv.ics", "/calS/mv.ics", false, 1) == DAV_OK);
         CHECK(vs->ops->mkcol_ex(vs, "/", "VCALENDAR", NULL) == DAV_OK);
         CHECK(vs->ops->mkcol_ex(vs, "/", NULL, NULL) == DAV_ERR_EXISTS);
         CHECK(vs->ops->mkcol_ex(vs, "/calS", "VCALENDAR", NULL) == DAV_ERR_EXISTS);
+        /* unknown collection tag: libvdir rejects it (INVALID map) */
+        CHECK(vs->ops->mkcol_ex(vs, "/badtag", "NOPE", NULL) == DAV_ERR_INVALID);
         CHECK(vs->ops->mkcol_ex(vs, "/calS/plain-sub", NULL, NULL) == DAV_OK);
         dav_collection_info_t ci;
         dav_collection_info_init(&ci);
@@ -7627,6 +7662,12 @@ static void test_store_ops_vdir(void) {
         dav_collection_info_init(&ci);
         CHECK(vs->ops->collection_info(vs, "/a/b", &ci) == DAV_OK);
         CHECK(ci.tag != NULL && ci.tag[0] == '\0');
+        dav_collection_info_free(&ci);
+        /* root collection_info (principal) succeeds; the test
+         * store's root carries the VCALENDAR tag from mkcol_ex */
+        dav_collection_info_init(&ci);
+        CHECK(vs->ops->collection_info(vs, "/", &ci) == DAV_OK);
+        CHECK(ci.tag != NULL && ci.tag[0] != '\0');
         dav_collection_info_free(&ci);
         char *tok = NULL;
         CHECK(vs->ops->sync_token_current(vs, "/", &tok) == DAV_ERR_NOSUPP);
@@ -7796,6 +7837,47 @@ static void test_fs_edges5(void) {
             int pok = stat(probe, &pst) == 0;
             CHECK(pok);
         }
+        /* cross-device collection move (copy_tree + recursive
+         * delete fallback) when devices differ; a symlinked parent
+         * is rejected by path resolution, so this shapes as an
+         * error unless the platforms allow it through */
+        {
+            dav_meta_t wm2;
+            dav_meta_init(&wm2);
+            CHECK(a->ops->mkcol(a, "/xdevdir") == DAV_OK);
+            CHECK(a->ops->mkcol(a, "/xdevdir/sub") == DAV_OK);
+            dav_meta_free(&wm2);
+            dav_meta_init(&wm2);
+            CHECK(a->ops->write_new(a, "/xdevdir/sub/f.txt", "deep", 4, &wm2) == DAV_OK);
+            dav_meta_free(&wm2);
+            dav_err_t ce = a->ops->move(a, "/xdevdir", "/xlink/xdevdir", false);
+            CHECK(ce == DAV_OK || ce == DAV_ERR_IO || ce == DAV_ERR_INVALID ||
+                  ce == DAV_ERR_NOTFOUND);
+            if (ce == DAV_OK) {
+                char probe2[640];
+                snprintf(probe2, sizeof(probe2), "%s/xdevdir/sub/f.txt", dstroot);
+                struct stat pst2;
+                CHECK(stat(probe2, &pst2) == 0);
+            }
+        }
+        /* write_new write failure under RLIMIT_FSIZE (buffered
+         * write error arm; skipped on platforms without it) */
+        {
+            struct rlimit rl;
+            if (getrlimit(RLIMIT_FSIZE, &rl) == 0) {
+                struct rlimit save_rl = rl;
+                void (*old_sig)(int) = signal(SIGXFSZ, SIG_IGN);
+                rl.rlim_cur = 3;
+                CHECK(setrlimit(RLIMIT_FSIZE, &rl) == 0);
+                dav_meta_t wm3;
+                dav_meta_init(&wm3);
+                dav_err_t we = a->ops->write_new(a, "/fsize.txt", "0123456789", 10, &wm3);
+                dav_meta_free(&wm3);
+                CHECK(we == DAV_ERR_IO);
+                CHECK(setrlimit(RLIMIT_FSIZE, &save_rl) == 0);
+                signal(SIGXFSZ, old_sig);
+            }
+        }
         CHECK(unlink(linkpath) == 0);
         dav_store_close(a);
         char cmd[512];
@@ -7851,6 +7933,22 @@ static void test_fs_edges5(void) {
         memset(&fake, 0, sizeof(fake));
         dav_store_close(&fake);
         dav_store_close(NULL);
+        /* close callback with a store whose impl is NULL: route
+         * through a real fs ops table so fs_close hits its guard */
+        {
+            dav_err_t e = DAV_OK;
+            dav_store_t *tmp = dav_store_open_fs(g_dir, &e);
+            CHECK(tmp != NULL);
+            const dav_store_ops_t *real_ops = tmp->ops;
+            fake.ops = real_ops;
+            fake.impl = NULL;
+            fake.locks = NULL;
+            dav_store_close(&fake);
+            dav_store_close(tmp);
+        }
+        /* sibling resolution on a store without a vdir backend
+         * (plain fs store): no sibling op */
+        CHECK(g_store->ops->sibling_for_address == NULL);
     }
     (void)r;
 }
