@@ -436,6 +436,41 @@ filter-files), comments endpoints, public-link mount
 mini-redirector when locks are disabled by config (with real LOCK on, it is
 unnecessary), trashbin/versions.
 
+**Public links (decided shape, 2026-12-19):** client-created links
+require more than a static grants file, so the shape is a mutable
+server-owned grant store plus the minimal OCS Sharing API, mirroring
+how app passwords are minted. Config: `[nextcloud] public_links_file`
+(a `0600` file outside the store tree), loaded at startup and on
+SIGHUP with keep-previous-on-error like the rights file, updated by
+the daemon under lock with atomic replacement. One record per link:
+`id token owner store-path permissions created expiry password-hash
+name`, where expiry is an epoch second (no-expiry = 0). Tokens are
+128-bit secrets minted with the app-password generator, stored in
+plaintext in the `0600` file because the token *is* the URL capability
+(contrast app passwords, which are Argon2id-hashed and never stored
+recoverable). Operator surface: `alldav-admin --public-links-file F
+public-link add <path> [r|rw] | revoke <id> | list`, the symmetric
+counterpart to the `app-password` verbs. Owner surface, public links
+(`shareType=3`) only: `GET/POST /ocs/v2.php/apps/files_sharing/api/v1/shares`
+and `GET/PUT/DELETE .../shares/{id}` behind the `OCS-APIRequest`
+gate, authenticated as usual (the `files_sharing.public` capability
+block is advertised only with this endpoint). Expiry is part of the
+first slice, not deferred: stock desktop/Android/iOS clients set it
+(`expireDate=YYYY-MM-DD` on create, `PUT` to update, empty clears),
+so `POST` accepts `path`, `shareType=3`, `permissions`, `expireDate`
+and `name`; malformed or past dates are OCS errors, never silently
+permanent links; an expired token answers `404` on the public mount.
+Public mount: `/public.php/dav/files/{token}/...` confined to the
+grant root, anonymous in both adapters only when the token resolves
+to a live grant (unknown token falls through to the normal auth
+gate); read-only grants report `RG`/`RGDNV` permissions and reject
+writes with `403`. Password-protected links (upstream Basic
+`anonymous:password`) and chunking-v2/bulk public uploads follow
+once the basic flow ships; the `password-hash` column reserves the
+shape without promising it. The `public_shares_chunking` capability
+is dropped from the discovery answers until chunking actually works
+on the public mount.
+
 Shipped so far from Tier 2: `oc:favorite` (dead prop) +
 `filter-files` REPORT (favorite rule, Depth-aware walk); bulk
 upload (`POST /remote.php/dav/bulk`, `multipart/related`):
@@ -459,9 +494,10 @@ is unnecessary with real LOCK on, the default). Webcal subscriptions shipped as
 Phase 6: GET on a calendar collection returns the merged feed.
 
 **Out of scope:** general OCS APIs beyond the client-discovery
-capability answers above, sharing/federation, the browser web UI
-(not needed by any native client), 2FA flows (app passwords are the
-integration point).
+capability answers and the minimal public-link sharing calls above,
+sharing/federation (user/group/email/federated shares), the browser
+web UI (not needed by any native client), 2FA flows (app passwords
+are the integration point).
 
 ## 11. Authentication and authorisation
 

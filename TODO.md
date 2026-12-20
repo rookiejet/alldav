@@ -314,6 +314,19 @@ list (gate exclusions included, since they are also targets).
   upload (`POST /remote.php/dav/bulk`, buffered bodies only),
   comments endpoints, client discovery, and webcal subscriptions
   already shipped.
+- **Nextcloud public links** (DESIGN Sec. 10, shape decided
+  2026-12-19): mutable server-owned grant store
+  (`[nextcloud] public_links_file`, `0600`, lock-and-atomically
+  replaced; record = id/token/owner/path/permissions/created/
+  expiry/password-hash/name), minted by `alldav-admin public-link
+  add|revoke|list` and by owners through the minimal OCS Sharing API
+  (`GET/POST/PUT/DELETE .../apps/files_sharing/api/v1/shares`,
+  `shareType=3` only, `expireDate` supported from the first slice -
+  stock clients set it). `/public.php/dav/files/{token}` served
+  anonymously only for live tokens, confined to the grant root,
+  read-only by default; expired token -> 404. Password-protected
+  links and public chunking/bulk uploads follow; drop the premature
+  `public_shares_chunking` capability until then.
 - ~~**Performance baselines.**~~ **done 2026-12-16**: dispatch
   and HTTP baselines refreshed in `docs/benchmarks.md`, including
   a same-harness Radicale 3.9.3 comparison (embedded wsgiref;
