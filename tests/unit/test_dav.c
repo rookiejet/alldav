@@ -6200,6 +6200,72 @@ static void test_fs_edges2(void) {
         dav_meta_init(&m);
         CHECK(g_store->ops->stat(g_store, "/dro-copy.txt", &m) == DAV_OK);
         dav_meta_free(&m);
+        /* COPY content integrity across the reflink fast path and
+           its byte-copy fallback (host filesystems here do not
+           reflink - ext4/tmpfs - but the clone attempt must leave
+           a truncated destination the fallback rewrites exactly):
+           empty, small, and multi-buffer bodies all round-trip,
+           and overwriting the source afterwards (the version-
+           snapshot invariant) never disturbs the copy. */
+        {
+            static const struct {
+                const char *path;
+                const char *body;
+            } shapes[] = {
+                {"/reflink-empty.bin", ""},
+                {"/reflink-small.bin", "abc"},
+            };
+            for (size_t i = 0; i < sizeof(shapes) / sizeof(shapes[0]); i++) {
+                put(shapes[i].path, shapes[i].body, 201);
+                char dst[256];
+                snprintf(dst, sizeof(dst), "%s.copy", shapes[i].path);
+                CHECK(g_store->ops->copy(g_store, shapes[i].path, dst, false, -1) == DAV_OK);
+                dav_meta_init(&m);
+                CHECK(g_store->ops->stat(g_store, dst, &m) == DAV_OK);
+                CHECK(m.size == strlen(shapes[i].body));
+                dav_meta_free(&m);
+                ad_buf_t got;
+                ad_buf_init(&got);
+                dav_meta_init(&m);
+                CHECK(g_store->ops->read_all(g_store, dst, &got, &m) == DAV_OK);
+                CHECK(got.len == strlen(shapes[i].body));
+                CHECK(got.len == 0 || memcmp(got.data, shapes[i].body, got.len) == 0);
+                ad_buf_free(&got);
+                dav_meta_free(&m);
+                /* mutate the source; the copy must not change */
+                put(shapes[i].path, "changed-after-copy", 204);
+                ad_buf_init(&got);
+                dav_meta_init(&m);
+                CHECK(g_store->ops->read_all(g_store, dst, &got, &m) == DAV_OK);
+                CHECK(got.len == strlen(shapes[i].body));
+                ad_buf_free(&got);
+                dav_meta_free(&m);
+            }
+            /* multi-buffer body (past the 64 KiB copy buffer) */
+            {
+                ad_buf_t big;
+                ad_buf_init(&big);
+                for (int i = 0; i < 200000; i++)
+                    CHECK(ad_buf_append_char(&big, (char)('A' + (i % 26))) == 0);
+                CHECK((int)big.len == 200000);
+                /* PUT via ops write_new (put() above is body-strlen) */
+                dav_meta_init(&m);
+                CHECK(g_store->ops->write_new(g_store, "/reflink-big.bin", big.data, big.len, &m) ==
+                      DAV_OK);
+                dav_meta_free(&m);
+                CHECK(g_store->ops->copy(g_store, "/reflink-big.bin", "/reflink-big.copy", false,
+                                         -1) == DAV_OK);
+                ad_buf_t got;
+                ad_buf_init(&got);
+                dav_meta_init(&m);
+                CHECK(g_store->ops->read_all(g_store, "/reflink-big.copy", &got, &m) == DAV_OK);
+                CHECK(got.len == big.len);
+                CHECK(memcmp(got.data, big.data, big.len) == 0);
+                ad_buf_free(&got);
+                dav_meta_free(&m);
+                ad_buf_free(&big);
+            }
+        }
     }
 
     /* --- journal keep on a plain fs store is a no-op --- */

@@ -40,6 +40,19 @@ find_package(Threads REQUIRED)
 
 include(GNUInstallDirs)
 include(CTest)
+include(CheckSymbolExists)
+include(CheckIncludeFile)
+
+# Reflink/clone fast path for fs-store file copies (COPY and, later,
+# version snapshots): Linux FICLONE ioctl, or copy_file_range(2)
+# where available (FreeBSD always may attempt a filesystem clone).
+# Both are runtime-optional - the copy falls back to a byte copy on
+# any "not supported here" errno - so a missed probe only costs speed.
+check_symbol_exists(copy_file_range "unistd.h" ALLDAV_HAVE_COPY_FILE_RANGE)
+check_include_file("linux/fs.h" ALLDAV_HAVE_LINUX_FS_H)
+if(ALLDAV_HAVE_LINUX_FS_H)
+  check_symbol_exists(FICLONE "linux/fs.h;sys/ioctl.h" ALLDAV_HAVE_FICLONE)
+endif()
 
 add_library(alldav-util STATIC
   src/util/buf.c
@@ -192,6 +205,12 @@ add_library(davcore STATIC
 if(ALLDAV_HAVE_ICAL)
   target_link_libraries(davcore PUBLIC adical)
   target_compile_definitions(davcore PRIVATE ALLDAV_HAVE_ICAL=1)
+endif()
+if(ALLDAV_HAVE_COPY_FILE_RANGE)
+  target_compile_definitions(davcore PRIVATE ALLDAV_HAVE_COPY_FILE_RANGE=1)
+endif()
+if(ALLDAV_HAVE_FICLONE)
+  target_compile_definitions(davcore PRIVATE ALLDAV_HAVE_FICLONE=1)
 endif()
 target_include_directories(davcore PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
 target_link_libraries(davcore PUBLIC alldav-util davxml vdir lockdav)

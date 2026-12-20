@@ -1,5 +1,8 @@
 #define _POSIX_C_SOURCE 200809L
+#ifndef __FreeBSD__
+#define _GNU_SOURCE 1
 #define _DEFAULT_SOURCE 1
+#endif
 #include "alldav/dav.h"
 #include "alldav/lock.h"
 #include "alldav/vdir.h"
@@ -15,6 +18,10 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef ALLDAV_HAVE_FICLONE
+#include <linux/fs.h>
+#include <sys/ioctl.h>
+#endif
 
 /*
  * Filesystem store (libdavfs) + vdir-backed adapter.
@@ -966,6 +973,89 @@ static dav_err_t fs_delete_recursive(dav_store_t *s, const char *path) {
     }
 }
 
+/* Errnos that mean "cloning is not available here" (filesystem,
+ * kernel, or mount), as opposed to a genuine copy failure: the
+ * caller falls back to a byte copy, truncating the destination
+ * first so no partial clone bytes survive. */
+static bool clone_unsupported_errno(int e) {
+    return e == ENOSYS || e == ENOTTY || e == EOPNOTSUPP || e == EINVAL || e == EXDEV ||
+           e == EBADF || e == ETXTBSY || e == EPERM || e == EACCES;
+}
+
+/* Try to clone sfd's contents into dfd (already created/truncated,
+ * positioned at 0) via a filesystem reflink. Returns 1 cloned,
+ * 0 unsupported here (caller byte-copies), -1 genuine failure
+ * (errno preserved). Zero-length sources are left to the caller:
+ * an empty truncation is already the correct result. */
+static int clone_file_fd(int sfd, int dfd) {
+    struct stat st;
+    if (fstat(sfd, &st) != 0)
+        return -1;
+    if (st.st_size == 0)
+        return 0;
+    /* The destination may hold a partial attempt from a previous
+     * mechanism; every path below either clones beyond the current
+     * length by truncation semantics or starts from a fresh size. */
+    if (ftruncate(dfd, 0) != 0)
+        return -1;
+    if ((lseek(sfd, 0, SEEK_SET) < 0) || (lseek(dfd, 0, SEEK_SET) < 0))
+        return -1;
+    /* FreeBSD has no FICLONE; copy_file_range is its clone path.
+     * Both mechanisms are attempted when available (FICLONE first
+     * on Linux, where it is the only true reflink; copy_file_range
+     * is the kernel-copy fallback that may still clone). */
+#if defined(ALLDAV_HAVE_FICLONE)
+    if (ioctl(dfd, FICLONE, sfd) == 0)
+        return 1;
+    if (!clone_unsupported_errno(errno))
+        return -1;
+    /* FICLONE unsupported here: fall through to copy_file_range
+     * when present (it may still clone on kernels that lack the
+     * ioctl), else to the caller's byte loop on a fresh truncate. */
+    if (ftruncate(dfd, 0) != 0)
+        return -1;
+    if (lseek(dfd, 0, SEEK_SET) < 0)
+        return -1;
+#endif
+#if defined(ALLDAV_HAVE_COPY_FILE_RANGE)
+    {
+        uint64_t left = (uint64_t)st.st_size;
+        while (left > 0) {
+            size_t want = left > (uint64_t)1 << 30 ? (size_t)1 << 30 : (size_t)left;
+            ssize_t n = copy_file_range(sfd, NULL, dfd, NULL, want, 0);
+            if (n < 0) {
+                if (errno == EINTR)
+                    continue;
+                if (clone_unsupported_errno(errno)) {
+                    if (ftruncate(dfd, 0) != 0)
+                        return -1;
+                    if (lseek(dfd, 0, SEEK_SET) < 0)
+                        return -1;
+                    if (lseek(sfd, 0, SEEK_SET) < 0)
+                        return -1;
+                    return 0;
+                }
+                return -1;
+            }
+            if (n == 0)
+                break; /* EOF reached early: treat as complete */
+            left -= (uint64_t)n;
+        }
+        return 1;
+    }
+#elif !defined(ALLDAV_HAVE_FICLONE)
+    (void)sfd;
+    (void)dfd;
+    return 0;
+#else
+    /* FICLONE was attempted and refused as unsupported, and no
+     * copy_file_range exists to retry with: byte-copy fallback. */
+    if (lseek(sfd, 0, SEEK_SET) < 0)
+        return -1;
+    return 0;
+#endif
+}
+
 static int copy_file_fd(int spfd, const char *sname, int dpfd, const char *dname) {
     int sfd = openat(spfd, sname, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (sfd < 0)
@@ -974,6 +1064,31 @@ static int copy_file_fd(int spfd, const char *sname, int dpfd, const char *dname
     if (dfd < 0) {
         close(sfd);
         return -1;
+    }
+    /* Reflink fast path (COPY of large files; version snapshots
+     * ride the same store copy). Unsupported filesystems fall
+     * through to the byte loop below on a truncated destination. */
+    {
+        int cloned = clone_file_fd(sfd, dfd);
+        if (cloned > 0) {
+            close(sfd);
+            if (close(dfd) != 0)
+                return -1;
+            return 0;
+        }
+        if (cloned < 0) {
+            close(sfd);
+            close(dfd);
+            return -1;
+        }
+        /* clone_file_fd left both fds positioned for the byte loop
+         * (source at 0, destination truncated at 0); rewind the
+         * source defensively in case a probe moved it. */
+        if (lseek(sfd, 0, SEEK_SET) < 0) {
+            close(sfd);
+            close(dfd);
+            return -1;
+        }
     }
     char buf[65536];
     ssize_t r;
