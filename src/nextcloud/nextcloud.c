@@ -1,6 +1,5 @@
 #define _GNU_SOURCE 1
 #define _DEFAULT_SOURCE 1
-#define _XOPEN_SOURCE 700
 
 /*
  * Nextcloud Tier-1 file-sync compatibility (DESIGN s9-s10).
