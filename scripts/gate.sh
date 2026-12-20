@@ -259,6 +259,25 @@ stage_tsan() {
 
 # Litmus driver: fresh root per suite (suites leave /litmus behind).
 # usage: litmus_run <bin-label> <bin> <port> <suite...>
+# Pick a currently-free loopback port (bind to 0, read the number
+# back, release). The gate used to hard-code 18765/18766, which a
+# wedged/stale listener or another tenant can squat; the ports are
+# only ever used within one stage run, so a fresh free port each
+# time is strictly better. Prints the port, or nothing on failure.
+pick_free_port() {
+    python3 -c '
+import socket, sys
+s = socket.socket()
+try:
+    s.bind(("127.0.0.1", 0))
+    print(s.getsockname()[1])
+except OSError:
+    sys.exit(1)
+finally:
+    s.close()
+' 2>/dev/null
+}
+
 litmus_run() {
     label=$1; bin=$2; port=$3; shift 3
     [ -x "$bin" ] || { echo "missing binary: $bin"; return 1; }
@@ -292,11 +311,13 @@ litmus_run() {
 stage_litmus() {
     ensure_server_build || return 1
     rc=0
-    litmus_run h2o ./build-clang/alldavd-h2o 18766 basic http copymove props locks || rc=1
-    litmus_run standalone ./build-clang/alldavd-standalone 18765 basic http copymove props locks || rc=1
+    p_h2o=$(pick_free_port) || return 1
+    p_sa=$(pick_free_port) || return 1
+    litmus_run h2o ./build-clang/alldavd-h2o "$p_h2o" basic http copymove props locks || rc=1
+    litmus_run standalone ./build-clang/alldavd-standalone "$p_sa" basic http copymove props locks || rc=1
     if [ "$EXTENDED" = 1 ]; then
-        litmus_run h2o ./build-clang/alldavd-h2o 18766 lockbomb largefile || rc=1
-        litmus_run standalone ./build-clang/alldavd-standalone 18765 lockbomb || rc=1
+        litmus_run h2o ./build-clang/alldavd-h2o "$p_h2o" lockbomb largefile || rc=1
+        litmus_run standalone ./build-clang/alldavd-standalone "$p_sa" lockbomb || rc=1
     fi
     return $rc
 }
@@ -310,8 +331,9 @@ stage_tester() {
     # cross-user scheduling probes (inbox delivery, auto-schedule,
     # schedule-tag stability, outbox freebusy) need a second
     # account; python-caldav takes it from a config section.
+    tport=$(pick_free_port) || return 1
     ALLDAV_UIDS=alice,bob ALLDAV_BASIC_PASS=secret \
-        setsid ./build-clang/alldavd-standalone "$WORK/vdir-tester" 18765 /dav \
+        setsid ./build-clang/alldavd-standalone "$WORK/vdir-tester" "$tport" /dav \
         > "$WORK/logs/tester-server.log" 2>&1 &
     srv=$!
     sleep 1
@@ -321,17 +343,17 @@ stage_tester() {
     # Sec. 3.2.1 places into an existing collection; servers do
     # not invent one), and the inbox-delivery probe's own temp
     # calendar is deleted again before that check runs.
-    curl -s -u bob:secret -X MKCALENDAR http://127.0.0.1:18765/dav/calendar \
+    curl -s -u bob:secret -X MKCALENDAR http://127.0.0.1:$tport/dav/calendar \
         -o /dev/null || true
     cat > "$WORK/tester-bob.yaml" <<EOF
 bob:
-  url: http://127.0.0.1:18765/dav
+  url: http://127.0.0.1:$tport/dav
   username: bob
   password: secret
 EOF
     CALDAV_CONFIG_FILE="$WORK/tester-bob.yaml" \
     CALDAV_SERVER_TESTER_LIMIT_OBJECTS=8 timeout 600 "$tester" --verbose \
-        --caldav-url http://127.0.0.1:18765/dav \
+        --caldav-url http://127.0.0.1:$tport/dav \
         --caldav-username alice --caldav-password secret \
         --config-section bob \
         > "$WORK/logs/tester.log" 2>&1
