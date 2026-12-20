@@ -1112,8 +1112,8 @@ static nc_route_t nc_route(const dav_nextcloud_options_t *opt, const char *path,
      * reject: the endpoints live at the public root, not under the
      * DAV mount; try the mount-relative spelling first, then the
      * root-relative one). */
-    if (starts_with(rest, "/.well-known/nextcloud") >= 0 ||
-        starts_with(rest, "/status.php") >= 0 || starts_with(rest, "/ocs/v") >= 0) {
+    if (starts_with(rest, "/.well-known/nextcloud") >= 0 || starts_with(rest, "/status.php") >= 0 ||
+        starts_with(rest, "/ocs/v") >= 0) {
         char rootbuf[DAV_MAX_PATH];
         const char *root = nc_discovery_root(opt, rootbuf, sizeof(rootbuf));
         nc_route_t dr = nc_discovery_match(root, rest, ri);
@@ -3654,7 +3654,7 @@ static void nc_discovery_caps_body(ad_buf_t *b, const dav_nextcloud_options_t *o
     nc_json_field(b, "public_shares_chunking", "true", false);
     nc_json_field(b, "search_supports_creation_time", "true", false);
     nc_json_field(b, "search_supports_upload_time", "true", false);
-    (void)ad_buf_append_str(b, "}"); /* dav */
+    (void)ad_buf_append_str(b, "}");  /* dav */
     (void)ad_buf_append_str(b, "}}"); /* capabilities, data */
     (void)ad_buf_append_str(b, "}}"); /* ocs */
 }

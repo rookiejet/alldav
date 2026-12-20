@@ -3333,7 +3333,8 @@ int main(void) {
             }
             /* no actor configured (user NULL, no principal) -> 400 */
             {
-                static const dav_nextcloud_options_t any_nc = {"/remote.php/dav", NULL, 0, NULL, NULL};
+                static const dav_nextcloud_options_t any_nc = {"/remote.php/dav", NULL, 0, NULL,
+                                                               NULL};
                 dav_request_t areq;
                 dav_request_init(&areq);
                 areq.method = "POST";
@@ -3616,7 +3617,7 @@ int main(void) {
                       0);
             dav_response_free(&resp);
             static const char *const hh2[] = {"Host: cloud.example.com",
-                                             "X-Forwarded-Proto: https"};
+                                              "X-Forwarded-Proto: https"};
             CHECK(nc_req("GET", "/.well-known/nextcloud", NULL, hh2, 2, &resp) == DAV_OK);
             CHECK(hdr(&resp, "Location") != NULL &&
                   strcmp(hdr(&resp, "Location"), "https://cloud.example.com/remote.php/dav") == 0);
@@ -3631,8 +3632,7 @@ int main(void) {
         }
         /* capabilities JSON (Accept: application/json) */
         {
-            static const char *const caph[] = {"OCS-APIRequest: true",
-                                               "Accept: application/json"};
+            static const char *const caph[] = {"OCS-APIRequest: true", "Accept: application/json"};
             CHECK(nc_req("GET", "/ocs/v2.php/cloud/capabilities", NULL, caph, 2, &resp) == DAV_OK);
             CHECK(resp.status == 200);
             CHECK(contains(&resp, "\"statuscode\":100"));
@@ -3745,8 +3745,7 @@ int main(void) {
         }
         /* mount-relative discovery spelling (mount + endpoint) */
         {
-            static const char *const ocsh[] = {"OCS-APIRequest: true",
-                                               "Accept: application/json"};
+            static const char *const ocsh[] = {"OCS-APIRequest: true", "Accept: application/json"};
             CHECK(nc_req("GET", "/remote.php/dav/ocs/v2.php/cloud/capabilities", NULL, ocsh, 2,
                          &resp) == DAV_OK);
             CHECK(resp.status == 200);
@@ -3759,8 +3758,7 @@ int main(void) {
         }
         /* XML escaping of the product name (angle brackets, amp) */
         {
-            const dav_nextcloud_options_t named = {"/remote.php/dav", "alice", 0, NULL,
-                                                   "A<B>&C>D"};
+            const dav_nextcloud_options_t named = {"/remote.php/dav", "alice", 0, NULL, "A<B>&C>D"};
             dav_request_t q;
             dav_request_init(&q);
             q.method = "GET";
@@ -3783,7 +3781,8 @@ int main(void) {
         }
         /* productname from options (escaping) */
         {
-            const dav_nextcloud_options_t named = {"/remote.php/dav", "alice", 0, NULL, "My\"Cloud"};
+            const dav_nextcloud_options_t named = {"/remote.php/dav", "alice", 0, NULL,
+                                                   "My\"Cloud"};
             dav_request_t q;
             dav_request_init(&q);
             q.method = "GET";
