@@ -297,16 +297,23 @@ list (gate exclusions included, since they are also targets).
   publication is unblocked pending an operator decision. The DEB depends list follows the build
   host: Debian trixie's libldap2 (found on the comet soak host)
   instead of the older libldap-2.5-0.
-- **Nextcloud client discovery** (DESIGN Sec. 10, in scope):
-  `/.well-known/nextcloud` redirect, `/status.php`, and the minimal
-  OCS capability answers (the `dav` block) so stock desktop/Android/
-  iOS installs can connect and sync; gateway to verifying against
-  the real client binaries (desktop/`nextcloudcmd` first).
+- ~~**Nextcloud client discovery**~~ **done 2026-12-19**:
+  `/.well-known/nextcloud` 301 to the DAV mount (absolute with a
+  usable Host, else root-relative), `/status.php` JSON status
+  document, and `/ocs/v1.php|v2.php/cloud/capabilities` (OCS gate
+  412 without `OCS-APIRequest: true`; JSON with
+  `Accept: application/json`, XML by default) are answered
+  anonymously on both adapters when `[nextcloud] enabled` is set,
+  so stock desktop/Android/iOS installs can connect and sync.
+  The `dav` block advertises `chunking` and `bulkupload` (both
+  shipped) and nothing else is promised. Gateway to verifying
+  against the real client binaries (desktop/`nextcloudcmd` first).
 - **Nextcloud Tier 2** (DESIGN Sec. 10): public-link mounts and
   trashbin/versions remain. Each individually gated with
   client-contract tests. `oc:favorite` + `filter-files`, bulk
   upload (`POST /remote.php/dav/bulk`, buffered bodies only),
-  comments endpoints, and webcal subscriptions already shipped.
+  comments endpoints, client discovery, and webcal subscriptions
+  already shipped.
 - ~~**Performance baselines.**~~ **done 2026-12-16**: dispatch
   and HTTP baselines refreshed in `docs/benchmarks.md`, including
   a same-harness Radicale 3.9.3 comparison (embedded wsgiref;

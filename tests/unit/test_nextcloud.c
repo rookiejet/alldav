@@ -41,7 +41,7 @@
 static dav_store_t *g_store;
 static char g_dir[256];
 
-static const dav_nextcloud_options_t g_nc = {"/remote.php/dav", "alice", 0};
+static const dav_nextcloud_options_t g_nc = {"/remote.php/dav", "alice", 0, NULL, NULL};
 
 #if defined(__GLIBC__) && !defined(SFX_SANITIZED)
 /* Fault injection under an RLIMIT_AS cap: trim the arena, read the
@@ -624,7 +624,7 @@ int main(void) {
         snprintf(pathbuf, sizeof(pathbuf), "%s/.alldav.d/uploads/alice/old1", g_dir);
         CHECK(utime(pathbuf, &oldt) == 0);
 
-        dav_nextcloud_options_t ncdefault = {"/remote.php/dav", "alice", 0};
+        dav_nextcloud_options_t ncdefault = {"/remote.php/dav", "alice", 0, NULL, NULL};
         CHECK(dav_nextcloud_sweep_uploads(g_store, &ncdefault) == 1);
         /* aged session gone (PROPFIND on the uploads area), fresh kept */
         const char *h0[] = {"Depth: 0"};
@@ -638,7 +638,7 @@ int main(void) {
         dav_response_free(&resp);
         /* nothing left to sweep; negative expiry disables the sweep */
         CHECK(dav_nextcloud_sweep_uploads(g_store, &ncdefault) == 0);
-        dav_nextcloud_options_t ncdisabled = {"/remote.php/dav", "alice", -1};
+        dav_nextcloud_options_t ncdisabled = {"/remote.php/dav", "alice", -1, NULL, NULL};
         snprintf(pathbuf, sizeof(pathbuf), "%s/.alldav.d/uploads/alice/fresh1", g_dir);
         CHECK(utime(pathbuf, &oldt) == 0);
         CHECK(dav_nextcloud_sweep_uploads(g_store, &ncdisabled) == 0);
@@ -717,7 +717,7 @@ int main(void) {
         }
         /* any-user options: bare /files and other users route */
         {
-            dav_nextcloud_options_t anyu = {"/remote.php/dav", NULL, 0};
+            dav_nextcloud_options_t anyu = {"/remote.php/dav", NULL, 0, NULL, NULL};
             dav_request_t req;
             dav_request_init(&req);
             req.method = "GET";
@@ -1002,7 +1002,7 @@ int main(void) {
         /* options with NULL mount falls back to the default mount;
            a trailing-slash mount is trimmed */
         {
-            const dav_nextcloud_options_t defopt = {NULL, NULL, 0};
+            const dav_nextcloud_options_t defopt = {NULL, NULL, 0, NULL, NULL};
             dav_request_t rq;
             dav_request_init(&rq);
             rq.method = "GET";
@@ -1011,7 +1011,7 @@ int main(void) {
             dav_request_free(&rq); /* owns rq.path */
         }
         {
-            const dav_nextcloud_options_t slopt = {"/remote.php/dav/", "alice", 0};
+            const dav_nextcloud_options_t slopt = {"/remote.php/dav/", "alice", 0, NULL, NULL};
             dav_request_t rq;
             dav_request_init(&rq);
             rq.method = "GET";
@@ -1026,7 +1026,7 @@ int main(void) {
             memset(bigmount, 'm', sizeof(bigmount) - 1);
             bigmount[0] = '/';
             bigmount[sizeof(bigmount) - 1] = '\0';
-            const dav_nextcloud_options_t bigopt = {bigmount, NULL, 0};
+            const dav_nextcloud_options_t bigopt = {bigmount, NULL, 0, NULL, NULL};
             snprintf(bigpath, sizeof(bigpath), "%s/principals/users/alice/x", bigmount);
             dav_request_t rq;
             dav_request_init(&rq);
@@ -1248,7 +1248,7 @@ int main(void) {
         ub.actime = ub.modtime = time(NULL) - 7200;
         CHECK(utime(sess, &ub) == 0);
         CHECK(utime(c1, &ub) == 0);
-        const dav_nextcloud_options_t shopt = {"/remote.php/dav", "alice", 3600};
+        const dav_nextcloud_options_t shopt = {"/remote.php/dav", "alice", 3600, NULL, NULL};
         CHECK(dav_nextcloud_sweep_uploads(g_store, &shopt) == 0);
         CHECK(access(sess, F_OK) == 0);
         /* age the nested chunk too: now the session is swept */
@@ -1499,7 +1499,7 @@ int main(void) {
         dav_err_t e2 = DAV_OK;
         dav_store_t *store2 = dav_store_open_fs(dir2, &e2);
         CHECK(store2 != NULL);
-        const dav_nextcloud_options_t sopt = {"/remote.php/dav", "alice", 60};
+        const dav_nextcloud_options_t sopt = {"/remote.php/dav", "alice", 60, NULL, NULL};
         /* layout <root>/.alldav.d/uploads/{user}/{session} */
         char cmd[1024];
         snprintf(cmd, sizeof(cmd), "mkdir -p %s/.alldav.d/uploads/alice/goodsess", dir2);
@@ -2473,7 +2473,7 @@ int main(void) {
                 moff += 511;
                 longmount[moff] = '\0';
             }
-            const dav_nextcloud_options_t longopts = {longmount, "alice", 0};
+            const dav_nextcloud_options_t longopts = {longmount, "alice", 0, NULL, NULL};
             static char bigdest[3 * DAV_MAX_PATH];
             char seg[256];
             memset(seg, 'a', sizeof(seg) - 2);
@@ -2510,7 +2510,7 @@ int main(void) {
     /* comments (Tier 2: {mount}/comments/files/{fileId}[/{id}])           */
     /* ------------------------------------------------------------------ */
     {
-        static const dav_nextcloud_options_t bob_nc = {"/remote.php/dav", "bob", 0};
+        static const dav_nextcloud_options_t bob_nc = {"/remote.php/dav", "bob", 0, NULL, NULL};
         const char *cmnt = "/remote.php/dav/comments/files/42";
         const char *json_ct[] = {"Content-Type: application/json"};
         const char *post1 = "{\"actorType\":\"users\",\"verb\":\"comment\","
@@ -3333,7 +3333,7 @@ int main(void) {
             }
             /* no actor configured (user NULL, no principal) -> 400 */
             {
-                static const dav_nextcloud_options_t any_nc = {"/remote.php/dav", NULL, 0};
+                static const dav_nextcloud_options_t any_nc = {"/remote.php/dav", NULL, 0, NULL, NULL};
                 dav_request_t areq;
                 dav_request_init(&areq);
                 areq.method = "POST";
@@ -3547,6 +3547,289 @@ int main(void) {
             CHECK(saw_unread);
             dav_props_free(&all);
             dav_nextcloud_comment_free(&c);
+        }
+    }
+
+    /* --- client discovery (DESIGN Sec. 10) --- */
+    {
+        /* is_discovery_request matcher: exact endpoint names at the
+         * derived root, both OCS versions, trailing slash rejected,
+         * NULL handled. */
+        CHECK(dav_nextcloud_is_discovery_request("/.well-known/nextcloud", &g_nc));
+        CHECK(dav_nextcloud_is_discovery_request("/status.php", &g_nc));
+        CHECK(dav_nextcloud_is_discovery_request("/ocs/v1.php/cloud/capabilities", &g_nc));
+        CHECK(dav_nextcloud_is_discovery_request("/ocs/v2.php/cloud/capabilities", &g_nc));
+        CHECK(!dav_nextcloud_is_discovery_request("/.well-known/nextcloud/", &g_nc));
+        CHECK(!dav_nextcloud_is_discovery_request("/status.php/x", &g_nc));
+        CHECK(!dav_nextcloud_is_discovery_request("/remote.php/dav/files/alice/", &g_nc));
+        CHECK(!dav_nextcloud_is_discovery_request("/", &g_nc));
+        CHECK(!dav_nextcloud_is_discovery_request(NULL, &g_nc));
+        /* dis[ensedir] options: explicit root honored, trailing
+         * slash trimmed */
+        {
+            const dav_nextcloud_options_t sub = {"/nextcloud/remote.php/dav", "alice", 0, NULL,
+                                                 NULL};
+            CHECK(dav_nextcloud_is_discovery_request("/nextcloud/status.php", &sub));
+            CHECK(!dav_nextcloud_is_discovery_request("/status.php", &sub));
+            const dav_nextcloud_options_t exp = {"/remote.php/dav", "alice", 0, "/nc/", NULL};
+            CHECK(dav_nextcloud_is_discovery_request("/nc/status.php", &exp));
+            CHECK(!dav_nextcloud_is_discovery_request("/status.php", &exp));
+        }
+        /* full dispatch through nc_req (path normalization keeps
+         * the root-relative forms) */
+        CHECK(nc_req("GET", "/status.php", NULL, NULL, 0, &resp) == DAV_OK);
+        CHECK(resp.status == 200);
+        CHECK(contains(&resp, "\"installed\":true"));
+        CHECK(contains(&resp, "\"maintenance\":false"));
+        CHECK(contains(&resp, "\"needsDbUpgrade\":false"));
+        CHECK(contains(&resp, "\"version\":\"33.0.0\""));
+        CHECK(contains(&resp, "\"versionstring\":\"33.0.0\""));
+        CHECK(contains(&resp, "\"productname\":\"alldav\""));
+        CHECK(contains(&resp, "\"extendedSupport\":false"));
+        CHECK(hdr(&resp, "Access-Control-Allow-Origin") != NULL &&
+              strcmp(hdr(&resp, "Access-Control-Allow-Origin"), "*") == 0);
+        CHECK(hdr(&resp, "Content-Type") != NULL &&
+              strstr(hdr(&resp, "Content-Type"), "application/json") != NULL);
+        dav_response_free(&resp);
+        /* HEAD is answered like GET at this layer */
+        CHECK(nc_req("HEAD", "/status.php", NULL, NULL, 0, &resp) == DAV_OK);
+        CHECK(resp.status == 200);
+        dav_response_free(&resp);
+        /* other methods -> 405 + Allow */
+        CHECK(nc_req("POST", "/status.php", NULL, NULL, 0, &resp) == DAV_OK);
+        CHECK(resp.status == 405);
+        CHECK(hdr(&resp, "Allow") != NULL && strstr(hdr(&resp, "Allow"), "GET") != NULL);
+        dav_response_free(&resp);
+        /* well-known redirect: root-relative without a Host header,
+         * absolute with one; X-Forwarded-Proto wins for scheme */
+        CHECK(nc_req("GET", "/.well-known/nextcloud", NULL, NULL, 0, &resp) == DAV_OK);
+        CHECK(resp.status == 301);
+        CHECK(hdr(&resp, "Location") != NULL &&
+              strcmp(hdr(&resp, "Location"), "/remote.php/dav") == 0);
+        dav_response_free(&resp);
+        {
+            static const char *const hh[] = {"Host: cloud.example.com:8080"};
+            CHECK(nc_req("GET", "/.well-known/nextcloud", NULL, hh, 1, &resp) == DAV_OK);
+            CHECK(resp.status == 301);
+            CHECK(hdr(&resp, "Location") != NULL &&
+                  strcmp(hdr(&resp, "Location"), "http://cloud.example.com:8080/remote.php/dav") ==
+                      0);
+            dav_response_free(&resp);
+            static const char *const hh2[] = {"Host: cloud.example.com",
+                                             "X-Forwarded-Proto: https"};
+            CHECK(nc_req("GET", "/.well-known/nextcloud", NULL, hh2, 2, &resp) == DAV_OK);
+            CHECK(hdr(&resp, "Location") != NULL &&
+                  strcmp(hdr(&resp, "Location"), "https://cloud.example.com/remote.php/dav") == 0);
+            dav_response_free(&resp);
+            /* unusable Host (contains a path separator) -> relative */
+            static const char *const badh[] = {"Host: evil/path"};
+            CHECK(nc_req("GET", "/.well-known/nextcloud", NULL, badh, 1, &resp) == DAV_OK);
+            CHECK(resp.status == 301);
+            CHECK(hdr(&resp, "Location") != NULL &&
+                  strcmp(hdr(&resp, "Location"), "/remote.php/dav") == 0);
+            dav_response_free(&resp);
+        }
+        /* capabilities JSON (Accept: application/json) */
+        {
+            static const char *const caph[] = {"OCS-APIRequest: true",
+                                               "Accept: application/json"};
+            CHECK(nc_req("GET", "/ocs/v2.php/cloud/capabilities", NULL, caph, 2, &resp) == DAV_OK);
+            CHECK(resp.status == 200);
+            CHECK(contains(&resp, "\"statuscode\":100"));
+            CHECK(contains(&resp, "\"major\":33"));
+            CHECK(contains(&resp, "\"string\":\"33.0.0\""));
+            CHECK(contains(&resp, "\"edition\":\"alldav\""));
+            CHECK(contains(&resp, "\"webdav-root\":\"remote.php/webdav\""));
+            CHECK(contains(&resp, "\"chunking\":\"1.0\""));
+            CHECK(contains(&resp, "\"bulkupload\":\"1.0\""));
+            CHECK(contains(&resp, "\"public_shares_chunking\":true"));
+            CHECK(contains(&resp, "\"search_supports_creation_time\":true"));
+            CHECK(contains(&resp, "\"search_supports_upload_time\":true"));
+            CHECK(contains(&resp, "\"installed\":true"));
+            CHECK(hdr(&resp, "Content-Type") != NULL &&
+                  strstr(hdr(&resp, "Content-Type"), "application/json") != NULL);
+            dav_response_free(&resp);
+            /* v1 answers identically */
+            CHECK(nc_req("GET", "/ocs/v1.php/cloud/capabilities", NULL, caph, 2, &resp) == DAV_OK);
+            CHECK(resp.status == 200);
+            CHECK(contains(&resp, "\"bulkupload\":\"1.0\""));
+            dav_response_free(&resp);
+        }
+        /* capabilities XML default (no Accept, no format query) */
+        {
+            static const char *const caph[] = {"OCS-APIRequest: true"};
+            CHECK(nc_req("GET", "/ocs/v1.php/cloud/capabilities", NULL, caph, 1, &resp) == DAV_OK);
+            CHECK(resp.status == 200);
+            CHECK(hdr(&resp, "Content-Type") != NULL &&
+                  strstr(hdr(&resp, "Content-Type"), "application/xml") != NULL);
+            CHECK(contains(&resp, "<?xml version=\"1.0\"?>"));
+            CHECK(contains(&resp, "<statuscode>100</statuscode>"));
+            CHECK(contains(&resp, "<major>33</major>"));
+            CHECK(contains(&resp, "<string>33.0.0</string>"));
+            CHECK(contains(&resp, "<webdav-root>remote.php/webdav</webdav-root>"));
+            CHECK(contains(&resp, "<chunking>1.0</chunking>"));
+            CHECK(contains(&resp, "<bulkupload>1.0</bulkupload>"));
+            CHECK(contains(&resp, "<public_shares_chunking>true</public_shares_chunking>"));
+            CHECK(contains(&resp, "<installed>true</installed>"));
+            CHECK(contains(&resp, "<productname>alldav</productname>"));
+            dav_response_free(&resp);
+        }
+        /* OCS gate: no OCS-APIRequest header -> 412 + error envelope */
+        CHECK(nc_req("GET", "/ocs/v2.php/cloud/capabilities", NULL, NULL, 0, &resp) == DAV_OK);
+        CHECK(resp.status == 412);
+        CHECK(contains(&resp, "\"statuscode\":998"));
+        CHECK(contains(&resp, "CSRF check failed"));
+        dav_response_free(&resp);
+        {
+            static const char *const badh[] = {"OCS-APIRequest: false"};
+            CHECK(nc_req("GET", "/ocs/v2.php/cloud/capabilities", NULL, badh, 1, &resp) == DAV_OK);
+            CHECK(resp.status == 412);
+            dav_response_free(&resp);
+        }
+        /* format selection arms: query string fallback (the unit
+         * harness passes the full target), non-json Accept falls
+         * through to the query scan, format=jsonx is not a match. */
+        {
+            static const char *const ocsh[] = {"OCS-APIRequest: true"};
+            /* dav_normalize_path strips the query, so the wire
+             * form through nc_req answers XML (the Accept-less
+             * default); the raw-target form is exercised below. */
+            CHECK(nc_req("GET", "/ocs/v2.php/cloud/capabilities?format=json", NULL, ocsh, 1,
+                         &resp) == DAV_OK);
+            CHECK(resp.status == 200);
+            CHECK(contains(&resp, "<bulkupload>1.0</bulkupload>"));
+            dav_response_free(&resp);
+            dav_request_t q;
+            dav_request_init(&q);
+            q.method = "GET";
+            /* raw target with the query attached: nc_request_wants_json
+             * scans it, but nc_route matches the exact path, so the
+             * queryful form is NOSUPP at this layer; adapters strip
+             * the query before dispatch and clients then send
+             * Accept: application/json (the path exercised above). */
+            q.path = strdup("/ocs/v2.php/cloud/capabilities?format=json");
+            CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+            dav_response_init(&resp);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &g_nc, &resp) == DAV_ERR_NOSUPP);
+            dav_response_free(&resp);
+            dav_request_free(&q);
+            /* the query-scan helper itself, via a handler-level
+             * request whose path the route matched exactly: use the
+             * mount-relative spelling with the query in a second
+             * header-free slot is impossible, so cover the scan by
+             * Accept-less dispatch on the stripped path (XML above)
+             * and by the Accept path below. */
+            dav_request_init(&q);
+            q.method = "GET";
+            q.path = strdup("/ocs/v2.php/cloud/capabilities");
+            CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+            CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+            dav_response_init(&resp);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &g_nc, &resp) == DAV_OK);
+            CHECK(resp.status == 200);
+            CHECK(contains(&resp, "\"bulkupload\":\"1.0\""));
+            dav_response_free(&resp);
+            dav_request_free(&q);
+            /* non-json Accept falls through to the XML default */
+            dav_request_init(&q);
+            q.method = "GET";
+            q.path = strdup("/ocs/v2.php/cloud/capabilities");
+            CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+            CHECK(dav_request_set_header(&q, "Accept", "text/html") == 0);
+            dav_response_init(&resp);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &g_nc, &resp) == DAV_OK);
+            CHECK(resp.status == 200);
+            CHECK(contains(&resp, "<bulkupload>1.0</bulkupload>"));
+            dav_response_free(&resp);
+            dav_request_free(&q);
+        }
+        /* mount-relative discovery spelling (mount + endpoint) */
+        {
+            static const char *const ocsh[] = {"OCS-APIRequest: true",
+                                               "Accept: application/json"};
+            CHECK(nc_req("GET", "/remote.php/dav/ocs/v2.php/cloud/capabilities", NULL, ocsh, 2,
+                         &resp) == DAV_OK);
+            CHECK(resp.status == 200);
+            CHECK(contains(&resp, "\"bulkupload\":\"1.0\""));
+            dav_response_free(&resp);
+            CHECK(nc_req("GET", "/remote.php/dav/status.php", NULL, NULL, 0, &resp) == DAV_OK);
+            CHECK(resp.status == 200);
+            CHECK(contains(&resp, "\"installed\":true"));
+            dav_response_free(&resp);
+        }
+        /* XML escaping of the product name (angle brackets, amp) */
+        {
+            const dav_nextcloud_options_t named = {"/remote.php/dav", "alice", 0, NULL,
+                                                   "A<B>&C>D"};
+            dav_request_t q;
+            dav_request_init(&q);
+            q.method = "GET";
+            q.path = strdup("/ocs/v2.php/cloud/capabilities");
+            CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+            dav_response_init(&resp);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &named, &resp) == DAV_OK);
+            CHECK(resp.status == 200);
+            CHECK(contains(&resp, "<productname>A&lt;B&gt;&amp;C&gt;D</productname>"));
+            dav_response_free(&resp);
+            dav_request_free(&q);
+        }
+        /* "/dav"-suffixed mount root derivation + trailing-slash
+         * mount trimming */
+        {
+            const dav_nextcloud_options_t davm = {"/dav", "alice", 0, NULL, NULL};
+            CHECK(dav_nextcloud_is_discovery_request("/status.php", &davm));
+            const dav_nextcloud_options_t slashm = {"/remote.php/dav/", "alice", 0, NULL, NULL};
+            CHECK(dav_nextcloud_is_discovery_request("/status.php", &slashm));
+        }
+        /* productname from options (escaping) */
+        {
+            const dav_nextcloud_options_t named = {"/remote.php/dav", "alice", 0, NULL, "My\"Cloud"};
+            dav_request_t q;
+            dav_request_init(&q);
+            q.method = "GET";
+            q.path = strdup("/status.php");
+            dav_response_init(&resp);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &named, &resp) == DAV_OK);
+            CHECK(resp.status == 200);
+            CHECK(contains(&resp, "\"productname\":\"My\\\"Cloud\""));
+            dav_response_free(&resp);
+            dav_request_free(&q);
+            /* XML escaping of the same name */
+            dav_request_init(&q);
+            q.method = "GET";
+            q.path = strdup("/ocs/v2.php/cloud/capabilities");
+            CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+            dav_response_init(&resp);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &named, &resp) == DAV_OK);
+            CHECK(contains(&resp, "<productname>My\"Cloud</productname>"));
+            dav_response_free(&resp);
+            dav_request_free(&q);
+        }
+        /* subdir mount: discovery under /nextcloud, DAV mount below
+         * it; redirect target carries the prefix */
+        {
+            const dav_nextcloud_options_t sub = {"/nextcloud/remote.php/dav", "alice", 0, NULL,
+                                                 NULL};
+            dav_request_t q;
+            dav_request_init(&q);
+            q.method = "GET";
+            q.path = strdup("/nextcloud/.well-known/nextcloud");
+            dav_response_init(&resp);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &sub, &resp) == DAV_OK);
+            CHECK(resp.status == 301);
+            CHECK(hdr(&resp, "Location") != NULL &&
+                  strcmp(hdr(&resp, "Location"), "/nextcloud/remote.php/dav") == 0);
+            dav_response_free(&resp);
+            dav_request_free(&q);
+            /* the root-relative spelling does NOT route under a
+             * subdir mount */
+            dav_request_init(&q);
+            q.method = "GET";
+            q.path = strdup("/status.php");
+            dav_response_init(&resp);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &sub, &resp) == DAV_ERR_NOSUPP);
+            dav_response_free(&resp);
+            dav_request_free(&q);
         }
     }
 

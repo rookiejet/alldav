@@ -136,6 +136,8 @@ router.
 
 ```
 /.well-known/caldav, /.well-known/carddav   → 307 → /dav/   (RFC 6764)
+/.well-known/nextcloud                       → 301 → /remote.php/dav (Nextcloud discovery)
+/status.php, /ocs/v{1,2}.php/cloud/capabilities   Nextcloud discovery documents (anonymous)
 /dav/{uid}/                                  principal; home-set = itself
 /dav/{uid}/{collection}/…                    vdir collections (Radicale shape)
 /remote.php/dav/files/{uid}/…                libdavfs tree (Nextcloud mount)
@@ -398,7 +400,7 @@ Comments, Sharing - mapped below).
   DAV mount, `/status.php` (`installed`/`maintenance`/`version`/
   `productname`), and the minimal OCS capability answers the clients
   require before syncing (the `dav` capability block: `chunking`,
-  `bulkupload` when the bulk endpoint is enabled). Compatibility with
+  `bulkupload`). Compatibility with
   all Nextcloud clients is a primary goal (Sec. 1 goal 2); the DAV
   sync surface alone does not get a stock desktop/Android install
   connected, so discovery is part of Tier 1, not an afterthought.
@@ -407,6 +409,25 @@ Comments, Sharing - mapped below).
   sync. No server web UI is required for this: desktop, Android and
   iOS clients are native apps speaking DAV/OCS to the endpoints
   above, and the browser web UI remains out of scope (below).
+  Shipped 2026-12-19: all three endpoints, answered anonymously
+  (the reference server answers `/status.php` without credentials;
+  the adapters bypass the auth gate for exactly these paths when
+  the Nextcloud module is enabled). `/.well-known/nextcloud` is a
+  301 to `{root}/remote.php/dav` (absolute with a usable `Host`,
+  root-relative otherwise; the public root is derived from the DAV
+  mount, so subdir mounts redirect under their prefix).
+  `/status.php` is the server's JSON status document (installed,
+  maintenance false, version `33.0.0`, `productname` from
+  `[nextcloud] productname`, default `alldav`, CORS `*`).
+  `/ocs/v1.php|v2.php/cloud/capabilities` requires the
+  `OCS-APIRequest: true` header (412 + error envelope without it,
+  the server's CSRF gate) and answers the OCS envelope with the
+  `version` and `capabilities` (`core.status`, `core.webdav-root`,
+  `dav`) blocks only: JSON with `Accept: application/json`, XML by
+  default. `dav` advertises `chunking: 1.0` and `bulkupload: 1.0`
+  (both endpoints shipped) plus the server's search-capability
+  booleans; nothing else is promised, so clients take their
+  documented fallbacks for absent features. GET/HEAD only (405).
 
 **Tier 2 - later, individually gated:** bulk upload (`POST
 /remote.php/dav/bulk`), `REPORT` search/favorites (`oc:favorite`,
@@ -424,9 +445,7 @@ parity: a hash failure is a parse error), `X-OC-MTime: accepted`
 echo in the per-file JSON rows (`error`/`etag`/`fileid`/
 `permissions`), HTTP 200 with per-file error rows, 400 with the
 rows written so far on framing errors. Buffered bodies only
-(spooled `body_fd` requests answer 400 `{}`); the desktop-client
-OCS capability gate (`dav.bulkupload`) is not answered (OCS is out
-of scope); comments endpoints (`/remote.php/dav/comments/files/
+(spooled `body_fd` requests answer 400 `{}`); comments endpoints (`/remote.php/dav/comments/files/
 {fileId}[/{id}]`): POST JSON -> 201 + `Content-Location`,
 `oc:filter-comments` REPORT (limit clamped 1..100, offset,
 strictly-newer datetime), PROPFIND collection/node,

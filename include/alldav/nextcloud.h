@@ -20,6 +20,16 @@
  * activity for this long is swept (DESIGN Sec. 10). */
 #define DAV_NC_UPLOAD_EXPIRY_SECONDS (24LL * 3600)
 
+/* Protocol version reported by the client-discovery surface
+ * (/status.php and the OCS capabilities version block). Clients
+ * compare it with the oldest server they support and refuse
+ * anything lower, so it tracks the Nextcloud protocol generation
+ * this module speaks, not the alldav release. */
+#define DAV_NC_PROTOCOL_VERSION "33.0.0"
+#define DAV_NC_PROTOCOL_MAJOR 33
+#define DAV_NC_PROTOCOL_MINOR 0
+#define DAV_NC_PROTOCOL_MICRO 0
+
 typedef struct {
     /* Public Nextcloud prefix. Requests must begin with this prefix.
      * Adapters use "/remote.php/dav". */
@@ -32,14 +42,35 @@ typedef struct {
      * DAV_NC_UPLOAD_EXPIRY_SECONDS; a negative value disables the
      * expiry sweep. */
     int64_t upload_expiry_seconds;
+    /* Public root the discovery surface is mounted at, for
+     * subdir-style deployments: /.well-known/nextcloud, /status.php
+     * and /ocs/v{1,2}.php/cloud/capabilities are matched below this
+     * prefix (empty = server root). NULL/empty derives it from
+     * mount ("/remote.php/dav" -> ""). */
+    const char *root;
+    /* Product name reported by /status.php ("productname") and the
+     * capabilities version block ("edition"). NULL/empty selects
+     * "alldav". */
+    const char *productname;
 } dav_nextcloud_options_t;
 
 /* Chunking-v2 chunk name validation (numeric 1..10000); also the
  * fuzz surface for chunk metadata. */
 bool dav_nextcloud_chunk_name(const char *name, long *out);
 
-/* Returns true when req falls under options->mount. */
+/* Returns true when req falls under options->mount (the DAV routes)
+ * or under the client-discovery surface (/.well-known/nextcloud,
+ * /status.php, /ocs/v{1,2}.php/cloud/capabilities below the public
+ * root derived from the mount). */
 bool dav_nextcloud_is_request(const dav_nextcloud_options_t *options, const dav_request_t *req);
+
+/* True when path names exactly one client-discovery endpoint
+ * (root-relative, no trailing slash). Exported for the adapters'
+ * anonymous-discovery handling: the discovery surface is answered
+ * without credentials, like the real server answers /status.php.
+ * The redirect target of /.well-known/nextcloud is
+ * {root}/remote.php/dav (root derived from the DAV mount). */
+bool dav_nextcloud_is_discovery_request(const char *path, const dav_nextcloud_options_t *options);
 
 /*
  * Dispatch a Nextcloud request. Returns DAV_OK when it handled the

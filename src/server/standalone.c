@@ -65,7 +65,7 @@ static size_t g_nprincipals = 0;
  * files/{user} segment (ALLDAV_NC_USER). Per-connection children
  * inherit these (fork snapshot). */
 static int g_nextcloud = 0;
-static dav_nextcloud_options_t g_nc_options = {"/remote.php/dav", NULL, 0};
+static dav_nextcloud_options_t g_nc_options = {"/remote.php/dav", NULL, 0, NULL, NULL};
 
 static int dav_dispatch_or_nextcloud(dav_store_t *store, const dav_request_t *req,
                                      const char *mount, dav_response_t *resp) {
@@ -402,6 +402,21 @@ static int handle_conn(int fd) {
         char auth_user[256];
         auth_user[0] = '\0';
         bool auth_bad = basic_enabled() && !basic_ok_user(&req, auth_user, sizeof(auth_user));
+#ifdef ALLDAV_HAVE_LIBCRYPTO
+        /* Client discovery (/.well-known/nextcloud, /status.php,
+         * the OCS capabilities document) is answered anonymously,
+         * like the reference server answers /status.php: stock
+         * clients probe it before they have credentials. req.path
+         * here is the mount-stripped form, so match the discovery
+         * endpoints against it directly (the DAV mount stripping
+         * above already removed any configured mount prefix; the
+         * discovery root is "" unless the standalone is mounted
+         * under a subdir, which this adapter does not support). */
+        if (g_nextcloud && req.path &&
+            dav_nextcloud_is_discovery_request(req.path, &g_nc_options)) {
+            auth_bad = false;
+        }
+#endif
         if (auth_bad) {
             resp.status = 401;
             dav_response_set_header(&resp, "WWW-Authenticate", "Basic realm=\"alldav\"");
@@ -558,6 +573,9 @@ int main(int argc, char **argv) {
         const char *ncu = getenv("ALLDAV_NC_USER");
         if (ncu && ncu[0])
             g_nc_options.user = ncu;
+        const char *ncp = getenv("ALLDAV_NC_PRODUCTNAME");
+        if (ncp && ncp[0])
+            g_nc_options.productname = ncp;
         if (g_nextcloud)
             fprintf(stderr, "alldavd-standalone nextcloud=on user=%s\n",
                     g_nc_options.user ? g_nc_options.user : "(any)");

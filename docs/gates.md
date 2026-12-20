@@ -10,7 +10,8 @@ server tester, the Radicale interop round-trip, the docs-sync check
 (`scripts/check_docs.py`: TODO.md/docs/README agreement), the Nextcloud
 Tier-1 client-contract matrix (`nc-matrix`) over HTTP on both adapters
 (`tests/interop/nextcloud_matrix.py`: oc: props/headers, checksums,
-chunking v2, MOVE/COPY oc:id semantics, bulk upload, comments), fuzz
+chunking v2, MOVE/COPY oc:id semantics, bulk upload, comments,
+client discovery), fuzz
 seed-corpus replay,
 a 60 s fuzz burst per harness, and a clang source-based
 coverage report (`llvm-cov`), blocking below per-library floors.
@@ -128,6 +129,13 @@ visible in gate output, never silent):
   report.c 94.1%, locking.c 93.5%), davcore-fs 90.2%, adical
   91.8%, vdir 90.7%, lockdav 94.1%, davxml 100.0%, nextcloud
   95.8%, davappauth 92.2%, alldav-util 100.0%, davconfig 97.2%.
+  Measured 2026-12-19 after the client-discovery slice:
+  nextcloud 95.7% (3475/3630 lines), still above its 95.5% floor;
+  overall 92.7% (16837/18156 lines). The remaining uncovered
+  discovery arms are the mount-suffix derivation corners the
+  adapters never exercise ("/dav"-suffixed mounts, over-long
+  derived roots) and the query-scan fallback removed with the
+  Accept-only format switch.
   The ratchet plan toward the Sec. 14 targets is in `TODO.md`
   (lift replay coverage first; make a library blocking only
   once it crosses 90% on the replay metric). The push toward

@@ -142,6 +142,11 @@ typedef struct {
 struct dav_job_s {
     h2o_multithread_message_t msg; /* completion message (queue-owned) */
     dav_request_t req;             /* deep copy owned by the job */
+    /* unstripped public path (norm) for requests routed before
+     * href generation needs it; NULL when Nextcloud is disabled.
+     * Used by job_execute only to recognize the anonymous
+     * discovery endpoints at the public root. */
+    char *public_path;
     /* classification + log record (loop thread) */
     char peer[64];
     char logpath[DAV_MAX_PATH];
@@ -1174,6 +1179,7 @@ static void job_free(dav_job_t *job) {
         return;
     dav_request_free(&job->req);
     dav_response_free(&job->resp);
+    free(job->public_path);
     free(job->body_copy);
     if (job->spool_fd >= 0) {
         close(job->spool_fd);
@@ -1223,6 +1229,26 @@ static void job_execute(dav_job_t *job) {
     job->auth_ok = false;
     bool auth_failed = false;
     bool auth_unavailable = false;
+#ifdef ALLDAV_HAVE_LIBCRYPTO
+    /* Client discovery (/.well-known/nextcloud, /status.php, the OCS
+     * capabilities document) is answered anonymously, like the
+     * reference server answers /status.php: stock clients probe it
+     * before they have credentials. Only the discovery endpoints
+     * bypass the auth gate; everything else still requires auth. */
+    if (g_h2o->nextcloud_enabled &&
+        dav_nextcloud_is_discovery_request(job->public_path ? job->public_path : "",
+                                           &g_h2o->nc_options)) {
+        (void)dav_nextcloud_dispatch(g_h2o->store, &job->req, &g_h2o->nc_options, resp);
+        job->executed = true;
+        for (size_t i = 0; i < resp->nheaders; i++) {
+            if (strcasecmp(resp->headers[i].name, "Content-Length") == 0) {
+                job->core_clen = strtoll(resp->headers[i].value, NULL, 10);
+                break;
+            }
+        }
+        return;
+    }
+#endif
     if (auth_enabled()) {
         char cand[256];
         cand[0] = '\0';
@@ -1521,7 +1547,8 @@ typedef struct {
     bool failed;
     /* classification state carried from dav_on_req to spool_finish */
     dav_request_t dreq;
-    char *body_copy; /* NULL in streaming mode */
+    char *public_path; /* unstripped public path (norm), or NULL */
+    char *body_copy;   /* NULL in streaming mode */
     char peer[64];
     char method[32];
     char logpath[DAV_MAX_PATH];
@@ -1545,6 +1572,7 @@ static void spool_close_unlink(dav_spool_t *sp) {
 static void spool_dispose(void *p) {
     dav_spool_t *sp = (dav_spool_t *)p;
     dav_request_free(&sp->dreq);
+    free(sp->public_path);
     free(sp->body_copy);
     spool_close_unlink(sp);
     /* sp itself is shared-chunk memory freed by h2o after us. */
@@ -1625,6 +1653,8 @@ static int spool_submit(dav_spool_t *sp) {
     dav_job_t *job = job_alloc();
     if (!job) {
         dav_request_free(dreq);
+        free(sp->public_path);
+        sp->public_path = NULL;
         free(sp->body_copy);
         sp->body_copy = NULL;
         spool_close_unlink(sp);
@@ -1644,6 +1674,8 @@ static int spool_submit(dav_spool_t *sp) {
     job->h2o_req = req;
     job->loopw = sp->loopw;
     /* The job owns body_copy / spool fd+path from here. */
+    job->public_path = sp->public_path;
+    sp->public_path = NULL;
     job->body_copy = sp->body_copy;
     sp->body_copy = NULL;
     snprintf(job->spool_path, sizeof(job->spool_path), "%s", sp->path);
@@ -1775,6 +1807,18 @@ static int dav_on_req(h2o_handler_t *self, h2o_req_t *req) {
         return 0;
     }
     dreq.path = strdup(store_path);
+    /* Client discovery is matched against the full public path:
+     * with a non-root DAV mount the store-relative path above has
+     * already stripped it, and the discovery endpoints live at the
+     * public root. Keep the unstripped public path for the
+     * anonymous-discovery bypass in job_execute (the request path
+     * stored here stays the store-relative one dispatch expects
+     * for DAV); the bypass keys on the public form. */
+    char *dreq_public_path = NULL;
+#ifdef ALLDAV_HAVE_LIBCRYPTO
+    if (g_h2o->nextcloud_enabled)
+        dreq_public_path = strdup(norm);
+#endif
     for (size_t i = 0; i < req->headers.size; i++) {
         h2o_header_t *hd = &req->headers.entries[i];
         char *name = h2o_strdup(&req->pool, hd->name->base, hd->name->len).base;
@@ -1824,6 +1868,7 @@ static int dav_on_req(h2o_handler_t *self, h2o_req_t *req) {
         sp->dreq = dreq;
         memset(&dreq, 0, sizeof(dreq));
         dreq.body_fd = -1;
+        sp->public_path = dreq_public_path;
         snprintf(sp->peer, sizeof(sp->peer), "%s", peer);
         snprintf(sp->method, sizeof(sp->method), "%s", req_method ? req_method : "");
         snprintf(sp->logpath, sizeof(sp->logpath), "%s", norm);
@@ -1922,6 +1967,7 @@ static int dav_on_req(h2o_handler_t *self, h2o_req_t *req) {
             dav_response_set_header(&resp, "WWW-Authenticate", "Basic realm=\"alldav\"");
             atomic_fetch_add_explicit(&g_h2o->n_rate_limited, 1, memory_order_relaxed);
             dav_request_free(&dreq);
+            free(dreq_public_path);
             free(body_copy);
             char logpath[DAV_MAX_PATH];
             snprintf(logpath, sizeof(logpath), "%s", norm);
@@ -1939,6 +1985,7 @@ static int dav_on_req(h2o_handler_t *self, h2o_req_t *req) {
         memset(&dreq, 0, sizeof(dreq));
         dreq.body_fd = -1;
         sp_stack.body_copy = body_copy;
+        sp_stack.public_path = dreq_public_path;
         snprintf(sp_stack.peer, sizeof(sp_stack.peer), "%s", peer);
         snprintf(sp_stack.method, sizeof(sp_stack.method), "%s", req_method ? req_method : "");
         snprintf(sp_stack.logpath, sizeof(sp_stack.logpath), "%s", norm);

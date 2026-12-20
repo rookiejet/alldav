@@ -992,7 +992,13 @@ typedef enum {
     NC_ROUTE_UPLOADS,
     NC_ROUTE_ALIAS,
     NC_ROUTE_BULK,
-    NC_ROUTE_COMMENTS
+    NC_ROUTE_COMMENTS,
+    /* client-discovery surface (DESIGN Sec. 10): the three
+     * root-relative endpoints below. Answered from static
+     * documents by nc_handle_discovery; no store access. */
+    NC_ROUTE_DISC_WELLKNOWN,
+    NC_ROUTE_DISC_STATUS,
+    NC_ROUTE_DISC_CAPS
 } nc_route_t;
 
 typedef struct {
@@ -1006,6 +1012,70 @@ typedef struct {
     char comment_object[128];        /* comments route: object id segment */
     char comment_rest[DAV_MAX_PATH]; /* comments route: tail after the object segment */
 } nc_route_info_t;
+
+/* Effective discovery root ("" = server root). Explicit
+ * opt->root wins; otherwise it is derived from the DAV mount:
+ * "/remote.php/dav" -> "", "/nextcloud/remote.php/dav" ->
+ * "/nextcloud". A mount that does not end in "/remote.php/dav"
+ * yields the mount itself with the "/dav" suffix removed when
+ * present ("/dav" -> ""), else the mount. Trailing slashes are
+ * stripped. Writes into buf and returns it. */
+static const char *nc_discovery_root(const dav_nextcloud_options_t *opt, char *buf, size_t bufsz) {
+    const char *root = opt && opt->root && opt->root[0] ? opt->root : NULL;
+    if (!root) {
+        const char *mount = opt && opt->mount && opt->mount[0] ? opt->mount : "/remote.php/dav";
+        size_t ml = strlen(mount);
+        while (ml > 0 && mount[ml - 1] == '/')
+            ml--;
+        static const char suffix[] = "/remote.php/dav";
+        size_t sl = strlen(suffix);
+        if (ml >= sl && strncmp(mount + ml - sl, suffix, sl) == 0) {
+            ml -= sl;
+        } else if (ml >= 4 && strncmp(mount + ml - 4, "/dav", 4) == 0) {
+            ml -= 4;
+        }
+        if (ml >= bufsz)
+            ml = bufsz - 1;
+        memcpy(buf, mount, ml);
+        buf[ml] = '\0';
+        root = buf;
+    } else {
+        snprintf(buf, bufsz, "%s", root);
+        root = buf;
+    }
+    size_t rl = strlen(root);
+    /* root aliases buf in both branches above, so trim in place. */
+    while (rl > 0 && root[rl - 1] == '/')
+        buf[--rl] = '\0';
+    return root;
+}
+
+/* Match one discovery endpoint below root. On a hit, fills ri
+ * (route + public mount = the matched path) and returns the route.
+ * root is "" or "/prefix" with no trailing slash. */
+static nc_route_t nc_discovery_match(const char *root, const char *path, nc_route_info_t *ri) {
+    static const struct {
+        const char *suffix;
+        nc_route_t route;
+    } ep[] = {
+        {"/.well-known/nextcloud", NC_ROUTE_DISC_WELLKNOWN},
+        {"/status.php", NC_ROUTE_DISC_STATUS},
+        {"/ocs/v1.php/cloud/capabilities", NC_ROUTE_DISC_CAPS},
+        {"/ocs/v2.php/cloud/capabilities", NC_ROUTE_DISC_CAPS},
+    };
+    size_t rl = strlen(root);
+    if (strncmp(path, root, rl) != 0 || path[rl] != '/')
+        return NC_ROUTE_NONE;
+    const char *rest = path + rl;
+    for (size_t i = 0; i < sizeof(ep) / sizeof(ep[0]); i++) {
+        if (strcmp(rest, ep[i].suffix) != 0)
+            continue;
+        snprintf(ri->mount, sizeof(ri->mount), "%s", path);
+        ri->route = ep[i].route;
+        return ep[i].route;
+    }
+    return NC_ROUTE_NONE;
+}
 
 /* Translate req->path (already mount-stripped by adapters? No: the
  * wrapper receives the full normalised path starting with the NC
@@ -1027,11 +1097,29 @@ static nc_route_t nc_route(const dav_nextcloud_options_t *opt, const char *path,
     size_t ml = strlen(mount);
     while (ml > 0 && mount[ml - 1] == '/')
         ml--;
-    if (ml == 0 || strncmp(path, mount, ml) != 0 || (path[ml] != '/' && path[ml] != '\0'))
-        return NC_ROUTE_NONE;
+    if (ml == 0 || strncmp(path, mount, ml) != 0 || (path[ml] != '/' && path[ml] != '\0')) {
+        /* outside the DAV mount: only the discovery surface,
+         * matched at the root derived from the mount. */
+        char rootbuf[DAV_MAX_PATH];
+        const char *root = nc_discovery_root(opt, rootbuf, sizeof(rootbuf));
+        return nc_discovery_match(root, path, ri);
+    }
     const char *rest = path + ml; /* "" or "/..." */
     if (rest[0] == '\0')
         rest = "/";
+
+    /* Client discovery (checked before the mount guard below would
+     * reject: the endpoints live at the public root, not under the
+     * DAV mount; try the mount-relative spelling first, then the
+     * root-relative one). */
+    if (starts_with(rest, "/.well-known/nextcloud") >= 0 ||
+        starts_with(rest, "/status.php") >= 0 || starts_with(rest, "/ocs/v") >= 0) {
+        char rootbuf[DAV_MAX_PATH];
+        const char *root = nc_discovery_root(opt, rootbuf, sizeof(rootbuf));
+        nc_route_t dr = nc_discovery_match(root, rest, ri);
+        if (dr != NC_ROUTE_NONE)
+            return dr;
+    }
 
     /* bulk (POST /dav/bulk): per-part X-File-Path values carry the
      * files-area target; the mount itself holds no store path. */
@@ -3472,6 +3560,282 @@ static dav_err_t nc_handle_comments(dav_store_t *store, const dav_nextcloud_opti
     return DAV_OK;
 }
 
+/* ------------------------------------------------------------------ */
+/* client discovery (DESIGN Sec. 10)                                  */
+/* ------------------------------------------------------------------ */
+
+/* Product name for the discovery documents (options productname,
+ * else "alldav"). */
+static const char *nc_productname(const dav_nextcloud_options_t *opt) {
+    return opt && opt->productname && opt->productname[0] ? opt->productname : "alldav";
+}
+
+/* Append one JSON string field ("key":value) with a comma when
+ * first is false; value is a raw JSON token (already quoted or a
+ * literal). Best-effort appends, like the bulk render. */
+static void nc_json_field(ad_buf_t *b, const char *key, const char *raw_value, bool first) {
+    if (!first)
+        (void)ad_buf_append_str(b, ",");
+    (void)ad_buf_append_str(b, "\"");
+    (void)nc_json_escape(b, key);
+    (void)ad_buf_append_str(b, "\":");
+    (void)ad_buf_append_str(b, raw_value);
+}
+
+/* Append one JSON string field with a quoted, escaped value. */
+static void nc_json_str_field(ad_buf_t *b, const char *key, const char *value, bool first) {
+    if (!first)
+        (void)ad_buf_append_str(b, ",");
+    (void)ad_buf_append_str(b, "\"");
+    (void)nc_json_escape(b, key);
+    (void)ad_buf_append_str(b, "\":\"");
+    (void)nc_json_escape(b, value);
+    (void)ad_buf_append_str(b, "\"");
+}
+
+/* Append a raw JSON value under key as a nested object built by
+ * the caller between the returned prefix and a closing call:
+ * renders {"key":{ ... }}; the caller appends fields and then
+ * "}". */
+static void nc_json_obj_open(ad_buf_t *b, const char *key, bool first) {
+    if (!first)
+        (void)ad_buf_append_str(b, ",");
+    (void)ad_buf_append_str(b, "\"");
+    (void)nc_json_escape(b, key);
+    (void)ad_buf_append_str(b, "\":{");
+}
+
+/* GET /status.php body (server status.php field order). */
+static void nc_discovery_status_body(ad_buf_t *b, const dav_nextcloud_options_t *opt) {
+    (void)ad_buf_append_str(b, "{\"installed\":true,\"maintenance\":false,"
+                               "\"needsDbUpgrade\":false,\"version\":\"" DAV_NC_PROTOCOL_VERSION
+                               "\",\"versionstring\":\"" DAV_NC_PROTOCOL_VERSION
+                               "\",\"edition\":\"\",\"productname\":\"");
+    (void)nc_json_escape(b, nc_productname(opt));
+    (void)ad_buf_append_str(b, "\",\"extendedSupport\":false}");
+}
+
+/* GET /ocs/v{1,2}.php/cloud/capabilities body (JSON). Only the
+ * blocks the clients need to connect and sync are answered:
+ * version, core.status (the status.php document) and the dav
+ * capability block. Everything else is absent, so clients pick
+ * their documented fallbacks instead of probing endpoints that
+ * do not answer here. */
+static void nc_discovery_caps_body(ad_buf_t *b, const dav_nextcloud_options_t *opt) {
+    char num[32];
+    (void)ad_buf_append_str(b, "{\"ocs\":{\"meta\":{\"status\":\"ok\",\"statuscode\":100,"
+                               "\"message\":\"OK\"},\"data\":{");
+    nc_json_obj_open(b, "version", true);
+    snprintf(num, sizeof(num), "%d", DAV_NC_PROTOCOL_MAJOR);
+    nc_json_field(b, "major", num, true);
+    snprintf(num, sizeof(num), "%d", DAV_NC_PROTOCOL_MINOR);
+    nc_json_field(b, "minor", num, false);
+    snprintf(num, sizeof(num), "%d", DAV_NC_PROTOCOL_MICRO);
+    nc_json_field(b, "micro", num, false);
+    nc_json_str_field(b, "string", DAV_NC_PROTOCOL_VERSION, false);
+    nc_json_str_field(b, "edition", nc_productname(opt), false);
+    nc_json_field(b, "extendedSupport", "false", false);
+    (void)ad_buf_append_str(b, "}");
+    nc_json_obj_open(b, "capabilities", false);
+    nc_json_obj_open(b, "core", true);
+    (void)ad_buf_append_str(b, "\"webdav-root\":\"remote.php/webdav\",\"status\":{");
+    /* core.status carries the status.php fields (minus the CORS
+     * chrome); rebuilt inline so the two documents cannot drift. */
+    (void)ad_buf_append_str(b, "\"installed\":true,\"maintenance\":false,"
+                               "\"needsDbUpgrade\":false,\"version\":\"" DAV_NC_PROTOCOL_VERSION
+                               "\",\"versionstring\":\"" DAV_NC_PROTOCOL_VERSION
+                               "\",\"edition\":\"\",\"productname\":\"");
+    (void)nc_json_escape(b, nc_productname(opt));
+    (void)ad_buf_append_str(b, "\",\"extendedSupport\":false}");
+    (void)ad_buf_append_str(b, "}"); /* core */
+    nc_json_obj_open(b, "dav", false);
+    nc_json_field(b, "chunking", "\"1.0\"", true);
+    nc_json_field(b, "bulkupload", "\"1.0\"", false);
+    nc_json_field(b, "public_shares_chunking", "true", false);
+    nc_json_field(b, "search_supports_creation_time", "true", false);
+    nc_json_field(b, "search_supports_upload_time", "true", false);
+    (void)ad_buf_append_str(b, "}"); /* dav */
+    (void)ad_buf_append_str(b, "}}"); /* capabilities, data */
+    (void)ad_buf_append_str(b, "}}"); /* ocs */
+}
+
+/* Escape a string for XML element text into b. */
+static void nc_xml_text_append(ad_buf_t *b, const char *s) {
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        const char *rep = NULL;
+        switch (*p) {
+        case '&':
+            rep = "&amp;";
+            break;
+        case '<':
+            rep = "&lt;";
+            break;
+        case '>':
+            rep = "&gt;";
+            break;
+        default:
+            break;
+        }
+        if (rep)
+            (void)ad_buf_append_str(b, rep);
+        else
+            (void)ad_buf_append(b, p, 1);
+    }
+}
+
+/* Append one XML element <tag>text</tag> (no namespace prefix). */
+static void nc_xml_elem(ad_buf_t *b, const char *tag, const char *text) {
+    (void)ad_buf_append_str(b, "<");
+    (void)ad_buf_append_str(b, tag);
+    (void)ad_buf_append_str(b, ">");
+    nc_xml_text_append(b, text);
+    (void)ad_buf_append_str(b, "</");
+    (void)ad_buf_append_str(b, tag);
+    (void)ad_buf_append_str(b, ">");
+}
+
+/* Append one XML element <tag>number</tag>. */
+static void nc_xml_num(ad_buf_t *b, const char *tag, long value) {
+    char num[32];
+    snprintf(num, sizeof(num), "%ld", value);
+    nc_xml_elem(b, tag, num);
+}
+
+/* XML form of the capabilities document (the OCS default when the
+ * client does not ask for JSON). Same key set as the JSON form;
+ * booleans render "true"/"false". */
+static void nc_discovery_caps_xml(ad_buf_t *b, const dav_nextcloud_options_t *opt) {
+    (void)ad_buf_append_str(b, "<?xml version=\"1.0\"?><ocs><meta><status>ok</status>"
+                               "<statuscode>100</statuscode><message>OK</message>"
+                               "<totalitems></totalitems><itemsperpage></itemsperpage></meta>"
+                               "<data><version>");
+    nc_xml_num(b, "major", DAV_NC_PROTOCOL_MAJOR);
+    nc_xml_num(b, "minor", DAV_NC_PROTOCOL_MINOR);
+    nc_xml_num(b, "micro", DAV_NC_PROTOCOL_MICRO);
+    nc_xml_elem(b, "string", DAV_NC_PROTOCOL_VERSION);
+    nc_xml_elem(b, "edition", nc_productname(opt));
+    nc_xml_elem(b, "extendedSupport", "false");
+    (void)ad_buf_append_str(b, "</version><capabilities><core>");
+    nc_xml_elem(b, "webdav-root", "remote.php/webdav");
+    (void)ad_buf_append_str(b, "<status>");
+    nc_xml_elem(b, "installed", "true");
+    nc_xml_elem(b, "maintenance", "false");
+    nc_xml_elem(b, "needsDbUpgrade", "false");
+    nc_xml_elem(b, "version", DAV_NC_PROTOCOL_VERSION);
+    nc_xml_elem(b, "versionstring", DAV_NC_PROTOCOL_VERSION);
+    nc_xml_elem(b, "edition", "");
+    nc_xml_elem(b, "productname", nc_productname(opt));
+    nc_xml_elem(b, "extendedSupport", "false");
+    (void)ad_buf_append_str(b, "</status></core><dav>");
+    nc_xml_elem(b, "chunking", "1.0");
+    nc_xml_elem(b, "bulkupload", "1.0");
+    nc_xml_elem(b, "public_shares_chunking", "true");
+    nc_xml_elem(b, "search_supports_creation_time", "true");
+    nc_xml_elem(b, "search_supports_upload_time", "true");
+    (void)ad_buf_append_str(b, "</dav></capabilities></data></ocs>");
+}
+
+/* Scheme+host(+port) extraction from the request Host header for
+ * the redirect Location. h2o stamps X-Forwarded-Proto when a TLS
+ * terminator fronts the listener; the standalone adapter never
+ * does. Returns false when no usable host is present. */
+static bool nc_discovery_host(const dav_request_t *req, char *out, size_t outcap) {
+    const char *host = dav_request_header(req, "Host");
+    if (!host || !host[0] || strpbrk(host, "/?#@ \t\r\n") != NULL)
+        return false;
+    const char *proto = dav_request_header(req, "X-Forwarded-Proto");
+    const char *scheme = proto && strcasecmp(proto, "https") == 0 ? "https" : "http";
+    snprintf(out, outcap, "%s://%s", scheme, host);
+    return true;
+}
+
+/* Format selection for the OCS capabilities document: JSON when
+ * the client asks for it via Accept (the desktop client's
+ * JsonApiJob shape: Accept + ?format=json, where the adapter has
+ * already stripped the query from req->path), XML otherwise (the
+ * OCS default). */
+static bool nc_request_wants_json(const dav_request_t *req) {
+    const char *accept = dav_request_header(req, "Accept");
+    return accept && strcasestr(accept, "application/json") != NULL;
+}
+
+/* Handle one discovery route. All three are GET/HEAD documents;
+ * other methods answer 405 (the real server answers its own
+ * errors for POSTs here, but no client POSTs to discovery). */
+static dav_err_t nc_handle_discovery(const dav_request_t *req, nc_route_info_t *ri,
+                                     const dav_nextcloud_options_t *options, dav_response_t *resp) {
+    const char *method = req->method;
+    if (strcmp(method, "GET") != 0 && strcmp(method, "HEAD") != 0) {
+        resp->status = 405;
+        dav_response_set_header(resp, "Allow", "GET, HEAD");
+        return DAV_OK;
+    }
+    switch (ri->route) {
+    case NC_ROUTE_DISC_WELLKNOWN: {
+        /* 301 to the DAV mount root, mirroring the web-server rule
+         * the reference deployment ships (.htaccess/nginx). The
+         * Location is absolute when a Host header is present so
+         * subdir deployments and proxies resolve it identically;
+         * root-relative otherwise. */
+        resp->status = 301;
+        char rootbuf[DAV_MAX_PATH];
+        const char *root = nc_discovery_root(options, rootbuf, sizeof(rootbuf));
+        char loc[DAV_MAX_PATH + 256];
+        char hostpart[512];
+        if (nc_discovery_host(req, hostpart, sizeof(hostpart)))
+            snprintf(loc, sizeof(loc), "%s%s/remote.php/dav", hostpart, root);
+        else
+            snprintf(loc, sizeof(loc), "%s/remote.php/dav", root);
+        dav_response_set_header(resp, "Location", loc);
+        return DAV_OK;
+    }
+    case NC_ROUTE_DISC_STATUS:
+        resp->status = 200;
+        dav_response_set_header(resp, "Content-Type", "application/json");
+        dav_response_set_header(resp, "Access-Control-Allow-Origin", "*");
+        nc_discovery_status_body(&resp->body, options);
+        return DAV_OK;
+    case NC_ROUTE_DISC_CAPS:
+        /* OCS gate: without the OCS-APIRequest header the real
+         * server rejects with 412; the desktop client sends it on
+         * every OCS call (JsonApiJob). */
+        {
+            const char *ocs = dav_request_header(req, "OCS-APIRequest");
+            if (!ocs || strcasecmp(ocs, "true") != 0) {
+                resp->status = 412;
+                dav_response_set_header(resp, "Content-Type", "application/json; charset=utf-8");
+                (void)ad_buf_append_str(&resp->body,
+                                        "{\"ocs\":{\"meta\":{\"status\":\"error\","
+                                        "\"statuscode\":998,\"message\":\"CSRF check failed\"},"
+                                        "\"data\":[]}}");
+                return DAV_OK;
+            }
+        }
+        resp->status = 200;
+        if (nc_request_wants_json(req)) {
+            dav_response_set_header(resp, "Content-Type", "application/json; charset=utf-8");
+            nc_discovery_caps_body(&resp->body, options);
+        } else {
+            dav_response_set_header(resp, "Content-Type", "application/xml; charset=utf-8");
+            nc_discovery_caps_xml(&resp->body, options);
+        }
+        return DAV_OK;
+    default:
+        resp->status = 404;
+        return DAV_OK;
+    }
+}
+
+bool dav_nextcloud_is_discovery_request(const char *path, const dav_nextcloud_options_t *options) {
+    if (!path)
+        return false;
+    char rootbuf[DAV_MAX_PATH];
+    const char *root = nc_discovery_root(options, rootbuf, sizeof(rootbuf));
+    nc_route_info_t ri;
+    memset(&ri, 0, sizeof(ri));
+    return nc_discovery_match(root, path, &ri) != NC_ROUTE_NONE;
+}
+
 /* Map a public Destination (under the NC mount) to (target kind,
  * store path). Returns 0 ok. */
 static int nc_destination_route(const dav_nextcloud_options_t *opt, const dav_request_t *req,
@@ -3513,6 +3877,10 @@ dav_err_t dav_nextcloud_dispatch(dav_store_t *store, const dav_request_t *req,
         return DAV_ERR_NOSUPP;
 
     const char *method = req->method;
+    if (ri.route == NC_ROUTE_DISC_WELLKNOWN || ri.route == NC_ROUTE_DISC_STATUS ||
+        ri.route == NC_ROUTE_DISC_CAPS) {
+        return nc_handle_discovery(req, &ri, options, resp);
+    }
     if (ri.route == NC_ROUTE_BULK) {
         if (strcmp(method, "POST") != 0) {
             resp->status = 405;

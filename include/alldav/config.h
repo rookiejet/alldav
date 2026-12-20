@@ -98,6 +98,7 @@ typedef struct {
                                        permits ldap:// without StartTLS */
     bool nextcloud_enabled;         /* [nextcloud] enabled */
     const char *nextcloud_user;
+    const char *nextcloud_productname; /* [nextcloud] productname */
     const char *dav_mount;    /* [dav] mount, default "" */
     long max_body_bytes;      /* [limits] max_body_bytes, default 16 MiB */
     long quota_bytes;         /* [limits] quota_bytes per owner; 0 = unlimited */

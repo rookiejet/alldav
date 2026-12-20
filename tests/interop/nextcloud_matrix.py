@@ -19,6 +19,10 @@ desktop/Android clients use:
   7. Comments: POST JSON -> 201 + Content-Location, REPORT
      filter-comments (207, newest first), PROPFIND collection/node,
      PROPPATCH readMarker/message, DELETE author rules, 415/400s.
+  8. Client discovery: /.well-known/nextcloud 301 -> DAV mount,
+     /status.php JSON (anon), /ocs/v{1,2}.php/cloud/capabilities
+     JSON (Accept) and XML (default) with the dav capability block;
+     missing OCS-APIRequest -> 412; discovery POST -> 405.
 
 Run: python3 tests/interop/nextcloud_matrix.py
 Requires: build/alldavd-standalone and build/alldavd-h2o.
@@ -377,6 +381,69 @@ def run_adapter(label, binary, port, workdir):
         st, hd2, _ = req(port, "REPORT", f"{cmnt}/1", rep,
                          {"Content-Type": "text/xml"})
         check(st == 405, f"{p} comment REPORT on node -> 405 (got {st})")
+        # 8. client discovery (anonymous: no credentials sent)
+        p = f"{label}: nc-discovery"
+        # nothing in the matrix runs with credentials, so these
+        # requests are anonymous by construction on both adapters
+        st, hd2, body = req(port, "GET", "/status.php")
+        check(st == 200, f"{p} GET /status.php -> 200 (got {st})")
+        try:
+            status_doc = json.loads(body.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            status_doc = {}
+        check(status_doc.get("installed") is True,
+              f"{p} status installed:true (got {status_doc!r})")
+        check(status_doc.get("maintenance") is False, f"{p} status maintenance:false")
+        check(status_doc.get("needsDbUpgrade") is False, f"{p} status needsDbUpgrade:false")
+        check(status_doc.get("version") == "33.0.0",
+              f"{p} status version 33.0.0 (got {status_doc.get('version')!r})")
+        check(status_doc.get("productname") == "alldav",
+              f"{p} status productname alldav (got {status_doc.get('productname')!r})")
+        check(hd2.get("access-control-allow-origin") == "*",
+              f"{p} status CORS header")
+        # well-known redirect (absolute on standalone, root-relative
+        # on h2o: both name the DAV mount root)
+        st, hd2, _ = req(port, "GET", "/.well-known/nextcloud")
+        loc = hd2.get("location", "")
+        check(st == 301, f"{p} GET /.well-known/nextcloud -> 301 (got {st})")
+        check(loc.endswith("/remote.php/dav"), f"{p} well-known Location -> DAV mount (got {loc!r})")
+        # capabilities JSON via Accept (desktop JsonApiJob shape)
+        st, hd2, body = req(port, "GET", "/ocs/v2.php/cloud/capabilities",
+                            headers={"OCS-APIRequest": "true",
+                                     "Accept": "application/json"})
+        check(st == 200, f"{p} caps v2 JSON -> 200 (got {st})")
+        try:
+            caps = json.loads(body.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            caps = {}
+        ocs = caps.get("ocs", {})
+        check(ocs.get("meta", {}).get("statuscode") == 100,
+              f"{p} caps meta statuscode 100 (got {ocs.get('meta')!r})")
+        data = ocs.get("data", {})
+        dav_caps = data.get("capabilities", {}).get("dav", {})
+        check(dav_caps.get("chunking") == "1.0",
+              f"{p} caps dav.chunking 1.0 (got {dav_caps!r})")
+        check(dav_caps.get("bulkupload") == "1.0", f"{p} caps dav.bulkupload 1.0")
+        check(dav_caps.get("public_shares_chunking") is True,
+              f"{p} caps dav.public_shares_chunking true")
+        check(data.get("version", {}).get("string") == "33.0.0",
+              f"{p} caps version string (got {data.get('version')!r})")
+        check(data.get("capabilities", {}).get("core", {}).get("status", {}).get("installed") is True,
+              f"{p} caps core.status installed:true")
+        # capabilities XML is the default without Accept/format
+        st, hd2, body = req(port, "GET", "/ocs/v1.php/cloud/capabilities",
+                            headers={"OCS-APIRequest": "true"})
+        text = body.decode("utf-8", "replace")
+        check(st == 200 and "<statuscode>100</statuscode>" in text,
+              f"{p} caps v1 XML -> 200/100 (got {st})")
+        check("<bulkupload>1.0</bulkupload>" in text, f"{p} caps v1 XML bulkupload")
+        check("<string>33.0.0</string>" in text, f"{p} caps v1 XML version string")
+        # missing OCS-APIRequest header -> 412 envelope
+        st, hd2, _ = req(port, "GET", "/ocs/v2.php/cloud/capabilities")
+        check(st == 412, f"{p} caps without OCS-APIRequest -> 412 (got {st})")
+        # discovery documents are GET/HEAD only
+        st, hd2, _ = req(port, "POST", "/status.php")
+        check(st == 405, f"{p} POST /status.php -> 405 (got {st})")
     finally:
         proc.terminate()
         try:
