@@ -1923,6 +1923,7 @@ static int dav_on_req(h2o_handler_t *self, h2o_req_t *req) {
         dav_response_init(&resp);
         resp.status = 413;
         dav_request_free(&dreq);
+        free(dreq_public_path);
         char logpath[DAV_MAX_PATH];
         snprintf(logpath, sizeof(logpath), "%s", norm);
         install_response(req, &resp, -1, peer, req_method, logpath,
@@ -1940,6 +1941,7 @@ static int dav_on_req(h2o_handler_t *self, h2o_req_t *req) {
             req->res.reason = "Internal Server Error";
             h2o_send_inline(req, "", 0);
             note_request(peer, req_method, norm, 500, 0, "none", NULL);
+            free(dreq_public_path);
             return 0;
         }
         memcpy(body_copy, req->entity.base, req->entity.len);

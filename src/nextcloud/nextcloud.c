@@ -3756,7 +3756,20 @@ static bool nc_discovery_host(const dav_request_t *req, char *out, size_t outcap
  * OCS default). */
 static bool nc_request_wants_json(const dav_request_t *req) {
     const char *accept = dav_request_header(req, "Accept");
-    return accept && strcasestr(accept, "application/json") != NULL;
+    if (!accept)
+        return false;
+    /* case-insensitive substring scan: strcasestr is not declared
+     * under the strict feature macros on every libc */
+    static const char needle[] = "application/json";
+    size_t nl = sizeof(needle) - 1;
+    for (const char *p = accept; *p; p++) {
+        size_t i = 0;
+        while (i < nl && p[i] && tolower((unsigned char)p[i]) == (unsigned char)needle[i])
+            i++;
+        if (i == nl)
+            return true;
+    }
+    return false;
 }
 
 /* Handle one discovery route. All three are GET/HEAD documents;
