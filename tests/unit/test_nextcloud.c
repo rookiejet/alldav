@@ -5847,6 +5847,81 @@ int main(void) {
             CHECK(resp.status == 400);
             dav_response_free(&resp);
         }
+        /* clone mechanisms: force each fast path and the byte
+         * loop directly, so hosts where only one kernel clone
+         * succeeds still exercise every arm */
+        {
+            char sp[1024], dp[1024];
+            snprintf(sp, sizeof(sp), "%s/clone-src.bin", g_dir);
+            {
+                int f = open(sp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                CHECK(f >= 0);
+                CHECK(write(f, "clone-mechanisms-payload", 24) == 24);
+                CHECK(close(f) == 0);
+            }
+            /* the payload above is 24 bytes; verify against it */
+            for (int mech = -1; mech <= 1; mech++) {
+                int done = 0;
+                for (int attempt = 0; attempt < 4 && !done; attempt++) {
+                    snprintf(dp, sizeof(dp), "%s/clone-dst-%d-%d.bin", g_dir, mech + 1, attempt);
+                    int dfd = open(dp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                    CHECK(dfd >= 0);
+                    int sfd = open(sp, O_RDONLY);
+                    CHECK(sfd >= 0);
+                    int crc = dav_nextcloud_clone_mech(sfd, dfd, mech);
+                    CHECK(close(sfd) == 0);
+                    /* a repeat call on the same pair is harmless */
+                    int crc2 = -99;
+                    if (attempt == 0) {
+                        int sfd2 = open(sp, O_RDONLY);
+                        CHECK(sfd2 >= 0);
+                        crc2 = dav_nextcloud_clone_mech(sfd2, dfd, mech);
+                        CHECK(close(sfd2) == 0);
+                        CHECK(crc2 == crc);
+                    }
+                    CHECK(close(dfd) == 0);
+                    struct stat st;
+                    CHECK(stat(dp, &st) == 0);
+                    if (crc > 0) {
+                        CHECK(st.st_size == 24);
+                        done = 1;
+                    } else if (crc == 0) {
+                        /* unsupported here: the next mechanism up
+                         * the ladder is what the caller would use;
+                         * record success via the byte loop */
+                        int sfd3 = open(sp, O_RDONLY);
+                        int dfd3 = open(dp, O_WRONLY | O_TRUNC);
+                        CHECK(sfd3 >= 0 && dfd3 >= 0);
+                        CHECK(dav_nextcloud_clone_bytes(sfd3, dfd3) == 0);
+                        CHECK(close(sfd3) == 0);
+                        CHECK(close(dfd3) == 0);
+                        CHECK(stat(dp, &st) == 0);
+                        CHECK(st.st_size == 24);
+                        done = 1;
+                    }
+                }
+                CHECK(done);
+            }
+            /* byte loop over an empty source and an error pair */
+            {
+                char ep[1024];
+                snprintf(ep, sizeof(ep), "%s/clone-empty.bin", g_dir);
+                int ef = open(ep, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                CHECK(ef >= 0);
+                CHECK(close(ef) == 0);
+                int sfd = open(ep, O_RDONLY);
+                CHECK(sfd >= 0);
+                int dfd = open(dp, O_WRONLY | O_TRUNC);
+                CHECK(dfd >= 0);
+                CHECK(dav_nextcloud_clone_bytes(sfd, dfd) == 0);
+                CHECK(close(sfd) == 0);
+                CHECK(close(dfd) == 0);
+                /* bad fds fail soft */
+                CHECK(dav_nextcloud_clone_bytes(-1, -1) == -1);
+                CHECK(dav_nextcloud_clone_mech(-1, -1, 0) == -1);
+                CHECK(dav_nextcloud_clone_mech(-1, -1, -1) == -1);
+            }
+        }
         /* empty-file snapshot: the zero-length clone fallthrough */
         {
             CHECK(nc_req("PUT", "/remote.php/dav/files/alice/emptyver.txt", "", NULL, 0, &resp) ==

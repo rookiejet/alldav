@@ -54,6 +54,16 @@ typedef struct {
     const char *productname;
 } dav_nextcloud_options_t;
 
+/* Clone-mechanism test surface: run the version-snapshot clone
+ * core with one forced mechanism (0 = copy_file_range,
+ * 1 = FICLONE, -1 = automatic FICLONE-then-copy_file_range), or
+ * the byte-copy fallback directly. Both report the helper
+ * result (1 cloned/copied, 0 unsupported here, -1 failure).
+ * Hosts where only one fast path succeeds must still exercise
+ * the others, so the coverage replay drives each mechanism. */
+int dav_nextcloud_clone_mech(int sfd, int dfd, int mech);
+int dav_nextcloud_clone_bytes(int sfd, int dfd);
+
 /* Chunking-v2 chunk name validation (numeric 1..10000); also the
  * fuzz surface for chunk metadata. */
 bool dav_nextcloud_chunk_name(const char *name, long *out);
