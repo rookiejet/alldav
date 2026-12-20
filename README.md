@@ -20,8 +20,8 @@ deviation set recorded in `docs/gates.md` and `TODO.md`. Quota
 enforcement and journal pruning ship in. The optional Phase 6 items
 are largely in: RFC 6638 scheduling (inbox/outbox with local iTIP
 delivery) and webcal subscriptions are implemented; Nextcloud Tier 2
-is partially in (favorites, filter-files, bulk upload, comments,
-client discovery, trashbin, versions).
+has shipped (favorites, filter-files, bulk upload, comments,
+client discovery, trashbin, versions, public links).
 
 ## Build
 

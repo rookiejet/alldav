@@ -35,6 +35,7 @@ mount = /dav
 
 [nextcloud]
 enabled = no
+# public_links_dir = /var/lib/alldav/public-links
 
 [limits]
 max_body_bytes = 16777216

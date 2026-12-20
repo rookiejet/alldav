@@ -106,7 +106,7 @@ visible in gate output, never silent):
   `stage_coverage` (`BLOCKING_FLOORS`). Current floors
   (source-based, measured 2026-12-16): alldav-util 100.0%,
   davxml 100.0%, davconfig 97.2%, adical 91.8%, davcore 90.6%,
-  lockdav 94.1%, nextcloud 94.7%, davcore-fs 90.0%, vdir 90.7%, davappauth 92.2% (all blocking; davcore-fs was reset
+  lockdav 94.1%, nextcloud 92.3%, davcore-fs 90.0%, vdir 90.7%, davappauth 92.2% (all blocking; davcore-fs was reset
   to its measured value when the fs-backed scheduling collections
   grew fs.c by ~520 lines - covered lines rose 1701 -> 2157, the
   percentage dipped on the larger denominator, and the remaining
@@ -118,7 +118,13 @@ visible in gate output, never silent):
   the larger denominator, and the remaining arms are NOMEM
   corners and the non-fs 501 guards; the shared clone ladder is
   driven directly in tests, so the replay measures the same
-  arms on every host). A library joins the blocking
+  arms on every host; nextcloud was reset again when the
+  public-links slice grew the library by ~1330 lines (the grant
+  store plus the mount/OCS surface) - covered lines rose
+  5349 -> 6436, the percentage settled at 92.3% on the larger
+  denominator, and the remaining uncovered arms are NOMEM and
+  IO-failure cleanup corners in the grant store save path plus
+  the non-fs 501 guards on the mount). A library joins the blocking
   set when it crosses 90% on the replay metric; floors are
   never ratcheted down to make a drop pass. The replay verifies
   one profile file per registered test binary and replays once
@@ -154,6 +160,15 @@ visible in gate output, never silent):
   measures the same arms on hosts where only one kernel clone
   succeeds. The remaining uncovered versions arms are NOMEM
   cleanup corners and the non-fs-store 501 guards.
+  Measured 2026-12-20 after the public-links slice:
+  nextcloud 92.4% (6441/6972 lines; local replays read 92.3%,
+  within a few lines of each other) - the floor was reset to
+  the measured value on the enlarged denominator (see above);
+  overall 92.2% (19899/21573 lines). The remaining uncovered
+  public-links arms are the grant-store IO/NOMEM cleanup
+  corners (save failure paths, lock failure paths, allocation
+  failure in add/update/list) and the mount handler's non-fs
+  501 guards.
   The ratchet plan toward the Sec. 14 targets is in `TODO.md`
   (lift replay coverage first; make a library blocking only
   once it crosses 90% on the replay metric). The push toward

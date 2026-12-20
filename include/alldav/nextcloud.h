@@ -52,6 +52,12 @@ typedef struct {
      * capabilities version block ("edition"). NULL/empty selects
      * "alldav". */
     const char *productname;
+    /* Public-link grant store directory (DESIGN Sec. 10;
+     * [nextcloud] public_links_dir). NULL/empty disables public
+     * links entirely: the /public.php mount and the OCS shares
+     * endpoints answer as if unconfigured, and no
+     * files_sharing.public capability is advertised. */
+    const char *public_links_dir;
 } dav_nextcloud_options_t;
 
 bool dav_nextcloud_chunk_name(const char *name, long *out);
@@ -276,5 +282,86 @@ int dav_nextcloud_comment_write_response(ad_xmlw_t *w, const char *mount, const 
 int dav_nextcloud_comment_report_render(ad_buf_t *body, const char *mount, const char *object_id,
                                         const dav_nc_comment_t *list, size_t n, const char *user,
                                         int64_t read_marker);
+
+/* ---- public-link grant store (DESIGN Sec. 10) ---- */
+
+/* Return codes for the public-link store surface (0 = ok;
+ * DAV_NC_PUB_ERR_INVALID covers bad user/path/id/token shapes;
+ * absent and expired links both read as DAV_NC_PUB_ERR_NOTFOUND,
+ * and list excludes expired records). */
+#define DAV_NC_PUB_OK 0
+#define DAV_NC_PUB_ERR_INVALID (-2)
+#define DAV_NC_PUB_ERR_NOTFOUND (-3)
+#define DAV_NC_PUB_ERR_IO (-4)
+#define DAV_NC_PUB_ERR_NOMEM (-5)
+
+/* One public-link grant. All strings are owned by the struct.
+ * permissions is the stored form ("r" or "rw"); expiry is epoch
+ * seconds (0 = no expiry); password_hash is reserved (empty
+ * until password-protected links ship). */
+typedef struct {
+    char *id;            /* 16 hex chars, stable per link */
+    char *token;         /* 22-char base64url secret (the URL capability) */
+    char *owner;         /* implied by the grant file; stamped on resolve */
+    char *path;          /* normalised absolute store path */
+    char *permissions;   /* "r" or "rw" */
+    char *password_hash; /* reserved, empty in this slice */
+    char *name;          /* display name, may be empty */
+    int64_t created;
+    int64_t expiry; /* 0 = none */
+} dav_nc_public_link_t;
+
+void dav_nextcloud_public_link_free(dav_nc_public_link_t *l);
+void dav_nextcloud_public_links_free(dav_nc_public_link_t *list, size_t n);
+
+/* Permission string for a live link: read-only reports "RG"
+ * (file) / "RGDNV" (collection); read-write the full owner set. */
+const char *dav_nextcloud_public_link_permissions(const dav_nc_public_link_t *l,
+                                                  bool is_collection);
+
+/* True when the link has a token and has not expired at `now`. */
+bool dav_nextcloud_public_link_live(const dav_nc_public_link_t *l, int64_t now);
+
+/* Mint a link for (user, path). perms "rw" grants read-write,
+ * anything else read-only; expiry 0 = none; name may be NULL.
+ * On success *out (when given) owns the new record. dir is
+ * created (0700) when absent. */
+int dav_nextcloud_public_add(const char *dir, const char *user, const char *path, const char *perms,
+                             int64_t expiry, const char *name, dav_nc_public_link_t *out);
+
+/* Revoke one link by id within the user's file. */
+int dav_nextcloud_public_revoke(const char *dir, const char *user, const char *id);
+
+/* Update name/permissions/expiry of one link: NULL/empty name or
+ * perms keep the stored values; expiry -2 keeps the stored
+ * value, -1 clears to none, >= 0 sets a new expiry. */
+int dav_nextcloud_public_update(const char *dir, const char *user, const char *id, const char *name,
+                                const char *perms, int64_t expiry);
+
+/* All of one user's links (owner stamped), ascending file order.
+ * *out may be NULL when empty. */
+int dav_nextcloud_public_list(const char *dir, const char *user, dav_nc_public_link_t **out,
+                              size_t *nout);
+
+/* Resolve a token by scanning every user's grant file. Returns
+ * DAV_NC_PUB_OK found (*out filled, owner stamped),
+ * DAV_NC_PUB_ERR_NOTFOUND absent or expired,
+ * DAV_NC_PUB_ERR_INVALID for a malformed token, other negative
+ * codes for IO/OOM. */
+int dav_nextcloud_public_resolve_token(const char *dir, const char *token, int64_t now,
+                                       dav_nc_public_link_t *out);
+
+/* Resolve one link by id within one user's file. Returns
+ * DAV_NC_PUB_OK found, DAV_NC_PUB_ERR_NOTFOUND absent or
+ * expired, DAV_NC_PUB_ERR_INVALID for malformed shapes. */
+int dav_nextcloud_public_resolve_id(const char *dir, const char *user, const char *id, int64_t now,
+                                    dav_nc_public_link_t *out);
+
+/* True when path names a live public-mount grant
+ * (/public.php/dav/files/{token}/... below the discovery root)
+ * and the grant store is configured. Exported for the adapters'
+ * anonymous handling: only a live token bypasses the auth gate;
+ * an unknown token falls through to normal auth. */
+bool dav_nextcloud_is_public_request(const char *path, const dav_nextcloud_options_t *options);
 
 #endif /* ALLDAV_NEXTCLOUD_H */

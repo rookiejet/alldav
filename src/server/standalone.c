@@ -65,7 +65,7 @@ static size_t g_nprincipals = 0;
  * files/{user} segment (ALLDAV_NC_USER). Per-connection children
  * inherit these (fork snapshot). */
 static int g_nextcloud = 0;
-static dav_nextcloud_options_t g_nc_options = {"/remote.php/dav", NULL, 0, NULL, NULL};
+static dav_nextcloud_options_t g_nc_options = {"/remote.php/dav", NULL, 0, NULL, NULL, NULL};
 
 static int dav_dispatch_or_nextcloud(dav_store_t *store, const dav_request_t *req,
                                      const char *mount, dav_response_t *resp) {
@@ -404,16 +404,21 @@ static int handle_conn(int fd) {
         bool auth_bad = basic_enabled() && !basic_ok_user(&req, auth_user, sizeof(auth_user));
 #ifdef ALLDAV_HAVE_LIBCRYPTO
         /* Client discovery (/.well-known/nextcloud, /status.php,
-         * the OCS capabilities document) is answered anonymously,
-         * like the reference server answers /status.php: stock
-         * clients probe it before they have credentials. req.path
-         * here is the mount-stripped form, so match the discovery
-         * endpoints against it directly (the DAV mount stripping
-         * above already removed any configured mount prefix; the
+         * the OCS capabilities document) and live public-link
+         * tokens are answered anonymously, like the reference
+         * server answers /status.php: stock clients probe them
+         * before they have credentials. req.path here is the
+         * mount-stripped form, so match the discovery endpoints
+         * against it directly (the DAV mount stripping above
+         * already removed any configured mount prefix; the
          * discovery root is "" unless the standalone is mounted
          * under a subdir, which this adapter does not support). */
+        /* req.path is mount-stripped: the public probe wants the
+         * root-relative form, but /public.php/... never sits under
+         * the DAV mount, so the stripped form is the public form. */
         if (g_nextcloud && req.path &&
-            dav_nextcloud_is_discovery_request(req.path, &g_nc_options)) {
+            (dav_nextcloud_is_discovery_request(req.path, &g_nc_options) ||
+             dav_nextcloud_is_public_request(req.path, &g_nc_options))) {
             auth_bad = false;
         }
 #endif
@@ -425,7 +430,10 @@ static int handle_conn(int fd) {
                multi-principal mode; stamp req.principal for core
                quota accounting like the h2o adapter does. */
             dav_store_t *rstore = store_for_user(auth_user);
-            if (rstore && auth_user[0]) {
+            if (auth_user[0]) {
+                /* Stamp the authenticated principal even on the
+                 * single-store path: the Nextcloud owner surface
+                 * (shares) scopes grants by caller. */
                 free(req.principal);
                 req.principal = strdup(auth_user);
             }
@@ -576,6 +584,9 @@ int main(int argc, char **argv) {
         const char *ncp = getenv("ALLDAV_NC_PRODUCTNAME");
         if (ncp && ncp[0])
             g_nc_options.productname = ncp;
+        const char *pl = getenv("ALLDAV_NC_PUBLIC_LINKS_DIR");
+        if (pl && pl[0])
+            g_nc_options.public_links_dir = pl;
         if (g_nextcloud)
             fprintf(stderr, "alldavd-standalone nextcloud=on user=%s\n",
                     g_nc_options.user ? g_nc_options.user : "(any)");

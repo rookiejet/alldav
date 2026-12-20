@@ -95,7 +95,12 @@ Sections: `[server]`, `[tls]`, `[auth_ldap]`,
   `owner_write`, `authenticated`, or `file`.
 - `[nextcloud] enabled = yes` turns on the `/remote.php/dav`
   Tier-1 mount (files + chunking v2); `user` optionally restricts
-  the user segment.
+  the user segment. `public_links_dir` (a directory outside the
+  storage tree) enables public links: the per-user grant storeed
+  under it, the `shareType=3` OCS surface at
+  `/ocs/v{1,2}.php/apps/files_sharing/api/v1/shares`, and the
+  anonymous `/public.php/dav/files/{token}` mount, confined to
+  each grant's root.
 
 # ENVIRONMENT
 

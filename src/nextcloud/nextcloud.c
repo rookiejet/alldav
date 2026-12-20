@@ -994,7 +994,11 @@ typedef enum {
      * documents by nc_handle_discovery; no store access. */
     NC_ROUTE_DISC_WELLKNOWN,
     NC_ROUTE_DISC_STATUS,
-    NC_ROUTE_DISC_CAPS
+    NC_ROUTE_DISC_CAPS,
+    /* public-link mount (/public.php/dav/files/{token}/...) and
+     * the OCS shares surface (shareType=3 only). */
+    NC_ROUTE_PUBLIC,
+    NC_ROUTE_SHARES
 } nc_route_t;
 
 typedef struct {
@@ -1012,6 +1016,8 @@ typedef struct {
     char ver_area[16];               /* versions route: "versions" or "restore" */
     char ver_fileid[128];            /* versions route: file id segment ("" at the bare root) */
     char ver_rev[128];               /* versions route: revision segment ("" when absent) */
+    char pub_token[129];             /* public route: grant token segment */
+    char share_id[65];               /* shares route: link id segment ("" on the collection) */
 } nc_route_info_t;
 
 /* Effective discovery root ("" = server root). Explicit
@@ -1063,6 +1069,8 @@ static nc_route_t nc_discovery_match(const char *root, const char *path, nc_rout
         {"/status.php", NC_ROUTE_DISC_STATUS},
         {"/ocs/v1.php/cloud/capabilities", NC_ROUTE_DISC_CAPS},
         {"/ocs/v2.php/cloud/capabilities", NC_ROUTE_DISC_CAPS},
+        {"/ocs/v2.php/apps/files_sharing/api/v1/shares", NC_ROUTE_SHARES},
+        {"/ocs/v1.php/apps/files_sharing/api/v1/shares", NC_ROUTE_SHARES},
     };
     size_t rl = strlen(root);
     if (strncmp(path, root, rl) != 0 || path[rl] != '/')
@@ -1094,6 +1102,44 @@ static nc_route_t nc_discovery_match(const char *root, const char *path, nc_rout
 static int nc_version_snapshot(dav_store_t *store, const char *store_path);
 static dav_store_t *nc_open_versions_store(dav_store_t *file_store);
 
+/* Match the public mount and the shares-with-id forms against
+ * the discovery root (the part of the URL above the DAV mount).
+ * Returns NC_ROUTE_PUBLIC / NC_ROUTE_SHARES, or NC_ROUTE_NONE. */
+static nc_route_t nc_public_root_match(const char *root, const char *path, nc_route_info_t *ri) {
+    size_t rl = strlen(root);
+    if (strncmp(path, root, rl) != 0 || path[rl] != '/')
+        return NC_ROUTE_NONE;
+    const char *prest = path + rl;
+    static const char pfx[] = "/public.php/dav/files/";
+    if (strncmp(prest, pfx, sizeof(pfx) - 1) == 0) {
+        const char *tp = prest + sizeof(pfx) - 1;
+        char tok[129];
+        nc_first_segment(tp, tok, sizeof(tok));
+        const char *tail = tp + strlen(tok);
+        snprintf(ri->pub_token, sizeof(ri->pub_token), "%s", tok);
+        snprintf(ri->mount, sizeof(ri->mount), "%.*s/public.php/dav/files/%s", (int)rl, root, tok);
+        snprintf(ri->store_path, sizeof(ri->store_path), "%s", tail[0] ? tail : "/");
+        ri->route = NC_ROUTE_PUBLIC;
+        return NC_ROUTE_PUBLIC;
+    }
+    static const char spfx[] = "/ocs/v2.php/apps/files_sharing/api/v1/shares/";
+    static const char spfx1[] = "/ocs/v1.php/apps/files_sharing/api/v1/shares/";
+    const char *sp = NULL;
+    if (strncmp(prest, spfx, sizeof(spfx) - 1) == 0)
+        sp = prest + sizeof(spfx) - 1;
+    else if (strncmp(prest, spfx1, sizeof(spfx1) - 1) == 0)
+        sp = prest + sizeof(spfx1) - 1;
+    if (sp) {
+        char sid[65];
+        nc_first_segment(sp, sid, sizeof(sid));
+        snprintf(ri->share_id, sizeof(ri->share_id), "%s", sid);
+        snprintf(ri->mount, sizeof(ri->mount), "%s", path);
+        ri->route = NC_ROUTE_SHARES;
+        return NC_ROUTE_SHARES;
+    }
+    return NC_ROUTE_NONE;
+}
+
 static nc_route_t nc_route(const dav_nextcloud_options_t *opt, const char *path,
                            nc_route_info_t *ri) {
     /* opt is dereferenced null-safely below (mount and user are both
@@ -1110,11 +1156,28 @@ static nc_route_t nc_route(const dav_nextcloud_options_t *opt, const char *path,
          * matched at the root derived from the mount. */
         char rootbuf[DAV_MAX_PATH];
         const char *root = nc_discovery_root(opt, rootbuf, sizeof(rootbuf));
-        return nc_discovery_match(root, path, ri);
+        nc_route_t dr = nc_discovery_match(root, path, ri);
+        if (dr != NC_ROUTE_NONE)
+            return dr;
+        /* shares with an id and the public mount live beside the
+         * DAV mount at the discovery root: try those before
+         * giving up (they must not need the mount-relative
+         * spelling). */
+        return nc_public_root_match(root, path, ri);
     }
     const char *rest = path + ml; /* "" or "/..." */
     if (rest[0] == '\0')
         rest = "/";
+
+    /* Public mount and shares-with-id at the discovery root,
+     * before the mount-relative discovery check below. */
+    {
+        char rootbuf[DAV_MAX_PATH];
+        const char *root = nc_discovery_root(opt, rootbuf, sizeof(rootbuf));
+        nc_route_t pr = nc_public_root_match(root, path, ri);
+        if (pr != NC_ROUTE_NONE)
+            return pr;
+    }
 
     /* Client discovery (checked before the mount guard below would
      * reject: the endpoints live at the public root, not under the
@@ -3730,6 +3793,10 @@ static void nc_discovery_status_body(ad_buf_t *b, const dav_nextcloud_options_t 
  * capability block. Everything else is absent, so clients pick
  * their documented fallbacks instead of probing endpoints that
  * do not answer here. */
+/* Public-link grant dir (NULL when unconfigured); defined with
+ * the public-links handlers below. */
+static const char *nc_public_dir(const dav_nextcloud_options_t *options);
+
 static void nc_discovery_caps_body(ad_buf_t *b, const dav_nextcloud_options_t *opt) {
     char num[32];
     (void)ad_buf_append_str(b, "{\"ocs\":{\"meta\":{\"status\":\"ok\",\"statuscode\":100,"
@@ -3760,10 +3827,18 @@ static void nc_discovery_caps_body(ad_buf_t *b, const dav_nextcloud_options_t *o
     nc_json_obj_open(b, "files", false);
     nc_json_field(b, "versioning", "true", true);
     (void)ad_buf_append_str(b, "}");
+    if (nc_public_dir(opt)) {
+        nc_json_obj_open(b, "files_sharing", false);
+        nc_json_obj_open(b, "public", true);
+        nc_json_field(b, "enabled", "true", true);
+        nc_json_field(b, "password", "false", false);
+        nc_json_field(b, "supports_upload_only", "false", false);
+        (void)ad_buf_append_str(b, "}}");
+    }
     nc_json_obj_open(b, "dav", false);
     nc_json_field(b, "chunking", "\"1.0\"", true);
     nc_json_field(b, "bulkupload", "\"1.0\"", false);
-    nc_json_field(b, "public_shares_chunking", "true", false);
+    nc_json_field(b, "public_shares_chunking", "false", false);
     nc_json_field(b, "search_supports_creation_time", "true", false);
     nc_json_field(b, "search_supports_upload_time", "true", false);
     (void)ad_buf_append_str(b, "}");  /* dav */
@@ -3840,10 +3915,18 @@ static void nc_discovery_caps_xml(ad_buf_t *b, const dav_nextcloud_options_t *op
     nc_xml_elem(b, "extendedSupport", "false");
     (void)ad_buf_append_str(b, "</status></core><files>");
     nc_xml_elem(b, "versioning", "true");
-    (void)ad_buf_append_str(b, "</files><dav>");
+    (void)ad_buf_append_str(b, "</files>");
+    if (nc_public_dir(opt)) {
+        (void)ad_buf_append_str(b, "<files_sharing><public>");
+        nc_xml_elem(b, "enabled", "true");
+        nc_xml_elem(b, "password", "false");
+        nc_xml_elem(b, "supports_upload_only", "false");
+        (void)ad_buf_append_str(b, "</public></files_sharing>");
+    }
+    (void)ad_buf_append_str(b, "<dav>");
     nc_xml_elem(b, "chunking", "1.0");
     nc_xml_elem(b, "bulkupload", "1.0");
-    nc_xml_elem(b, "public_shares_chunking", "true");
+    nc_xml_elem(b, "public_shares_chunking", "false");
     nc_xml_elem(b, "search_supports_creation_time", "true");
     nc_xml_elem(b, "search_supports_upload_time", "true");
     (void)ad_buf_append_str(b, "</dav></capabilities></data></ocs>");
@@ -6223,6 +6306,715 @@ void dav_nextcloud_version_list_free(dav_nc_version_t *list, size_t n) {
 /* dispatch                                                           */
 /* ------------------------------------------------------------------ */
 
+/* ------------------------------------------------------------------ */
+/* public links (Tier 2, DESIGN Sec. 10)                              */
+/* ------------------------------------------------------------------ */
+
+/*
+ * The grant store itself lives in publiclinks.c; this section is
+ * the wire surface: the anonymous /public.php/dav/files/{token}
+ * mount and the owner OCS Sharing API (shareType=3 only). The
+ * public mount is confined to the grant root: the tail below the
+ * token is joined under the granted store path, and every method
+ * runs through ordinary DAV dispatch on that subtree with the
+ * public mount as its prefix. Read-only grants reject writes
+ * with 403 before dispatch; read-write grants report the full
+ * owner permission set. Unknown or expired tokens answer 404
+ * (adapters only bypass auth for a live token; a request that
+ * reaches dispatch with a dead token still 404s here).
+ *
+ * The OCS surface is scoped to the caller's own grant file:
+ * GET lists own links, POST mints (path/shareType=3/permissions/
+ * expireDate/name; a malformed or past expireDate is a 400 OCS
+ * error, never a silently permanent link), PUT updates
+ * expireDate/permissions/name, DELETE revokes. The caller is
+ * options->user when pinned, else req.principal, else the
+ * "user" query field is not trusted - no caller, no surface.
+ */
+
+static const char *nc_public_dir(const dav_nextcloud_options_t *options) {
+    const char *d = options && options->public_links_dir ? options->public_links_dir : NULL;
+    return d && d[0] ? d : NULL;
+}
+
+static bool nc_public_token_charset(const char *tok) {
+    if (!tok || !tok[0] || strlen(tok) > 128)
+        return false;
+    for (const char *p = tok; *p; p++) {
+        char c = *p;
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+              c == '-' || c == '_'))
+            return false;
+    }
+    return true;
+}
+
+/* Anonymous mount handler: ri carries the token (pub_token)
+ * and the tail below it (store_path, "/" for the grant root
+ * itself). The grant root is served from a sub-store rooted at
+ * the granted directory, so ordinary dispatch sees the tail as
+ * the store path and hrefs stay under the token mount. */
+static dav_err_t nc_handle_public(dav_store_t *store, const dav_nextcloud_options_t *options,
+                                  const dav_request_t *req, nc_route_info_t *ri,
+                                  dav_response_t *resp) {
+    const char *dir = nc_public_dir(options);
+    if (!dir) {
+        resp->status = 404;
+        return DAV_OK;
+    }
+    dav_nc_public_link_t link;
+    int rr = dav_nextcloud_public_resolve_token(dir, ri->pub_token, (int64_t)time(NULL), &link);
+    if (rr == DAV_NC_PUB_ERR_NOTFOUND || rr == DAV_NC_PUB_ERR_INVALID) {
+        resp->status = 404;
+        return DAV_OK;
+    }
+    if (rr != DAV_NC_PUB_OK) {
+        resp->status = 500;
+        return DAV_OK;
+    }
+    const char *method = req->method ? req->method : "";
+    bool is_write = strcmp(method, "PUT") == 0 || strcmp(method, "DELETE") == 0 ||
+                    strcmp(method, "MKCOL") == 0 || strcmp(method, "MOVE") == 0 ||
+                    strcmp(method, "COPY") == 0 || strcmp(method, "PROPPATCH") == 0 ||
+                    strcmp(method, "LOCK") == 0 || strcmp(method, "UNLOCK") == 0;
+    bool readonly = !(link.permissions && strcmp(link.permissions, "rw") == 0);
+    if (is_write && readonly) {
+        dav_nextcloud_public_link_free(&link);
+        resp->status = 403;
+        return DAV_OK;
+    }
+    const char *root = nc_store_root(store);
+    if (!root) {
+        dav_nextcloud_public_link_free(&link);
+        resp->status = 501; /* public mount needs an fs-backed store */
+        return DAV_OK;
+    }
+    /* locate the grant root in the main store */
+    dav_meta_t gm;
+    dav_meta_init(&gm);
+    dav_err_t ge = store->ops->stat(store, link.path, &gm);
+    bool grant_coll = ge == DAV_OK && gm.kind == DAV_RES_COLLECTION;
+    dav_meta_free(&gm);
+    if (ge != DAV_OK) {
+        dav_nextcloud_public_link_free(&link);
+        resp->status = 404;
+        return DAV_OK;
+    }
+    const char *tail = ri->store_path; /* "/" or "/sub/..." */
+    char subroot[DAV_MAX_PATH + 512];
+    char subpath[DAV_MAX_PATH];
+    if (grant_coll) {
+        if (snprintf(subroot, sizeof(subroot), "%s%s", root, link.path) >= (int)sizeof(subroot)) {
+            dav_nextcloud_public_link_free(&link);
+            resp->status = 500;
+            return DAV_OK;
+        }
+        snprintf(subpath, sizeof(subpath), "%s", tail);
+    } else {
+        /* file grant: only the file itself is addressable */
+        if (strcmp(tail, "/") != 0) {
+            dav_nextcloud_public_link_free(&link);
+            resp->status = 404;
+            return DAV_OK;
+        }
+        const char *slash = strrchr(link.path, '/');
+        if (!slash)
+            slash = link.path;
+        int n = slash == link.path ? snprintf(subroot, sizeof(subroot), "%s", root)
+                                   : snprintf(subroot, sizeof(subroot), "%s%.*s", root,
+                                              (int)(slash - link.path), link.path);
+        if (n < 0 || (size_t)n >= sizeof(subroot)) {
+            dav_nextcloud_public_link_free(&link);
+            resp->status = 500;
+            return DAV_OK;
+        }
+        snprintf(subpath, sizeof(subpath), "/%s", slash + 1);
+    }
+    dav_err_t oerr = DAV_OK;
+    dav_store_t *sub = dav_store_open_fs(subroot, &oerr);
+    if (!sub) {
+        dav_nextcloud_public_link_free(&link);
+        resp->status = 501;
+        return DAV_OK;
+    }
+    dav_request_t r = *req;
+    char *orig = r.path;
+    r.path = xstrdup(subpath);
+    if (!r.path) {
+        dav_store_close(sub);
+        dav_nextcloud_public_link_free(&link);
+        return DAV_ERR_NOMEM;
+    }
+    (void)dav_dispatch(sub, &r, ri->mount, resp);
+    free(r.path);
+    r.path = orig;
+    if ((strcmp(method, "GET") == 0 || strcmp(method, "HEAD") == 0) && resp->status == 200) {
+        dav_meta_t m;
+        dav_meta_init(&m);
+        bool coll = sub->ops->stat(sub, subpath, &m) == DAV_OK && m.kind == DAV_RES_COLLECTION;
+        dav_meta_free(&m);
+        dav_response_set_header(resp, "X-NC-Permissions",
+                                dav_nextcloud_public_link_permissions(&link, coll));
+        if (link.owner && link.owner[0])
+            dav_response_set_header(resp, "X-NC-OwnerId", link.owner);
+    }
+    dav_store_close(sub);
+    dav_nextcloud_public_link_free(&link);
+    return DAV_OK;
+}
+
+/* ---- OCS sharing (public links only) ---- */
+
+static bool nc_ocs_gate(const dav_request_t *req, dav_response_t *resp, bool json) {
+    const char *ocs = dav_request_header(req, "OCS-APIRequest");
+    if (ocs && strcasecmp(ocs, "true") == 0)
+        return true;
+    resp->status = 412;
+    dav_response_set_header(resp, "Content-Type",
+                            json ? "application/json; charset=utf-8"
+                                 : "application/xml; charset=utf-8");
+    if (json)
+        (void)ad_buf_append_str(&resp->body,
+                                "{\"ocs\":{\"meta\":{\"status\":\"error\",\"statuscode\":998,"
+                                "\"message\":\"CSRF check failed\"},\"data\":[]}}");
+    else
+        (void)ad_buf_append_str(
+            &resp->body,
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?><ocs><meta><status>error</status>"
+            "<statuscode>998</statuscode><message>CSRF check failed</message>"
+            "<totalitems></totalitems><itemsperpage></itemsperpage></meta><data/></ocs>");
+    return false;
+}
+
+/* The authenticated caller for the owner surface: the pinned
+ * options user wins, then the adapter-stamped principal. */
+static const char *nc_share_caller(const dav_nextcloud_options_t *options,
+                                   const dav_request_t *req) {
+    if (options && options->user && options->user[0])
+        return options->user;
+    if (req && req->principal && req->principal[0])
+        return req->principal;
+    return NULL;
+}
+
+/* Parse expireDate "YYYY-MM-DD" (UTC midnight) into epoch.
+ * Returns 0 ok, -1 malformed. */
+static int nc_parse_expire_date(const char *s, int64_t *out) {
+    if (!s || strlen(s) != 10 || s[4] != '-' || s[7] != '-')
+        return -1;
+    for (int i = 0; i < 10; i++) {
+        if (i == 4 || i == 7)
+            continue;
+        if (s[i] < '0' || s[i] > '9')
+            return -1;
+    }
+    int y = (s[0] - '0') * 1000 + (s[1] - '0') * 100 + (s[2] - '0') * 10 + (s[3] - '0');
+    int mo = (s[5] - '0') * 10 + (s[6] - '0');
+    int d = (s[8] - '0') * 10 + (s[9] - '0');
+    if (mo < 1 || mo > 12 || d < 1 || d > 31)
+        return -1;
+    struct tm tmv;
+    memset(&tmv, 0, sizeof(tmv));
+    tmv.tm_year = y - 1900;
+    tmv.tm_mon = mo - 1;
+    tmv.tm_mday = d;
+    tmv.tm_hour = 0;
+    tmv.tm_min = 0;
+    tmv.tm_sec = 0;
+    /* days-from-civil (Howard Hinnant), no TZ dependence */
+    int64_t yy = y - (mo <= 2);
+    int64_t era = (yy >= 0 ? yy : yy - 399) / 400;
+    uint64_t yoe = (uint64_t)(yy - era * 400);
+    uint64_t doy = (153 * (uint64_t)(mo + (mo > 2 ? -3 : 9)) + 2) / 5 + (uint64_t)d - 1;
+    uint64_t doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    int64_t days = era * 146097 + (int64_t)doe - 719468;
+    *out = days * 86400;
+    return 0;
+}
+
+static void nc_format_expire_date(int64_t epoch, char *out, size_t outcap) {
+    time_t t = (time_t)epoch;
+    struct tm tmv;
+    gmtime_r(&t, &tmv);
+    int y = tmv.tm_year + 1900;
+    int mo = tmv.tm_mon + 1;
+    int d = tmv.tm_mday;
+    /* Clamp the year into the four-digit field so the bounded
+     * conversion cannot truncate (gcc -Wformat-truncation with
+     * WERROR on this call shape). */
+    if (y < 0)
+        y = 0;
+    if (y > 9999)
+        y = 9999;
+    if (mo < 1)
+        mo = 1;
+    if (mo > 12)
+        mo = 12;
+    if (d < 1)
+        d = 1;
+    if (d > 31)
+        d = 31;
+    snprintf(out, outcap, "%04d-%02d-%02d 00:00:00", y, mo, d);
+}
+
+/* Minimal form reader: "a=b&c=d" with percent-decoding and '+'. */
+typedef struct {
+    char *key;
+    char *val;
+} nc_form_field_t;
+
+static int nc_form_hex(char c) {
+    if (c >= '0' && c <= '9')
+        return c - '0';
+    if (c >= 'a' && c <= 'f')
+        return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F')
+        return c - 'A' + 10;
+    return -1;
+}
+
+static char *nc_form_decode(const char *s, size_t len) {
+    char *out = malloc(len + 1);
+    if (!out)
+        return NULL;
+    size_t o = 0;
+    for (size_t i = 0; i < len; i++) {
+        if (s[i] == '%' && i + 2 < len && nc_form_hex(s[i + 1]) >= 0 &&
+            nc_form_hex(s[i + 2]) >= 0) {
+            out[o++] = (char)(nc_form_hex(s[i + 1]) * 16 + nc_form_hex(s[i + 2]));
+            i += 2;
+        } else if (s[i] == '+') {
+            out[o++] = ' ';
+        } else {
+            out[o++] = s[i];
+        }
+    }
+    out[o] = '\0';
+    return out;
+}
+
+/* Collect form fields from a urlencoded body. Returns count or
+ * -1 OOM. Caller frees with nc_form_free. */
+static int nc_form_parse(const char *body, size_t len, nc_form_field_t **out, size_t *nout) {
+    *out = NULL;
+    *nout = 0;
+    size_t cap = 0;
+    const char *p = body;
+    const char *end = body + len;
+    while (p < end) {
+        const char *amp = memchr(p, '&', (size_t)(end - p));
+        const char *seg_end = amp ? amp : end;
+        if (seg_end > p) {
+            const char *eq = memchr(p, '=', (size_t)(seg_end - p));
+            const char *kend = eq ? eq : seg_end;
+            const char *vstart = eq ? eq + 1 : seg_end;
+            char *k = nc_form_decode(p, (size_t)(kend - p));
+            char *v = nc_form_decode(vstart, (size_t)(seg_end - vstart));
+            if (!k || !v) {
+                free(k);
+                free(v);
+                return -1;
+            }
+            if (*nout == cap) {
+                size_t nc2 = cap ? cap * 2 : 8;
+                nc_form_field_t *na = realloc(*out, nc2 * sizeof(*na));
+                if (!na) {
+                    free(k);
+                    free(v);
+                    return -1;
+                }
+                *out = na;
+                cap = nc2;
+            }
+            (*out)[*nout].key = k;
+            (*out)[*nout].val = v;
+            (*nout)++;
+        }
+        if (!amp)
+            break;
+        p = amp + 1;
+    }
+    return 0;
+}
+
+static void nc_form_free(nc_form_field_t *f, size_t n) {
+    if (!f)
+        return;
+    for (size_t i = 0; i < n; i++) {
+        free(f[i].key);
+        free(f[i].val);
+    }
+    free(f);
+}
+
+static const char *nc_form_get(const nc_form_field_t *f, size_t n, const char *key) {
+    const char *v = NULL;
+    for (size_t i = 0; i < n; i++)
+        if (strcmp(f[i].key, key) == 0)
+            v = f[i].val; /* last duplicate wins */
+    return v;
+}
+
+/* OCS meta + data envelope (success). json selects the shape;
+ * the caller appends the data document and closes with
+ * nc_ocs_close. */
+static void nc_ocs_open(ad_buf_t *b, bool json, int statuscode) {
+    char num[32];
+    snprintf(num, sizeof(num), "%d", statuscode);
+    if (json) {
+        (void)ad_buf_append_str(b, "{\"ocs\":{\"meta\":{\"status\":\"ok\",\"statuscode\":");
+        (void)ad_buf_append_str(b, num);
+        (void)ad_buf_append_str(b, ",\"message\":\"OK\"},\"data\":");
+    } else {
+        (void)ad_buf_append_str(b, "<?xml version=\"1.0\" encoding=\"utf-8\"?><ocs><meta>"
+                                   "<status>ok</status><statuscode>");
+        (void)ad_buf_append_str(b, num);
+        (void)ad_buf_append_str(
+            b, "</statuscode><message>OK</message><totalitems></totalitems><itemsperpage>"
+               "</itemsperpage></meta><data>");
+    }
+}
+
+static void nc_ocs_close(ad_buf_t *b, bool json) {
+    (void)ad_buf_append_str(b, json ? "}}" : "</data></ocs>");
+}
+
+static void nc_ocs_error(dav_response_t *resp, bool json, int status, int code,
+                         const char *message) {
+    resp->status = status;
+    dav_response_set_header(resp, "Content-Type",
+                            json ? "application/json; charset=utf-8"
+                                 : "application/xml; charset=utf-8");
+    char num[32];
+    snprintf(num, sizeof(num), "%d", code);
+    if (json) {
+        (void)ad_buf_append_str(&resp->body,
+                                "{\"ocs\":{\"meta\":{\"status\":\"error\",\"statuscode\":");
+        (void)ad_buf_append_str(&resp->body, num);
+        (void)ad_buf_append_str(&resp->body, ",\"message\":\"");
+        (void)nc_json_escape(&resp->body, message);
+        (void)ad_buf_append_str(&resp->body, "\"},\"data\":[]}}");
+    } else {
+        (void)ad_buf_append_str(&resp->body, "<?xml version=\"1.0\" encoding=\"utf-8\"?><ocs><meta>"
+                                             "<status>error</status><statuscode>");
+        (void)ad_buf_append_str(&resp->body, num);
+        (void)ad_buf_append_str(&resp->body, "</statuscode><message>");
+        (void)nc_xml_text_append(&resp->body, message);
+        (void)ad_buf_append_str(&resp->body, "</message><totalitems></totalitems><itemsperpage>"
+                                             "</itemsperpage></meta><data/></ocs>");
+    }
+}
+
+/* One share element (JSON object or XML element). */
+static void nc_share_json(ad_buf_t *b, const dav_nc_public_link_t *l, bool first) {
+    char num[64];
+    if (!first)
+        (void)ad_buf_append_str(b, ",");
+    (void)ad_buf_append_str(b, "{\"id\":\"");
+    (void)nc_json_escape(b, l->id ? l->id : "");
+    (void)ad_buf_append_str(b, "\",\"share_type\":3,\"share_with\":\"\",\"path\":\"");
+    (void)nc_json_escape(b, l->path ? l->path : "");
+    (void)ad_buf_append_str(b, "\",\"permissions\":");
+    snprintf(num, sizeof(num), "%lld",
+             (long long)(l->permissions && strcmp(l->permissions, "rw") == 0 ? 31 : 1));
+    (void)ad_buf_append_str(b, num);
+    (void)ad_buf_append_str(b, ",\"url\":\"");
+    (void)ad_buf_append_str(b, "/public.php/s/");
+    (void)nc_json_escape(b, l->token ? l->token : "");
+    (void)ad_buf_append_str(b, "\"");
+    if (l->name && l->name[0]) {
+        (void)ad_buf_append_str(b, ",\"name\":\"");
+        (void)nc_json_escape(b, l->name);
+        (void)ad_buf_append_str(b, "\"");
+    }
+    (void)ad_buf_append_str(b, ",\"item_type\":\"file\",\"item_source\":\"");
+    (void)nc_json_escape(b, l->id ? l->id : "");
+    (void)ad_buf_append_str(b, "\"");
+    if (l->expiry > 0) {
+        char dt[32];
+        nc_format_expire_date(l->expiry, dt, sizeof(dt));
+        (void)ad_buf_append_str(b, ",\"expireDate\":\"");
+        (void)ad_buf_append_str(b, dt);
+        (void)ad_buf_append_str(b, "\"");
+    }
+    (void)ad_buf_append_str(b, "}");
+}
+
+static void nc_share_xml(ad_buf_t *b, const dav_nc_public_link_t *l) {
+    char num[64];
+    (void)ad_buf_append_str(b, "<element><id>");
+    (void)nc_xml_text_append(b, l->id ? l->id : "");
+    (void)ad_buf_append_str(b, "</id><share_type>3</share_type><share_with></share_with><path>");
+    (void)nc_xml_text_append(b, l->path ? l->path : "");
+    (void)ad_buf_append_str(b, "</path><permissions>");
+    snprintf(num, sizeof(num), "%lld",
+             (long long)(l->permissions && strcmp(l->permissions, "rw") == 0 ? 31 : 1));
+    (void)ad_buf_append_str(b, num);
+    (void)ad_buf_append_str(b, "</permissions><url>");
+    (void)ad_buf_append_str(b, "/public.php/s/");
+    (void)nc_xml_text_append(b, l->token ? l->token : "");
+    (void)ad_buf_append_str(b, "</url>");
+    if (l->name && l->name[0]) {
+        (void)ad_buf_append_str(b, "<name>");
+        (void)nc_xml_text_append(b, l->name);
+        (void)ad_buf_append_str(b, "</name>");
+    }
+    (void)ad_buf_append_str(b, "<item_type>file</item_type><item_source>");
+    (void)nc_xml_text_append(b, l->id ? l->id : "");
+    (void)ad_buf_append_str(b, "</item_source>");
+    if (l->expiry > 0) {
+        char dt[32];
+        nc_format_expire_date(l->expiry, dt, sizeof(dt));
+        (void)ad_buf_append_str(b, "<expireDate>");
+        (void)ad_buf_append_str(b, dt);
+        (void)ad_buf_append_str(b, "</expireDate>");
+    }
+    (void)ad_buf_append_str(b, "</element>");
+}
+
+static dav_err_t nc_handle_shares(dav_store_t *store, const dav_nextcloud_options_t *options,
+                                  const dav_request_t *req, nc_route_info_t *ri,
+                                  dav_response_t *resp) {
+    (void)store;
+    const char *dir = nc_public_dir(options);
+    bool wants_json = nc_request_wants_json(req);
+    if (!dir) {
+        nc_ocs_error(resp, wants_json, 404, 404, "sharing disabled");
+        return DAV_OK;
+    }
+    if (!nc_ocs_gate(req, resp, wants_json))
+        return DAV_OK;
+    const char *caller = nc_share_caller(options, req);
+    if (!caller) {
+        nc_ocs_error(resp, wants_json, 401, 401, "authentication required");
+        return DAV_OK;
+    }
+    const char *method = req->method ? req->method : "";
+    const char *id = ri->share_id[0] ? ri->share_id : NULL;
+    int64_t now = (int64_t)time(NULL);
+
+    if (strcmp(method, "GET") == 0 && !id) {
+        dav_nc_public_link_t *list = NULL;
+        size_t n = 0;
+        if (dav_nextcloud_public_list(dir, caller, &list, &n) != DAV_NC_PUB_OK) {
+            nc_ocs_error(resp, wants_json, 500, 500, "internal error");
+            return DAV_OK;
+        }
+        resp->status = 200;
+        dav_response_set_header(resp, "Content-Type",
+                                wants_json ? "application/json; charset=utf-8"
+                                           : "application/xml; charset=utf-8");
+        nc_ocs_open(&resp->body, wants_json, 100);
+        if (wants_json) {
+            (void)ad_buf_append_str(&resp->body, "[");
+            for (size_t i = 0; i < n; i++)
+                nc_share_json(&resp->body, &list[i], i == 0);
+            (void)ad_buf_append_str(&resp->body, "]");
+        } else {
+            for (size_t i = 0; i < n; i++)
+                nc_share_xml(&resp->body, &list[i]);
+        }
+        nc_ocs_close(&resp->body, wants_json);
+        dav_nextcloud_public_links_free(list, n);
+        return DAV_OK;
+    }
+    if (strcmp(method, "GET") == 0 && id) {
+        dav_nc_public_link_t l;
+        int rr = dav_nextcloud_public_resolve_id(dir, caller, id, now, &l);
+        if (rr == DAV_NC_PUB_ERR_NOTFOUND || rr == DAV_NC_PUB_ERR_INVALID) {
+            nc_ocs_error(resp, wants_json, 404, 404, "share not found");
+            return DAV_OK;
+        }
+        if (rr != DAV_NC_PUB_OK) {
+            nc_ocs_error(resp, wants_json, 500, 500, "internal error");
+            return DAV_OK;
+        }
+        resp->status = 200;
+        dav_response_set_header(resp, "Content-Type",
+                                wants_json ? "application/json; charset=utf-8"
+                                           : "application/xml; charset=utf-8");
+        nc_ocs_open(&resp->body, wants_json, 100);
+        if (wants_json)
+            nc_share_json(&resp->body, &l, true);
+        else
+            nc_share_xml(&resp->body, &l);
+        nc_ocs_close(&resp->body, wants_json);
+        dav_nextcloud_public_link_free(&l);
+        return DAV_OK;
+    }
+    if (strcmp(method, "POST") == 0 && !id) {
+        nc_form_field_t *f = NULL;
+        size_t nf = 0;
+        if (nc_form_parse(req->body ? req->body : "", req->body_len, &f, &nf) != 0) {
+            nc_ocs_error(resp, wants_json, 400, 400, "invalid request");
+            return DAV_OK;
+        }
+        const char *path = nc_form_get(f, nf, "path");
+        const char *stype = nc_form_get(f, nf, "shareType");
+        const char *perms_s = nc_form_get(f, nf, "permissions");
+        const char *expire = nc_form_get(f, nf, "expireDate");
+        const char *name = nc_form_get(f, nf, "name");
+        int64_t expiry = 0;
+        int bad = path == NULL || path[0] == '\0' || stype == NULL || strcmp(stype, "3") != 0;
+        char norm[DAV_MAX_PATH];
+        if (!bad && dav_normalize_path(path, norm, sizeof(norm)) != 0)
+            bad = 1;
+        if (!bad && expire && expire[0] &&
+            (nc_parse_expire_date(expire, &expiry) != 0 || expiry <= now))
+            bad = 1;
+        if (bad) {
+            nc_form_free(f, nf);
+            nc_ocs_error(resp, wants_json, 400, 400, "invalid share parameters");
+            return DAV_OK;
+        }
+        const char *perms = "r";
+        if (perms_s) {
+            long pv = strtol(perms_s, NULL, 10);
+            perms = pv == 31 ? "rw" : "r";
+        }
+        dav_nc_public_link_t nl;
+        int rc = dav_nextcloud_public_add(dir, caller, norm, perms, expiry, name, &nl);
+        nc_form_free(f, nf);
+        if (rc != DAV_NC_PUB_OK) {
+            nc_ocs_error(resp, wants_json, rc == DAV_NC_PUB_ERR_INVALID ? 400 : 500,
+                         rc == DAV_NC_PUB_ERR_INVALID ? 400 : 500, "could not create share");
+            return DAV_OK;
+        }
+        resp->status = 200;
+        dav_response_set_header(resp, "Content-Type",
+                                wants_json ? "application/json; charset=utf-8"
+                                           : "application/xml; charset=utf-8");
+        nc_ocs_open(&resp->body, wants_json, 100);
+        if (wants_json)
+            nc_share_json(&resp->body, &nl, true);
+        else
+            nc_share_xml(&resp->body, &nl);
+        nc_ocs_close(&resp->body, wants_json);
+        dav_nextcloud_public_link_free(&nl);
+        return DAV_OK;
+    }
+    if (strcmp(method, "PUT") == 0 && id) {
+        nc_form_field_t *f = NULL;
+        size_t nf = 0;
+        if (nc_form_parse(req->body ? req->body : "", req->body_len, &f, &nf) != 0) {
+            nc_ocs_error(resp, wants_json, 400, 400, "invalid request");
+            return DAV_OK;
+        }
+        const char *expire = nc_form_get(f, nf, "expireDate");
+        const char *perms_s = nc_form_get(f, nf, "permissions");
+        const char *name = nc_form_get(f, nf, "name");
+        int64_t expiry = -2;
+        int bad = 0;
+        if (expire) {
+            if (expire[0] == '\0') {
+                expiry = -1; /* empty clears */
+            } else if (nc_parse_expire_date(expire, &expiry) != 0 || expiry <= now) {
+                bad = 1;
+            }
+        }
+        const char *perms = NULL;
+        if (perms_s && perms_s[0]) {
+            long pv = strtol(perms_s, NULL, 10);
+            perms = pv == 31 ? "rw" : "r";
+        }
+        if (bad) {
+            nc_form_free(f, nf);
+            nc_ocs_error(resp, wants_json, 400, 400, "invalid share parameters");
+            return DAV_OK;
+        }
+        dav_nc_public_link_t cur;
+        int rr = dav_nextcloud_public_resolve_id(dir, caller, id, now, &cur);
+        if (rr == DAV_NC_PUB_ERR_NOTFOUND || rr == DAV_NC_PUB_ERR_INVALID) {
+            nc_form_free(f, nf);
+            nc_ocs_error(resp, wants_json, 404, 404, "share not found");
+            return DAV_OK;
+        }
+        if (rr != DAV_NC_PUB_OK) {
+            nc_form_free(f, nf);
+            nc_ocs_error(resp, wants_json, 500, 500, "internal error");
+            return DAV_OK;
+        }
+        dav_nextcloud_public_link_free(&cur);
+        int rc = dav_nextcloud_public_update(dir, caller, id, name, perms, expiry);
+        nc_form_free(f, nf);
+        if (rc == DAV_NC_PUB_ERR_NOTFOUND) {
+            nc_ocs_error(resp, wants_json, 404, 404, "share not found");
+            return DAV_OK;
+        }
+        if (rc != DAV_NC_PUB_OK) {
+            nc_ocs_error(resp, wants_json, 500, 500, "internal error");
+            return DAV_OK;
+        }
+        dav_nc_public_link_t l;
+        rr = dav_nextcloud_public_resolve_id(dir, caller, id, now, &l);
+        if (rr != DAV_NC_PUB_OK) {
+            nc_ocs_error(resp, wants_json, 500, 500, "internal error");
+            return DAV_OK;
+        }
+        resp->status = 200;
+        dav_response_set_header(resp, "Content-Type",
+                                wants_json ? "application/json; charset=utf-8"
+                                           : "application/xml; charset=utf-8");
+        nc_ocs_open(&resp->body, wants_json, 100);
+        if (wants_json)
+            nc_share_json(&resp->body, &l, true);
+        else
+            nc_share_xml(&resp->body, &l);
+        nc_ocs_close(&resp->body, wants_json);
+        dav_nextcloud_public_link_free(&l);
+        return DAV_OK;
+    }
+    if (strcmp(method, "DELETE") == 0 && id) {
+        int rc = dav_nextcloud_public_revoke(dir, caller, id);
+        if (rc == DAV_NC_PUB_ERR_NOTFOUND) {
+            nc_ocs_error(resp, wants_json, 404, 404, "share not found");
+            return DAV_OK;
+        }
+        if (rc != DAV_NC_PUB_OK) {
+            nc_ocs_error(resp, wants_json, 500, 500, "internal error");
+            return DAV_OK;
+        }
+        resp->status = 200;
+        dav_response_set_header(resp, "Content-Type",
+                                wants_json ? "application/json; charset=utf-8"
+                                           : "application/xml; charset=utf-8");
+        nc_ocs_open(&resp->body, wants_json, 100);
+        (void)ad_buf_append_str(&resp->body, wants_json ? "[]" : "");
+        nc_ocs_close(&resp->body, wants_json);
+        return DAV_OK;
+    }
+    resp->status = 405;
+    dav_response_set_header(resp, "Allow", "GET, POST, PUT, DELETE");
+    return DAV_OK;
+}
+
+/* Public-mount probe for the adapters: true when path names a
+ * live grant under the configured store (the token segment is
+ * resolved against the grant files; no store access). */
+bool dav_nextcloud_is_public_request(const char *path, const dav_nextcloud_options_t *options) {
+    if (!path || !options || !nc_public_dir(options))
+        return false;
+    char rootbuf[DAV_MAX_PATH];
+    const char *root = nc_discovery_root(options, rootbuf, sizeof(rootbuf));
+    size_t rl = strlen(root);
+    if (strncmp(path, root, rl) != 0 || path[rl] != '/')
+        return false;
+    const char *rest = path + rl;
+    static const char pfx[] = "/public.php/dav/files/";
+    if (strncmp(rest, pfx, sizeof(pfx) - 1) != 0)
+        return false;
+    char tok[129];
+    nc_first_segment(rest + sizeof(pfx) - 1, tok, sizeof(tok));
+    if (!nc_public_token_charset(tok))
+        return false;
+    dav_nc_public_link_t l;
+    int rr =
+        dav_nextcloud_public_resolve_token(nc_public_dir(options), tok, (int64_t)time(NULL), &l);
+    if (rr == DAV_NC_PUB_OK)
+        dav_nextcloud_public_link_free(&l);
+    return rr == DAV_NC_PUB_OK;
+}
+
 int dav_nextcloud_sweep_uploads(dav_store_t *store, const dav_nextcloud_options_t *options) {
     if (!store)
         return -1;
@@ -6270,6 +7062,12 @@ dav_err_t dav_nextcloud_dispatch(dav_store_t *store, const dav_request_t *req,
     }
     if (ri.route == NC_ROUTE_VERSIONS) {
         return nc_handle_versions(store, options, req, &ri, resp);
+    }
+    if (ri.route == NC_ROUTE_PUBLIC) {
+        return nc_handle_public(store, options, req, &ri, resp);
+    }
+    if (ri.route == NC_ROUTE_SHARES) {
+        return nc_handle_shares(store, options, req, &ri, resp);
     }
     bool is_propfind = strcmp(method, "PROPFIND") == 0;
     bool is_put = strcmp(method, "PUT") == 0;

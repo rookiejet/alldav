@@ -32,6 +32,11 @@ desktop/Android clients use:
      the file's oc:id, versions PROPFIND advertises the rev,
      GET downloads the snapshot, MOVE restore brings the bytes
      back (and snapshots the current), unknown rev 404.
+ 11. Public links: OCS shareType=3 mint/list/get/update/delete
+     (gated, 400 on bad params), anonymous /public.php mount
+     confined to the grant root (read-only 403 on writes,
+     read-write PUT lands), unknown token 404; caps advertise
+     files_sharing.public only when configured.
 
 Run: python3 tests/interop/nextcloud_matrix.py
 Requires: build/alldavd-standalone and build/alldavd-h2o.
@@ -39,6 +44,7 @@ Exit 0 iff every check passes on both adapters.
 """
 import hashlib
 import http.client
+import re as _re
 import json
 import os
 import shutil
@@ -46,6 +52,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 NC = "/remote.php/dav"
@@ -119,9 +126,12 @@ def bulk_req(port, parts, boundary="NCBULKBOUNDARY"):
 def run_adapter(label, binary, port, workdir):
     root = os.path.join(workdir, label + "-root")
     os.makedirs(root)
+    links_dir = os.path.join(workdir, label + "-links")
+    os.makedirs(links_dir)
     if label == "standalone":
         argv = [binary, root, str(port)]
-        env = dict(os.environ, ALLDAV_NEXTCLOUD="1", ALLDAV_NC_USER=USER)
+        env = dict(os.environ, ALLDAV_NEXTCLOUD="1", ALLDAV_NC_USER=USER,
+                   ALLDAV_NC_PUBLIC_LINKS_DIR=links_dir)
     else:
         cfg = os.path.join(workdir, label + ".ini")
         with open(cfg, "w") as f:
@@ -131,6 +141,7 @@ def run_adapter(label, binary, port, workdir):
                 f"[storage]\nroot = {root}\n"
                 "[dav]\nmount = /\n"
                 "[nextcloud]\nenabled = yes\nuser = alice\n"
+                f"public_links_dir = {links_dir}\n"
                 "[log]\nlevel = error\n"
             )
         argv = [binary, cfg]
@@ -433,8 +444,8 @@ def run_adapter(label, binary, port, workdir):
         check(dav_caps.get("chunking") == "1.0",
               f"{p} caps dav.chunking 1.0 (got {dav_caps!r})")
         check(dav_caps.get("bulkupload") == "1.0", f"{p} caps dav.bulkupload 1.0")
-        check(dav_caps.get("public_shares_chunking") is True,
-              f"{p} caps dav.public_shares_chunking true")
+        check(dav_caps.get("public_shares_chunking") is False,
+              f"{p} caps dav.public_shares_chunking false (chunked public uploads not implemented)")
         check(data.get("version", {}).get("string") == "33.0.0",
               f"{p} caps version string (got {data.get('version')!r})")
         check(data.get("capabilities", {}).get("core", {}).get("status", {}).get("installed") is True,
@@ -596,6 +607,96 @@ def run_adapter(label, binary, port, workdir):
                   f"{p} pre-restore generation kept too (revs {revs!r})")
             st, hd2, _ = req(port, "GET", f"{ver_root}/versions/{ver_id}/9999999999")
             check(st == 404, f"{p} unknown revision -> 404 (got {st})")
+
+        # 11. public links: OCS shareType=3 + anonymous mount
+        p = f"{label}: nc-publinks"
+        shares = "/ocs/v2.php/apps/files_sharing/api/v1/shares"
+        ocs = {"OCS-APIRequest": "true", "Accept": "application/json"}
+        # seed a folder with two members
+        st, hd2, _ = req(port, "MKCOL", f"{NC}/files/{USER}/shareddoc")
+        check(st in (201, 204), f"{p} MKCOL shareddoc -> 201/204 (got {st})")
+        st, hd2, _ = req(port, "PUT", f"{NC}/files/{USER}/shareddoc/one.txt", b"one")
+        check(st in (201, 204), f"{p} PUT member -> 201/204 (got {st})")
+        # gate: no OCS header -> 412
+        st, hd2, _ = req(port, "GET", shares)
+        check(st == 412, f"{p} shares without OCS header -> 412 (got {st})")
+        # create read-only link on the folder
+        form = urllib.parse.urlencode(
+            {"path": "/shareddoc", "shareType": "3", "permissions": "1",
+             "name": "Shared Doc"})
+        st, hd2, body = req(port, "POST", shares, form.encode(), dict(
+            ocs, **{"Content-Type": "application/x-www-form-urlencoded"}))
+        check(st == 200, f"{p} OCS create -> 200 (got {st} {body!r})")
+        share = {}
+        if st == 200:
+            try:
+                share = json.loads(body.decode())["ocs"]["data"]
+            except Exception as exc:  # noqa: BLE001
+                check(False, f"{p} create JSON parses ({exc})")
+        check(share.get("share_type") == 3, f"{p} share_type 3 (got {share.get('share_type')!r})")
+        check(share.get("permissions") == 1, f"{p} permissions 1 read-only")
+        check(share.get("name") == "Shared Doc", f"{p} name round-trips")
+        tok = ""
+        url = share.get("url", "")
+        if "/public.php/s/" in url:
+            tok = url.rsplit("/public.php/s/", 1)[1]
+        check(bool(tok), f"{p} token in url (got {url!r})")
+        sid = str(share.get("id", ""))
+        check(bool(sid), f"{p} id present")
+        # bad params -> 400 (never a silently permanent link)
+        bad = urllib.parse.urlencode(
+            {"path": "/shareddoc", "shareType": "3", "expireDate": "2000-01-01"})
+        st, hd2, _ = req(port, "POST", shares, bad.encode(), dict(
+            ocs, **{"Content-Type": "application/x-www-form-urlencoded"}))
+        check(st == 400, f"{p} past expireDate -> 400 (got {st})")
+        # list + get by id
+        st, hd2, body = req(port, "GET", shares, headers=ocs)
+        check(st == 200 and tok.encode() in body,
+              f"{p} list shows the link (got {st})")
+        if sid:
+            st, hd2, body = req(port, "GET", f"{shares}/{sid}", headers=ocs)
+            check(st == 200 and b'"share_type":3' in body,
+                  f"{p} GET by id -> share (got {st})")
+            st, hd2, _ = req(port, "GET", f"{shares}/nope", headers=ocs)
+            check(st == 404, f"{p} unknown id -> 404 (got {st})")
+        # anonymous mount: confined to the grant root
+        mount = f"/public.php/dav/files/{tok}" if tok else "/public.php/dav/files/x"
+        st, hd2, body = req(port, "PROPFIND", f"{mount}/", headers={"Depth": "1"})
+        text = body.decode("utf-8", "replace")
+        check(st == 207 and "one.txt" in text and mount + "/" in text,
+              f"{p} anon PROPFIND lists member under token mount (got {st})")
+        st, hd2, body = req(port, "GET", f"{mount}/one.txt")
+        check(st == 200 and body == b"one", f"{p} anon GET member bytes (got {st})")
+        check(hd2.get("x-nc-permissions") == "RG",
+              f"{p} X-NC-Permissions RG for ro file (got {hd2.get('x-nc-permissions')!r})")
+        # read-only: writes refused before dispatch
+        st, hd2, _ = req(port, "PUT", f"{mount}/three.txt", b"x")
+        check(st == 403, f"{p} anon PUT on ro grant -> 403 (got {st})")
+        # widen to rw over OCS: anonymous PUT lands
+        if sid:
+            form = urllib.parse.urlencode({"permissions": "31"})
+            st, hd2, _ = req(port, "PUT", f"{shares}/{sid}", form.encode(), dict(
+                ocs, **{"Content-Type": "application/x-www-form-urlencoded"}))
+            check(st == 200, f"{p} OCS widen -> 200 (got {st})")
+        st, hd2, _ = req(port, "PUT", f"{mount}/three.txt", b"three")
+        check(st in (201, 204), f"{p} anon PUT on rw grant -> 201/204 (got {st})")
+        st, hd2, body = req(port, "GET", f"{mount}/three.txt")
+        check(st == 200 and body == b"three", f"{p} rw write readable back (got {st})")
+        # unknown token -> 404 both adapters anonymously
+        st, hd2, _ = req(port, "GET", "/public.php/dav/files/deadbeefdeadbeefdeadbeef/")
+        check(st == 404, f"{p} unknown token -> 404 (got {st})")
+        # revoke over OCS: mount dies
+        if sid:
+            st, hd2, _ = req(port, "DELETE", f"{shares}/{sid}", headers=ocs)
+            check(st == 200, f"{p} OCS DELETE -> 200 (got {st})")
+        st, hd2, _ = req(port, "GET", f"{mount}/one.txt")
+        check(st == 404, f"{p} revoked token mount -> 404 (got {st})")
+        # caps advertise files_sharing.public when configured
+        st, hd2, body = req(
+            port, "GET", "/ocs/v2.php/cloud/capabilities",
+            headers={"OCS-APIRequest": "true", "Accept": "application/json"})
+        check(st == 200 and b'"files_sharing"' in body and b'"public"' in body,
+              f"{p} caps files_sharing.public advertised (got {st})")
 
     finally:
         proc.terminate()

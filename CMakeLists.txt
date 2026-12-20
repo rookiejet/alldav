@@ -311,6 +311,7 @@ if(ALLDAV_USE_NEXTCLOUD AND OpenSSL_FOUND)
   set(ALLDAV_HAVE_NEXTCLOUD ON CACHE BOOL "" FORCE)
   add_library(nextcloud STATIC
     src/nextcloud/nextcloud.c
+    src/nextcloud/publiclinks.c
   )
   target_include_directories(nextcloud PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
   target_link_libraries(nextcloud PUBLIC davcore OpenSSL::Crypto)
@@ -609,7 +610,7 @@ endif()
 # ---- alldav-admin (credential administration) ----
 if(ALLDAV_HAVE_ARGON2)
   add_executable(alldav-admin tools/alldav-admin.c)
-  target_link_libraries(alldav-admin PRIVATE davappauth)
+  target_link_libraries(alldav-admin PRIVATE davappauth nextcloud)
   alldav_harden(alldav-admin)
 endif()
 

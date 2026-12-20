@@ -18,8 +18,19 @@
  * disk and cannot be recovered later; revoke and re-add to rotate.
  * The label is the device/product name the credential is for
  * (for example "nextcloud-desktop"), shown in `list` output.
+ *
+ * Public links (DESIGN Sec. 10) live in the same store dir:
+ *
+ *   alldav-admin --store-dir DIR public-link add <user> <path> [--rw] [--expires <epoch>] [--name
+ * <label>] alldav-admin --store-dir DIR public-link revoke <user> <id> alldav-admin --store-dir DIR
+ * public-link list <user>
+ *
+ * `add` mints a grant and prints the token-bearing URL path once;
+ * the token is stored (it is the capability the URL carries, like
+ * a session cookie value), and revoke drops the record.
  */
 #include "alldav/auth.h"
+#include "alldav/nextcloud.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,7 +39,96 @@ static void usage(FILE *out) {
     fprintf(out, "usage: alldav-admin --store-dir DIR <command> ...\n"
                  "  app-password add <user> <label>\n"
                  "  app-password revoke <user> <id>\n"
-                 "  app-password list <user>\n");
+                 "  app-password list <user>\n"
+                 "  public-link add <user> <path> [--rw] [--expires <epoch>] [--name <label>]\n"
+                 "  public-link revoke <user> <id>\n"
+                 "  public-link list <user>\n");
+}
+
+/* ---- public-link administration (DESIGN Sec. 10) ---- */
+
+static int public_link_main(const char *store_dir, int argc, char **argv, int i) {
+    if (i >= argc) {
+        usage(stderr);
+        return 2;
+    }
+    const char *sub = argv[i++];
+    if (strcmp(sub, "add") == 0) {
+        if (i + 1 >= argc) {
+            usage(stderr);
+            return 2;
+        }
+        const char *user = argv[i];
+        const char *path = argv[i + 1];
+        i += 2;
+        const char *perms = "r";
+        const char *name = NULL;
+        int64_t expiry = 0;
+        for (; i < argc; i++) {
+            if (strcmp(argv[i], "--rw") == 0) {
+                perms = "rw";
+            } else if (strcmp(argv[i], "--expires") == 0 && i + 1 < argc) {
+                expiry = (int64_t)strtoll(argv[++i], NULL, 10);
+            } else if (strcmp(argv[i], "--name") == 0 && i + 1 < argc) {
+                name = argv[++i];
+            } else {
+                usage(stderr);
+                return 2;
+            }
+        }
+        dav_nc_public_link_t link;
+        int rc = dav_nextcloud_public_add(store_dir, user, path, perms, expiry, name, &link);
+        if (rc != DAV_NC_PUB_OK) {
+            fprintf(stderr, "alldav-admin: public-link add failed (err %d)\n", rc);
+            return 1;
+        }
+        printf("id: %s\n", link.id);
+        printf("token: %s\n", link.token);
+        printf("url: /public.php/dav/files/%s\n", link.token);
+        printf("path: %s\n", link.path);
+        printf("permissions: %s\n", link.permissions);
+        dav_nextcloud_public_link_free(&link);
+        return 0;
+    }
+    if (strcmp(sub, "revoke") == 0) {
+        if (i + 1 >= argc) {
+            usage(stderr);
+            return 2;
+        }
+        int rc = dav_nextcloud_public_revoke(store_dir, argv[i], argv[i + 1]);
+        if (rc == DAV_NC_PUB_ERR_NOTFOUND) {
+            fprintf(stderr, "alldav-admin: no such public link\n");
+            return 1;
+        }
+        if (rc != DAV_NC_PUB_OK) {
+            fprintf(stderr, "alldav-admin: public-link revoke failed (err %d)\n", rc);
+            return 1;
+        }
+        printf("revoked\n");
+        return 0;
+    }
+    if (strcmp(sub, "list") == 0) {
+        if (i >= argc) {
+            usage(stderr);
+            return 2;
+        }
+        dav_nc_public_link_t *links = NULL;
+        size_t n = 0;
+        int rc = dav_nextcloud_public_list(store_dir, argv[i], &links, &n);
+        if (rc != DAV_NC_PUB_OK) {
+            fprintf(stderr, "alldav-admin: public-link list failed (err %d)\n", rc);
+            return 1;
+        }
+        for (size_t k = 0; k < n; k++) {
+            printf("%s\t%s\t%s\t%s\tcreated=%lld\texpiry=%lld\n", links[k].id, links[k].token,
+                   links[k].path, links[k].permissions, (long long)links[k].created,
+                   (long long)links[k].expiry);
+        }
+        dav_nextcloud_public_links_free(links, n);
+        return 0;
+    }
+    usage(stderr);
+    return 2;
 }
 
 int main(int argc, char **argv) {
@@ -43,7 +143,15 @@ int main(int argc, char **argv) {
             return 2;
         }
     }
-    if (!store_dir || i >= argc || strcmp(argv[i], "app-password") != 0) {
+    if (!store_dir || i >= argc) {
+        usage(stderr);
+        return 2;
+    }
+    if (strcmp(argv[i], "public-link") == 0) {
+        ++i;
+        return public_link_main(store_dir, argc, argv, i);
+    }
+    if (strcmp(argv[i], "app-password") != 0) {
         usage(stderr);
         return 2;
     }

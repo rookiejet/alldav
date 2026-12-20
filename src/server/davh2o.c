@@ -1234,10 +1234,13 @@ static void job_execute(dav_job_t *job) {
      * capabilities document) is answered anonymously, like the
      * reference server answers /status.php: stock clients probe it
      * before they have credentials. Only the discovery endpoints
-     * bypass the auth gate; everything else still requires auth. */
+     * and live public-link tokens bypass the auth gate; everything
+     * else still requires auth. */
     if (g_h2o->nextcloud_enabled &&
-        dav_nextcloud_is_discovery_request(job->public_path ? job->public_path : "",
-                                           &g_h2o->nc_options)) {
+        (dav_nextcloud_is_discovery_request(job->public_path ? job->public_path : "",
+                                            &g_h2o->nc_options) ||
+         dav_nextcloud_is_public_request(job->public_path ? job->public_path : "",
+                                         &g_h2o->nc_options))) {
         (void)dav_nextcloud_dispatch(g_h2o->store, &job->req, &g_h2o->nc_options, resp);
         job->executed = true;
         for (size_t i = 0; i < resp->nheaders; i++) {

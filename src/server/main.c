@@ -266,6 +266,7 @@ int main(int argc, char **argv) {
     opts.nc_options.mount = "/remote.php/dav";
     opts.nc_options.user = v.nextcloud_user;
     opts.nc_options.productname = v.nextcloud_productname;
+    opts.nc_options.public_links_dir = v.nextcloud_public_links_dir;
 #else
     if (v.nextcloud_enabled) {
         fprintf(stderr, "alldavd: [nextcloud] enabled but built without libnextcloud\n");

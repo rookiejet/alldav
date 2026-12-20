@@ -436,9 +436,9 @@ filter-files), comments endpoints, public-link mount
 mini-redirector when locks are disabled by config (with real LOCK on, it is
 unnecessary), trashbin, versions.
 
-**Public links (decided shape, revised 2026-12-19 to a per-user
+**Public links (shipped; shape revised 2026-12-19 to a per-user
 grant store):** client-created links require more than a static
-grants file, so the shape is a mutable per-user grant store plus
+grants file, so the shipped shape is a mutable per-user grant store plus
 the minimal OCS Sharing API, mirroring how app passwords are
 minted and stored (per-user files under a store directory). Config:
 `[nextcloud] public_links_dir` (a directory outside the store
@@ -456,9 +456,10 @@ never stored recoverable). The public mount resolves a token by
 scanning the per-user files (the store is small; an index is a
 later optimisation only if listings prove it needed); unknown and
 expired tokens alike answer `404` there. Operator surface:
-`alldav-admin --public-links-dir D public-link add <user> <path>
-[r|rw] | revoke <user> <id> | list <user>`, the symmetric
-counterpart to the `app-password` verbs, carrying the user the
+`alldav-admin --store-dir D public-link add <user> <path>
+[--rw] [--expires <epoch>] [--name <label>] | revoke <user> <id> |
+list <user>`, the symmetric counterpart to the `app-password`
+verbs over the same store dir, carrying the user the
 single-file shape lacked. Owner surface, public links
 (`shareType=3`) only: `GET/POST /ocs/v2.php/apps/files_sharing/api/v1/shares`
 and `GET/PUT/DELETE .../shares/{id}` behind the `OCS-APIRequest`
@@ -476,11 +477,15 @@ resolves to a live grant (unknown token falls through to the
 normal auth gate); read-only grants report `RG`/`RGDNV`
 permissions and reject writes with `403`. Password-protected
 links (upstream Basic `anonymous:password`) and chunking-v2/bulk
-public uploads follow once the basic flow ships; the
-`password-hash` column reserves the shape without promising it.
-The `public_shares_chunking` capability is dropped from the
-discovery answers until chunking actually works on the public
-mount.
+public uploads are follow-ups; the `password-hash` column
+reserves the shape without promising it. The
+`public_shares_chunking` capability answers `false` in the
+discovery documents until chunking works on the public mount
+(advertising `true` would promise a feature that is not there).
+The mount is served from a sub-store rooted at the grant path, so
+hrefs stay under the token mount and file grants address only the
+file itself; grant permission sets ride the `X-NC-Permissions`
+and `X-NC-OwnerId` response headers on downloads.
 
 Shipped so far from Tier 2: `oc:favorite` (dead prop) +
 `filter-files` REPORT (favorite rule, Depth-aware walk); bulk
@@ -505,9 +510,13 @@ mount with restore/permanent-delete, `oc:trashbin-*` props);
 versions (copy-on-overwrite snapshots under
 `.alldav.d/versions/{fileId}/`, reflink-cloned where the
 filesystem offers it, `dav/versions` mount with download and
-restore, `files.versioning` capability advertised). Still
-deferred, each individually gated: public links (fake-locker is
-unnecessary with real LOCK on, the default). Webcal subscriptions shipped as
+restore, `files.versioning` capability advertised); public links
+(per-user grant store under `[nextcloud] public_links_dir`, the
+`shareType=3` OCS surface and the anonymous mount above, enabled
+only when the directory is configured). Still deferred, each
+individually gated: password-protected links and public chunking
+(fake-locker is unnecessary with real LOCK on, the default).
+Webcal subscriptions shipped as
 Phase 6: GET on a calendar collection returns the merged feed.
 
 **Out of scope:** general OCS APIs beyond the client-discovery

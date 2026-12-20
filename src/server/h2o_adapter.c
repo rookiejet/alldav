@@ -51,6 +51,8 @@ int main(int argc, char **argv) {
     opts.nc_options.mount = "/remote.php/dav";
     const char *ncu = getenv("ALLDAV_NC_USER");
     opts.nc_options.user = (ncu && ncu[0]) ? ncu : NULL;
+    const char *pl = getenv("ALLDAV_NC_PUBLIC_LINKS_DIR");
+    opts.nc_options.public_links_dir = (pl && pl[0]) ? pl : NULL;
     if (opts.nextcloud_enabled)
         fprintf(stderr, "alldavd-h2o nextcloud=on user=%s\n",
                 opts.nc_options.user ? opts.nc_options.user : "(any)");
