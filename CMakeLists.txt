@@ -49,10 +49,11 @@ include(CheckIncludeFile)
 # Both are runtime-optional - the copy falls back to a byte copy on
 # any "not supported here" errno - so a missed probe only costs speed.
 # Declaration probe, run with the same feature macros the clone
-# call sites define (_GNU_SOURCE/_DEFAULT_SOURCE), so a hidden
-# declaration cannot produce a false positive: on FreeBSD the
-# clone files define no _POSIX_C_SOURCE-only visibility, and
-# __BSD_VISIBLE tracks _DEFAULT_SOURCE there.
+# call sites define (_GNU_SOURCE/_DEFAULT_SOURCE, and crucially
+# no _POSIX_C_SOURCE: on FreeBSD __BSD_VISIBLE is 1 only when
+# _POSIX_C_SOURCE is undefined, and glibc needs _GNU_SOURCE for
+# the declaration), so a hidden declaration cannot produce a
+# false positive.
 set(CMAKE_REQUIRED_DEFINITIONS "-D_GNU_SOURCE=1 -D_DEFAULT_SOURCE=1")
 check_symbol_exists(copy_file_range "unistd.h" ALLDAV_HAVE_COPY_FILE_RANGE)
 set(CMAKE_REQUIRED_DEFINITIONS)
