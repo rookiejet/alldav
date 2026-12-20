@@ -393,6 +393,20 @@ Comments, Sharing - mapped below).
   swept by the daemon. Chunking v1 (`OC-Chunked`) not offered; documented.
 - Desktop/Android discovery touchpoints and equivalents covered by recorded
   contract tests (Sec. 14).
+- **Client discovery surface (in scope, the path from a stock client
+  install to a working sync):** `/.well-known/nextcloud` redirect to the
+  DAV mount, `/status.php` (`installed`/`maintenance`/`version`/
+  `productname`), and the minimal OCS capability answers the clients
+  require before syncing (the `dav` capability block: `chunking`,
+  `bulkupload` when the bulk endpoint is enabled). Compatibility with
+  all Nextcloud clients is a primary goal (Sec. 1 goal 2); the DAV
+  sync surface alone does not get a stock desktop/Android install
+  connected, so discovery is part of Tier 1, not an afterthought.
+  Each answer is a small static document derived from server config;
+  no general OCS API surface beyond what clients need to connect and
+  sync. No server web UI is required for this: desktop, Android and
+  iOS clients are native apps speaking DAV/OCS to the endpoints
+  above, and the browser web UI remains out of scope (below).
 
 **Tier 2 - later, individually gated:** bulk upload (`POST
 /remote.php/dav/bulk`), `REPORT` search/favorites (`oc:favorite`,
@@ -425,8 +439,10 @@ individually gated: public links, trashbin/versions (fake-locker
 is unnecessary with real LOCK on, the default). Webcal subscriptions shipped as
 Phase 6: GET on a calendar collection returns the merged feed.
 
-**Out of scope:** OCS APIs, sharing/federation, web UI, 2FA flows (app
-passwords are the integration point).
+**Out of scope:** general OCS APIs beyond the client-discovery
+capability answers above, sharing/federation, the browser web UI
+(not needed by any native client), 2FA flows (app passwords are the
+integration point).
 
 ## 11. Authentication and authorisation
 
