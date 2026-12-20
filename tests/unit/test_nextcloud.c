@@ -5902,6 +5902,48 @@ int main(void) {
                 }
                 CHECK(done);
             }
+            /* cross-filesystem pair: FICLONE is refused with
+             * EXDEV across filesystems, which drives the
+             * unsupported-classification arm on hosts where the
+             * same-filesystem ioctl always succeeds */
+            {
+                char xp[1024];
+                const char *xdirs[] = {"/dev/shm", "/tmp"};
+                int xdone = 0;
+                for (size_t xi = 0; xi < sizeof(xdirs) / sizeof(xdirs[0]) && !xdone; xi++) {
+                    snprintf(xp, sizeof(xp), "%s/clone-xdst.bin", xdirs[xi]);
+                    int dfd = open(xp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                    if (dfd < 0)
+                        continue;
+                    int sfd = open(sp, O_RDONLY);
+                    CHECK(sfd >= 0);
+                    int crc = dav_nextcloud_clone_mech(sfd, dfd, 1);
+                    CHECK(close(sfd) == 0);
+                    CHECK(close(dfd) == 0);
+                    (void)unlink(xp);
+                    /* 1 = cloned anyway (same fs), 0 = refused
+                     * here; either result exercises the arm and
+                     * neither may fail hard */
+                    CHECK(crc == 0 || crc == 1);
+                    xdone = 1;
+                }
+                CHECK(xdone);
+                /* copy_file_range across filesystems likewise:
+                 * the kernel copy still succeeds or refuses soft */
+                {
+                    snprintf(xp, sizeof(xp), "%s/clone-xdst0.bin", "/dev/shm");
+                    int dfd = open(xp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                    if (dfd >= 0) {
+                        int sfd = open(sp, O_RDONLY);
+                        CHECK(sfd >= 0);
+                        int crc = dav_nextcloud_clone_mech(sfd, dfd, 0);
+                        CHECK(close(sfd) == 0);
+                        CHECK(close(dfd) == 0);
+                        (void)unlink(xp);
+                        CHECK(crc == 0 || crc == 1);
+                    }
+                }
+            }
             /* byte loop over an empty source and an error pair */
             {
                 char ep[1024];
