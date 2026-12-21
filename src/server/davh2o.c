@@ -2441,11 +2441,17 @@ static void on_proxy_read(h2o_socket_t *sock, const char *err) {
     }
     const unsigned char *buf = (const unsigned char *)sock->input->bytes;
     size_t len = sock->input->size;
-    if (len > 4096) {
+    int r = proxy_try_parse(buf, len, st);
+    /* The size bound applies to the PROXY header itself, not to
+     * request bytes pipelined behind it in the same read: a
+     * complete header is accepted however much follows it, and
+     * only an incomplete header that already overruns the bound
+     * is rejected. (Bounding the whole buffer dropped small PUTs
+     * whose body shared the first read with the preamble.) */
+    if (r == 0 && len > 4096) {
         proxy_close_and_free(sock);
         return;
     }
-    int r = proxy_try_parse(buf, len, st);
     if (r > 0) {
         h2o_buffer_consume(&sock->input, (size_t)r);
         sock->data = NULL;

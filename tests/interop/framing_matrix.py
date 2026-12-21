@@ -9,7 +9,9 @@ Content-Length, Expect: 100-continue, chunked transfer coding
 forces the protocol layer to dispatch with a partial entity) -
 on both adapters, comparing what GET returns against what was
 sent. It also covers the non-PUT materialize path (a >16 KiB
-PROPFIND body), a >16 KiB calendar-object PUT, and a seeded
+PROPFIND body), a >16 KiB calendar-object PUT, a PROXY-protocol
+listener phase (preamble coalesced with request bytes in one
+write, straddling the old whole-buffer bound), and a seeded
 randomized differential phase (random sizes, framings, chunk
 draws and write fragmentation; seed printed per failure).
 
@@ -36,7 +38,7 @@ import tempfile
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-PORTS = {"standalone": 18341, "h2o": 18342}
+PORTS = {"standalone": 18341, "h2o": 18342, "h2o-proxy": 18343}
 SIZES = [0, 1, 4095, 4096, 16383, 16384, 16385, 65536, 200000, 1048576 + 12345]
 FAILS = []
 
@@ -347,6 +349,102 @@ def run_adapter(name, bindir, workdir):
             proc.wait(timeout=5)
 
 
+def proxy_phase(bindir, workdir):
+    """PROXY-protocol listener (production topology behind a load
+    balancer): the preamble and request bytes can share one socket
+    read. Regression: the preamble parser once bounded the whole
+    read buffer, dropping small PUTs whose body arrived in the
+    same read as the preamble (instant close, no response, no log
+    line - a frontend 502 in production). One-write sends straddle
+    the old 4096-byte bound on purpose."""
+    print("adapter: h2o-proxy")
+    store = os.path.join(workdir, "store-proxy")
+    os.makedirs(store)
+    port = PORTS["h2o-proxy"]
+    cfg = os.path.join(workdir, "h2o-proxy.ini")
+    with open(cfg, "w") as f:
+        f.write("[server]\n"
+                f"host = 127.0.0.1\nport = {port}\nworkers = 2\njob_workers = 2\n"
+                "proxy_protocol = yes\n"
+                f"[storage]\nroot = {store}\n"
+                "[dav]\nmount = /\n"
+                "[log]\nlevel = error\n")
+    proc = subprocess.Popen([os.path.join(bindir, "alldavd"), cfg],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def exchange(req_bytes):
+        s = socket.create_connection(("127.0.0.1", port), timeout=30)
+        try:
+            s.sendall(req_bytes)
+            out = b""
+            while True:
+                d = s.recv(65536)
+                if not d:
+                    break
+                out += d
+            return out
+        finally:
+            s.close()
+
+    def proxied(method, path, body=b"", extra=b""):
+        head = (b"PROXY TCP4 203.0.113.9 10.0.0.36 54321 8080\r\n"
+                + method + b" " + path + b" HTTP/1.1\r\nHost: x\r\n" + extra
+                + b"Content-Length: " + str(len(body)).encode()
+                + b"\r\nConnection: close\r\n\r\n" + body)
+        return exchange(head)
+
+    try:
+        up = False
+        for _ in range(200):
+            try:
+                if proxied(b"PROPFIND", b"/", b"", b"Depth: 0\r\n").startswith(b"HTTP/"):
+                    up = True
+                    break
+            except OSError:
+                time.sleep(0.05)
+        check("h2o-proxy starts", up)
+        if not up:
+            return
+        for n in (200, 3900, 5000, 65536, 200000):
+            body = payload(n)
+            resp = proxied(b"PUT", b"/px.bin", body)
+            resp2 = proxied(b"GET", b"/px.bin")
+            ok = (b" 201 " in resp or b" 204 " in resp) and body in resp2
+            check(f"h2o-proxy one-write PUT len={n}", ok,
+                  f"(PUT {resp[:15]!r} GETlen-body={body in resp2})")
+        # Split preamble (header in its own write) still works.
+        s = socket.create_connection(("127.0.0.1", port), timeout=30)
+        try:
+            s.sendall(b"PROXY TCP4 203.0.113.9 10.0.0.36 54321 8080\r\n")
+            time.sleep(0.05)
+            s.sendall(b"GET /px.bin HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            resp = b""
+            while True:
+                d = s.recv(65536)
+                if not d:
+                    break
+                resp += d
+        finally:
+            s.close()
+        check("h2o-proxy split preamble", resp.startswith(b"HTTP/1.1 200"),
+              f"({resp[:25]!r})")
+        # Plain HTTP without preamble is refused (closed, no response).
+        resp = exchange(b"GET /px.bin HTTP/1.1\r\nHost: x\r\n\r\n")
+        check("h2o-proxy rejects plain HTTP", not resp.startswith(b"HTTP/"),
+              f"({resp[:30]!r})")
+        # Oversized incomplete preamble is refused, not waited on.
+        resp = exchange(b"PRO" + b"X" * 5000)
+        check("h2o-proxy rejects oversized preamble", not resp.startswith(b"HTTP/"),
+              f"({resp[:30]!r})")
+    finally:
+        proc.send_signal(signal.SIGTERM)
+        try:
+            proc.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+
+
 def main():
     bindir = "build-clang" if os.path.exists(
         os.path.join(ROOT, "build-clang", "alldavd-standalone")) else "build"
@@ -359,6 +457,7 @@ def main():
     try:
         for name in ("standalone", "h2o"):
             run_adapter(name, bindir, workdir)
+        proxy_phase(bindir, workdir)
     finally:
         if FAILS:
             print(f"workdir kept for inspection: {workdir}", file=sys.stderr)
