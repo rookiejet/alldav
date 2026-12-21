@@ -7,9 +7,11 @@ chunk (16 KiB) and every request framing either adapter accepts -
 Content-Length, Expect: 100-continue, chunked transfer coding
 (including 1-byte dribble chunks and a raw-socket slow-drip that
 forces the protocol layer to dispatch with a partial entity) -
-on both adapters, comparing SHA-256 of what GET returns against
-what was sent. It also covers the non-PUT materialize path (a
->16 KiB PROPFIND body) and a >16 KiB calendar-object PUT.
+on both adapters, comparing what GET returns against what was
+sent. It also covers the non-PUT materialize path (a >16 KiB
+PROPFIND body), a >16 KiB calendar-object PUT, and a seeded
+randomized differential phase (random sizes, framings, chunk
+draws and write fragmentation; seed printed per failure).
 
 Regression origin: the h2o adapter once treated the first entity
 fragment of an early-dispatched request as the complete body,
@@ -24,6 +26,7 @@ Exit 0 iff every check passes on both adapters.
 """
 import http.client
 import os
+import random
 import shutil
 import signal
 import socket
@@ -55,49 +58,108 @@ def payload(n):
     return bytes(out[:n])
 
 
+# One persistent connection per adapter port. Opening a fresh
+# connection per request at matrix churn rates collides client
+# ephemeral ports with server-side TIME_WAIT sockets on loopback,
+# producing spurious resets on healthy servers (observed on both
+# adapters: PUT 204, then the next GET reset). Real clients reuse
+# connections; so do we.
+_CONNS = {}
+
+
+def _conn(port):
+    c = _CONNS.get(port)
+    if c is None:
+        c = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+        _CONNS[port] = c
+    return c
+
+
+def _drop_conn(port):
+    c = _CONNS.pop(port, None)
+    if c is not None:
+        try:
+            c.close()
+        except OSError:
+            pass
+
+
+def _request_once(port, method, path, body, headers, framing):
+    c = _conn(port)
+    if framing == "cl":
+        c.request(method, path, body=body, headers=headers or {})
+    elif framing == "expect":
+        h = dict(headers or {})
+        h["Expect"] = "100-continue"
+        c.request(method, path, body=body, headers=h)
+    elif framing in ("chunked", "chunked-dribble"):
+        c.putrequest(method, path)
+        for k, v in (headers or {}).items():
+            c.putheader(k, v)
+        c.putheader("Transfer-Encoding", "chunked")
+        c.endheaders()
+        step = 8192 if framing == "chunked" else 1
+        data = body or b""
+        for i in range(0, len(data), step):
+            ch = data[i:i + step]
+            c.send(b"%X\r\n" % len(ch) + ch + b"\r\n")
+        c.send(b"0\r\n\r\n")
+    else:
+        raise ValueError(framing)
+    r = c.getresponse()
+    data = r.read()
+    return r.status, data
+
+
 def request(port, method, path, body=None, headers=None, framing="cl"):
-    """One request; framing selects the body encoding."""
-    c = http.client.HTTPConnection("127.0.0.1", port, timeout=60)
+    """One request; framing selects the body encoding. Returns
+    (status, data); status -1 when the connection died (after one
+    reconnect retry for idempotent reads, which a stale pooled
+    connection can spuriously fail). PUTs are never retried: a
+    retry could overwrite a partial store and mask corruption -
+    the very failure class this matrix exists to catch."""
     try:
-        if framing == "cl":
-            c.request(method, path, body=body, headers=headers or {})
-        elif framing == "expect":
-            h = dict(headers or {})
-            h["Expect"] = "100-continue"
-            c.request(method, path, body=body, headers=h)
-        elif framing in ("chunked", "chunked-dribble"):
-            c.putrequest(method, path)
-            for k, v in (headers or {}).items():
-                c.putheader(k, v)
-            c.putheader("Transfer-Encoding", "chunked")
-            c.endheaders()
-            step = 8192 if framing == "chunked" else 1
-            data = body or b""
-            for i in range(0, len(data), step):
-                ch = data[i:i + step]
-                c.send(b"%X\r\n" % len(ch) + ch + b"\r\n")
-            c.send(b"0\r\n\r\n")
-        else:
-            raise ValueError(framing)
-        r = c.getresponse()
-        data = r.read()
-        return r.status, data
-    finally:
-        c.close()
+        return _request_once(port, method, path, body, headers, framing)
+    except (ConnectionResetError, BrokenPipeError, http.client.RemoteDisconnected,
+            http.client.BadStatusLine):
+        _drop_conn(port)
+        if method in ("GET", "HEAD"):
+            try:
+                return _request_once(port, method, path, body, headers, framing)
+            except OSError:
+                _drop_conn(port)
+                return -1, b""
+        return -1, b""
+    except OSError:
+        _drop_conn(port)
+        return -1, b""
 
 
-def raw_dribble_put(port, path, body):
+def close_conns():
+    for port in list(_CONNS):
+        _drop_conn(port)
+
+
+def raw_dribble_put(port, path, body, chunk_sizes=None, pause=0.05):
     """Raw socket PUT: headers, pause, body in odd-sized writes.
     Forces early dispatch with a partial entity on any adapter
-    that dispatches before the body completes."""
+    that dispatches before the body completes. chunk_sizes, when
+    given, is the exact write-size sequence (the randomized phase
+    draws it from the seeded PRNG)."""
     head = (f"PUT {path} HTTP/1.1\r\nHost: 127.0.0.1\r\n"
             f"Content-Length: {len(body)}\r\nConnection: close\r\n\r\n").encode()
     s = socket.create_connection(("127.0.0.1", port), timeout=30)
     try:
         s.sendall(head)
-        time.sleep(0.05)
-        for i in range(0, len(body), 997):
-            s.sendall(body[i:i + 997])
+        time.sleep(pause)
+        off = 0
+        sizes = iter(chunk_sizes) if chunk_sizes is not None else None
+        while off < len(body):
+            step = next(sizes, 997) if sizes is not None else 997
+            if step <= 0:
+                step = 997
+            s.sendall(body[off:off + step])
+            off += step
         out = b""
         while True:
             d = s.recv(65536)
@@ -107,6 +169,80 @@ def raw_dribble_put(port, path, body):
         return out
     finally:
         s.close()
+
+
+def randomized_phase(name, port, seed):
+    """Seeded random differential phase: sizes, framings, chunk
+    draws and write fragmentation from one PRNG stream. The
+    oracle is unchanged (GET bytes must equal PUT bytes); the
+    seed plus per-case parameters are printed on failure so any
+    hit reproduces exactly. FRAMING_ITERATIONS (default 40) and
+    FRAMING_SEED override the budget/seed."""
+    rng = random.Random(seed)
+    iters = int(os.environ.get("FRAMING_ITERATIONS", "40"))
+    print(f"  randomized: seed={seed} iterations={iters}")
+    for it in range(iters):
+        # Size: bias small (boundary hunting), tail to 300000.
+        r = rng.random()
+        if r < 0.4:
+            n = rng.randint(0, 20000)
+        elif r < 0.8:
+            n = rng.randint(20001, 70000)
+        else:
+            n = rng.randint(70001, 300000)
+        body = payload(n)
+        mode = rng.choice(["cl", "expect", "chunked", "chunked-rand", "raw"])
+        label = f"{name} rand#{it} mode={mode} len={n} seed={seed}"
+        st = st2 = -1
+        got = b""
+        detail = ""
+        try:
+            if mode in ("cl", "expect"):
+                st, _ = request(port, "PUT", "/rand.bin", body, framing=mode)
+            elif mode == "chunked":
+                st, _ = request(port, "PUT", "/rand.bin", body, framing="chunked")
+            elif mode == "chunked-rand":
+                step = rng.choice([1, 3, 17, 257, 4096, 16384, 65536])
+                if step == 1 and n > 16000:
+                    # picohttpparser's chunked decoder rejects bodies
+                    # whose framing overhead reaches 100 KiB while
+                    # decoded data is under 25% of bytes read; 1-byte
+                    # chunks run 5:1 overhead, tripping it past
+                    # ~20 KiB. No real client chunks at 1 byte; cap
+                    # the size so this mode stays in legitimate
+                    # client territory (the fixed 20000-byte dribble
+                    # case below sits just under the same bound).
+                    n = 16000
+                    body = payload(n)
+                c = _conn(port)
+                c.putrequest("PUT", "/rand.bin")
+                c.putheader("Transfer-Encoding", "chunked")
+                c.endheaders()
+                for i in range(0, n, step):
+                    ch = body[i:i + step]
+                    c.send(b"%X\r\n" % len(ch) + ch + b"\r\n")
+                c.send(b"0\r\n\r\n")
+                resp = c.getresponse()
+                resp.read()
+                st = resp.status
+                detail = f"chunkstep={step}"
+            else:  # raw dribble with drawn write sizes
+                sizes = []
+                left = n
+                while left > 0:
+                    s = rng.choice([1, 2, 7, 64, 999, 4093, 16381, 65535])
+                    sizes.append(s)
+                    left -= s
+                pause = rng.choice([0.0, 0.0, 0.001, 0.02])
+                resp = raw_dribble_put(port, "/rand.bin", body, sizes, pause)
+                st = 201 if b" 201 " in resp else (204 if b" 204 " in resp else -1)
+                detail = f"writes={len(sizes)} pause={pause}"
+            st2, got = request(port, "GET", "/rand.bin")
+        except Exception as e:  # connection reset etc. is a failure, recorded
+            _drop_conn(port)
+            detail += f" exc={type(e).__name__}:{e}"
+        check(label, st in (201, 204) and st2 == 200 and got == body,
+              f"(PUT {st} GET {st2} stored {len(got)} {detail})")
 
 
 def run_adapter(name, bindir, workdir):
@@ -130,12 +266,11 @@ def run_adapter(name, bindir, workdir):
     try:
         up = False
         for _ in range(200):
-            try:
-                st, _ = request(port, "PROPFIND", "/", b"", {"Depth": "0"})
-                up = st in (207, 401)
+            st, _ = request(port, "PROPFIND", "/", b"", {"Depth": "0"})
+            if st in (207, 401):
+                up = True
                 break
-            except OSError:
-                time.sleep(0.05)
+            time.sleep(0.05)
         check(f"{name} starts", up)
         if not up:
             return
@@ -198,6 +333,11 @@ def run_adapter(name, bindir, workdir):
         check(f"{name} PUT calendar-object len={len(ics)}",
               st in (201, 204) and st2 in (201, 204) and got == ics,
               f"(MKCALENDAR {st} PUT {st2} GET {st3} stored {len(got)})")
+        close_conns()
+
+        seed = int(os.environ.get("FRAMING_SEED",
+                                  "20261221" if name == "standalone" else "20261222"))
+        randomized_phase(name, port, seed)
     finally:
         proc.send_signal(signal.SIGTERM)
         try:

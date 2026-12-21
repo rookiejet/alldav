@@ -299,6 +299,14 @@ list (gate exclusions included, since they are also targets).
   and multi-level-implicit-pointer-conversion (49 idiomatic realloc
   growth assignments left uncast by design). Revisit only if a real
   hit appears in one of these families.
+- **Property-based testing adoption.** Drafted 2026-12-21 in
+  `docs/property-testing.md`: seeded randomized differential
+  phases first (framing landed 2026-12-21; descriptor-stability
+  check next), then a Hypothesis pilot on the framing property,
+  then a filesystem state-model property. Hegel (the Hypothesis
+  authors' universal engine, C ABI plus Python/C++ frontends,
+  beta at 0.x) is the candidate cross-language engine if the
+  pilot pays off; revisit yearly. Not scheduled.
 
 ## Deployment and Phase 6 (individually gated)
 

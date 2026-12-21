@@ -1,0 +1,140 @@
+# Property-based testing: fit review and proposal
+
+Status: proposal, not scheduled. Written 2026-12-21 after the framing
+truncation incident (see the `framing` gate stage).
+
+## Why this review exists
+
+Two defects shipped in late 2026 that the existing suites did not
+catch, and a third was found by the new randomized framing phase:
+
+1. The h2o adapter silently truncated streamed PUT bodies larger
+   than one read chunk (a 161494-byte database was stored as 16384
+   bytes). The litmus `largefile` suite covers a 2 GiB PUT but runs
+   only under `--extended`; every default-gate body was smaller
+   than one socket read.
+2. The h2o file-response generator leaked one descriptor per GET
+   (the descriptor was moved out of the response and never closed).
+   Nothing in the gate counts open descriptors, and the leak only
+   bites after roughly ten thousand GETs.
+3. A buffer-refill edge in the standalone chunked decoder dropped
+   connections at exact buffer boundaries (found by the seeded
+   randomized framing phase within minutes of its first run).
+
+Common shape: the property that would have caught each one is a
+simple universal statement ("a 2xx PUT stores exactly the bytes
+sent, for every size and every fragmentation"; "descriptor count
+is unchanged after N requests"), but the suites pinned fixed
+examples near the happy path instead. Crash-oracle fuzzing cannot
+see any of the three: each failure is a wrong outcome under a
+success status, not a crash.
+
+## Candidate properties, ranked by expected value
+
+HTTP surface (both adapters, Python harness in
+`tests/interop/`):
+
+- **Framing invariance** (done in seeded form): for all bodies,
+  sizes, framings (Content-Length, Expect, chunked with drawn
+  chunk sizes, raw write fragmentation), PUT then GET returns the
+  sent bytes. The seeded randomized phase in
+  `tests/interop/framing_matrix.py` is exactly this property with
+  a hand-rolled PRNG. Full property-based generation would add
+  shrinking (a failing draw reduces to a minimal size/fragment
+  pattern) and an example database across runs.
+- **Descriptor stability**: after k requests of each shape, the
+  server process holds no more descriptors than after warmup.
+  Cheap to state, would have caught defect 2 on day one. Needs a
+  Linux-specific `/proc` probe or an `lsof`-free approximation
+  (count via `ls /proc` in the harness; skip on FreeBSD, where a
+  `kqueue`-less equivalent is awkward, or use `procstat`).
+- **Method/state model properties**: a small state machine over
+  MKCOL/PUT/GET/DELETE/MOVE/COPY/LOCK/UNLOCK against a model
+  filesystem, checking status classes and final tree contents.
+  This is the largest new surface: it tests the core dispatch,
+  store routing, and lock semantics together, in the Hypothesys
+  `stateful` style. Higher setup cost, higher discovery value.
+
+Core/store level (C unit harness):
+
+- **Path normalization round-trips**: for all generated paths,
+  normalize is idempotent and never escapes the root.
+- **XML write/read round-trips**: generated property sets survive
+  serialize/parse; generated ill-formed inputs never crash (the
+  existing libFuzzer harness covers crashes; the round-trip half
+  is the untested direction).
+- **Store routing**: combined-store route decisions on generated
+  paths agree with a simple reference predicate (the reserved-name
+  collision work makes this one timely).
+
+## Tooling options considered
+
+### Hand-rolled seeded random (current framing phase)
+
+What we have now: a `random.Random(seed)` stream drives sizes,
+framings, chunk draws, and write fragmentation; failures print
+seed and parameters and reproduce exactly. Cost: zero new
+dependencies, already in the gate, deterministic in CI. Limits:
+no shrinking (a failure hands you a 288564-byte case), no
+cross-run memory (each run is the same draws), and generator
+design is manual. For a single narrow property this is honestly
+sufficient, and it found a real bug on its first run.
+
+### Hypothesis (Python)
+
+The mature option for the Python harnesses. Draw-based
+generation, shrinking, example database, and a stateful-testing
+API all exist today; nc-matrix and the framing matrix are already
+Python. Costs: a new dev dependency in the gate environment
+(pinned, vendored into the tester venv pattern), and properties
+live next to the HTTP harness rather than in the C tree. FreeBSD
+CI would need the package available from ports or pip in the
+test venv; that is a packaging question, not a blocker.
+
+### Hegel (hegeldev/hegel)
+
+The Hypothesis authors' universal engine: one Rust engine
+(`libhegel`) behind a C ABI, with frontends for Python, Rust,
+**C++ (CMake/FetchContent)**, Go, TypeScript, Java, C#, and
+OCaml. For this codebase that is attractive in a specific way:
+the same engine could drive properties at the HTTP level (Python
+frontend) and, later, in the C test tree through the C ABI or the
+C++ frontend, without maintaining two shrinkers. Hegel is
+explicitly designed for larger, stateful, inline-draw tests,
+which matches the filesystem-model property above better than
+Hypothesis's classic style.
+
+Risks, stated plainly: Hegel is beta software at 0.x with a
+breaking C ABI and fast-moving releases (the docs say so).
+Adopting it in the gate today means coupling CI to a moving
+target, plus a Rust-built engine binary fetched or vendored for
+Linux and FreeBSD. The maturity of Hypothesis is the
+counterweight: it has a decade of shrinker edge cases behind it.
+
+## Recommendation
+
+Phased, cheapest value first:
+
+1. **Now (done):** seeded randomized differential phases in the
+   existing Python harnesses, per property, inside the default
+   gate. Framing landed 2026-12-21. Add the descriptor-stability
+   check to the framing stage next (small, targeted).
+2. **Next:** one Hypothesis pilot on the framing property:
+   replace the hand-rolled draws with `@given` strategies for
+   size, chunking, and write fragmentation, keep the same
+   oracle, run it in the gate. Success criteria: it finds
+   anything the seeded phase missed within a fixed case budget,
+   and the FreeBSD gate stays green with the dependency pinned
+   in the test venv. This is a two-hour experiment that prices
+   Hypothesis for this repo concretely.
+3. **Later, if the pilot pays off:** the filesystem state-model
+   property (Hypothesis stateful or Hegel, decided by then) and
+   the C-level round-trip properties. Re-evaluate Hegel at that
+   point: if its C++ frontend or C ABI has stabilized and the
+   stateful API is as good as advertised, prefer it for the
+   cross-language engine; otherwise Hypothesis end to end and
+   revisit Hegel yearly.
+
+What not to do: adopt Hegel (or anything) as gate infrastructure
+before step 2 prices the simpler option. The framing incident
+argues for breadth of properties, not for a particular engine.
