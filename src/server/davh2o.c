@@ -1904,6 +1904,15 @@ static int dav_on_req(h2o_handler_t *self, h2o_req_t *req) {
         char *value = h2o_strdup(&req->pool, hd->value.base, hd->value.len).base;
         dav_request_set_header(&dreq, name, value);
     }
+    /* h2o consumes Host/:authority into req->authority instead of
+     * leaving it in headers.entries; the discovery redirects and
+     * login-flow URLs are built from the Host header downstream,
+     * so stamp it back when the copy produced none. */
+    if (req->authority.base && req->authority.len > 0 && !dav_request_header(&dreq, "Host")) {
+        char *hv = h2o_strdup(&req->pool, req->authority.base, req->authority.len).base;
+        if (hv)
+            dav_request_set_header(&dreq, "Host", hv);
+    }
     /* Streaming decision (DESIGN Sec. 4): PUTs under the handoff
      * spool to a temp file instead of RAM. Requires the protocol
      * layer to have dispatched early (req->proceed_req set, body

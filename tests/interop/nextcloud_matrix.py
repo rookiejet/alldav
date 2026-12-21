@@ -519,6 +519,13 @@ def run_adapter(label, binary, port, workdir):
               f"{p} init poll endpoint (got {poll_info.get('endpoint')!r})")
         check("/index.php/login/v2/flow/" in login_url,
               f"{p} init login URL names a flow (got {login_url!r})")
+        # the login URL is absolute (scheme://host from the request
+        # authority; the h2o adapter stamps it from req->authority
+        # since h2o consumes the Host header out of band)
+        check(login_url.startswith(f"http://127.0.0.1:{port}/index.php/login/v2/flow/"),
+              f"{p} init login URL is absolute (got {login_url!r})")
+        check(str(poll_info.get("endpoint", "")).startswith(f"http://127.0.0.1:{port}/"),
+              f"{p} init poll endpoint is absolute (got {poll_info.get('endpoint')!r})")
         login_token = login_url.rsplit("/", 1)[-1] if login_url else ""
         check(len(login_token) == 128, f"{p} login token len 128 (got {len(login_token)})")
         # pending poll (desktop form shape) -> 404 []
