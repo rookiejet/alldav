@@ -307,7 +307,7 @@ int main(int argc, char **argv) {
                 ad_config_free(cfg);
                 return 1;
             }
-            opts.apppw_store_dir = sd;
+            opts.app_password_dir = sd;
         }
 #ifdef ALLDAV_HAVE_LIBCRYPTO
         /* Login-flow grants mint into the app-password store
@@ -315,7 +315,7 @@ int main(int argc, char **argv) {
          * itself is disabled (test deployments); production
          * sets enabled = yes and verifies against the same store. */
         if (sd && sd[0])
-            opts.nc_options.app_passwords_dir = sd;
+            opts.nc_options.app_password_dir = sd;
 #endif
     }
 #endif

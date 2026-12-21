@@ -70,7 +70,7 @@ static void sfx_restore_as(struct rlimit *save) { CHECK(setrlimit(RLIMIT_AS, sav
 #endif
 
 int main(void) {
-    char dir[] = "/tmp/alldav-apppw-test-XXXXXX";
+    char dir[] = "/tmp/alldav-app_password-test-XXXXXX";
     CHECK(mkdtemp(dir) != NULL);
 
     /* generate: shape + randomness */
@@ -102,58 +102,58 @@ int main(void) {
 
     /* store: add two credentials, verify, list, revoke */
     char *id1 = NULL, *id2 = NULL;
-    CHECK(ad_apppw_add(dir, "alice", "nextcloud-desktop", pw1, &id1) == AD_AUTH_OK);
+    CHECK(ad_app_password_add(dir, "alice", "nextcloud-desktop", pw1, &id1) == AD_AUTH_OK);
     CHECK(id1 && strlen(id1) == 16);
-    CHECK(ad_apppw_add(dir, "alice", "phone", pw2, &id2) == AD_AUTH_OK);
+    CHECK(ad_app_password_add(dir, "alice", "phone", pw2, &id2) == AD_AUTH_OK);
     CHECK(id2 && strcmp(id1, id2) != 0);
 
     /* store file must be 0600 */
     char path[512];
-    snprintf(path, sizeof(path), "%s/alice.apppw", dir);
+    snprintf(path, sizeof(path), "%s/alice.app_password", dir);
     struct stat st;
     CHECK(stat(path, &st) == 0);
     CHECK((st.st_mode & 0777) == 0600);
 
-    CHECK(ad_apppw_verify_user(dir, "alice", pw1) == AD_AUTH_OK);
-    CHECK(ad_apppw_verify_user(dir, "alice", pw2) == AD_AUTH_OK);
-    CHECK(ad_apppw_verify_user(dir, "alice", "wrong") == AD_AUTH_ERR_NOTFOUND);
-    CHECK(ad_apppw_verify_user(dir, "mallory", pw1) == AD_AUTH_ERR_NOTFOUND);
-    CHECK(ad_apppw_verify_user(dir, "alice", "") == AD_AUTH_ERR_NOTFOUND);
+    CHECK(ad_app_password_verify_user(dir, "alice", pw1) == AD_AUTH_OK);
+    CHECK(ad_app_password_verify_user(dir, "alice", pw2) == AD_AUTH_OK);
+    CHECK(ad_app_password_verify_user(dir, "alice", "wrong") == AD_AUTH_ERR_NOTFOUND);
+    CHECK(ad_app_password_verify_user(dir, "mallory", pw1) == AD_AUTH_ERR_NOTFOUND);
+    CHECK(ad_app_password_verify_user(dir, "alice", "") == AD_AUTH_ERR_NOTFOUND);
 
-    ad_apppw_entry_t *entries = NULL;
+    ad_app_password_entry_t *entries = NULL;
     size_t n = 0;
-    CHECK(ad_apppw_list(dir, "alice", &entries, &n) == AD_AUTH_OK);
+    CHECK(ad_app_password_list(dir, "alice", &entries, &n) == AD_AUTH_OK);
     CHECK(n == 2);
     CHECK(entries[0].last_used > 0); /* stamped by successful verify */
-    ad_apppw_entries_free(entries, n);
+    ad_app_password_entries_free(entries, n);
     entries = NULL;
     n = 0;
-    CHECK(ad_apppw_list(dir, "nobody", &entries, &n) == AD_AUTH_OK);
+    CHECK(ad_app_password_list(dir, "nobody", &entries, &n) == AD_AUTH_OK);
     CHECK(n == 0 && entries == NULL);
 
-    CHECK(ad_apppw_revoke(dir, "alice", id1) == AD_AUTH_OK);
-    CHECK(ad_apppw_verify_user(dir, "alice", pw1) == AD_AUTH_ERR_NOTFOUND);
-    CHECK(ad_apppw_verify_user(dir, "alice", pw2) == AD_AUTH_OK);
-    CHECK(ad_apppw_revoke(dir, "alice", id1) == AD_AUTH_ERR_NOTFOUND);
-    CHECK(ad_apppw_revoke(dir, "alice", "deadbeefdeadbeef") == AD_AUTH_ERR_NOTFOUND);
-    CHECK(ad_apppw_list(dir, "alice", &entries, &n) == AD_AUTH_OK);
+    CHECK(ad_app_password_revoke(dir, "alice", id1) == AD_AUTH_OK);
+    CHECK(ad_app_password_verify_user(dir, "alice", pw1) == AD_AUTH_ERR_NOTFOUND);
+    CHECK(ad_app_password_verify_user(dir, "alice", pw2) == AD_AUTH_OK);
+    CHECK(ad_app_password_revoke(dir, "alice", id1) == AD_AUTH_ERR_NOTFOUND);
+    CHECK(ad_app_password_revoke(dir, "alice", "deadbeefdeadbeef") == AD_AUTH_ERR_NOTFOUND);
+    CHECK(ad_app_password_list(dir, "alice", &entries, &n) == AD_AUTH_OK);
     CHECK(n == 1 && strcmp(entries[0].id, id2) == 0);
-    ad_apppw_entries_free(entries, n);
+    ad_app_password_entries_free(entries, n);
 
     /* invalid inputs */
     char *idx = NULL;
-    CHECK(ad_apppw_add(dir, "../escape", "x", pw1, &idx) == AD_AUTH_ERR_INVALID);
-    CHECK(ad_apppw_add(dir, "a/b", "x", pw1, &idx) == AD_AUTH_ERR_INVALID);
-    CHECK(ad_apppw_add(dir, ".hidden", "x", pw1, &idx) == AD_AUTH_ERR_INVALID);
-    CHECK(ad_apppw_add(dir, "bob", "bad\tlabel", pw1, &idx) == AD_AUTH_ERR_INVALID);
-    CHECK(ad_apppw_add(dir, "bob", "", pw1, &idx) == AD_AUTH_ERR_INVALID);
-    CHECK(ad_apppw_verify_user(dir, "../etc", pw1) == AD_AUTH_ERR_INVALID);
+    CHECK(ad_app_password_add(dir, "../escape", "x", pw1, &idx) == AD_AUTH_ERR_INVALID);
+    CHECK(ad_app_password_add(dir, "a/b", "x", pw1, &idx) == AD_AUTH_ERR_INVALID);
+    CHECK(ad_app_password_add(dir, ".hidden", "x", pw1, &idx) == AD_AUTH_ERR_INVALID);
+    CHECK(ad_app_password_add(dir, "bob", "bad\tlabel", pw1, &idx) == AD_AUTH_ERR_INVALID);
+    CHECK(ad_app_password_add(dir, "bob", "", pw1, &idx) == AD_AUTH_ERR_INVALID);
+    CHECK(ad_app_password_verify_user(dir, "../etc", pw1) == AD_AUTH_ERR_INVALID);
 
     /* corrupt store: malformed lines are skipped, valid lines still
        verify; a truncated final line does not break the load */
     {
         char cpath[512];
-        snprintf(cpath, sizeof(cpath), "%s/carol.apppw", dir);
+        snprintf(cpath, sizeof(cpath), "%s/carol.app_password", dir);
         FILE *f = fopen(cpath, "w");
         CHECK(f != NULL);
         fputs("garbage-no-tabs\n", f);
@@ -166,22 +166,22 @@ int main(void) {
         /* truncated tail without trailing newline */
         fputs("truncated-line-no-newline", f);
         fclose(f);
-        CHECK(ad_apppw_verify_user(dir, "carol", pw2) == AD_AUTH_OK);
-        CHECK(ad_apppw_verify_user(dir, "carol", pw1) == AD_AUTH_ERR_NOTFOUND);
-        ad_apppw_entry_t *ce = NULL;
+        CHECK(ad_app_password_verify_user(dir, "carol", pw2) == AD_AUTH_OK);
+        CHECK(ad_app_password_verify_user(dir, "carol", pw1) == AD_AUTH_ERR_NOTFOUND);
+        ad_app_password_entry_t *ce = NULL;
         size_t cn = 0;
-        CHECK(ad_apppw_list(dir, "carol", &ce, &cn) == AD_AUTH_OK);
+        CHECK(ad_app_password_list(dir, "carol", &ce, &cn) == AD_AUTH_OK);
         CHECK(cn == 1 && strcmp(ce[0].id, "0123456789abcdef") == 0);
         CHECK(ce[0].created == 1700000000);
-        ad_apppw_entries_free(ce, cn);
-        CHECK(ad_apppw_revoke(dir, "carol", "0123456789abcdef") == AD_AUTH_OK);
-        CHECK(ad_apppw_verify_user(dir, "carol", pw2) == AD_AUTH_ERR_NOTFOUND);
+        ad_app_password_entries_free(ce, cn);
+        CHECK(ad_app_password_revoke(dir, "carol", "0123456789abcdef") == AD_AUTH_OK);
+        CHECK(ad_app_password_verify_user(dir, "carol", pw2) == AD_AUTH_ERR_NOTFOUND);
         /* garbage hash field never verifies */
         f = fopen(cpath, "w");
         CHECK(f != NULL);
         fputs("aaaaaaaaaaaaaaaa\tbadhash\tnot-an-argon2-hash\t1\t0\n", f);
         fclose(f);
-        CHECK(ad_apppw_verify_user(dir, "carol", pw2) == AD_AUTH_ERR_NOTFOUND);
+        CHECK(ad_app_password_verify_user(dir, "carol", pw2) == AD_AUTH_ERR_NOTFOUND);
         unlink(cpath);
     }
 
@@ -202,44 +202,44 @@ int main(void) {
 
         /* user/label validation across the store API */
         char *idx2 = NULL;
-        ad_apppw_entry_t *le = NULL;
+        ad_app_password_entry_t *le = NULL;
         size_t ln = 0;
-        CHECK(ad_apppw_add(NULL, "alice", "x", pw1, &idx2) == AD_AUTH_ERR_INVALID);
-        CHECK(ad_apppw_add(dir, "alice", "x", NULL, &idx2) == AD_AUTH_ERR_INVALID);
-        CHECK(ad_apppw_add(dir, "alice", "x", pw1, NULL) == AD_AUTH_ERR_INVALID);
-        CHECK(ad_apppw_add(dir, NULL, "x", pw1, &idx2) == AD_AUTH_ERR_INVALID);
-        CHECK(ad_apppw_add(dir, "", "x", pw1, &idx2) == AD_AUTH_ERR_INVALID);
-        CHECK(ad_apppw_add(dir, "alice", NULL, pw1, &idx2) == AD_AUTH_ERR_INVALID);
-        CHECK(ad_apppw_add(dir, "alice", "bad\nlabel", pw1, &idx2) == AD_AUTH_ERR_INVALID);
-        CHECK(ad_apppw_add(dir, "alice", "bad\rlabel", pw1, &idx2) == AD_AUTH_ERR_INVALID);
-        CHECK(ad_apppw_add(dir, "alice",
-                           "bad\xff"
-                           "label",
-                           pw1, &idx2) == AD_AUTH_ERR_INVALID);
+        CHECK(ad_app_password_add(NULL, "alice", "x", pw1, &idx2) == AD_AUTH_ERR_INVALID);
+        CHECK(ad_app_password_add(dir, "alice", "x", NULL, &idx2) == AD_AUTH_ERR_INVALID);
+        CHECK(ad_app_password_add(dir, "alice", "x", pw1, NULL) == AD_AUTH_ERR_INVALID);
+        CHECK(ad_app_password_add(dir, NULL, "x", pw1, &idx2) == AD_AUTH_ERR_INVALID);
+        CHECK(ad_app_password_add(dir, "", "x", pw1, &idx2) == AD_AUTH_ERR_INVALID);
+        CHECK(ad_app_password_add(dir, "alice", NULL, pw1, &idx2) == AD_AUTH_ERR_INVALID);
+        CHECK(ad_app_password_add(dir, "alice", "bad\nlabel", pw1, &idx2) == AD_AUTH_ERR_INVALID);
+        CHECK(ad_app_password_add(dir, "alice", "bad\rlabel", pw1, &idx2) == AD_AUTH_ERR_INVALID);
+        CHECK(ad_app_password_add(dir, "alice",
+                                  "bad\xff"
+                                  "label",
+                                  pw1, &idx2) == AD_AUTH_ERR_INVALID);
         {
             char longuser[200];
             memset(longuser, 'a', sizeof(longuser) - 1);
             longuser[sizeof(longuser) - 1] = '\0';
-            CHECK(ad_apppw_add(dir, longuser, "x", pw1, &idx2) == AD_AUTH_ERR_INVALID);
+            CHECK(ad_app_password_add(dir, longuser, "x", pw1, &idx2) == AD_AUTH_ERR_INVALID);
             char longlabel[200];
             memset(longlabel, 'b', sizeof(longlabel) - 1);
             longlabel[sizeof(longlabel) - 1] = '\0';
-            CHECK(ad_apppw_add(dir, "alice", longlabel, pw1, &idx2) == AD_AUTH_ERR_INVALID);
+            CHECK(ad_app_password_add(dir, "alice", longlabel, pw1, &idx2) == AD_AUTH_ERR_INVALID);
         }
-        CHECK(ad_apppw_list(NULL, "alice", &le, &ln) == AD_AUTH_ERR_INVALID);
-        CHECK(ad_apppw_list(dir, NULL, &le, &ln) == AD_AUTH_ERR_INVALID);
-        CHECK(ad_apppw_list(dir, "alice", NULL, &ln) == AD_AUTH_ERR_INVALID);
-        CHECK(ad_apppw_list(dir, "alice", &le, NULL) == AD_AUTH_ERR_INVALID);
-        CHECK(ad_apppw_list(dir, "../x", &le, &ln) == AD_AUTH_ERR_INVALID);
-        CHECK(ad_apppw_revoke(NULL, "alice", "x") == AD_AUTH_ERR_INVALID);
-        CHECK(ad_apppw_revoke(dir, NULL, "x") == AD_AUTH_ERR_INVALID);
-        CHECK(ad_apppw_revoke(dir, "alice", NULL) == AD_AUTH_ERR_INVALID);
-        CHECK(ad_apppw_revoke(dir, "ghostuser", "someid1234567890") == AD_AUTH_ERR_NOTFOUND);
-        CHECK(ad_apppw_verify_user(NULL, "alice", pw1) == AD_AUTH_ERR_INVALID);
-        CHECK(ad_apppw_verify_user(dir, "alice", NULL) == AD_AUTH_ERR_INVALID);
-        CHECK(ad_apppw_verify_user(dir, NULL, pw1) == AD_AUTH_ERR_INVALID);
-        ad_apppw_entries_free(NULL, 0);
-        ad_apppw_entries_free(NULL, 3);
+        CHECK(ad_app_password_list(NULL, "alice", &le, &ln) == AD_AUTH_ERR_INVALID);
+        CHECK(ad_app_password_list(dir, NULL, &le, &ln) == AD_AUTH_ERR_INVALID);
+        CHECK(ad_app_password_list(dir, "alice", NULL, &ln) == AD_AUTH_ERR_INVALID);
+        CHECK(ad_app_password_list(dir, "alice", &le, NULL) == AD_AUTH_ERR_INVALID);
+        CHECK(ad_app_password_list(dir, "../x", &le, &ln) == AD_AUTH_ERR_INVALID);
+        CHECK(ad_app_password_revoke(NULL, "alice", "x") == AD_AUTH_ERR_INVALID);
+        CHECK(ad_app_password_revoke(dir, NULL, "x") == AD_AUTH_ERR_INVALID);
+        CHECK(ad_app_password_revoke(dir, "alice", NULL) == AD_AUTH_ERR_INVALID);
+        CHECK(ad_app_password_revoke(dir, "ghostuser", "someid1234567890") == AD_AUTH_ERR_NOTFOUND);
+        CHECK(ad_app_password_verify_user(NULL, "alice", pw1) == AD_AUTH_ERR_INVALID);
+        CHECK(ad_app_password_verify_user(dir, "alice", NULL) == AD_AUTH_ERR_INVALID);
+        CHECK(ad_app_password_verify_user(dir, NULL, pw1) == AD_AUTH_ERR_INVALID);
+        ad_app_password_entries_free(NULL, 0);
+        ad_app_password_entries_free(NULL, 3);
 
         /* ensure_dir: store path is an existing regular file */
         {
@@ -248,7 +248,7 @@ int main(void) {
             FILE *f = fopen(fp, "w");
             CHECK(f != NULL);
             fclose(f);
-            CHECK(ad_apppw_add(fp, "alice", "x", pw1, &idx2) == AD_AUTH_ERR_IO);
+            CHECK(ad_app_password_add(fp, "alice", "x", pw1, &idx2) == AD_AUTH_ERR_IO);
             unlink(fp);
         }
         /* ensure_dir: nested creation under a read-only parent
@@ -259,9 +259,9 @@ int main(void) {
             CHECK(mkdir(ro, 0755) == 0);
             CHECK(chmod(ro, 0555) == 0);
             snprintf(sub, sizeof(sub), "%s/sub", ro);
-            CHECK(ad_apppw_add(sub, "alice", "x", pw1, &idx2) == AD_AUTH_ERR_IO);
+            CHECK(ad_app_password_add(sub, "alice", "x", pw1, &idx2) == AD_AUTH_ERR_IO);
             snprintf(sub, sizeof(sub), "%s/a/b", ro);
-            CHECK(ad_apppw_add(sub, "alice", "x", pw1, &idx2) == AD_AUTH_ERR_IO);
+            CHECK(ad_app_password_add(sub, "alice", "x", pw1, &idx2) == AD_AUTH_ERR_IO);
             CHECK(chmod(ro, 0755) == 0);
         }
         /* ensure_dir: over-long store_dir */
@@ -270,80 +270,80 @@ int main(void) {
             snprintf(longdir, sizeof(longdir), "%s", dir);
             while (strlen(longdir) < 1030)
                 strncat(longdir, "/aa", sizeof(longdir) - strlen(longdir) - 1);
-            CHECK(ad_apppw_add(longdir, "alice", "x", pw1, &idx2) == AD_AUTH_ERR_IO);
+            CHECK(ad_app_password_add(longdir, "alice", "x", pw1, &idx2) == AD_AUTH_ERR_IO);
         }
         /* unreadable store file: fopen fails -> IO on every op;
            read-only store dir: save fails on add/revoke/verify
            (both skipped as root) */
         if (geteuid() != 0) {
             char *uidx = NULL;
-            CHECK(ad_apppw_add(dir, "dave", "phone", pw2, &uidx) == AD_AUTH_OK);
+            CHECK(ad_app_password_add(dir, "dave", "phone", pw2, &uidx) == AD_AUTH_OK);
             char fp[512];
-            snprintf(fp, sizeof(fp), "%s/dave.apppw", dir);
+            snprintf(fp, sizeof(fp), "%s/dave.app_password", dir);
             CHECK(chmod(fp, 0000) == 0);
-            CHECK(ad_apppw_list(dir, "dave", &le, &ln) == AD_AUTH_ERR_IO);
-            CHECK(ad_apppw_add(dir, "dave", "two", pw2, &idx2) == AD_AUTH_ERR_IO);
-            CHECK(ad_apppw_revoke(dir, "dave", uidx) == AD_AUTH_ERR_IO);
-            CHECK(ad_apppw_verify_user(dir, "dave", pw2) == AD_AUTH_ERR_IO);
+            CHECK(ad_app_password_list(dir, "dave", &le, &ln) == AD_AUTH_ERR_IO);
+            CHECK(ad_app_password_add(dir, "dave", "two", pw2, &idx2) == AD_AUTH_ERR_IO);
+            CHECK(ad_app_password_revoke(dir, "dave", uidx) == AD_AUTH_ERR_IO);
+            CHECK(ad_app_password_verify_user(dir, "dave", pw2) == AD_AUTH_ERR_IO);
             CHECK(chmod(fp, 0644) == 0);
             /* read-only store dir: save fails on add/revoke/verify */
             char *uidx2 = NULL;
-            CHECK(ad_apppw_add(dir, "dave", "second", pw1, &uidx2) == AD_AUTH_OK);
+            CHECK(ad_app_password_add(dir, "dave", "second", pw1, &uidx2) == AD_AUTH_OK);
             CHECK(chmod(dir, 0555) == 0);
-            CHECK(ad_apppw_add(dir, "dave", "third", pw1, &idx2) == AD_AUTH_ERR_IO);
-            CHECK(ad_apppw_revoke(dir, "dave", uidx2) == AD_AUTH_ERR_IO);
+            CHECK(ad_app_password_add(dir, "dave", "third", pw1, &idx2) == AD_AUTH_ERR_IO);
+            CHECK(ad_app_password_revoke(dir, "dave", uidx2) == AD_AUTH_ERR_IO);
             /* the revoked entry survives the failed save */
-            CHECK(ad_apppw_list(dir, "dave", &le, &ln) == AD_AUTH_OK && ln == 2);
-            ad_apppw_entries_free(le, ln);
+            CHECK(ad_app_password_list(dir, "dave", &le, &ln) == AD_AUTH_OK && ln == 2);
+            ad_app_password_entries_free(le, ln);
             le = NULL;
             ln = 0;
-            CHECK(ad_apppw_verify_user(dir, "dave", pw2) == AD_AUTH_ERR_IO);
+            CHECK(ad_app_password_verify_user(dir, "dave", pw2) == AD_AUTH_ERR_IO);
             CHECK(chmod(dir, 0755) == 0);
-            CHECK(ad_apppw_verify_user(dir, "dave", pw2) == AD_AUTH_OK);
+            CHECK(ad_app_password_verify_user(dir, "dave", pw2) == AD_AUTH_OK);
             free(uidx);
             free(uidx2);
         }
         /* store file is a directory: loads as empty, saves fail in rename */
         {
             char dp[512];
-            snprintf(dp, sizeof(dp), "%s/erin.apppw", dir);
+            snprintf(dp, sizeof(dp), "%s/erin.app_password", dir);
             CHECK(mkdir(dp, 0755) == 0);
-            CHECK(ad_apppw_list(dir, "erin", &le, &ln) == AD_AUTH_OK && ln == 0);
-            ad_apppw_entries_free(le, ln);
+            CHECK(ad_app_password_list(dir, "erin", &le, &ln) == AD_AUTH_OK && ln == 0);
+            ad_app_password_entries_free(le, ln);
             le = NULL;
             ln = 0;
-            CHECK(ad_apppw_verify_user(dir, "erin", pw1) == AD_AUTH_ERR_NOTFOUND);
-            CHECK(ad_apppw_add(dir, "erin", "x", pw1, &idx2) == AD_AUTH_ERR_IO);
+            CHECK(ad_app_password_verify_user(dir, "erin", pw1) == AD_AUTH_ERR_NOTFOUND);
+            CHECK(ad_app_password_add(dir, "erin", "x", pw1, &idx2) == AD_AUTH_ERR_IO);
             CHECK(rmdir(dp) == 0);
         }
         /* empty store file: verifies as not-found, lists empty */
         {
             char fp[512];
-            snprintf(fp, sizeof(fp), "%s/frank.apppw", dir);
+            snprintf(fp, sizeof(fp), "%s/frank.app_password", dir);
             FILE *f = fopen(fp, "w");
             CHECK(f != NULL);
             fclose(f);
-            CHECK(ad_apppw_verify_user(dir, "frank", pw1) == AD_AUTH_ERR_NOTFOUND);
-            CHECK(ad_apppw_list(dir, "frank", &le, &ln) == AD_AUTH_OK && ln == 0);
-            ad_apppw_entries_free(le, ln);
+            CHECK(ad_app_password_verify_user(dir, "frank", pw1) == AD_AUTH_ERR_NOTFOUND);
+            CHECK(ad_app_password_list(dir, "frank", &le, &ln) == AD_AUTH_OK && ln == 0);
+            ad_app_password_entries_free(le, ln);
             le = NULL;
             ln = 0;
-            CHECK(ad_apppw_revoke(dir, "frank", "someid1234567890") == AD_AUTH_ERR_NOTFOUND);
+            CHECK(ad_app_password_revoke(dir, "frank", "someid1234567890") == AD_AUTH_ERR_NOTFOUND);
             unlink(fp);
         }
         /* three-tab line (no last_used field): defaults to zero */
         {
             char fp[512];
-            snprintf(fp, sizeof(fp), "%s/grace.apppw", dir);
+            snprintf(fp, sizeof(fp), "%s/grace.app_password", dir);
             FILE *f = fopen(fp, "w");
             CHECK(f != NULL);
             fputs("idthree1\tlab\tnotahash\t\n", f);
             fputs("idfour00\tlab2\tnotahash\t12345\t678\n", f);
             fclose(f);
-            CHECK(ad_apppw_list(dir, "grace", &le, &ln) == AD_AUTH_OK && ln == 2);
+            CHECK(ad_app_password_list(dir, "grace", &le, &ln) == AD_AUTH_OK && ln == 2);
             CHECK(le[0].created == 0 && le[0].last_used == 0);
             CHECK(le[1].created == 12345 && le[1].last_used == 678);
-            ad_apppw_entries_free(le, ln);
+            ad_app_password_entries_free(le, ln);
             le = NULL;
             ln = 0;
             unlink(fp);
@@ -357,14 +357,14 @@ int main(void) {
             CHECK(setrlimit(RLIMIT_FSIZE, &rl) == 0);
             void (*old_sig)(int) = signal(SIGXFSZ, SIG_IGN);
             char *ridx = NULL;
-            ad_auth_err_t rc = ad_apppw_add(dir, "heidi", "x", pw1, &ridx);
+            ad_auth_err_t rc = ad_app_password_add(dir, "heidi", "x", pw1, &ridx);
             signal(SIGXFSZ, old_sig);
             CHECK(setrlimit(RLIMIT_FSIZE, &save_rl) == 0);
             CHECK(rc == AD_AUTH_ERR_IO);
             CHECK(ridx == NULL);
             /* the half-written temp file was cleaned up by save */
             char tp[600];
-            snprintf(tp, sizeof(tp), "%s/heidi.apppw.tmp%ld", dir, (long)getpid());
+            snprintf(tp, sizeof(tp), "%s/heidi.app_password.tmp%ld", dir, (long)getpid());
             CHECK(access(tp, F_OK) != 0);
         }
         /* over-long store path: save tmp name overflows -> IO */
@@ -373,15 +373,15 @@ int main(void) {
             snprintf(longstore, sizeof(longstore), "%s", dir);
             while (strlen(longstore) < 1005)
                 strncat(longstore, "/aa", sizeof(longstore) - strlen(longstore) - 1);
-            CHECK(ad_apppw_add(longstore, "ivan", "x", pw1, &idx2) == AD_AUTH_ERR_IO);
+            CHECK(ad_app_password_add(longstore, "ivan", "x", pw1, &idx2) == AD_AUTH_ERR_IO);
         }
     }
 
-    /* ---- apppw edge tranche: malformed store lines, save-failure
+    /* ---- app_password edge tranche: malformed store lines, save-failure
        paths, rename failure, argon2 OOM, list calloc failure,
        user_path allocation failures ---- */
     {
-        char edir[] = "/tmp/alldav-apppw-edges-XXXXXX";
+        char edir[] = "/tmp/alldav-app_password-edges-XXXXXX";
         CHECK(mkdtemp(edir) != NULL);
         char epath[1200];
         int wn;
@@ -389,7 +389,7 @@ int main(void) {
 
         /* malformed lines (missing fields) are skipped on load */
         {
-            wn = snprintf(epath, sizeof(epath), "%s/carol.apppw", edir);
+            wn = snprintf(epath, sizeof(epath), "%s/carol.app_password", edir);
             CHECK(wn >= 0 && wn < (int)sizeof(epath));
             FILE *f = fopen(epath, "w");
             CHECK(f != NULL);
@@ -401,22 +401,23 @@ int main(void) {
                   "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\t111\t222\n",
                   f);
             fclose(f);
-            ad_apppw_entry_t *ents = NULL;
+            ad_app_password_entry_t *ents = NULL;
             size_t ne = 0;
-            CHECK(ad_apppw_list(edir, "carol", &ents, &ne) == AD_AUTH_OK);
+            CHECK(ad_app_password_list(edir, "carol", &ents, &ne) == AD_AUTH_OK);
             CHECK(ne == 1 && strcmp(ents[0].id, "goodid") == 0 && ents[0].created == 111 &&
                   ents[0].last_used == 222);
-            ad_apppw_entries_free(ents, ne);
+            ad_app_password_entries_free(ents, ne);
         }
         /* store epath is an empty directory: load sees zero entries,
            the atomic rename onto it then fails */
         {
             char cmd[1400];
-            wn = snprintf(cmd, sizeof(cmd), "mkdir '%s/dave.apppw'", edir);
+            wn = snprintf(cmd, sizeof(cmd), "mkdir '%s/dave.app_password'", edir);
             CHECK(wn >= 0 && wn < (int)sizeof(cmd));
             CHECK(system(cmd) == 0);
             char *id = NULL;
-            CHECK(ad_apppw_add(edir, "dave", "lbl", "password-password", &id) == AD_AUTH_ERR_IO);
+            CHECK(ad_app_password_add(edir, "dave", "lbl", "password-password", &id) ==
+                  AD_AUTH_ERR_IO);
             CHECK(id == NULL);
         }
         /* save failures under RLIMIT_FSIZE: fflush epath (small file)
@@ -428,7 +429,7 @@ int main(void) {
             void (*old_sig)(int) = signal(SIGXFSZ, SIG_IGN);
             /* two entries; revoking one leaves one buffered line whose
                flush at fflush() hits the cap */
-            wn = snprintf(epath, sizeof(epath), "%s/gina.apppw", edir);
+            wn = snprintf(epath, sizeof(epath), "%s/gina.app_password", edir);
             CHECK(wn >= 0 && wn < (int)sizeof(epath));
             {
                 FILE *f = fopen(epath, "w");
@@ -443,11 +444,11 @@ int main(void) {
             }
             rl.rlim_cur = 10;
             CHECK(setrlimit(RLIMIT_FSIZE, &rl) == 0);
-            r = ad_apppw_revoke(edir, "gina", "g1");
+            r = ad_app_password_revoke(edir, "gina", "g1");
             CHECK(r == AD_AUTH_ERR_IO);
             CHECK(setrlimit(RLIMIT_FSIZE, &save_rl) == 0);
             /* many entries: the fprintf loop itself flushes */
-            wn = snprintf(epath, sizeof(epath), "%s/frank.apppw", edir);
+            wn = snprintf(epath, sizeof(epath), "%s/frank.app_password", edir);
             CHECK(wn >= 0 && wn < (int)sizeof(epath));
             {
                 FILE *f = fopen(epath, "w");
@@ -461,7 +462,7 @@ int main(void) {
             }
             rl.rlim_cur = 1024;
             CHECK(setrlimit(RLIMIT_FSIZE, &rl) == 0);
-            r = ad_apppw_revoke(edir, "frank", "id0000");
+            r = ad_app_password_revoke(edir, "frank", "id0000");
             CHECK(setrlimit(RLIMIT_FSIZE, &save_rl) == 0);
             signal(SIGXFSZ, old_sig);
             CHECK(r == AD_AUTH_ERR_IO);
@@ -469,7 +470,7 @@ int main(void) {
 #if defined(__GLIBC__) && !defined(SFX_SANITIZED)
         /* argon2 OOM inside add surfaces as INVALID (hash failure) */
         {
-            wn = snprintf(epath, sizeof(epath), "%s/heidi.apppw", edir);
+            wn = snprintf(epath, sizeof(epath), "%s/heidi.app_password", edir);
             CHECK(wn >= 0 && wn < (int)sizeof(epath));
             {
                 FILE *f = fopen(epath, "w");
@@ -482,14 +483,14 @@ int main(void) {
             struct rlimit save_as;
             char *id = NULL;
             sfx_cap_as(0, &save_as);
-            r = ad_apppw_add(edir, "heidi", "lbl", "some-password", &id);
+            r = ad_app_password_add(edir, "heidi", "lbl", "some-password", &id);
             sfx_restore_as(&save_as);
             CHECK(r == AD_AUTH_ERR_INVALID || r == AD_AUTH_ERR_IO || r == AD_AUTH_ERR_NOMEM);
             free(id);
         }
         /* list: public-array calloc fails after the store loaded */
         {
-            wn = snprintf(epath, sizeof(epath), "%s/hank.apppw", edir);
+            wn = snprintf(epath, sizeof(epath), "%s/hank.app_password", edir);
             CHECK(wn >= 0 && wn < (int)sizeof(epath));
             FILE *f = fopen(epath, "w");
             CHECK(f != NULL);
@@ -497,14 +498,14 @@ int main(void) {
                 fprintf(f, "i%07d\tl\th\t1\t0\n", i);
             fclose(f);
             struct rlimit save_as;
-            ad_apppw_entry_t *ents = NULL;
+            ad_app_password_entry_t *ents = NULL;
             size_t ne = 0;
             sfx_cap_as(210 * 1024 * 1024, &save_as);
-            r = ad_apppw_list(edir, "hank", &ents, &ne);
+            r = ad_app_password_list(edir, "hank", &ents, &ne);
             sfx_restore_as(&save_as);
             CHECK(r == AD_AUTH_ERR_NOMEM || r == AD_AUTH_ERR_IO);
             if (ents)
-                ad_apppw_entries_free(ents, ne);
+                ad_app_password_entries_free(ents, ne);
             CHECK(unlink(epath) == 0);
         }
         /* list: export strdup fails after the store loaded, and
@@ -580,9 +581,9 @@ int main(void) {
             free(keep2[1]);
             if (trial == 0)
                 free(keep2[0]);
-            ad_apppw_entry_t *ents = NULL;
+            ad_app_password_entry_t *ents = NULL;
             size_t ne = 0;
-            r = ad_apppw_list(edir, "heidi", &ents, &ne);
+            r = ad_app_password_list(edir, "heidi", &ents, &ne);
             sfx_restore_as(&save_as);
             /* trial 0 starves the export dup (NOMEM); trial 1
                starves the label load dup, which load_entries
@@ -623,7 +624,7 @@ int main(void) {
             char *id = NULL;
             sfx_cap_as(0, &save_as);
             mallopt(M_MMAP_THRESHOLD, 4096);
-            r = ad_apppw_add(deepstore, "ivan2", "x", "pw", &id);
+            r = ad_app_password_add(deepstore, "ivan2", "x", "pw", &id);
             sfx_restore_as(&save_as);
             CHECK(r == AD_AUTH_ERR_NOMEM);
             free(id);
@@ -638,19 +639,19 @@ int main(void) {
             hugestore[100000] = '\0';
             sfx_cap_as(0, &save_as);
             mallopt(M_MMAP_THRESHOLD, 4096);
-            r = ad_apppw_revoke(hugestore, "ivan2", "someid");
+            r = ad_app_password_revoke(hugestore, "ivan2", "someid");
             sfx_restore_as(&save_as);
             CHECK(r == AD_AUTH_ERR_NOMEM);
-            ad_apppw_entry_t *ents = NULL;
+            ad_app_password_entry_t *ents = NULL;
             size_t ne = 0;
             sfx_cap_as(0, &save_as);
             mallopt(M_MMAP_THRESHOLD, 4096);
-            r = ad_apppw_list(hugestore, "ivan2", &ents, &ne);
+            r = ad_app_password_list(hugestore, "ivan2", &ents, &ne);
             sfx_restore_as(&save_as);
             CHECK(r == AD_AUTH_ERR_NOMEM);
             sfx_cap_as(0, &save_as);
             mallopt(M_MMAP_THRESHOLD, 4096);
-            r = ad_apppw_verify_user(hugestore, "ivan2", "pw");
+            r = ad_app_password_verify_user(hugestore, "ivan2", "pw");
             sfx_restore_as(&save_as);
             CHECK(r == AD_AUTH_ERR_NOMEM);
             free(hugestore);
@@ -663,11 +664,12 @@ int main(void) {
 #endif
         /* save fails when the store directory is not writable */
         if (geteuid() != 0) {
-            char rodir[] = "/tmp/alldav-apppw-ro-XXXXXX";
+            char rodir[] = "/tmp/alldav-app_password-ro-XXXXXX";
             CHECK(mkdtemp(rodir) != NULL);
             CHECK(chmod(rodir, 0500) == 0);
             char *id = NULL;
-            CHECK(ad_apppw_add(rodir, "judy", "lbl", "password-password", &id) == AD_AUTH_ERR_IO);
+            CHECK(ad_app_password_add(rodir, "judy", "lbl", "password-password", &id) ==
+                  AD_AUTH_ERR_IO);
             free(id);
             CHECK(chmod(rodir, 0700) == 0);
             CHECK(rmdir(rodir) == 0);
@@ -702,10 +704,10 @@ int main(void) {
             (void)rc;
         }
     }
-    printf("apppw edges ok\n");
+    printf("app_password edges ok\n");
 
     free(id1);
     free(id2);
-    fprintf(stderr, "test_apppw: ok\n");
+    fprintf(stderr, "test_app_password: ok\n");
     return 0;
 }

@@ -129,7 +129,7 @@ dispatch unchanged.
   session is removed after a successful assembly.
 
 App-password storage (Argon2id) has since landed with the auth library
-(`src/auth/apppw.c`, `alldav-admin app-password ...`); see
+(`src/auth/app_password.c`, `alldav-admin app-password ...`); see
 `docs/configuration.md` Sec. "App passwords" for configuration.
 
 Unit coverage: `tests/unit/test_nextcloud.c` (ctest `nextcloud`).

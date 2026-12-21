@@ -51,7 +51,7 @@ typedef struct {
     dav_nextcloud_options_t nc_options; /* used when nextcloud_enabled */
     const char *basic_user;             /* copied; test stub, NULL = disabled */
     const char *basic_pass;             /* copied */
-    const char *apppw_store_dir;        /* copied; NULL = app passwords off */
+    const char *app_password_dir;       /* copied; NULL = app passwords off */
     davlog_level_t log_level;           /* access-log verbosity */
     const char *log_file;               /* copied; NULL = stderr */
     bool metrics_enabled;               /* loopback-only GET /metrics (Prometheus text) */

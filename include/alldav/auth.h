@@ -44,25 +44,26 @@ typedef struct {
     char *label;    /* device/product label, e.g. "nextcloud-desktop" */
     long created;   /* unix seconds */
     long last_used; /* unix seconds, 0 = never */
-} ad_apppw_entry_t;
+} ad_app_password_entry_t;
 
-void ad_apppw_entries_free(ad_apppw_entry_t *entries, size_t n);
+void ad_app_password_entries_free(ad_app_password_entry_t *entries, size_t n);
 
-/* Store operations on <store_dir>/<user>.apppw. store_dir is created
+/* Store operations on <store_dir>/<user>.app_password. store_dir is created
  * (0700) on first add. The user segment is validated (no slashes,
  * no dot segments) before any path is built. */
-ad_auth_err_t ad_apppw_add(const char *store_dir, const char *user, const char *label,
-                           const char *password, char **id_out);
-ad_auth_err_t ad_apppw_revoke(const char *store_dir, const char *user, const char *id);
-ad_auth_err_t ad_apppw_list(const char *store_dir, const char *user, ad_apppw_entry_t **out,
-                            size_t *nout);
+ad_auth_err_t ad_app_password_add(const char *store_dir, const char *user, const char *label,
+                                  const char *password, char **id_out);
+ad_auth_err_t ad_app_password_revoke(const char *store_dir, const char *user, const char *id);
+ad_auth_err_t ad_app_password_list(const char *store_dir, const char *user,
+                                   ad_app_password_entry_t **out, size_t *nout);
 
 /* Verify (user, password) against the store. On success returns
  * AD_AUTH_OK and stamps last-used. Unknown users still pay one
  * Argon2 verification against a dummy hash (enumeration blunting).
  * AD_AUTH_ERR_NOTFOUND covers unknown user, unknown password, and
  * revoked credentials indistinguishably. */
-ad_auth_err_t ad_apppw_verify_user(const char *store_dir, const char *user, const char *password);
+ad_auth_err_t ad_app_password_verify_user(const char *store_dir, const char *user,
+                                          const char *password);
 
 /* ---- LDAP backend (DESIGN Sec. 11.1) ---- */
 

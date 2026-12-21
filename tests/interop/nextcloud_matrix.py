@@ -136,7 +136,7 @@ def run_adapter(label, binary, port, workdir):
     links_dir = os.path.join(workdir, label + "-links")
     os.makedirs(links_dir)
     lf_dir = os.path.join(workdir, label + "-loginflow")
-    ap_dir = os.path.join(workdir, label + "-apppw")
+    ap_dir = os.path.join(workdir, label + "-app_password")
     if label == "standalone":
         argv = [binary, root, str(port)]
         env = dict(os.environ, ALLDAV_NEXTCLOUD="1", ALLDAV_NC_USER=USER,

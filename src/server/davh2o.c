@@ -236,9 +236,9 @@ typedef struct {
     dav_nextcloud_options_t nc_options;
     char *basic_user; /* copied; NULL/empty = stub disabled */
     char *basic_pass;
-    char *apppw_store_dir; /* copied; NULL = app passwords off */
-    char *host;            /* copied bind host */
-    char *tls_cert_file;   /* copied; both NULL = plain HTTP */
+    char *app_password_dir; /* copied; NULL = app passwords off */
+    char *host;             /* copied bind host */
+    char *tls_cert_file;    /* copied; both NULL = plain HTTP */
     char *tls_key_file;
     bool proxy_protocol;
     long port;
@@ -492,7 +492,7 @@ static bool parse_basic(const dav_request_t *req, char *user, size_t usz, char *
 static bool auth_enabled(void) {
     if (g_h2o && g_h2o->ldap_cfg)
         return true;
-    if (g_h2o && g_h2o->apppw_store_dir && g_h2o->apppw_store_dir[0])
+    if (g_h2o && g_h2o->app_password_dir && g_h2o->app_password_dir[0])
         return true;
     const char *u = g_h2o ? g_h2o->basic_user : NULL;
     return u && u[0];
@@ -553,8 +553,8 @@ static auth_outcome_t auth_try(const dav_request_t *req, char *principal_out,
     }
 #endif
 #ifdef ALLDAV_HAVE_ARGON2
-    if (out != AUTH_OK && g_h2o && g_h2o->apppw_store_dir && g_h2o->apppw_store_dir[0]) {
-        if (ad_apppw_verify_user(g_h2o->apppw_store_dir, user, pass) == AD_AUTH_OK) {
+    if (out != AUTH_OK && g_h2o && g_h2o->app_password_dir && g_h2o->app_password_dir[0]) {
+        if (ad_app_password_verify_user(g_h2o->app_password_dir, user, pass) == AD_AUTH_OK) {
             snprintf(principal_out, principal_out_sz, "%s", user);
             out = AUTH_OK;
         }
@@ -615,8 +615,8 @@ static bool auth_verify_login_flow(void *ud, const char *user, const char *passw
     }
 #endif
 #ifdef ALLDAV_HAVE_ARGON2
-    if (!ok && g_h2o && g_h2o->apppw_store_dir && g_h2o->apppw_store_dir[0]) {
-        if (ad_apppw_verify_user(g_h2o->apppw_store_dir, user, password) == AD_AUTH_OK) {
+    if (!ok && g_h2o && g_h2o->app_password_dir && g_h2o->app_password_dir[0]) {
+        if (ad_app_password_verify_user(g_h2o->app_password_dir, user, password) == AD_AUTH_OK) {
             if (principal_out && principal_outsz > 0)
                 snprintf(principal_out, principal_outsz, "%s", user);
             ok = true;
@@ -4105,7 +4105,7 @@ int davh2o_serve(const davh2o_options_t *options) {
         ctx.nc_options.mount = "/remote.php/dav";
 #ifdef ALLDAV_HAVE_LIBCRYPTO
     /* the login-flow grant verifies browser credentials through
-     * this adapter's own composition (LDAP/apppw/stub) */
+     * this adapter's own composition (LDAP/app_password/stub) */
     if (!ctx.nc_options.auth_verify) {
         ctx.nc_options.auth_verify = auth_verify_login_flow;
         ctx.nc_options.auth_verify_ud = NULL;
@@ -4113,7 +4113,7 @@ int davh2o_serve(const davh2o_options_t *options) {
 #endif
     ctx.basic_user = options->basic_user ? strdup(options->basic_user) : NULL;
     ctx.basic_pass = options->basic_pass ? strdup(options->basic_pass) : NULL;
-    ctx.apppw_store_dir = options->apppw_store_dir ? strdup(options->apppw_store_dir) : NULL;
+    ctx.app_password_dir = options->app_password_dir ? strdup(options->app_password_dir) : NULL;
     ctx.host = options->host ? strdup(options->host) : strdup("127.0.0.1");
     ctx.tls_cert_file = options->tls_cert_file ? strdup(options->tls_cert_file) : NULL;
     ctx.tls_key_file = options->tls_key_file ? strdup(options->tls_key_file) : NULL;
@@ -4153,7 +4153,7 @@ int davh2o_serve(const davh2o_options_t *options) {
             free(ctx.mount_owned);
             free(ctx.basic_user);
             free(ctx.basic_pass);
-            free(ctx.apppw_store_dir);
+            free(ctx.app_password_dir);
             free(ctx.spool_dir);
             free(ctx.host);
             free(ctx.tls_cert_file);
@@ -4184,7 +4184,7 @@ int davh2o_serve(const davh2o_options_t *options) {
         free(ctx.mount_owned);
         free(ctx.basic_user);
         free(ctx.basic_pass);
-        free(ctx.apppw_store_dir);
+        free(ctx.app_password_dir);
         free(ctx.spool_dir);
         free(ctx.host);
         free(ctx.tls_cert_file);
@@ -4215,7 +4215,7 @@ int davh2o_serve(const davh2o_options_t *options) {
             free(ctx.mount_owned);
             free(ctx.basic_user);
             free(ctx.basic_pass);
-            free(ctx.apppw_store_dir);
+            free(ctx.app_password_dir);
             free(ctx.spool_dir);
             free(ctx.host);
             free(ctx.tls_cert_file);
@@ -4237,7 +4237,7 @@ int davh2o_serve(const davh2o_options_t *options) {
         free(ctx.mount_owned);
         free(ctx.basic_user);
         free(ctx.basic_pass);
-        free(ctx.apppw_store_dir);
+        free(ctx.app_password_dir);
         free(ctx.spool_dir);
         free(ctx.host);
         free(ctx.tls_cert_file);
@@ -4259,7 +4259,7 @@ int davh2o_serve(const davh2o_options_t *options) {
             free(ctx.mount_owned);
             free(ctx.basic_user);
             free(ctx.basic_pass);
-            free(ctx.apppw_store_dir);
+            free(ctx.app_password_dir);
             free(ctx.spool_dir);
             free(ctx.host);
             free(ctx.tls_cert_file);
@@ -4288,7 +4288,7 @@ int davh2o_serve(const davh2o_options_t *options) {
             free(ctx.mount_owned);
             free(ctx.basic_user);
             free(ctx.basic_pass);
-            free(ctx.apppw_store_dir);
+            free(ctx.app_password_dir);
             free(ctx.spool_dir);
             free(ctx.host);
             free(ctx.tls_cert_file);
@@ -4310,7 +4310,7 @@ int davh2o_serve(const davh2o_options_t *options) {
         free(ctx.mount_owned);
         free(ctx.basic_user);
         free(ctx.basic_pass);
-        free(ctx.apppw_store_dir);
+        free(ctx.app_password_dir);
         free(ctx.spool_dir);
         free(ctx.host);
         free(ctx.tls_cert_file);
@@ -4355,7 +4355,7 @@ int davh2o_serve(const davh2o_options_t *options) {
         free(ctx.mount_owned);
         free(ctx.basic_user);
         free(ctx.basic_pass);
-        free(ctx.apppw_store_dir);
+        free(ctx.app_password_dir);
         free(ctx.spool_dir);
         free(ctx.host);
         free(ctx.tls_cert_file);
@@ -4378,7 +4378,7 @@ int davh2o_serve(const davh2o_options_t *options) {
         free(ctx.mount_owned);
         free(ctx.basic_user);
         free(ctx.basic_pass);
-        free(ctx.apppw_store_dir);
+        free(ctx.app_password_dir);
         free(ctx.spool_dir);
         free(ctx.host);
         free(ctx.tls_cert_file);
@@ -4400,7 +4400,7 @@ int davh2o_serve(const davh2o_options_t *options) {
         free(ctx.mount_owned);
         free(ctx.basic_user);
         free(ctx.basic_pass);
-        free(ctx.apppw_store_dir);
+        free(ctx.app_password_dir);
         free(ctx.spool_dir);
         free(ctx.host);
         free(ctx.tls_cert_file);
@@ -4478,7 +4478,7 @@ int davh2o_serve(const davh2o_options_t *options) {
         free(ctx.mount_owned);
         free(ctx.basic_user);
         free(ctx.basic_pass);
-        free(ctx.apppw_store_dir);
+        free(ctx.app_password_dir);
         free(ctx.spool_dir);
         free(ctx.host);
         free(ctx.tls_cert_file);
@@ -4512,7 +4512,7 @@ int davh2o_serve(const davh2o_options_t *options) {
         free(ctx.mount_owned);
         free(ctx.basic_user);
         free(ctx.basic_pass);
-        free(ctx.apppw_store_dir);
+        free(ctx.app_password_dir);
         free(ctx.spool_dir);
         free(ctx.host);
         free(ctx.tls_cert_file);
@@ -4656,7 +4656,7 @@ int davh2o_serve(const davh2o_options_t *options) {
         free(ctx.mount_owned);
         free(ctx.basic_user);
         free(ctx.basic_pass);
-        free(ctx.apppw_store_dir);
+        free(ctx.app_password_dir);
         free(ctx.spool_dir);
         free(ctx.host);
         free(ctx.tls_cert_file);
@@ -4742,7 +4742,7 @@ int davh2o_serve(const davh2o_options_t *options) {
     free(ctx.mount_owned);
     free(ctx.basic_user);
     free(ctx.basic_pass);
-    free(ctx.apppw_store_dir);
+    free(ctx.app_password_dir);
     free(ctx.spool_dir);
     free(ctx.host);
     free(ctx.tls_cert_file);

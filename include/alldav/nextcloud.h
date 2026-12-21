@@ -67,10 +67,10 @@ typedef struct {
      * browser grant and the single consuming poll. */
     const char *login_flow_dir;
     /* App-password store the flow mints into (the adapter's
-     * apppw_store_dir, e.g. [auth_app_password] store_dir).
+     * app_password_dir, e.g. [auth_app_password] store_dir).
      * NULL/empty: the grant endpoint answers 501 (the flow has
      * nowhere to mint). */
-    const char *app_passwords_dir;
+    const char *app_password_dir;
     /* Verify (user, password) for the browser grant form.
      * Adapters supply their existing credential composition
      * (LDAP, then app passwords, then the test stub); the

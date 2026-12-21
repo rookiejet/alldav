@@ -64,11 +64,11 @@ static bool valid_label(const char *label) {
 }
 
 static char *user_path(const char *store_dir, const char *user) {
-    size_t need = strlen(store_dir) + 1 + strlen(user) + 8;
+    size_t need = strlen(store_dir) + 1 + strlen(user) + 14; /* ".app_password" + NUL */
     char *p = malloc(need);
     if (!p)
         return NULL;
-    snprintf(p, need, "%s/%s.apppw", store_dir, user);
+    snprintf(p, need, "%s/%s.app_password", store_dir, user);
     return p;
 }
 
@@ -291,7 +291,7 @@ static int save_entries(const char *path, const entry_t *e, size_t n) {
     return 0;
 }
 
-void ad_apppw_entries_free(ad_apppw_entry_t *entries, size_t n) {
+void ad_app_password_entries_free(ad_app_password_entry_t *entries, size_t n) {
     if (!entries)
         return;
     for (size_t i = 0; i < n; i++) {
@@ -301,8 +301,8 @@ void ad_apppw_entries_free(ad_apppw_entry_t *entries, size_t n) {
     free(entries);
 }
 
-ad_auth_err_t ad_apppw_add(const char *store_dir, const char *user, const char *label,
-                           const char *password, char **id_out) {
+ad_auth_err_t ad_app_password_add(const char *store_dir, const char *user, const char *label,
+                                  const char *password, char **id_out) {
     if (!store_dir || !password || !id_out || !valid_user(user) || !valid_label(label))
         return AD_AUTH_ERR_INVALID;
     *id_out = NULL;
@@ -377,7 +377,7 @@ ad_auth_err_t ad_apppw_add(const char *store_dir, const char *user, const char *
     return AD_AUTH_ERR_EXISTS;
 }
 
-ad_auth_err_t ad_apppw_revoke(const char *store_dir, const char *user, const char *id) {
+ad_auth_err_t ad_app_password_revoke(const char *store_dir, const char *user, const char *id) {
     if (!store_dir || !id || !valid_user(user))
         return AD_AUTH_ERR_INVALID;
     char *path = user_path(store_dir, user);
@@ -414,8 +414,8 @@ ad_auth_err_t ad_apppw_revoke(const char *store_dir, const char *user, const cha
     return sr == 0 ? AD_AUTH_OK : AD_AUTH_ERR_IO;
 }
 
-ad_auth_err_t ad_apppw_list(const char *store_dir, const char *user, ad_apppw_entry_t **out,
-                            size_t *nout) {
+ad_auth_err_t ad_app_password_list(const char *store_dir, const char *user,
+                                   ad_app_password_entry_t **out, size_t *nout) {
     if (!store_dir || !out || !nout || !valid_user(user))
         return AD_AUTH_ERR_INVALID;
     *out = NULL;
@@ -431,7 +431,7 @@ ad_auth_err_t ad_apppw_list(const char *store_dir, const char *user, ad_apppw_en
         return AD_AUTH_OK; /* no credentials yet */
     if (lr < 0)
         return AD_AUTH_ERR_IO;
-    ad_apppw_entry_t *pub = calloc(n ? n : 1, sizeof(*pub));
+    ad_app_password_entry_t *pub = calloc(n ? n : 1, sizeof(*pub));
     if (!pub) {
         entries_free(arr, n);
         return AD_AUTH_ERR_NOMEM;
@@ -442,7 +442,7 @@ ad_auth_err_t ad_apppw_list(const char *store_dir, const char *user, ad_apppw_en
         pub[i].created = arr[i].created;
         pub[i].last_used = arr[i].last_used;
         if (!pub[i].id || !pub[i].label) {
-            ad_apppw_entries_free(pub, n);
+            ad_app_password_entries_free(pub, n);
             entries_free(arr, n);
             return AD_AUTH_ERR_NOMEM;
         }
@@ -466,7 +466,8 @@ static void ensure_dummy(void) {
     (void)pthread_once(&g_dummy_once, init_dummy);
 }
 
-ad_auth_err_t ad_apppw_verify_user(const char *store_dir, const char *user, const char *password) {
+ad_auth_err_t ad_app_password_verify_user(const char *store_dir, const char *user,
+                                          const char *password) {
     if (!store_dir || !password || !valid_user(user))
         return AD_AUTH_ERR_INVALID;
     char *path = user_path(store_dir, user);

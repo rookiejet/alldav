@@ -136,7 +136,7 @@ list (gate exclusions included, since they are also targets).
   64.2%). Step (2) largely done 2026-12-15: REPORT surface tests
   (prop-filter/param-filter/time-range variants, free-busy,
   addressbook-query/multiget, principal-property-search,
-  sync-collection limits) plus util/xml/ical/vcard/vdir-sync/apppw
+  sync-collection limits) plus util/xml/ical/vcard/vdir-sync/app_password
   hole tests lifted queries.c to 85.3%, report.c to 82.5%,
   davxml to 82.7%, alldav-util to 96.3% (sha256 100%; overall
   68.1% -> 73.0%). Locking/config tranche done 2026-12-15:
@@ -207,12 +207,12 @@ list (gate exclusions included, since they are also targets).
   failure tolerance lifted lockdav 80.0% -> 85.1%
   (overall 85.8% -> 86.1%). Remaining lock.c gaps are
   OOM-only and defensive branches. Auth tranche done
-  2026-12-15: apppw argument/IO error paths (permission
+  2026-12-15: app_password argument/IO error paths (permission
   fixtures, RLIMIT save failure, over-long paths) and
   ldap backend edges via an extended fixture (filter
   escaping/multi-hit, DN principal fallback, bind-code
   mapping, stale-conn retry, TLS failures) lifted
-  davappauth 77.0% -> 86.5% (apppw.c 83.3%, ldap.c
+  davappauth 77.0% -> 86.5% (app_password.c 83.3%, ldap.c
   90.7%; overall 86.1% -> 86.6%). Vdir tranche done
   2026-12-15: JSON props parse edges, IO-failure fixtures
   (read-only dirs, unreadable props/members, journal
@@ -258,7 +258,7 @@ list (gate exclusions included, since they are also targets).
   done 2026-12-16: malformed store lines, RLIMIT_FSIZE save
   failures, rename-onto-empty-dir failure, argon2 OOM inside
   add, list array calloc failure over a 1.5M-entry store,
-  and drain-starved allocation failures lifted apppw.c
+  and drain-starved allocation failures lifted app_password.c
   83.3% -> 87.7% and ldap.c 90.7% -> 94.7% (combined 90.7%);
   davappauth joined BLOCKING_FLOORS at 90.7. With that tranche
   every library (alldav-util, davxml, davconfig, adical, davcore,

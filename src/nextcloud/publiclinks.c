@@ -18,7 +18,7 @@
  * The owner is implied by the file (<dir>/{user}.links); expiry
  * is epoch seconds (0 = no expiry). Tokens are 128-bit secrets
  * stored in plaintext because the token *is* the URL capability
- * (contrast app passwords in src/auth/apppw.c, Argon2id-hashed
+ * (contrast app passwords in src/auth/app_password.c, Argon2id-hashed
  * and never recoverable). Link passwords, by contrast, are
  * PBKDF2-HMAC-SHA256 records ("pbkdf2-sha256$<iters>$<salt>$<dk>"):
  * the plaintext is never stored, and a leaked grant file still

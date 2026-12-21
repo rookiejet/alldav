@@ -1115,7 +1115,7 @@ int main(void) {
                               "allow_plaintext = no\n"
                               "[auth_app_password]\n"
                               "enabled = yes\n"
-                              "store_dir = /tmp/apppw\n"
+                              "store_dir = /tmp/app_password\n"
                               "[rights]\n"
                               "type = owner_only\n"
                               "file = /tmp/rights\n"

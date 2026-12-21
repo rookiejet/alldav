@@ -181,7 +181,7 @@ int main(int argc, char **argv) {
             return 1;
         }
         char *id = NULL;
-        ad_auth_err_t e = ad_apppw_add(store_dir, user, label, password, &id);
+        ad_auth_err_t e = ad_app_password_add(store_dir, user, label, password, &id);
         if (e != AD_AUTH_OK) {
             explicit_bzero(password, sizeof(password));
             fprintf(stderr, "alldav-admin: add failed (err %d)\n", (int)e);
@@ -201,7 +201,7 @@ int main(int argc, char **argv) {
             usage(stderr);
             return 2;
         }
-        ad_auth_err_t e = ad_apppw_revoke(store_dir, argv[i], argv[i + 1]);
+        ad_auth_err_t e = ad_app_password_revoke(store_dir, argv[i], argv[i + 1]);
         if (e == AD_AUTH_ERR_NOTFOUND) {
             fprintf(stderr, "alldav-admin: no such credential\n");
             return 1;
@@ -218,9 +218,9 @@ int main(int argc, char **argv) {
             usage(stderr);
             return 2;
         }
-        ad_apppw_entry_t *entries = NULL;
+        ad_app_password_entry_t *entries = NULL;
         size_t n = 0;
-        ad_auth_err_t e = ad_apppw_list(store_dir, argv[i], &entries, &n);
+        ad_auth_err_t e = ad_app_password_list(store_dir, argv[i], &entries, &n);
         if (e != AD_AUTH_OK) {
             fprintf(stderr, "alldav-admin: list failed (err %d)\n", (int)e);
             return 1;
@@ -229,7 +229,7 @@ int main(int argc, char **argv) {
             printf("%s\t%s\tcreated=%ld\tlast_used=%ld\n", entries[k].id, entries[k].label,
                    entries[k].created, entries[k].last_used);
         }
-        ad_apppw_entries_free(entries, n);
+        ad_app_password_entries_free(entries, n);
         return 0;
     }
     usage(stderr);

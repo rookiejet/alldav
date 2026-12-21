@@ -8498,13 +8498,13 @@ int main(void) {
     {
         char lfdir[512], apdir[512];
         snprintf(lfdir, sizeof(lfdir), "%s/loginflow", g_dir);
-        snprintf(apdir, sizeof(apdir), "%s/apppw", g_dir);
+        snprintf(apdir, sizeof(apdir), "%s/app_password", g_dir);
         dav_nextcloud_options_t lf_opt;
         memset(&lf_opt, 0, sizeof(lf_opt));
         lf_opt.mount = "/remote.php/dav";
         lf_opt.user = "alice";
         lf_opt.login_flow_dir = lfdir;
-        lf_opt.app_passwords_dir = apdir;
+        lf_opt.app_password_dir = apdir;
         lf_opt.auth_verify = nc_test_auth_verify;
         const char *init_path = "/index.php/login/v2";
         const char *poll_path = "/index.php/login/v2/poll";
@@ -8720,14 +8720,14 @@ int main(void) {
             dav_response_free(&pr);
             dav_request_free(&q);
             /* the minted password verifies against the app-password store */
-            CHECK(ad_apppw_verify_user(apdir, "alice", minted) == AD_AUTH_OK);
-            CHECK(ad_apppw_verify_user(apdir, "alice", "nope-nope") != AD_AUTH_OK);
-            ad_apppw_entry_t *ents = NULL;
+            CHECK(ad_app_password_verify_user(apdir, "alice", minted) == AD_AUTH_OK);
+            CHECK(ad_app_password_verify_user(apdir, "alice", "nope-nope") != AD_AUTH_OK);
+            ad_app_password_entry_t *ents = NULL;
             size_t nents = 0;
-            CHECK(ad_apppw_list(apdir, "alice", &ents, &nents) == AD_AUTH_OK);
+            CHECK(ad_app_password_list(apdir, "alice", &ents, &nents) == AD_AUTH_OK);
             CHECK(nents == 1);
             CHECK(ents[0].label && strcmp(ents[0].label, "nextcloud-login-flow") == 0);
-            ad_apppw_entries_free(ents, nents);
+            ad_app_password_entries_free(ents, nents);
         }
 
         /* second poll -> 404 (consumed exactly once) */

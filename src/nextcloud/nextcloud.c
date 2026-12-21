@@ -7558,7 +7558,7 @@ static dav_err_t nc_handle_login_flow(const dav_nextcloud_options_t *options,
         dav_response_set_header(resp, "Allow", "POST");
         return DAV_OK;
     }
-    if (!options->app_passwords_dir || !options->app_passwords_dir[0] || !options->auth_verify) {
+    if (!options->app_password_dir || !options->app_password_dir[0] || !options->auth_verify) {
         resp->status = 501;
         return DAV_OK;
     }
@@ -7610,8 +7610,8 @@ static dav_err_t nc_handle_login_flow(const dav_nextcloud_options_t *options,
         return DAV_OK;
     }
     char *id_out = NULL;
-    ad_auth_err_t ae =
-        ad_apppw_add(options->app_passwords_dir, principal, NC_LOGIN_FLOW_LABEL, app_pass, &id_out);
+    ad_auth_err_t ae = ad_app_password_add(options->app_password_dir, principal,
+                                           NC_LOGIN_FLOW_LABEL, app_pass, &id_out);
     free(id_out);
     if (ae != AD_AUTH_OK) {
         memset(app_pass, 0, sizeof(app_pass));

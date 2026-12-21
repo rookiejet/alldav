@@ -871,7 +871,7 @@ int main(int argc, char **argv) {
             g_nc_options.login_flow_dir = lf;
         const char *ap = getenv("ALLDAV_NC_APP_PASSWORDS_DIR");
         if (ap && ap[0])
-            g_nc_options.app_passwords_dir = ap;
+            g_nc_options.app_password_dir = ap;
         if (g_nc_options.login_flow_dir) {
             g_nc_options.auth_verify = standalone_verify_login_flow;
             g_nc_options.auth_verify_ud = NULL;
