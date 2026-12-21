@@ -11,7 +11,10 @@ server tester, the Radicale interop round-trip, the docs-sync check
 Tier-1 client-contract matrix (`nc-matrix`) over HTTP on both adapters
 (`tests/interop/nextcloud_matrix.py`: oc: props/headers, checksums,
 chunking v2, MOVE/COPY oc:id semantics, bulk upload, comments,
-client discovery), fuzz
+client discovery), the framing/body-integrity matrix (`framing`:
+PUT/GET byte equality across body sizes and request framings -
+Content-Length, Expect: 100-continue, chunked, slow-drip sockets -
+on both adapters), fuzz
 seed-corpus replay,
 a 60 s fuzz burst per harness, and a clang source-based
 coverage report (`llvm-cov`), blocking below per-library floors.

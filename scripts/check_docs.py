@@ -74,6 +74,7 @@ STAGE_KEYWORDS = {
     "tester": "tester",
     "interop": "interop",
     "nc-matrix": "nc-matrix",
+    "framing": "framing",
     "fuzz-seed": "fuzz",
     "fuzz-short": "fuzz",
     "coverage": "coverage",

@@ -17,6 +17,7 @@
 #   interop       Radicale vdir round-trip
 #   docs-sync     TODO/docs/README agreement (scripts/check_docs.py)
 #   nc-matrix     Nextcloud Tier-1 client contract over HTTP (both adapters)
+#   framing       PUT/GET byte integrity across sizes and framings (both adapters)
 #   fuzz-seed     replay the seed corpus on every harness
 #   fuzz-short    60s fuzz per harness (7 harnesses, about 7 min)
 #   coverage      clang source-based coverage (llvm-cov); blocking floors
@@ -408,6 +409,11 @@ stage_nc_matrix() {
     python3 tests/interop/nextcloud_matrix.py
 }
 
+stage_framing() {
+    ensure_server_build || return 1
+    python3 tests/interop/framing_matrix.py
+}
+
 setup_fuzz_build() {
     [ -x build-fuzz/fuzz-xml ] && return 0
     configure fuzz build-fuzz && build build-fuzz
@@ -613,6 +619,7 @@ run_stage tester      stage_tester
 run_stage interop     stage_interop
 run_stage docs-sync   stage_docs_sync
 run_stage nc-matrix   stage_nc_matrix
+run_stage framing     stage_framing
 run_stage fuzz-seed   stage_fuzz_seed
 run_stage fuzz-short  stage_fuzz_short
 run_stage coverage    stage_coverage
