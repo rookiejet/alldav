@@ -344,7 +344,17 @@ list (gate exclusions included, since they are also targets).
   now satisfied on both legs (comet + redstar, 2026-12-16), so
   publication is unblocked pending an operator decision. The DEB depends list follows the build
   host: Debian trixie's libldap2 (found on the comet soak host)
-  instead of the older libldap-2.5-0.
+  instead of the older libldap-2.5-0. **FreeBSD linkage pinned
+  2026-12-21**: `ALLDAV_OPENSSL_BASE_ONLY` (on in the port)
+  forces `OPENSSL_ROOT_DIR=/usr` before the first find and fails
+  configure if a ports OpenSSL under `/usr/local` still wins, so
+  the package and the redstar jail build link only the base
+  libssl.so.35/libcrypto.so.35 and need no pkg openssl (the
+  jail's libldap also links base OpenSSL; removing the package
+  there is an operator call). The updated binary (with the
+  principal-prefix, drain-bound and well-known slices) was
+  built on the FreeBSD VM and deployed to the dav jail the same
+  day; the previous binary is kept at `alldavd.bak-20261221-pre-base-ssl`.
 - ~~**Nextcloud client discovery**~~ **done 2026-12-19**:
   `/.well-known/nextcloud` 301 to the DAV mount (absolute with a
   usable Host, else root-relative), `/status.php` JSON status
