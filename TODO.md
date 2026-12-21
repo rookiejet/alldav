@@ -33,8 +33,10 @@ list (gate exclusions included, since they are also targets).
   `scheduling.freebusy-query`,
   `scheduling.schedule-tag.stable-partstat`). Remaining: remote
   iTIP transport (a v1 non-goal: remote recipients get 5.3).
-  Production-daemon multi-principal routing (`alldavd` config)
-  is a follow-up; the store model and test adapters carry it.
+  Production-daemon multi-principal routing shipped
+  2026-12-21: `[storage] vdir_root` opens the combined
+  fs+vdir routing store (`dav_store_open_combined`); principal
+  paths route to per-principal vdir stores, the rest to fs.
   Filesystem-backed scheduling
   collections shipped 2026-12-16: the plain fs store gained
   collection_info/mkcol_ex via a .collinfo sidecar and the CalDAV

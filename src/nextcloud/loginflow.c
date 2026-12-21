@@ -103,8 +103,8 @@ static void nclf_sha256_hex(const char *tok, char out[65]) {
         return;
     }
     for (unsigned int i = 0; i < dl; i++) {
-        out[i * 2] = hexd[(dg[i] >> 4) & 15];
-        out[i * 2 + 1] = hexd[dg[i] & 15];
+        out[(size_t)i * 2] = hexd[(dg[i] >> 4) & 15];
+        out[(size_t)i * 2 + 1] = hexd[dg[i] & 15];
     }
     out[64] = '\0';
 }

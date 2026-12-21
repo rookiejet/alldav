@@ -1153,9 +1153,9 @@ int main(void) {
             size_t nents = 0;
             CHECK(ad_vdir_collection_props(&v2, "alice", "jp", &ents, &nents) == AD_VDIR_ERR_IO);
         }
-        /* raw value with trailing whitespace before the comma: the
-           capture trims it, then the loop-top key parse trips on the
-           space before the next key */
+        /* whitespace before keys/commas is valid JSON (Radicale
+           writes ", " separators): raw value capture trims, and
+           the loop-top skipws reaches the next key */
         {
             FILE *f = fopen(pp2, "w");
             CHECK(f != NULL);
@@ -1163,7 +1163,28 @@ int main(void) {
             fclose(f);
             ad_vdir_prop_entry_t *ents = NULL;
             size_t nents = 0;
-            CHECK(ad_vdir_collection_props(&v2, "alice", "jp", &ents, &nents) == AD_VDIR_ERR_IO);
+            CHECK(ad_vdir_collection_props(&v2, "alice", "jp", &ents, &nents) == AD_VDIR_OK);
+            CHECK(nents == 2);
+            CHECK(strcmp(ents[0].key, "k") == 0 && strcmp(ents[0].value, "123") == 0);
+            CHECK(strcmp(ents[1].key, "j") == 0 && strcmp(ents[1].value, "2") == 0);
+            ad_vdir_prop_entries_free(ents, nents);
+        }
+        /* Radicale-shaped file: ", " separators and namespaced keys
+           load verbatim (round-trip contract) */
+        {
+            FILE *f = fopen(pp2, "w");
+            CHECK(f != NULL);
+            fputs("{\"D:displayname\": \"Personal\", \"ICAL:calendar-color\": \"#63DA38\", "
+                  "\"tag\": \"VCALENDAR\"}",
+                  f);
+            fclose(f);
+            ad_vdir_prop_entry_t *ents = NULL;
+            size_t nents = 0;
+            CHECK(ad_vdir_collection_props(&v2, "alice", "jp", &ents, &nents) == AD_VDIR_OK);
+            CHECK(nents == 3);
+            CHECK(strcmp(ents[0].key, "D:displayname") == 0);
+            CHECK(strcmp(ents[1].key, "ICAL:calendar-color") == 0);
+            ad_vdir_prop_entries_free(ents, nents);
         }
         /* empty props file loads as zero props */
         {

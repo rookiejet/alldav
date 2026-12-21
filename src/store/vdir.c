@@ -217,6 +217,10 @@ static int props_parse_text(const char *text, props_t *out) {
     if (*p == '}')
         return 0;
     for (;;) {
+        /* Radicale writes ", " separators; skip whitespace before
+         * each key (our own serializer is compact, but foreign
+         * files are not). */
+        json_skipws(&p);
         ad_buf_t kb;
         ad_buf_init(&kb);
         if (json_parse_string(&p, &kb) != 0) {

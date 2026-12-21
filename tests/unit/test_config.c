@@ -687,6 +687,7 @@ int main(void) {
                  "[storage]\n"
                  "root = /var/lib/alldav\n"
                  "uid = alice\n"
+                 "vdir_root = /var/lib/alldav-vdir\n"
                  "[dav]\n"
                  "mount = /dav\n"
                  "[nextcloud]\n"
@@ -705,6 +706,7 @@ int main(void) {
          * substituted into the view (the TLS loader reads the file). */
         CHECK(v.tls_key && strcmp(v.tls_key, secret) == 0);
         CHECK(v.storage_uid && strcmp(v.storage_uid, "alice") == 0);
+        CHECK(v.storage_vdir_root && strcmp(v.storage_vdir_root, "/var/lib/alldav-vdir") == 0);
         CHECK(v.dav_mount && strcmp(v.dav_mount, "/dav") == 0);
         CHECK(v.nextcloud_enabled == true);
         CHECK(v.max_body_bytes == 1048576);

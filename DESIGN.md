@@ -152,6 +152,14 @@ configuration. Discovery (RFC 6764/5397): well-known → `PROPFIND
 current-user-principal` → principal `PROPFIND calendar-home-set` /
 `addressbook-home-set` → `PROPFIND Depth:1` on the home set.
 
+Combined serving (`[storage] vdir_root`, production-daemon
+multi-principal): one store fronts the plain fs tree and
+per-principal vdir stores under a Radicale-layout root. Paths
+under a known principal (`/{uid}/…`, plus the `/principals/`
+aliases) route to that principal's vdir store with the segment
+stripped; everything else stays on fs. Depth-1 root listing
+merges both backends; cross-backend MOVE/COPY is refused.
+
 ## 4. h2o integration and performance
 
 - **Handler anatomy.** One handler at `/`; `on_req` does only cheap

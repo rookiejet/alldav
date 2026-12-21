@@ -136,6 +136,291 @@ static void put(const char *path, const char *data, int expect_status) {
     dav_response_free(&r);
 }
 
+static void test_combined_store(void) {
+    /* Combined fs+vdir routing store (production-daemon
+     * multi-principal): plain files on the fs delegate, a
+     * Radicale-shaped principal on the vdir delegate. */
+    char ftmpl[] = "/tmp/alldav-combfs-XXXXXX";
+    char vtmpl[] = "/tmp/alldav-combvd-XXXXXX";
+    char *fdir = mkdtemp(ftmpl);
+    char *vdir = mkdtemp(vtmpl);
+    CHECK(fdir != NULL && vdir != NULL);
+    /* seed the fs tree */
+    {
+        char pbuf[1024];
+        snprintf(pbuf, sizeof(pbuf), "%s/hello.txt", fdir);
+        FILE *f = fopen(pbuf, "w");
+        CHECK(f != NULL);
+        CHECK(fputs("seed", f) >= 0);
+        fclose(f);
+    }
+    /* seed a vdir principal the way Radicale writes it */
+    {
+        char pbuf[1024];
+        snprintf(pbuf, sizeof(pbuf), "%s/collection-root/alice/personal", vdir);
+        char cmd[1200];
+        snprintf(cmd, sizeof(cmd), "mkdir -p %s", pbuf);
+        CHECK(system(cmd) == 0);
+        snprintf(pbuf, sizeof(pbuf), "%s/collection-root/alice/personal/.Radicale.props", vdir);
+        FILE *f = fopen(pbuf, "w");
+        CHECK(f != NULL);
+        /* Radicale's own shape: ", " separators, namespaced keys */
+        CHECK(fputs("{\"C:calendar-timezone\": \"BEGIN:VCALENDAR\\r\\nTZID:America/Toronto\\r\\n"
+                    "END:VCALENDAR\\r\\n\", \"D:displayname\": \"Personal\", "
+                    "\"ICAL:calendar-color\": \"#63DA38\", \"tag\": \"VCALENDAR\"}\n",
+                    f) >= 0);
+        fclose(f);
+        snprintf(pbuf, sizeof(pbuf), "%s/collection-root/alice/personal/e1.ics", vdir);
+        f = fopen(pbuf, "w");
+        CHECK(f != NULL);
+        CHECK(fputs("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:e1@x\r\n"
+                    "DTSTART:20260101T100000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+                    f) >= 0);
+        fclose(f);
+    }
+    dav_err_t err = DAV_OK;
+    dav_store_t *cs = dav_store_open_combined(fdir, vdir, &err);
+    CHECK(cs != NULL && err == DAV_OK);
+    CHECK((cs->caps & DAV_CAP_CARDDAV) != 0);
+    CHECK((cs->caps & DAV_CAP_RANGES) != 0);
+    dav_meta_t m;
+    /* fs path routes to fs, path unrewritten */
+    dav_meta_init(&m);
+    CHECK(cs->ops->stat(cs, "/hello.txt", &m) == DAV_OK);
+    CHECK(m.path && strcmp(m.path, "/hello.txt") == 0);
+    dav_meta_free(&m);
+    /* principal path routes to vdir, public path preserved */
+    dav_meta_init(&m);
+    CHECK(cs->ops->stat(cs, "/alice", &m) == DAV_OK);
+    CHECK(m.kind == DAV_RES_COLLECTION);
+    CHECK(m.path && strcmp(m.path, "/alice") == 0);
+    dav_meta_free(&m);
+    dav_meta_init(&m);
+    CHECK(cs->ops->stat(cs, "/alice/personal/e1.ics", &m) == DAV_OK);
+    CHECK(m.path && strcmp(m.path, "/alice/personal/e1.ics") == 0);
+    dav_meta_free(&m);
+    /* aliases route to the same principal store */
+    dav_meta_init(&m);
+    CHECK(cs->ops->stat(cs, "/principals/alice", &m) == DAV_OK);
+    dav_meta_free(&m);
+    dav_meta_init(&m);
+    CHECK(cs->ops->stat(cs, "/principals/users/alice/personal", &m) == DAV_OK);
+    dav_meta_free(&m);
+    /* unknown principal segment stays on fs (absent there) */
+    dav_meta_init(&m);
+    CHECK(cs->ops->stat(cs, "/nosuchuser/thing", &m) == DAV_ERR_NOTFOUND);
+    dav_meta_free(&m);
+    /* depth-1 root listing merges both backends */
+    {
+        dav_meta_t *kids = NULL;
+        size_t nk = 0;
+        CHECK(cs->ops->list(cs, "/", &kids, &nk) == DAV_OK);
+        bool saw_file = false, saw_principal = false;
+        for (size_t i = 0; i < nk; i++) {
+            if (kids[i].path && strcmp(kids[i].path, "/hello.txt") == 0)
+                saw_file = true;
+            if (kids[i].path && strcmp(kids[i].path, "/alice") == 0)
+                saw_principal = true;
+            dav_meta_free(&kids[i]);
+        }
+        free(kids);
+        CHECK(saw_file && saw_principal);
+    }
+    /* principal listing re-roots member paths */
+    {
+        dav_meta_t *kids = NULL;
+        size_t nk = 0;
+        CHECK(cs->ops->list(cs, "/alice/", &kids, &nk) == DAV_OK);
+        bool saw = false;
+        for (size_t i = 0; i < nk; i++) {
+            if (kids[i].path && strcmp(kids[i].path, "/alice/personal") == 0)
+                saw = true;
+            dav_meta_free(&kids[i]);
+        }
+        free(kids);
+        CHECK(saw);
+    }
+    /* collection listing re-roots without duplicating the
+     * collection segment, and members read back through it */
+    {
+        dav_meta_t *kids = NULL;
+        size_t nk = 0;
+        CHECK(cs->ops->list(cs, "/alice/personal", &kids, &nk) == DAV_OK);
+        bool saw = false;
+        for (size_t i = 0; i < nk; i++) {
+            if (kids[i].path && strcmp(kids[i].path, "/alice/personal/e1.ics") == 0)
+                saw = true;
+            dav_meta_free(&kids[i]);
+        }
+        free(kids);
+        CHECK(saw);
+        ad_buf_t content;
+        ad_buf_init(&content);
+        dav_meta_t rm;
+        dav_meta_init(&rm);
+        CHECK(cs->ops->read_all(cs, "/alice/personal/e1.ics", &content, &rm) == DAV_OK);
+        CHECK(content.data && strstr(content.data, "UID:e1@x") != NULL);
+        dav_meta_free(&rm);
+        ad_buf_free(&content);
+    }
+    /* typed collection create through the router lands on vdir */
+    CHECK(cs->ops->mkcol_ex(cs, "/alice/work", "VCALENDAR", "\"displayname\":\"Work\"") == DAV_OK);
+    {
+        dav_collection_info_t ci;
+        dav_collection_info_init(&ci);
+        CHECK(cs->ops->collection_info(cs, "/alice/work", &ci) == DAV_OK);
+        CHECK(ci.tag && strcmp(ci.tag, "VCALENDAR") == 0);
+        dav_collection_info_free(&ci);
+    }
+    /* cross-backend move/copy refused; same-backend works */
+    CHECK(cs->ops->move(cs, "/hello.txt", "/alice/personal/x.txt", false) != DAV_OK);
+    CHECK(cs->ops->copy(cs, "/hello.txt", "/alice/personal/x.txt", false, 0) != DAV_OK);
+    CHECK(cs->ops->move(cs, "/alice/work", "/alice/work2", false) == DAV_OK);
+
+    /* remaining routed ops: streamed read, both write shapes,
+     * plain mkcol, remove, dead props, sync-since, sibling */
+    {
+        int fd = -1;
+        dav_meta_t om;
+        dav_meta_init(&om);
+        dav_err_t oe = DAV_OK;
+        CHECK(cs->ops->open_read(cs, "/alice/personal/e1.ics", &fd, &om, &oe) == 0);
+        CHECK(fd >= 0 && oe == DAV_OK);
+        CHECK(om.path && strcmp(om.path, "/alice/personal/e1.ics") == 0);
+        char buf[64];
+        ssize_t nr = pread(fd, buf, sizeof(buf) - 1, 0);
+        CHECK(nr > 0);
+        buf[nr] = '\0';
+        CHECK(strstr(buf, "BEGIN:VCALENDAR") != NULL);
+        close(fd);
+        dav_meta_free(&om);
+    }
+    {
+        const char *ics2 = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:e2@x\r\n"
+                           "DTSTART:20260102T100000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        dav_meta_t wm;
+        dav_meta_init(&wm);
+        CHECK(cs->ops->write_new(cs, "/alice/personal/e2.ics", ics2, strlen(ics2), &wm) == DAV_OK);
+        CHECK(wm.path && strcmp(wm.path, "/alice/personal/e2.ics") == 0);
+        dav_meta_free(&wm);
+        /* streamed write from a spool fd positioned at 0 */
+        char tmpl2[] = "/tmp/alldav-combspool-XXXXXX";
+        int sfd = mkstemp(tmpl2);
+        CHECK(sfd >= 0);
+        CHECK(write(sfd, ics2, strlen(ics2)) == (ssize_t)strlen(ics2));
+        CHECK(lseek(sfd, 0, SEEK_SET) == 0);
+        dav_meta_init(&wm);
+        CHECK(cs->ops->write_new_fd(cs, "/alice/personal/e3.ics", sfd, strlen(ics2), &wm) ==
+              DAV_OK);
+        dav_meta_free(&wm);
+        close(sfd);
+        unlink(tmpl2);
+        CHECK(cs->ops->remove(cs, "/alice/personal/e3.ics") == DAV_OK);
+        CHECK(cs->ops->mkcol(cs, "/alice/plain") == DAV_OK);
+        CHECK(cs->ops->remove(cs, "/alice/plain") == DAV_OK);
+    }
+    {
+        CHECK(cs->ops->props_set(cs, "/hello.txt", "D:dead", DAV_NS, "dead", "v1") == DAV_OK);
+        dav_prop_list_t pl;
+        dav_props_init(&pl);
+        CHECK(cs->ops->props_get_all(cs, "/hello.txt", &pl) == DAV_OK);
+        bool saw = false;
+        for (size_t i = 0; i < pl.nprops; i++)
+            if (strcmp(pl.props[i].local, "dead") == 0 && pl.props[i].value &&
+                strcmp(pl.props[i].value, "v1") == 0)
+                saw = true;
+        dav_props_free(&pl);
+        CHECK(saw);
+    }
+    {
+        dav_sync_changes_t ch;
+        memset(&ch, 0, sizeof(ch));
+        CHECK(cs->ops->sync_since(cs, "/alice/personal", NULL, 16, &ch) == DAV_OK);
+        CHECK(ch.count >= 1);
+        dav_sync_changes_free(&ch);
+        /* fs path has no sync support: delegate refuses */
+        memset(&ch, 0, sizeof(ch));
+        CHECK(cs->ops->sync_token_current(cs, "/hello.txt", NULL) != DAV_OK);
+    }
+    {
+        /* sibling resolution through the router: a second
+         * principal on the same vdir root resolves, self does
+         * not, unknown does not */
+        char pbuf[1024];
+        snprintf(pbuf, sizeof(pbuf), "%s/collection-root/bob", vdir);
+        char cmd[1200];
+        snprintf(cmd, sizeof(cmd), "mkdir -p %s", pbuf);
+        CHECK(system(cmd) == 0);
+        CHECK(cs->ops->sibling_for_address(cs, "mailto:bob@localhost") != NULL);
+        /* the wrapper serves alice too: her delegate resolves
+         * (the core files delegate-relative paths into it) */
+        CHECK(cs->ops->sibling_for_address(cs, "mailto:alice@localhost") != NULL);
+        CHECK(cs->ops->sibling_for_address(cs, "mailto:nobody@localhost") == NULL);
+        CHECK(cs->ops->sibling_for_address(cs, "not-an-address") == NULL);
+    }
+    {
+        /* alias spellings route identically for list/read */
+        dav_meta_t *kids = NULL;
+        size_t nk = 0;
+        CHECK(cs->ops->list(cs, "/principals/users/alice/personal", &kids, &nk) == DAV_OK);
+        bool saw = false;
+        for (size_t i = 0; i < nk; i++) {
+            if (kids[i].path &&
+                strcmp(kids[i].path, "/principals/users/alice/personal/e1.ics") == 0)
+                saw = true;
+            dav_meta_free(&kids[i]);
+        }
+        free(kids);
+        CHECK(saw);
+        kids = NULL;
+        nk = 0;
+        CHECK(cs->ops->list(cs, "/principals/alice", &kids, &nk) == DAV_OK);
+        saw = false;
+        for (size_t i = 0; i < nk; i++) {
+            if (kids[i].path && strcmp(kids[i].path, "/principals/alice/personal") == 0)
+                saw = true;
+            dav_meta_free(&kids[i]);
+        }
+        free(kids);
+        CHECK(saw);
+        /* fs-path refusals through the router */
+        dav_sync_changes_t ch2;
+        memset(&ch2, 0, sizeof(ch2));
+        CHECK(cs->ops->sync_since(cs, "/hello.txt", NULL, 4, &ch2) != DAV_OK);
+        dav_sync_changes_free(&ch2);
+    }
+    /* dispatch sees principal synthesis on the vdir delegate */
+    dav_store_t *save = g_store;
+    g_store = cs;
+    dav_response_t r;
+    CHECK(do_req("PROPFIND", "/alice", NULL, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(body_contains(&r, "calendar-home-set"));
+    CHECK(body_contains(&r, "addressbook-home-set"));
+    CHECK(body_contains(&r, "mailto:alice@localhost"));
+    dav_response_free(&r);
+    /* Radicale-namespaced collection props surface as live props */
+    CHECK(do_req("PROPFIND", "/alice/personal", NULL, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(body_contains(&r, "Personal"));
+    CHECK(body_contains(&r, "America/Toronto"));
+    CHECK(body_contains(&r, "#63DA38"));
+    dav_response_free(&r);
+    /* fs dispatch unaffected */
+    CHECK(do_req("PROPFIND", "/hello.txt", NULL, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    dav_response_free(&r);
+    /* sync token on a vdir collection through the router */
+    {
+        char *tok = NULL;
+        CHECK(cs->ops->sync_token_current(cs, "/alice/personal", &tok) == DAV_OK);
+        CHECK(tok != NULL);
+        free(tok);
+    }
+    g_store = save;
+    dav_store_close(cs);
+}
+
 static void test_scheduling(void) {
     /* RFC 6638 on a vdir store owned by "alice". */
     char tmpl[] = "/tmp/alldav-schedtest-XXXXXX";
@@ -8741,6 +9026,7 @@ int main(void) {
     CHECK(g_store != NULL && err == DAV_OK);
 
     test_options();
+    test_combined_store();
     test_scheduling();
     test_scheduling_xuser();
     test_fs_scheduling();

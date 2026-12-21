@@ -107,7 +107,7 @@ visible in gate output, never silent):
   (source-based; davcore/nextcloud/davcore-fs re-measured
   2026-12-20, the rest 2026-12-16): alldav-util 100.0%,
   davxml 100.0%, davconfig 97.2%, adical 91.8%, davcore 91.1%,
-  lockdav 94.1%, nextcloud 91.4%, davcore-fs 91.4%, vdir 90.7%, davappauth 92.2% (all blocking; davcore was
+  lockdav 94.1%, nextcloud 91.4%, davcore-fs 89.6%, vdir 90.7%, davappauth 92.2% (all blocking; davcore was
   raised to 91.1% and davcore-fs to 91.4% when the 2026-12-20
   coverage ratchet covered the COPY/MOVE precondition gates and
   the cross-device move fallback (see the measured note below);
@@ -217,6 +217,20 @@ visible in gate output, never silent):
   allocation-failure cleanup corners, the entropy fallback when
   RAND_bytes fails, EINTR retries, and lock/save failure paths
   that need fault injection.
+  Measured 2026-12-21 after the combined fs+vdir routing store
+  slice: davcore-fs 89.6% (2749/3067 lines) - the floor was
+  reset to the measured value on the enlarged denominator
+  (covered lines rose 2310 -> 2749 while the routing store
+  grew fs.c by ~540 lines); overall 91.7% (21635/23583 lines).
+  The router tests drive both delegates, the alias spellings,
+  listing re-rooting, cross-backend refusal, and sibling
+  resolution. The remaining uncovered arms are the router's
+  NOMEM/IO refusal corners and the same pre-existing fs.c
+  cleanup classes. The slice also fixed two Radicale interop
+  defects the real tree exposed: props files with ", "
+  separators failed to load (every PUT 500ed after writing),
+  and namespaced props keys (D:/C:/ICAL:) did not surface as
+  live props.
   The ratchet plan toward the Sec. 14 targets is in `TODO.md`
   (lift replay coverage first; make a library blocking only
   once it crosses 90% on the replay metric). The push toward

@@ -218,8 +218,9 @@ int main(int argc, char **argv) {
                v.job_workers, v.job_queue_capacity);
         printf("  tls:     enabled=%s cert=%s http3=%s\n", v.tls_enabled ? "yes" : "no",
                v.tls_cert ? v.tls_cert : "(none)", v.tls_http3 ? "yes" : "no");
-        printf("  storage: root=%s uid=%s\n", v.storage_root,
-               v.storage_uid ? v.storage_uid : "(fs)");
+        printf("  storage: root=%s uid=%s vdir_root=%s\n", v.storage_root,
+               v.storage_uid ? v.storage_uid : "(fs)",
+               v.storage_vdir_root ? v.storage_vdir_root : "(none)");
         printf("  rights:  type=%s file=%s\n", v.rights_type ? v.rights_type : "owner_only",
                v.rights_file ? v.rights_file : "(none)");
         printf("  dav:     mount=%s\n", v.dav_mount[0] ? v.dav_mount : "/");
@@ -237,9 +238,20 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    if (v.storage_uid && v.storage_vdir_root) {
+        fprintf(stderr, "alldavd: [storage] uid and vdir_root are mutually exclusive\n");
+        ad_config_free(cfg);
+        return 1;
+    }
+
     dav_err_t derr = DAV_OK;
-    dav_store_t *store = v.storage_uid ? dav_store_open_vdir(v.storage_root, v.storage_uid, &derr)
-                                       : dav_store_open_fs(v.storage_root, &derr);
+    dav_store_t *store;
+    if (v.storage_vdir_root)
+        store = dav_store_open_combined(v.storage_root, v.storage_vdir_root, &derr);
+    else if (v.storage_uid)
+        store = dav_store_open_vdir(v.storage_root, v.storage_uid, &derr);
+    else
+        store = dav_store_open_fs(v.storage_root, &derr);
     if (store && v.journal_keep_entries > 0)
         dav_store_set_journal_keep(store, (uint64_t)v.journal_keep_entries);
     if (!store) {

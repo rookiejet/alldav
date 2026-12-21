@@ -905,7 +905,9 @@ static int collect_live_props(dav_store_t *store, const char *mount, const dav_m
     const bool caldav = (store->caps & DAV_CAP_CALDAV) != 0;
     const bool carddav = (store->caps & DAV_CAP_CARDDAV) != 0;
     const bool is_principal =
-        caldav && meta->kind == DAV_RES_COLLECTION && strcmp(meta->path, "/") == 0;
+        caldav && meta->kind == DAV_RES_COLLECTION &&
+        (strcmp(meta->path, "/") == 0 ||
+         (store->ops->is_principal_root && store->ops->is_principal_root(store, meta->path)));
     /* backend collection info (tag + flat props), when available */
     dav_collection_info_t info;
     dav_collection_info_init(&info);
@@ -1182,7 +1184,10 @@ static int collect_live_props(dav_store_t *store, const char *mount, const dav_m
         }
     }
     if (is_principal) {
-        char *home = dav_href_for(mount, "/", true);
+        /* Home is the principal's own path ("/" in the classic
+         * single-principal shape; the delegate root's public
+         * path through a routing store). */
+        char *home = dav_href_for(mount, meta->path, true);
         if (home) {
             char *v = href_wrap(home);
             if (v &&
@@ -1220,7 +1225,10 @@ static int collect_live_props(dav_store_t *store, const char *mount, const dav_m
             } sched_cols[] = {{"inbox", "Inbox", "inbox"}, {"outbox", "Outbox", "outbox"}};
             for (size_t ci = 0; ci < 2; ci++) {
                 char pbuf[DAV_MAX_PATH];
-                snprintf(pbuf, sizeof(pbuf), "/%s", sched_cols[ci].path);
+                if (strcmp(meta->path, "/") == 0)
+                    snprintf(pbuf, sizeof(pbuf), "/%s", sched_cols[ci].path);
+                else
+                    snprintf(pbuf, sizeof(pbuf), "%s/%s", meta->path, sched_cols[ci].path);
                 dav_meta_t sm;
                 dav_meta_init(&sm);
                 bool sexists = store->ops->stat(store, pbuf, &sm) == DAV_OK;
@@ -1241,6 +1249,16 @@ static int collect_live_props(dav_store_t *store, const char *mount, const dav_m
             char *uid = NULL;
             bool have_owner =
                 store->ops->owner_id && store->ops->owner_id(store, &uid) == DAV_OK && uid != NULL;
+            if (!have_owner && strcmp(meta->path, "/") != 0) {
+                /* Routing store: the principal root's first segment
+                 * is the owner id (/{uid} shape). */
+                const char *seg = meta->path + 1;
+                size_t sl = strcspn(seg, "/");
+                if (sl > 0 && sl < 256) {
+                    uid = ad_xstrndup(seg, sl);
+                    have_owner = uid != NULL;
+                }
+            }
             if (have_owner) {
                 ad_buf_t b;
                 ad_buf_init(&b);
@@ -1276,7 +1294,10 @@ static int collect_live_props(dav_store_t *store, const char *mount, const dav_m
                 };
                 for (size_t pi = 0; pi < 3; pi++) {
                     char pbuf[DAV_MAX_PATH];
-                    snprintf(pbuf, sizeof(pbuf), "/%s", sprops[pi].path);
+                    if (strcmp(meta->path, "/") == 0)
+                        snprintf(pbuf, sizeof(pbuf), "/%s", sprops[pi].path);
+                    else
+                        snprintf(pbuf, sizeof(pbuf), "%s/%s", meta->path, sprops[pi].path);
                     dav_meta_t sm;
                     dav_meta_init(&sm);
                     bool sexists = store->ops->stat(store, pbuf, &sm) == DAV_OK;

@@ -662,7 +662,19 @@ int main(int argc, char **argv) {
                     g_nc_options.user ? g_nc_options.user : "(any)");
     }
 #endif
-    if (g_nprincipals > 0)
+    {
+        const char *vdir_root = getenv("ALLDAV_VDIR_ROOT");
+        if (vdir_root && vdir_root[0]) {
+            if (g_nprincipals > 0 || (uid && uid[0])) {
+                fprintf(stderr, "ALLDAV_VDIR_ROOT conflicts with ALLDAV_UID/ALLDAV_UIDS\n");
+                return 1;
+            }
+            g_store = dav_store_open_combined(root, vdir_root, &err);
+        }
+    }
+    if (g_store) {
+        /* combined store opened above */
+    } else if (g_nprincipals > 0)
         g_store = g_principals[0].store; /* already opened above */
     else
         g_store =

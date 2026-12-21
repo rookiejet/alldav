@@ -2571,6 +2571,15 @@ static dav_err_t vdir_collection_info(dav_store_t *s, const char *path,
     out->tag = strdup("");
     for (size_t i = 0; i < nent; i++) {
         const char *k = entries[i].key;
+        /* Radicale namespaces its props keys (D:displayname,
+         * C:calendar-timezone, ICAL:calendar-color); alldav writes
+         * them flat. Normalize by stripping those prefixes so
+         * foreign files surface the same live props. Unknown keys
+         * still round-trip verbatim through the props store. */
+        if ((k[0] == 'D' || k[0] == 'C') && k[1] == ':')
+            k += 2;
+        else if (strncmp(k, "ICAL:", 5) == 0)
+            k += 5;
         const char *v = entries[i].value;
         if (strcmp(k, "tag") == 0 && entries[i].is_string) {
             free(out->tag);
@@ -2881,6 +2890,671 @@ dav_store_t *dav_store_open_vdir(const char *root, const char *uid, dav_err_t *e
     return s;
 }
 
+/* ---------------- combined fs+vdir routing store ----------------
+ * Production-daemon multi-principal serving (DESIGN Sec. 3): one
+ * store object fronts the plain fs tree (files, Nextcloud) and
+ * per-principal vdir stores (CalDAV/CardDAV, Radicale layout).
+ * The impl deliberately keeps the fs_impl_t layout (root/root_fd
+ * first) so the Nextcloud layer's store-root read keeps working:
+ * nc_store_root() is the FS root. Routing is by path shape:
+ *
+ *   /{uid}/...            vdir store of uid, uid segment stripped
+ *   /principals/{uid}/... same, alias spelling
+ *   /principals/users/{uid}/... same, Nextcloud spelling
+ *   everything else       the fs store, unchanged
+ *
+ * A principal routes only when its collection-root dir exists,
+ * so an fs directory that happens to share a name with a
+ * directory user keeps serving from fs. Depth-1 listing of "/"
+ * merges both backends (principals the fs tree does not already
+ * carry). Cross-backend MOVE/COPY is refused with
+ * DAV_ERR_FORBIDDEN: no single rename can span the trees.
+ * Scheduling delivery resolves through the delegate vdir
+ * stores' own sibling machinery. */
+
+typedef struct {
+    char *uid;
+    dav_store_t *store;
+} comb_principal_t;
+
+typedef struct {
+    /* fs_impl_t prefix: nc_store_root reads root/root_fd/is_vdir/
+     * uid/vdir off this layout. is_vdir stays false (the combined
+     * store is not itself a vdir store); uid/vdir stay NULL. */
+    char *root;
+    int root_fd;
+    bool is_vdir;
+    char *uid;
+    ad_vdir_t *vdir;
+    char *vdir_root;
+    dav_store_t **siblings;
+    size_t nsiblings;
+    pthread_mutex_t siblings_mu_unused;
+    /* combined routing state */
+    dav_store_t *fs_store;
+    comb_principal_t *principals;
+    size_t nprincipals;
+    uint64_t journal_keep;
+    pthread_mutex_t mu;
+} comb_impl_t;
+
+/* Resolve path to (delegate store, delegate path). Delegate path
+ * is a malloc'd string only when a principal segment was
+ * stripped; borrowed (path itself) for the fs store. Returns
+ * NULL store with *err_out set on refusal. */
+static dav_store_t *comb_route(comb_impl_t *im, const char *path, const char **dpath,
+                               char **stripped_out, dav_err_t *err_out) {
+    *stripped_out = NULL;
+    *dpath = path;
+    if (err_out)
+        *err_out = DAV_OK;
+    if (!path || path[0] != '/' || path[1] == '\0')
+        return im->fs_store;
+    /* principal segment: /{uid}/... or the /principals aliases */
+    const char *seg1 = path + 1;
+    const char *seg1_end = strchr(seg1, '/');
+    size_t n1 = seg1_end ? (size_t)(seg1_end - seg1) : strlen(seg1);
+    const char *uid = NULL;
+    size_t uidlen = 0;
+    const char *rest = NULL;
+    if (n1 == strlen("principals") && strncmp(seg1, "principals", n1) == 0 && seg1_end) {
+        const char *p = seg1_end + 1;
+        const char *users = "users/";
+        if (strncmp(p, users, 6) == 0)
+            p += 6;
+        uid = p;
+        const char *e = strchr(p, '/');
+        uidlen = e ? (size_t)(e - p) : strlen(p);
+        rest = e ? e : "/";
+        if (uidlen == 0)
+            return im->fs_store;
+    } else {
+        uid = seg1;
+        uidlen = n1;
+        rest = seg1_end ? seg1_end : "/";
+    }
+    if (uidlen == 0 || uidlen >= 256 || !ad_segment_valid(uid, uidlen))
+        return im->fs_store;
+    char ubuf[256];
+    memcpy(ubuf, uid, uidlen);
+    ubuf[uidlen] = '\0';
+    pthread_mutex_lock(&im->mu);
+    for (size_t i = 0; i < im->nprincipals; i++) {
+        if (strcmp(im->principals[i].uid, ubuf) == 0) {
+            dav_store_t *st = im->principals[i].store;
+            pthread_mutex_unlock(&im->mu);
+            char *stripped = ad_xstrdup(rest);
+            if (!stripped) {
+                if (err_out)
+                    *err_out = DAV_ERR_NOMEM;
+                return NULL;
+            }
+            *stripped_out = stripped;
+            *dpath = stripped;
+            return st;
+        }
+    }
+    /* Existence check before opening: dav_store_open_vdir would
+     * mkdir the principal dir, and a stray path segment must not
+     * create phantom principals (the vdir_sibling_for_address
+     * rule). Unknown names stay on the fs store. */
+    char udir[4096];
+    int wn = snprintf(udir, sizeof(udir), "%s/collection-root/%s", im->vdir_root, ubuf);
+    struct stat st;
+    if (wn < 0 || (size_t)wn >= sizeof(udir) || stat(udir, &st) != 0 || !S_ISDIR(st.st_mode)) {
+        pthread_mutex_unlock(&im->mu);
+        return im->fs_store;
+    }
+    dav_err_t oerr = DAV_OK;
+    dav_store_t *ps = dav_store_open_vdir(im->vdir_root, ubuf, &oerr);
+    if (ps && im->journal_keep > 0)
+        dav_store_set_journal_keep(ps, im->journal_keep);
+    if (!ps) {
+        pthread_mutex_unlock(&im->mu);
+        if (err_out)
+            *err_out = oerr != DAV_OK ? oerr : DAV_ERR_IO;
+        return NULL;
+    }
+    comb_principal_t *np = realloc(im->principals, (im->nprincipals + 1) * sizeof(*np));
+    if (!np) {
+        dav_store_close(ps);
+        pthread_mutex_unlock(&im->mu);
+        if (err_out)
+            *err_out = DAV_ERR_NOMEM;
+        return NULL;
+    }
+    im->principals = np;
+    im->principals[im->nprincipals].uid = ad_xstrdup(ubuf);
+    im->principals[im->nprincipals].store = ps;
+    im->nprincipals++;
+    pthread_mutex_unlock(&im->mu);
+    char *stripped = ad_xstrdup(rest);
+    if (!stripped) {
+        if (err_out)
+            *err_out = DAV_ERR_NOMEM;
+        return NULL;
+    }
+    *stripped_out = stripped;
+    *dpath = stripped;
+    return ps;
+}
+
+static dav_err_t comb_stat(dav_store_t *s, const char *path, dav_meta_t *out) {
+    comb_impl_t *im = (comb_impl_t *)s->impl;
+    const char *dp = NULL;
+    char *strip = NULL;
+    dav_err_t e = DAV_OK;
+    dav_store_t *d = comb_route(im, path, &dp, &strip, &e);
+    dav_err_t r = d ? d->ops->stat(d, dp, out) : e;
+    if (d && r == DAV_OK && strip) {
+        free(out->path);
+        out->path = ad_xstrdup(path);
+        if (!out->path)
+            r = DAV_ERR_NOMEM;
+    }
+    free(strip);
+    return r;
+}
+
+static dav_err_t comb_list(dav_store_t *s, const char *path, dav_meta_t **out, size_t *nout) {
+    comb_impl_t *im = (comb_impl_t *)s->impl;
+    const char *dp = NULL;
+    char *strip = NULL;
+    dav_err_t e = DAV_OK;
+    dav_store_t *d = comb_route(im, path, &dp, &strip, &e);
+    if (!d) {
+        free(strip);
+        return e;
+    }
+    dav_err_t r = d->ops->list(d, dp, out, nout);
+    if (r != DAV_OK) {
+        free(strip);
+        return r;
+    }
+    if (strip) {
+        /* Re-root member paths under the public principal path:
+         * delegate member paths are dp-relative (dp = the stripped
+         * request path), so replace the dp prefix with the public
+         * path instead of concatenating (which would duplicate
+         * the collection segment). */
+        size_t pl = strlen(path);
+        while (pl > 1 && path[pl - 1] == '/')
+            pl--;
+        size_t dl = strlen(dp);
+        while (dl > 1 && dp[dl - 1] == '/')
+            dl--;
+        for (size_t i = 0; i < *nout; i++) {
+            const char *mp = (*out)[i].path ? (*out)[i].path : "";
+            const char *suffix = mp;
+            if (dl == 1)
+                suffix = mp; /* delegate root: member path already /x */
+            else if (strncmp(mp, dp, dl) == 0 && (mp[dl] == '/' || mp[dl] == '\0'))
+                suffix = mp + dl;
+            char *np = NULL;
+            size_t need = pl + strlen(suffix) + 1;
+            np = malloc(need + 1);
+            if (!np) {
+                for (size_t k = 0; k < *nout; k++)
+                    dav_meta_free(&(*out)[k]);
+                free(*out);
+                *out = NULL;
+                free(strip);
+                return DAV_ERR_NOMEM;
+            }
+            if (strcmp(suffix, "/") == 0 || suffix[0] == '\0')
+                snprintf(np, need + 1, "%.*s/", (int)pl, path);
+            else
+                snprintf(np, need + 1, "%.*s%s", (int)pl, path, suffix);
+            free((*out)[i].path);
+            (*out)[i].path = np;
+        }
+        free(strip);
+        return r;
+    }
+    free(strip);
+    if (path[0] == '/' && path[1] != '\0')
+        return r;
+    if (strcmp(path, "/") != 0)
+        return r;
+    /* Depth-1 at the combined root: merge principal collections
+     * the fs tree does not already carry. */
+    char croot[4096];
+    int wn = snprintf(croot, sizeof(croot), "%s/collection-root", im->vdir_root);
+    if (wn < 0 || (size_t)wn >= sizeof(croot))
+        return r;
+    DIR *dir = opendir(croot);
+    if (!dir)
+        return r;
+    struct dirent *de;
+    dav_meta_t *kids = *out;
+    size_t nk = *nout;
+    while ((de = readdir(dir)) != NULL) {
+        const char *nm = de->d_name;
+        if (nm[0] == '.' || !ad_segment_valid(nm, strlen(nm)))
+            continue;
+        bool have = false;
+        for (size_t i = 0; i < nk; i++) {
+            const char *mp = kids[i].path ? kids[i].path : "";
+            if (mp[0] == '/') {
+                mp++;
+                size_t ml = strcspn(mp, "/");
+                if (ml == strlen(nm) && strncmp(mp, nm, ml) == 0) {
+                    have = true;
+                    break;
+                }
+            }
+        }
+        if (have)
+            continue;
+        char udir[4096];
+        int uw = snprintf(udir, sizeof(udir), "%s/%s", croot, nm);
+        struct stat st;
+        if (uw < 0 || (size_t)uw >= sizeof(udir) || stat(udir, &st) != 0 || !S_ISDIR(st.st_mode))
+            continue;
+        dav_meta_t m;
+        dav_meta_init(&m);
+        size_t need = strlen(nm) + 2;
+        m.path = malloc(need);
+        if (!m.path)
+            continue;
+        snprintf(m.path, need, "/%s", nm);
+        m.kind = DAV_RES_COLLECTION;
+        m.size = (uint64_t)st.st_size;
+        m.mtime_ns = (int64_t)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
+        m.etag = ad_xstrdup("\"\"");
+        m.content_type = ad_xstrdup("");
+        dav_meta_t *na = realloc(kids, (nk + 1) * sizeof(*na));
+        if (!na) {
+            dav_meta_free(&m);
+            continue;
+        }
+        kids = na;
+        kids[nk++] = m;
+    }
+    closedir(dir);
+    for (size_t i = 1; i < nk; i++) {
+        dav_meta_t tmp = kids[i];
+        size_t j = i;
+        while (j > 0 &&
+               strcmp(kids[j - 1].path ? kids[j - 1].path : "", tmp.path ? tmp.path : "") > 0) {
+            kids[j] = kids[j - 1];
+            j--;
+        }
+        kids[j] = tmp;
+    }
+    *out = kids;
+    *nout = nk;
+    return r;
+}
+
+static dav_err_t comb_read_all(dav_store_t *s, const char *path, ad_buf_t *out,
+                               dav_meta_t *meta_out) {
+    comb_impl_t *im = (comb_impl_t *)s->impl;
+    const char *dp = NULL;
+    char *strip = NULL;
+    dav_err_t e = DAV_OK;
+    dav_store_t *d = comb_route(im, path, &dp, &strip, &e);
+    dav_err_t r = DAV_ERR_IO;
+    if (d) {
+        r = d->ops->read_all(d, dp, out, meta_out);
+        if (r == DAV_OK && strip && meta_out) {
+            free(meta_out->path);
+            meta_out->path = ad_xstrdup(path);
+            if (!meta_out->path)
+                r = DAV_ERR_NOMEM;
+        }
+    } else {
+        r = e;
+    }
+    free(strip);
+    return r;
+}
+
+static int comb_open_read(dav_store_t *s, const char *path, int *fd_out, dav_meta_t *meta_out,
+                          dav_err_t *err_out) {
+    comb_impl_t *im = (comb_impl_t *)s->impl;
+    const char *dp = NULL;
+    char *strip = NULL;
+    dav_store_t *d = comb_route(im, path, &dp, &strip, err_out);
+    if (!d) {
+        free(strip);
+        return -1;
+    }
+    int fd = d->ops->open_read(d, dp, fd_out, meta_out, err_out);
+    if (fd >= 0 && strip && meta_out) {
+        free(meta_out->path);
+        meta_out->path = ad_xstrdup(path);
+        if (!meta_out->path) {
+            if (fd_out && *fd_out >= 0)
+                close(*fd_out);
+            fd = -1;
+            if (err_out)
+                *err_out = DAV_ERR_NOMEM;
+        }
+    }
+    free(strip);
+    return fd;
+}
+
+static dav_err_t comb_write_new(dav_store_t *s, const char *path, const char *data, size_t len,
+                                dav_meta_t *meta_out) {
+    comb_impl_t *im = (comb_impl_t *)s->impl;
+    const char *dp = NULL;
+    char *strip = NULL;
+    dav_err_t e = DAV_OK;
+    dav_store_t *d = comb_route(im, path, &dp, &strip, &e);
+    dav_err_t r = d ? d->ops->write_new(d, dp, data, len, meta_out) : e;
+    if (d && r == DAV_OK && strip && meta_out) {
+        free(meta_out->path);
+        meta_out->path = ad_xstrdup(path);
+        if (!meta_out->path)
+            r = DAV_ERR_NOMEM;
+    }
+    free(strip);
+    return r;
+}
+
+static dav_err_t comb_write_new_fd(dav_store_t *s, const char *path, int fd, uint64_t len,
+                                   dav_meta_t *meta_out) {
+    comb_impl_t *im = (comb_impl_t *)s->impl;
+    const char *dp = NULL;
+    char *strip = NULL;
+    dav_err_t e = DAV_OK;
+    dav_store_t *d = comb_route(im, path, &dp, &strip, &e);
+    dav_err_t r = d ? d->ops->write_new_fd(d, dp, fd, len, meta_out) : e;
+    if (d && r == DAV_OK && strip && meta_out) {
+        free(meta_out->path);
+        meta_out->path = ad_xstrdup(path);
+        if (!meta_out->path)
+            r = DAV_ERR_NOMEM;
+    }
+    free(strip);
+    return r;
+}
+
+static dav_err_t comb_mkcol(dav_store_t *s, const char *path) {
+    comb_impl_t *im = (comb_impl_t *)s->impl;
+    const char *dp = NULL;
+    char *strip = NULL;
+    dav_err_t e = DAV_OK;
+    dav_store_t *d = comb_route(im, path, &dp, &strip, &e);
+    dav_err_t r = d ? d->ops->mkcol(d, dp) : e;
+    free(strip);
+    return r;
+}
+
+static dav_err_t comb_remove(dav_store_t *s, const char *path) {
+    comb_impl_t *im = (comb_impl_t *)s->impl;
+    const char *dp = NULL;
+    char *strip = NULL;
+    dav_err_t e = DAV_OK;
+    dav_store_t *d = comb_route(im, path, &dp, &strip, &e);
+    dav_err_t r = d ? d->ops->remove(d, dp) : e;
+    free(strip);
+    return r;
+}
+
+static dav_err_t comb_move(dav_store_t *s, const char *src, const char *dst, bool overwrite) {
+    comb_impl_t *im = (comb_impl_t *)s->impl;
+    const char *sdp = NULL, *ddp = NULL;
+    char *ss = NULL, *ds = NULL;
+    dav_err_t e1 = DAV_OK, e2 = DAV_OK;
+    dav_store_t *dsrc = comb_route(im, src, &sdp, &ss, &e1);
+    dav_store_t *ddst = dsrc ? comb_route(im, dst, &ddp, &ds, &e2) : NULL;
+    dav_err_t r = DAV_ERR_FORBIDDEN;
+    if (dsrc && ddst && dsrc == ddst && dsrc->ops->move)
+        r = dsrc->ops->move(dsrc, sdp, ddp, overwrite);
+    free(ss);
+    free(ds);
+    return r;
+}
+
+static dav_err_t comb_copy(dav_store_t *s, const char *src, const char *dst, bool overwrite,
+                           int depth) {
+    comb_impl_t *im = (comb_impl_t *)s->impl;
+    const char *sdp = NULL, *ddp = NULL;
+    char *ss = NULL, *ds = NULL;
+    dav_err_t e1 = DAV_OK, e2 = DAV_OK;
+    dav_store_t *dsrc = comb_route(im, src, &sdp, &ss, &e1);
+    dav_store_t *ddst = dsrc ? comb_route(im, dst, &ddp, &ds, &e2) : NULL;
+    dav_err_t r = DAV_ERR_FORBIDDEN;
+    if (dsrc && ddst && dsrc == ddst && dsrc->ops->copy)
+        r = dsrc->ops->copy(dsrc, sdp, ddp, overwrite, depth);
+    free(ss);
+    free(ds);
+    return r;
+}
+
+static dav_err_t comb_props_get_all(dav_store_t *s, const char *path, dav_prop_list_t *out) {
+    comb_impl_t *im = (comb_impl_t *)s->impl;
+    const char *dp = NULL;
+    char *strip = NULL;
+    dav_err_t e = DAV_OK;
+    dav_store_t *d = comb_route(im, path, &dp, &strip, &e);
+    dav_err_t r = d ? d->ops->props_get_all(d, dp, out) : e;
+    free(strip);
+    return r;
+}
+
+static dav_err_t comb_props_set(dav_store_t *s, const char *path, const char *qname,
+                                const char *ns_uri, const char *local, const char *value) {
+    comb_impl_t *im = (comb_impl_t *)s->impl;
+    const char *dp = NULL;
+    char *strip = NULL;
+    dav_err_t e = DAV_OK;
+    dav_store_t *d = comb_route(im, path, &dp, &strip, &e);
+    dav_err_t r = d ? d->ops->props_set(d, dp, qname, ns_uri, local, value) : e;
+    free(strip);
+    return r;
+}
+
+static dav_err_t comb_sync_token_current(dav_store_t *s, const char *path, char **token_out) {
+    comb_impl_t *im = (comb_impl_t *)s->impl;
+    const char *dp = NULL;
+    char *strip = NULL;
+    dav_err_t e = DAV_OK;
+    dav_store_t *d = comb_route(im, path, &dp, &strip, &e);
+    dav_err_t r = DAV_ERR_FORBIDDEN;
+    if (d && d->ops->sync_token_current)
+        r = d->ops->sync_token_current(d, dp, token_out);
+    free(strip);
+    return r;
+}
+
+static dav_err_t comb_sync_since(dav_store_t *s, const char *path, const char *token, size_t limit,
+                                 dav_sync_changes_t *out) {
+    comb_impl_t *im = (comb_impl_t *)s->impl;
+    const char *dp = NULL;
+    char *strip = NULL;
+    dav_err_t e = DAV_OK;
+    dav_store_t *d = comb_route(im, path, &dp, &strip, &e);
+    dav_err_t r = DAV_ERR_FORBIDDEN;
+    if (d && d->ops->sync_since)
+        r = d->ops->sync_since(d, dp, token, limit, out);
+    free(strip);
+    return r;
+}
+
+static dav_err_t comb_collection_info(dav_store_t *s, const char *path,
+                                      dav_collection_info_t *out) {
+    comb_impl_t *im = (comb_impl_t *)s->impl;
+    const char *dp = NULL;
+    char *strip = NULL;
+    dav_err_t e = DAV_OK;
+    dav_store_t *d = comb_route(im, path, &dp, &strip, &e);
+    dav_err_t r = d ? d->ops->collection_info(d, dp, out) : e;
+    free(strip);
+    return r;
+}
+
+static dav_err_t comb_mkcol_ex(dav_store_t *s, const char *path, const char *tag,
+                               const char *extra_json_pairs) {
+    comb_impl_t *im = (comb_impl_t *)s->impl;
+    const char *dp = NULL;
+    char *strip = NULL;
+    dav_err_t e = DAV_OK;
+    dav_store_t *d = comb_route(im, path, &dp, &strip, &e);
+    dav_err_t r = d ? d->ops->mkcol_ex(d, dp, tag, extra_json_pairs) : e;
+    free(strip);
+    return r;
+}
+
+static dav_err_t comb_owner_id(dav_store_t *s, char **out) {
+    (void)s;
+    (void)out;
+    return DAV_ERR_NOTFOUND;
+}
+
+/* A path is a principal root when it routes to a vdir delegate
+ * at that delegate's own root (delegate path "/"). The core
+ * then synthesizes home-sets for the public path. */
+static bool comb_is_principal_root(dav_store_t *s, const char *path) {
+    comb_impl_t *im = (comb_impl_t *)s->impl;
+    const char *dp = NULL;
+    char *strip = NULL;
+    dav_err_t e = DAV_OK;
+    dav_store_t *d = comb_route(im, path, &dp, &strip, &e);
+    bool r = d && strip && strcmp(dp, "/") == 0;
+    if (r) {
+        dav_meta_t m;
+        dav_meta_init(&m);
+        r = d->ops->stat(d, dp, &m) == DAV_OK && m.kind == DAV_RES_COLLECTION;
+        dav_meta_free(&m);
+    }
+    free(strip);
+    return r;
+}
+
+static dav_store_t *comb_sibling_for_address(dav_store_t *s, const char *cu_address) {
+    comb_impl_t *im = (comb_impl_t *)s->impl;
+    char uid[256];
+    if (!parse_local_uid(cu_address, uid, sizeof(uid)))
+        return NULL;
+    const char *dp = NULL;
+    char *strip = NULL;
+    dav_err_t e = DAV_OK;
+    char upath[300];
+    snprintf(upath, sizeof(upath), "/%s", uid);
+    dav_store_t *d = comb_route(im, upath, &dp, &strip, &e);
+    /* The core files into the returned store with delegate-relative
+     * paths (/inbox/...), so hand back the principal's own vdir
+     * delegate (borrowed; owned by the routing cache), not the
+     * wrapper. Unknown principals (no collection-root dir) do
+     * not resolve. */
+    dav_store_t *r = (d && strip) ? d : NULL;
+    free(strip);
+    return r;
+}
+
+static void comb_close(dav_store_t *s) {
+    comb_impl_t *im = (comb_impl_t *)s->impl;
+    if (!im)
+        return;
+    for (size_t i = 0; i < im->nprincipals; i++) {
+        free(im->principals[i].uid);
+        dav_store_close(im->principals[i].store);
+    }
+    free(im->principals);
+    if (im->fs_store)
+        dav_store_close(im->fs_store);
+    pthread_mutex_destroy(&im->mu);
+    close(im->root_fd);
+    free(im->root);
+    free(im->vdir_root);
+    free(im);
+    free(s);
+}
+
+static const dav_store_ops_t comb_ops = {
+    .stat = comb_stat,
+    .list = comb_list,
+    .read_all = comb_read_all,
+    .open_read = comb_open_read,
+    .write_new = comb_write_new,
+    .write_new_fd = comb_write_new_fd,
+    .mkcol = comb_mkcol,
+    .remove = comb_remove,
+    .move = comb_move,
+    .copy = comb_copy,
+    .props_get_all = comb_props_get_all,
+    .props_set = comb_props_set,
+    .sync_token_current = comb_sync_token_current,
+    .sync_since = comb_sync_since,
+    .collection_info = comb_collection_info,
+    .mkcol_ex = comb_mkcol_ex,
+    .owner_id = comb_owner_id,
+    .is_principal_root = comb_is_principal_root,
+    .sibling_for_address = comb_sibling_for_address,
+    .close = comb_close,
+};
+
+dav_store_t *dav_store_open_combined(const char *fs_root, const char *vdir_root,
+                                     dav_err_t *err_out) {
+    if (err_out)
+        *err_out = DAV_OK;
+    if (!fs_root || !fs_root[0] || !vdir_root || !vdir_root[0]) {
+        if (err_out)
+            *err_out = DAV_ERR_INVALID;
+        return NULL;
+    }
+    dav_store_t *fs = dav_store_open_fs(fs_root, err_out);
+    if (!fs)
+        return NULL;
+    comb_impl_t *im = calloc(1, sizeof(*im));
+    dav_store_t *s = calloc(1, sizeof(*s));
+    if (!im || !s) {
+        dav_store_close(fs);
+        free(im);
+        free(s);
+        if (err_out)
+            *err_out = DAV_ERR_NOMEM;
+        return NULL;
+    }
+    size_t rl = strlen(fs_root);
+    while (rl > 1 && fs_root[rl - 1] == '/')
+        rl--;
+    im->root = strndup(fs_root, rl);
+    fs_impl_t *fim = (fs_impl_t *)fs->impl;
+    im->root_fd = fim ? fim->root_fd : -1;
+    im->is_vdir = false;
+    im->uid = NULL;
+    im->vdir = NULL;
+    size_t vl = strlen(vdir_root);
+    while (vl > 1 && vdir_root[vl - 1] == '/')
+        vl--;
+    im->vdir_root = strndup(vdir_root, vl);
+    im->fs_store = fs;
+    if (!im->root || !im->vdir_root) {
+        dav_store_close(s);
+        dav_store_close(fs);
+        free(im->root);
+        free(im->vdir_root);
+        free(im);
+        if (err_out)
+            *err_out = DAV_ERR_NOMEM;
+        return NULL;
+    }
+    pthread_mutex_init(&im->mu, NULL);
+    s->ops = &comb_ops;
+    s->impl = im;
+    /* Same capability union the delegates advertise between them:
+     * ranges/dead-props/locks from fs, CalDAV from both, CardDAV
+     * and sync tokens from vdir. Per-path caps still gate at the
+     * delegate: an fs path asking for sync-collection is refused
+     * by the fs delegate's own ops (NULL op). */
+    s->caps = DAV_CAP_RANGES | DAV_CAP_DEAD_PROPS | DAV_CAP_LOCKS | DAV_CAP_SYNC_TOKENS |
+              DAV_CAP_CALDAV | DAV_CAP_CARDDAV;
+    /* locks stays NULL on the wrapper: each delegate owns its
+     * lock table and fs_close frees it; the core treats a NULL
+     * table as no locking (the fs delegate's own requests still
+     * lock through it because core dispatch always goes through
+     * whichever store object the adapter hands it - here the
+     * wrapper, so lockingfs paths report no lock support rather
+     * than double-owning the delegate table). */
+    s->locks = NULL;
+    return s;
+}
+
 void dav_store_close(dav_store_t *s) {
     if (s && s->ops && s->ops->close)
         s->ops->close(s);
@@ -2889,6 +3563,20 @@ void dav_store_close(dav_store_t *s) {
 void dav_store_set_journal_keep(dav_store_t *s, uint64_t keep_entries) {
     if (!s || !s->ops)
         return;
+    if (s->ops == &comb_ops) {
+        /* Combined store: remember the budget for principals
+         * opened lazily later, and apply it to the ones already
+         * open. */
+        comb_impl_t *cim = (comb_impl_t *)s->impl;
+        if (!cim)
+            return;
+        cim->journal_keep = keep_entries;
+        pthread_mutex_lock(&cim->mu);
+        for (size_t i = 0; i < cim->nprincipals; i++)
+            dav_store_set_journal_keep(cim->principals[i].store, keep_entries);
+        pthread_mutex_unlock(&cim->mu);
+        return;
+    }
     /* vdir stores only: the impl carries the ad_vdir_t. fs_impl_t
      * is shared; vdir mode sets `vdir` non-NULL (see open_vdir). */
     fs_impl_t *im = (fs_impl_t *)s->impl;

@@ -162,6 +162,11 @@ typedef struct {
                           const char *extra_json_pairs);
     /* Principal owner id for address synthesis (NULL when none). */
     dav_err_t (*owner_id)(dav_store_t *s, char **out);
+    /* True when path is a principal root collection (the core
+     * synthesizes current-user-principal/home-sets there). NULL
+     * op = classic single-principal shape: only "/" qualifies.
+     * Routing stores (combined) implement it per delegate. */
+    bool (*is_principal_root)(dav_store_t *s, const char *path);
     /* Resolve a calendar-user address (mailto:{uid}@localhost) to
      * the sibling store serving that principal on the same
      * backend root, for local cross-principal scheduling delivery
@@ -248,6 +253,18 @@ const char *dav_response_header(const dav_response_t *r, const char *name);
 
 dav_store_t *dav_store_open_fs(const char *root, dav_err_t *err_out);
 dav_store_t *dav_store_open_vdir(const char *root, const char *uid, dav_err_t *err_out);
+/* Combined production store: the plain fs tree at fs_root plus
+ * per-principal vdir stores under vdir_root (the Radicale
+ * multifilesystem layout). Paths under a known principal
+ * (/{uid}/... where <vdir_root>/collection-root/{uid} exists,
+ * and the /principals/ aliases) route to that principal's
+ * vdir store with the principal segment stripped, so every
+ * delegate sees its own store-root-relative paths and the
+ * core's principal synthesis applies per principal. Everything
+ * else routes to the fs store unchanged. Cross-backend
+ * MOVE/COPY is refused. */
+dav_store_t *dav_store_open_combined(const char *fs_root, const char *vdir_root,
+                                     dav_err_t *err_out);
 void dav_store_close(dav_store_t *s);
 
 /* Set the per-owner quota in bytes (0 = unlimited). Thread-safe;

@@ -664,8 +664,17 @@ static dav_err_t report_addressbook_query(dav_store_t *store, const dav_request_
     }
     const ad_xml_node_t *filter = child_ns(root, DAV_NS_CARDDAV, "filter");
     const ad_xml_node_t *propn = child_ns(root, DAV_NS, "prop");
+    /* RFC 5397 clients ask for <address-data>; RFC 6352 uses
+     * <addressbook-data>. Accept either and inject under the
+     * requested local name. */
     const ad_xml_node_t *data_node =
         propn ? child_ns(propn, DAV_NS_CARDDAV, "addressbook-data") : NULL;
+    const char *data_local = "addressbook-data";
+    if (!data_node && propn) {
+        data_node = child_ns(propn, DAV_NS_CARDDAV, "address-data");
+        if (data_node)
+            data_local = "address-data";
+    }
     long limit = limit_of(root);
     bool any = filter && test_type_any(filter);
 
@@ -732,10 +741,13 @@ static dav_err_t report_addressbook_query(dav_store_t *store, const dav_request_
                     dav_prop_list_t all;
                     dav_props_init(&all);
                     if (dav_collect_props_memo(store, mount, &kids[i], &all, &qmemo) == 0) {
-                        if (payload &&
-                            dav_inject_data_prop(&all, "CR:addressbook-data", DAV_NS_CARDDAV,
-                                                 "addressbook-data", payload) != 0)
-                            free(payload);
+                        if (payload) {
+                            char qn[40];
+                            snprintf(qn, sizeof(qn), "CR:%s", data_local);
+                            if (dav_inject_data_prop(&all, qn, DAV_NS_CARDDAV, data_local,
+                                                     payload) != 0)
+                                free(payload);
+                        }
                         payload = NULL;
                         (void)dav_write_prop_response(&w, mount, &kids[i], &all, propn, false);
                         emitted++;
