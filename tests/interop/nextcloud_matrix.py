@@ -446,8 +446,8 @@ def run_adapter(label, binary, port, workdir):
         check(dav_caps.get("chunking") == "1.0",
               f"{p} caps dav.chunking 1.0 (got {dav_caps!r})")
         check(dav_caps.get("bulkupload") == "1.0", f"{p} caps dav.bulkupload 1.0")
-        check(dav_caps.get("public_shares_chunking") is False,
-              f"{p} caps dav.public_shares_chunking false (chunked public uploads not implemented)")
+        check(dav_caps.get("public_shares_chunking") is True,
+              f"{p} caps dav.public_shares_chunking true")
         check(data.get("version", {}).get("string") == "33.0.0",
               f"{p} caps version string (got {data.get('version')!r})")
         check(data.get("capabilities", {}).get("core", {}).get("status", {}).get("installed") is True,
@@ -778,6 +778,116 @@ def run_adapter(label, binary, port, workdir):
             headers={"OCS-APIRequest": "true", "Accept": "application/json"})
         check(st == 200 and b'"password":true' in body,
               f"{p} caps files_sharing.public.password true (got {st})")
+
+        # 11c. public chunking v2 + bulk on an rw grant
+        p = f"{label}: nc-publinks-chunk"
+        # rw folder grant for the upload surface
+        form = urllib.parse.urlencode(
+            {"path": "/shareddoc", "shareType": "3", "permissions": "31"})
+        st, hd2, body = req(port, "POST", shares, form.encode(), dict(
+            ocs, **{"Content-Type": "application/x-www-form-urlencoded"}))
+        check(st == 200, f"{p} create rw grant -> 200 (got {st})")
+        rwshare = {}
+        if st == 200:
+            try:
+                rwshare = json.loads(body.decode())["ocs"]["data"]
+            except Exception as exc:  # noqa: BLE001
+                check(False, f"{p} create JSON parses ({exc})")
+        rwtok = ""
+        if "/public.php/s/" in rwshare.get("url", ""):
+            rwtok = rwshare["url"].rsplit("/public.php/s/", 1)[1]
+        check(bool(rwtok), f"{p} rw token present")
+        rw_mount = f"/public.php/dav/files/{rwtok}" if rwtok else "/public.php/dav/files/x"
+        # chunking v2: MKCOL session, out-of-order PUTs, MOVE .file
+        sess = f"{rw_mount}/uploads/m1"
+        st, hd2, _ = req(port, "MKCOL", sess,
+                         headers={"Destination": f"http://127.0.0.1:{port}{sess}/joined.bin",
+                                  "OC-Total-Length": "10"})
+        check(st == 201, f"{p} chunk MKCOL -> 201 (got {st})")
+        for num, data in (("2", b"world"), ("1", b"hello")):
+            st, hd2, _ = req(port, "PUT", f"{sess}/{num}", data)
+            check(st == 201, f"{p} chunk PUT {num} -> 201 (got {st})")
+        st, hd2, _ = req(port, "MOVE", f"{sess}/.file",
+                         headers={"Destination":
+                                  f"http://127.0.0.1:{port}{rw_mount}/joined.bin",
+                                  "X-Hash": "md5"})
+        check(st in (201, 204), f"{p} assemble MOVE -> 201/204 (got {st})")
+        check(bool(hd2.get("x-hash-md5")), f"{p} X-Hash-MD5 present")
+        st, hd2, body = req(port, "GET", f"{rw_mount}/joined.bin")
+        check(st == 200 and body == b"helloworld",
+              f"{p} assembled bytes readable anon (got {st} {body!r})")
+        # read-only grant refuses the chunk surface
+        form = urllib.parse.urlencode(
+            {"path": "/shareddoc", "shareType": "3", "permissions": "1"})
+        st, hd2, body = req(port, "POST", shares, form.encode(), dict(
+            ocs, **{"Content-Type": "application/x-www-form-urlencoded"}))
+        roshare = {}
+        if st == 200:
+            try:
+                roshare = json.loads(body.decode())["ocs"]["data"]
+            except Exception:  # noqa: BLE001
+                pass
+        rotok = ""
+        if "/public.php/s/" in roshare.get("url", ""):
+            rotok = roshare["url"].rsplit("/public.php/s/", 1)[1]
+        ro_sess = f"/public.php/dav/files/{rotok}/uploads/m2"
+        st, hd2, _ = req(port, "MKCOL", ro_sess,
+                         headers={"Destination": f"http://127.0.0.1:{port}{ro_sess}/x"})
+        check(st == 403, f"{p} ro grant chunk MKCOL -> 403 (got {st})")
+        # escaping Destination (owner files mount) refused
+        sess2 = f"{rw_mount}/uploads/m3"
+        st, hd2, _ = req(port, "MKCOL", sess2,
+                         headers={"Destination": f"http://127.0.0.1:{port}{sess2}/esc.bin"})
+        check(st == 201, f"{p} second session MKCOL -> 201 (got {st})")
+        st, hd2, _ = req(port, "PUT", f"{sess2}/1", b"data")
+        check(st == 201, f"{p} second session PUT -> 201 (got {st})")
+        st, hd2, _ = req(port, "MOVE", f"{sess2}/.file",
+                         headers={"Destination":
+                                  f"http://127.0.0.1:{port}{NC}/files/{USER}/esc.bin"})
+        check(st == 400, f"{p} escaping MOVE -> 400 (got {st})")
+        st, hd2, _ = req(port, "DELETE", sess2)
+        check(st == 204, f"{p} session DELETE cancels -> 204 (got {st})")
+        # bulk on the public mount: confined parts land, escaping
+        # parts error per-row
+        bulk_url = f"{rw_mount}/bulk"
+        parts = [
+            ([("X-File-Path", f"{rw_mount}/b1.txt"),
+              ("X-File-MD5", hashlib.md5(b"one").hexdigest()),
+              ("Content-Length", "3")], b"one"),
+            ([("X-File-Path", f"{rw_mount}/sub/b2.txt"),
+              ("X-File-MD5", hashlib.md5(b"two").hexdigest()),
+              ("Content-Length", "3")], b"two"),
+            ([("X-File-Path", f"/public.php/dav/files/deadbeefdead/evil.txt"),
+              ("X-File-MD5", hashlib.md5(b"bad").hexdigest()),
+              ("Content-Length", "3")], b"bad"),
+            ([("X-File-Path", f"{NC}/files/{USER}/evil2.txt"),
+              ("X-File-MD5", hashlib.md5(b"bad").hexdigest()),
+              ("Content-Length", "3")], b"bad"),
+        ]
+        # bulk_req posts to the authenticated endpoint; do it manually
+        st, hd2, body = req(port, "POST", bulk_url, bulk_body(parts),
+                            {"Content-Type": "multipart/related; boundary=NCBULKBOUNDARY"})
+        check(st == 200, f"{p} public bulk POST -> 200 (got {st})")
+        rows = {}
+        if st == 200:
+            try:
+                rows = json.loads(body.decode())
+            except Exception as exc:  # noqa: BLE001
+                check(False, f"{p} bulk JSON parses ({exc})")
+        good = [k for k, v in rows.items() if isinstance(v, dict) and not v.get("error")]
+        badrows = [k for k, v in rows.items() if isinstance(v, dict) and v.get("error")]
+        check(len(good) >= 2, f"{p} confined parts landed (rows {list(rows)!r})")
+        check(len(badrows) >= 2, f"{p} escaping parts errored (rows {list(rows)!r})")
+        st, hd2, body = req(port, "GET", f"{rw_mount}/b1.txt")
+        check(st == 200 and body == b"one", f"{p} bulk file readable anon (got {st})")
+        st, hd2, _ = req(port, "GET", f"{NC}/files/{USER}/evil2.txt")
+        check(st == 404, f"{p} escape target absent on owner mount (got {st})")
+        # caps flip to true
+        st, hd2, body = req(port, "GET", "/ocs/v2.php/cloud/capabilities",
+                            headers={"OCS-APIRequest": "true",
+                                     "Accept": "application/json"})
+        check(st == 200 and b'"public_shares_chunking":true' in body,
+              f"{p} caps public_shares_chunking true (got {st})")
 
     finally:
         proc.terminate()

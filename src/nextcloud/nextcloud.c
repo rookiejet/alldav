@@ -1002,6 +1002,9 @@ typedef enum {
     /* public-link mount (/public.php/dav/files/{token}/...) and
      * the OCS shares surface (shareType=3 only). */
     NC_ROUTE_PUBLIC,
+    /* public chunking/bulk under the token mount */
+    NC_ROUTE_PUB_UPLOADS,
+    NC_ROUTE_PUB_BULK,
     NC_ROUTE_SHARES
 } nc_route_t;
 
@@ -1021,6 +1024,7 @@ typedef struct {
     char ver_fileid[128];            /* versions route: file id segment ("" at the bare root) */
     char ver_rev[128];               /* versions route: revision segment ("" when absent) */
     char pub_token[129];             /* public route: grant token segment */
+    char pub_upload_id[128];         /* pub-uploads route: session id segment */
     char share_id[65];               /* shares route: link id segment ("" on the collection) */
 } nc_route_info_t;
 
@@ -1106,6 +1110,12 @@ static nc_route_t nc_discovery_match(const char *root, const char *path, nc_rout
  * write paths call it unconditionally and it no-ops on stores
  * without a filesystem root. */
 static int nc_version_snapshot(dav_store_t *store, const char *store_path);
+static dav_err_t nc_handle_pub_uploads(dav_store_t *store, const dav_nextcloud_options_t *options,
+                                       const dav_request_t *req, nc_route_info_t *ri,
+                                       dav_response_t *resp);
+static dav_err_t nc_handle_pub_bulk(dav_store_t *store, const dav_nextcloud_options_t *options,
+                                    const dav_request_t *req, nc_route_info_t *ri,
+                                    dav_response_t *resp);
 static dav_store_t *nc_open_versions_store(dav_store_t *file_store);
 
 /* Match the public mount and the shares-with-id forms against
@@ -1125,6 +1135,26 @@ static nc_route_t nc_public_root_match(const char *root, const char *path, nc_ro
         snprintf(ri->pub_token, sizeof(ri->pub_token), "%s", tok);
         snprintf(ri->mount, sizeof(ri->mount), "%.*s/public.php/dav/files/%s", (int)rl, root, tok);
         snprintf(ri->store_path, sizeof(ri->store_path), "%s", tail[0] ? tail : "/");
+        /* chunking v2 + bulk ride the same token mount:
+         * {token}/uploads/{id}/... and {token}/bulk (POST only,
+         * checked in the handler). The session id is token-scoped
+         * at handle time, so the route only records it here. */
+        if (strncmp(tail, "/uploads/", 9) == 0) {
+            const char *ip = tail + 9;
+            char id[128];
+            nc_first_segment(ip, id, sizeof(id));
+            const char *after = ip + strlen(id);
+            snprintf(ri->pub_upload_id, sizeof(ri->pub_upload_id), "%s", id);
+            snprintf(ri->store_path, sizeof(ri->store_path), "%s", after[0] ? after : "/");
+            snprintf(ri->mount + strlen(ri->mount), sizeof(ri->mount) - strlen(ri->mount),
+                     "/uploads/%s", id);
+            ri->route = NC_ROUTE_PUB_UPLOADS;
+            return NC_ROUTE_PUB_UPLOADS;
+        }
+        if (strcmp(tail, "/bulk") == 0) {
+            ri->route = NC_ROUTE_PUB_BULK;
+            return NC_ROUTE_PUB_BULK;
+        }
         ri->route = NC_ROUTE_PUBLIC;
         return NC_ROUTE_PUBLIC;
     }
@@ -1724,15 +1754,24 @@ static int nc_bulk_part_set_header(nc_bulk_part_headers_t *h, const char *key, s
     return 0;
 }
 
+/* Bulk part processor with an explicit store-path resolver.
+ * The authenticated endpoint resolves X-File-Path through the
+ * files mount; the public endpoint resolves it under the token
+ * mount against the main store. Store-relative resolution is
+ * injected so one implementation serves both. */
+typedef int (*nc_bulk_resolve_fn)(void *ctx, const char *raw, char *out, size_t outcap);
+
 /* Process one parsed part: validate target, verify hashes, check
  * quota, ensure parents, write, apply mtime, persist checksum.
  * Appends exactly one result row to *rows (grown as needed).
  * Returns 0 ok, -1 on allocation failure (rows stay consistent).
  * Non-static: the unit suite drives the write-failure branch with a
  * read-only store the wire path cannot reach. */
-int dav_nextcloud_bulk_process_part(dav_store_t *store, const dav_nextcloud_options_t *options,
-                                    const nc_bulk_part_headers_t *ph, const char *data, size_t len,
-                                    nc_bulk_row_t **rows, size_t *nrows, size_t *cap) {
+static int nc_bulk_process_part_x(dav_store_t *store, const dav_nextcloud_options_t *options,
+                                  nc_bulk_resolve_fn resolve, void *rctx,
+                                  const nc_bulk_part_headers_t *ph, const char *data, size_t len,
+                                  nc_bulk_row_t **rows, size_t *nrows, size_t *cap) {
+    (void)options;
     const char *raw_path = ph->x_file_path ? ph->x_file_path : "";
     nc_bulk_row_t row;
     memset(&row, 0, sizeof(row));
@@ -1740,23 +1779,19 @@ int dav_nextcloud_bulk_process_part(dav_store_t *store, const dav_nextcloud_opti
     if (!row.path)
         return -1;
 
-    /* --- resolve target store path through the files mount --- */
+    /* --- resolve target store path (injected) --- */
     char norm[DAV_MAX_PATH];
-    nc_route_info_t tri;
     const char *msg = NULL;
     char msgbuf[256];
     bool ok = false;
-    if (dav_normalize_path(raw_path, norm, sizeof(norm)) != 0 ||
-        nc_route(options, norm, &tri) != NC_ROUTE_FILES || tri.store_path[0] == '\0' ||
-        strcmp(tri.store_path, "/") == 0) {
+    if (resolve(rctx, raw_path, norm, sizeof(norm)) != 0) {
         msg = "invalid file path";
         goto emit;
     }
     {
         dav_meta_t pm;
         dav_meta_init(&pm);
-        if (store->ops->stat(store, tri.store_path, &pm) == DAV_OK &&
-            pm.kind == DAV_RES_COLLECTION) {
+        if (store->ops->stat(store, norm, &pm) == DAV_OK && pm.kind == DAV_RES_COLLECTION) {
             msg = "cannot overwrite a collection";
             dav_meta_free(&pm);
             goto emit;
@@ -1789,7 +1824,7 @@ int dav_nextcloud_bulk_process_part(dav_store_t *store, const dav_nextcloud_opti
             uint64_t existing = 0;
             dav_meta_t em;
             dav_meta_init(&em);
-            if (store->ops->stat(store, tri.store_path, &em) == DAV_OK && em.kind == DAV_RES_FILE)
+            if (store->ops->stat(store, norm, &em) == DAV_OK && em.kind == DAV_RES_FILE)
                 existing = em.size;
             dav_meta_free(&em);
             uint64_t delta = (uint64_t)len > existing ? (uint64_t)len - existing : 0;
@@ -1799,16 +1834,16 @@ int dav_nextcloud_bulk_process_part(dav_store_t *store, const dav_nextcloud_opti
             }
         }
     }
-    if (nc_ensure_parents(store, tri.store_path) != DAV_OK) {
+    if (nc_ensure_parents(store, norm) != DAV_OK) {
         msg = "cannot create parent collections";
         goto emit;
     }
     /* version snapshot of the superseded contents (best effort) */
-    (void)nc_version_snapshot(store, tri.store_path);
+    (void)nc_version_snapshot(store, norm);
     {
         dav_meta_t outm;
         dav_meta_init(&outm);
-        dav_err_t we = store->ops->write_new(store, tri.store_path, data, len, &outm);
+        dav_err_t we = store->ops->write_new(store, norm, data, len, &outm);
         if (we != DAV_OK) {
             snprintf(msgbuf, sizeof(msgbuf), "write failed (%d)", dav_status_for_err(we));
             msg = msgbuf;
@@ -1824,21 +1859,21 @@ int dav_nextcloud_bulk_process_part(dav_store_t *store, const dav_nextcloud_opti
         char normcs[288];
         if (nc_parse_checksum(ph->oc_checksum, &a, hex, sizeof(hex)) == 0) {
             snprintf(normcs, sizeof(normcs), "%s:%s", nc_alg_name(a, false), hex);
-            (void)nc_set_checksum(store, tri.store_path, normcs);
+            (void)nc_set_checksum(store, norm, normcs);
         }
     } else if (ph->x_file_md5) {
-        (void)nc_set_checksum(store, tri.store_path, ph->x_file_md5);
+        (void)nc_set_checksum(store, norm, ph->x_file_md5);
     }
     /* --- mtime (X-File-Mtime wins over X-OC-Mtime) --- */
     {
         const char *mts = ph->x_file_mtime ? ph->x_file_mtime : ph->x_oc_mtime;
         int64_t mv = 0;
         if (mts && nc_parse_i64(mts, &mv) && mv >= 0) {
-            if (nc_set_mtime(store, tri.store_path, mv) == 0)
+            if (nc_set_mtime(store, norm, mv) == 0)
                 row.mtime_ok = true;
         }
     }
-    row.fileid = nc_ensure_id(store, tri.store_path);
+    row.fileid = nc_ensure_id(store, norm);
     ok = true;
 
 emit:
@@ -1863,13 +1898,34 @@ emit:
     return 0;
 }
 
+/* Authenticated files-mount resolver for bulk parts. */
+static int nc_bulk_resolve_files(void *ctx, const char *raw, char *out, size_t outcap) {
+    const dav_nextcloud_options_t *options = ctx;
+    char norm[DAV_MAX_PATH];
+    nc_route_info_t tri;
+    if (dav_normalize_path(raw, norm, sizeof(norm)) != 0 ||
+        nc_route(options, norm, &tri) != NC_ROUTE_FILES || tri.store_path[0] == '\0' ||
+        strcmp(tri.store_path, "/") == 0)
+        return -1;
+    snprintf(out, outcap, "%s", tri.store_path);
+    return 0;
+}
+
+int dav_nextcloud_bulk_process_part(dav_store_t *store, const dav_nextcloud_options_t *options,
+                                    const nc_bulk_part_headers_t *ph, const char *data, size_t len,
+                                    nc_bulk_row_t **rows, size_t *nrows, size_t *cap) {
+    return nc_bulk_process_part_x(store, options, nc_bulk_resolve_files, (void *)options, ph, data,
+                                  len, rows, nrows, cap);
+}
+
 /* POST {mount}/bulk handler. Buffered bodies only: when the adapter
  * spooled the body to body_fd the multipart stream is not
  * addressable here, so the request is refused with 400 and an empty
  * JSON object (server parity for parse failures). Per-file failures
  * still answer 200 with per-file error rows. */
-static dav_err_t nc_handle_bulk(dav_store_t *store, const dav_nextcloud_options_t *options,
-                                const dav_request_t *req, dav_response_t *resp) {
+static dav_err_t nc_bulk_run(dav_store_t *store, const dav_nextcloud_options_t *options,
+                             const dav_request_t *req, dav_response_t *resp,
+                             nc_bulk_resolve_fn resolve, void *rctx) {
     resp->status = 200;
     dav_response_set_header(resp, "Content-Type", "application/json; charset=utf-8");
     if (req->body_fd >= 0 || !req->body) {
@@ -2036,8 +2092,8 @@ static dav_err_t nc_handle_bulk(dav_store_t *store, const dav_nextcloud_options_
             nc_bulk_part_headers_free(&ph);
             break;
         }
-        if (dav_nextcloud_bulk_process_part(store, options, &ph, data, dlen_part, &rows, &nrows,
-                                            &cap) != 0) {
+        if (nc_bulk_process_part_x(store, options, resolve, rctx, &ph, data, dlen_part, &rows,
+                                   &nrows, &cap) != 0) {
             nc_bulk_part_headers_free(&ph);
             nc_bulk_rows_free(rows, nrows);
             resp->status = 500;
@@ -2054,6 +2110,11 @@ static dav_err_t nc_handle_bulk(dav_store_t *store, const dav_nextcloud_options_
     if (parse_error)
         resp->status = 400;
     return DAV_OK;
+}
+
+static dav_err_t nc_handle_bulk(dav_store_t *store, const dav_nextcloud_options_t *options,
+                                const dav_request_t *req, dav_response_t *resp) {
+    return nc_bulk_run(store, options, req, resp, nc_bulk_resolve_files, (void *)options);
 }
 
 /* ------------------------------------------------------------------ */
@@ -3844,7 +3905,7 @@ static void nc_discovery_caps_body(ad_buf_t *b, const dav_nextcloud_options_t *o
     nc_json_obj_open(b, "dav", false);
     nc_json_field(b, "chunking", "\"1.0\"", true);
     nc_json_field(b, "bulkupload", "\"1.0\"", false);
-    nc_json_field(b, "public_shares_chunking", "false", false);
+    nc_json_field(b, "public_shares_chunking", "true", false);
     nc_json_field(b, "search_supports_creation_time", "true", false);
     nc_json_field(b, "search_supports_upload_time", "true", false);
     (void)ad_buf_append_str(b, "}");  /* dav */
@@ -3932,7 +3993,7 @@ static void nc_discovery_caps_xml(ad_buf_t *b, const dav_nextcloud_options_t *op
     (void)ad_buf_append_str(b, "<dav>");
     nc_xml_elem(b, "chunking", "1.0");
     nc_xml_elem(b, "bulkupload", "1.0");
-    nc_xml_elem(b, "public_shares_chunking", "false");
+    nc_xml_elem(b, "public_shares_chunking", "true");
     nc_xml_elem(b, "search_supports_creation_time", "true");
     nc_xml_elem(b, "search_supports_upload_time", "true");
     (void)ad_buf_append_str(b, "</dav></capabilities></data></ocs>");
@@ -6594,6 +6655,390 @@ static dav_err_t nc_handle_public(dav_store_t *store, const dav_nextcloud_option
     return DAV_OK;
 }
 
+/* Resolve the grant for a public-chunk/bulk request, enforcing
+ * the same gates as the plain mount: live token (404), link
+ * password (401), collection grant (409), read-write (403).
+ * On success *link owns the record and returns 0; otherwise
+ * returns -1 with resp filled (link left clean). */
+static int nc_public_resolve_grant(dav_store_t *store, const dav_nextcloud_options_t *options,
+                                   const dav_request_t *req, nc_route_info_t *ri,
+                                   dav_nc_public_link_t *link, dav_response_t *resp) {
+    (void)store;
+    const char *dir = nc_public_dir(options);
+    if (!dir) {
+        resp->status = 404;
+        return -1;
+    }
+    int rr = dav_nextcloud_public_resolve_token(dir, ri->pub_token, (int64_t)time(NULL), link);
+    if (rr == DAV_NC_PUB_ERR_NOTFOUND || rr == DAV_NC_PUB_ERR_INVALID) {
+        resp->status = 404;
+        return -1;
+    }
+    if (rr != DAV_NC_PUB_OK) {
+        resp->status = 500;
+        return -1;
+    }
+    if (dav_nextcloud_public_link_protected(link) && !nc_public_password_ok(req, link)) {
+        dav_nextcloud_public_link_free(link);
+        resp->status = 401;
+        dav_response_set_header(resp, "WWW-Authenticate", "Basic realm=\"public\"");
+        return -1;
+    }
+    if (!link->permissions || strcmp(link->permissions, "rw") != 0) {
+        dav_nextcloud_public_link_free(link);
+        resp->status = 403;
+        return -1;
+    }
+    return 0;
+}
+
+/* Token-scoped upload-session path inside the main upload store:
+ * "/public-links/{token}/{id}". The segment sits outside the
+ * user namespace (authenticated sessions live under /{user}/),
+ * and unlike a dot name it passes the fs store's segment
+ * validation, which rejects leading dots. */
+static int nc_public_session_path(const char *token, const char *id, char *out, size_t outcap) {
+    if (!token || !id || strchr(token, '/') || strchr(id, '/') || !id[0])
+        return -1;
+    int n = snprintf(out, outcap, "/public-links/%s/%s", token, id);
+    return n < 0 || (size_t)n >= outcap ? -1 : 0;
+}
+
+/* Chunking v2 on the public mount (token-scoped sessions in the
+ * main upload store). Mirrors the authenticated uploads area:
+ * MKCOL creates, PUT stores a numbered chunk, MOVE .file
+ * assembles under the grant root. Destination must name a path
+ * under this same token mount; the tail is joined under the
+ * grant root with the usual confinement (collection grants
+ * only - a file grant has nowhere to assemble into). */
+static dav_err_t nc_handle_pub_uploads(dav_store_t *store, const dav_nextcloud_options_t *options,
+                                       const dav_request_t *req, nc_route_info_t *ri,
+                                       dav_response_t *resp) {
+    dav_nc_public_link_t link;
+    if (nc_public_resolve_grant(store, options, req, ri, &link, resp) != 0)
+        return DAV_OK;
+    const char *root = nc_store_root(store);
+    if (!root) {
+        dav_nextcloud_public_link_free(&link);
+        resp->status = 501;
+        return DAV_OK;
+    }
+    dav_meta_t gm;
+    dav_meta_init(&gm);
+    dav_err_t ge = store->ops->stat(store, link.path, &gm);
+    bool grant_coll = ge == DAV_OK && gm.kind == DAV_RES_COLLECTION;
+    dav_meta_free(&gm);
+    if (ge != DAV_OK) {
+        dav_nextcloud_public_link_free(&link);
+        resp->status = 404;
+        return DAV_OK;
+    }
+    if (!grant_coll) {
+        dav_nextcloud_public_link_free(&link);
+        resp->status = 409; /* chunked assembly needs a directory grant */
+        return DAV_OK;
+    }
+    dav_store_t *up = nc_open_upload_store(store);
+    if (!up) {
+        dav_nextcloud_public_link_free(&link);
+        resp->status = 501;
+        return DAV_OK;
+    }
+    char session[DAV_MAX_PATH];
+    if (nc_public_session_path(ri->pub_token, ri->pub_upload_id, session, sizeof(session)) != 0) {
+        dav_store_close(up);
+        dav_nextcloud_public_link_free(&link);
+        resp->status = 400;
+        return DAV_OK;
+    }
+    const char *method = req->method ? req->method : "";
+    /* store path inside the session: ri->store_path is the tail
+     * after /uploads/{id} ("/", "/3", "/.file") */
+    char spath[DAV_MAX_PATH];
+    if (strcmp(ri->store_path, "/") == 0) {
+        snprintf(spath, sizeof(spath), "%s", session);
+    } else {
+        /* length-checked join: a session path plus an over-long
+         * tail cannot be named, so it reads as a bad request
+         * rather than a truncated store path */
+        size_t sl = strlen(session);
+        size_t tl = strlen(ri->store_path);
+        if (sl + tl >= sizeof(spath)) {
+            dav_store_close(up);
+            dav_nextcloud_public_link_free(&link);
+            resp->status = 400;
+            return DAV_OK;
+        }
+        memcpy(spath, session, sl);
+        memcpy(spath + sl, ri->store_path, tl + 1);
+    }
+
+    if (strcmp(method, "MKCOL") == 0) {
+        if (!dav_request_header(req, "Destination")) {
+            resp->status = 400;
+        } else if (nc_exists(up, spath)) {
+            resp->status = 405;
+        } else {
+            /* ensure /public-links/{token} then the session */
+            char tdir[DAV_MAX_PATH];
+            snprintf(tdir, sizeof(tdir), "/public-links/%s", ri->pub_token);
+            dav_meta_t tm;
+            dav_meta_init(&tm);
+            if (up->ops->stat(up, tdir, &tm) != DAV_OK) {
+                dav_meta_free(&tm);
+                (void)up->ops->mkcol(up, "/public-links");
+                (void)up->ops->mkcol(up, tdir);
+            } else {
+                dav_meta_free(&tm);
+            }
+            dav_err_t e = up->ops->mkcol(up, spath);
+            resp->status = (e == DAV_OK) ? 201 : dav_status_for_err(e);
+        }
+    } else if (strcmp(method, "PUT") == 0) {
+        /* chunk PUT: basename must be numeric 1..10000 */
+        size_t bl = 0;
+        const char *bn = ad_path_basename(spath, &bl);
+        char base[64];
+        if (bl >= sizeof(base))
+            bl = sizeof(base) - 1;
+        memcpy(base, bn, bl);
+        base[bl] = '\0';
+        long cn = 0;
+        if (!dav_nextcloud_chunk_name(base, &cn)) {
+            resp->status = 400;
+        } else if (!nc_exists(up, session)) {
+            resp->status = 409;
+        } else {
+            dav_meta_t outm;
+            dav_meta_init(&outm);
+            dav_err_t e =
+                up->ops->write_new(up, spath, req->body ? req->body : "", req->body_len, &outm);
+            dav_meta_free(&outm);
+            if (e != DAV_OK) {
+                resp->status = dav_status_for_err(e);
+            } else {
+                resp->status = 201;
+                (void)nc_set_mtime(up, session, (int64_t)time(NULL));
+            }
+        }
+    } else if (strcmp(method, "MOVE") == 0) {
+        size_t bl = 0;
+        const char *bn = ad_path_basename(spath, &bl);
+        bool is_file_final = bl == 5 && memcmp(bn, ".file", 5) == 0;
+        if (!is_file_final) {
+            resp->status = 400;
+        } else if (!nc_exists(up, session)) {
+            resp->status = 404;
+        } else {
+            /* Destination must stay under this token mount: parse
+             * it, re-route, and join the tail under the grant. */
+            char dst[DAV_MAX_PATH];
+            nc_route_info_t dri;
+            if (!nc_parse_destination(req, dst, sizeof(dst)) ||
+                nc_route(options, dst, &dri) != NC_ROUTE_PUBLIC ||
+                strcmp(dri.pub_token, ri->pub_token) != 0) {
+                resp->status = 400;
+            } else {
+                char dest[DAV_MAX_PATH];
+                if (strcmp(link.path, "/") == 0)
+                    snprintf(dest, sizeof(dest), "%s", dri.store_path);
+                else
+                    snprintf(dest, sizeof(dest), "%s%s", link.path, dri.store_path);
+                /* parent must exist inside the grant */
+                char parent[DAV_MAX_PATH];
+                size_t pbl = 0;
+                const char *pbn = ad_path_basename(dest, &pbl);
+                size_t plen = (size_t)(pbn - dest);
+                if (plen <= 1)
+                    snprintf(parent, sizeof(parent), "/");
+                else {
+                    size_t n = plen - 1;
+                    if (n >= sizeof(parent))
+                        n = sizeof(parent) - 1;
+                    memcpy(parent, dest, n);
+                    parent[n] = '\0';
+                }
+                dav_meta_t pm;
+                dav_meta_init(&pm);
+                bool pok =
+                    store->ops->stat(store, parent, &pm) == DAV_OK && pm.kind == DAV_RES_COLLECTION;
+                dav_meta_free(&pm);
+                if (!pok) {
+                    resp->status = 409;
+                } else {
+                    bool existed = nc_exists(store, dest);
+                    if (existed)
+                        (void)nc_version_snapshot(store, dest);
+                    int st = 0;
+                    if (nc_assemble(up, store, session, dest, &st) != 0) {
+                        resp->status = st ? st : 500;
+                    } else {
+                        bool bad = false;
+                        const char *cs = dav_request_header(req, "OC-Checksum");
+                        if (cs) {
+                            ad_buf_t whole;
+                            ad_buf_init(&whole);
+                            dav_meta_t wm;
+                            dav_meta_init(&wm);
+                            if (store->ops->read_all(store, dest, &whole, &wm) == DAV_OK &&
+                                !nc_checksum_matches(cs, whole.data, whole.len))
+                                bad = true;
+                            dav_meta_free(&wm);
+                            ad_buf_free(&whole);
+                            if (!bad) {
+                                nc_alg_t a = NC_ALG_NONE;
+                                char hex[256];
+                                char norm[288];
+                                if (nc_parse_checksum(cs, &a, hex, sizeof(hex)) == 0) {
+                                    snprintf(norm, sizeof(norm), "%s:%s", nc_alg_name(a, true),
+                                             hex);
+                                    (void)nc_set_checksum(store, dest, norm);
+                                }
+                            }
+                        }
+                        if (bad) {
+                            (void)store->ops->remove(store, dest);
+                            resp->status = 400;
+                        } else {
+                            const char *mt = dav_request_header(req, "X-OC-MTime");
+                            if (mt) {
+                                int64_t v = 0;
+                                if (nc_parse_i64(mt, &v) && v >= 0) {
+                                    (void)nc_set_mtime(store, dest, v);
+                                    dav_response_set_header(resp, "X-OC-MTime", "accepted");
+                                }
+                            }
+                            const char *xh = dav_request_header(req, "X-Hash");
+                            if (xh && xh[0]) {
+                                ad_buf_t whole;
+                                ad_buf_init(&whole);
+                                dav_meta_t wm;
+                                dav_meta_init(&wm);
+                                if (store->ops->read_all(store, dest, &whole, &wm) == DAV_OK) {
+                                    char hex[129];
+                                    if ((ci_equal(xh, "all") || ci_equal(xh, "md5")) &&
+                                        nc_digest(NC_ALG_MD5, whole.data, whole.len, hex,
+                                                  sizeof(hex)) == 0)
+                                        dav_response_set_header(resp, "X-Hash-MD5", hex);
+                                    if ((ci_equal(xh, "all") || ci_equal(xh, "sha1")) &&
+                                        nc_digest(NC_ALG_SHA1, whole.data, whole.len, hex,
+                                                  sizeof(hex)) == 0)
+                                        dav_response_set_header(resp, "X-Hash-SHA1", hex);
+                                    if ((ci_equal(xh, "all") || ci_equal(xh, "sha256")) &&
+                                        nc_digest(NC_ALG_SHA256, whole.data, whole.len, hex,
+                                                  sizeof(hex)) == 0)
+                                        dav_response_set_header(resp, "X-Hash-SHA256", hex);
+                                }
+                                dav_meta_free(&wm);
+                                ad_buf_free(&whole);
+                            }
+                            resp->status = existed ? 204 : 201;
+                            {
+                                char *id = nc_ensure_id(store, dest);
+                                if (id) {
+                                    dav_response_set_header(resp, "OC-FileId", id);
+                                    free(id);
+                                }
+                                dav_meta_t m;
+                                dav_meta_init(&m);
+                                if (store->ops->stat(store, dest, &m) == DAV_OK && m.etag)
+                                    dav_response_set_header(resp, "OC-Etag", m.etag);
+                                dav_meta_free(&m);
+                            }
+                            (void)nc_remove_tree(up, session);
+                        }
+                    }
+                }
+            }
+        }
+    } else if (strcmp(method, "DELETE") == 0) {
+        if (strcmp(spath, session) == 0) {
+            dav_err_t e = nc_exists(up, session) ? nc_remove_tree(up, session) : DAV_ERR_NOTFOUND;
+            resp->status = (e == DAV_OK) ? 204 : dav_status_for_err(e);
+        } else {
+            dav_err_t e = up->ops->remove(up, spath);
+            resp->status = (e == DAV_OK) ? 204 : dav_status_for_err(e);
+        }
+    } else {
+        /* GET/HEAD/PROPFIND and everything else: intermediate
+         * uploads are not readable */
+        resp->status = 403;
+    }
+    dav_store_close(up);
+    dav_nextcloud_public_link_free(&link);
+    return DAV_OK;
+}
+
+/* Public-mount resolver context for bulk parts. */
+typedef struct {
+    const dav_nextcloud_options_t *options;
+    const char *token;      /* expected grant token */
+    const char *grant_path; /* store path of the grant root */
+} nc_pub_bulk_ctx_t;
+
+/* Resolve one part's X-File-Path under the token mount: the raw
+ * value names a path below this same token mount (the desktop
+ * client sends the full remote path); anything else - other
+ * mounts, other tokens, traversal - is an invalid path row. */
+static int nc_bulk_resolve_public(void *ctx, const char *raw, char *out, size_t outcap) {
+    nc_pub_bulk_ctx_t *c = ctx;
+    char norm[DAV_MAX_PATH];
+    nc_route_info_t tri;
+    if (dav_normalize_path(raw, norm, sizeof(norm)) != 0)
+        return -1;
+    if (nc_route(c->options, norm, &tri) != NC_ROUTE_PUBLIC)
+        return -1;
+    if (strcmp(tri.pub_token, c->token) != 0)
+        return -1;
+    if (strcmp(c->grant_path, "/") == 0)
+        snprintf(out, outcap, "%s", tri.store_path);
+    else
+        snprintf(out, outcap, "%s%s", c->grant_path, tri.store_path);
+    if (out[0] != '/' || strcmp(out, "/") == 0)
+        return -1;
+    return 0;
+}
+
+/* Bulk upload on the public mount (POST {token}/bulk): same
+ * multipart parser and per-part semantics as the authenticated
+ * bulk endpoint, with part targets confined under this token's
+ * grant root. Read-write collection grants only. */
+static dav_err_t nc_handle_pub_bulk(dav_store_t *store, const dav_nextcloud_options_t *options,
+                                    const dav_request_t *req, nc_route_info_t *ri,
+                                    dav_response_t *resp) {
+    const char *method = req->method ? req->method : "";
+    if (strcmp(method, "POST") != 0) {
+        resp->status = 405;
+        dav_response_set_header(resp, "Allow", "POST");
+        return DAV_OK;
+    }
+    dav_nc_public_link_t link;
+    if (nc_public_resolve_grant(store, options, req, ri, &link, resp) != 0)
+        return DAV_OK;
+    dav_meta_t gm;
+    dav_meta_init(&gm);
+    dav_err_t ge = store->ops->stat(store, link.path, &gm);
+    bool grant_coll = ge == DAV_OK && gm.kind == DAV_RES_COLLECTION;
+    dav_meta_free(&gm);
+    if (ge != DAV_OK) {
+        dav_nextcloud_public_link_free(&link);
+        resp->status = 404;
+        return DAV_OK;
+    }
+    if (!grant_coll) {
+        dav_nextcloud_public_link_free(&link);
+        resp->status = 409;
+        return DAV_OK;
+    }
+    nc_pub_bulk_ctx_t ctx;
+    ctx.options = options;
+    ctx.token = ri->pub_token;
+    ctx.grant_path = link.path;
+    dav_err_t rc = nc_bulk_run(store, options, req, resp, nc_bulk_resolve_public, &ctx);
+    dav_nextcloud_public_link_free(&link);
+    return rc;
+}
+
 /* ---- OCS sharing (public links only) ---- */
 
 static bool nc_ocs_gate(const dav_request_t *req, dav_response_t *resp, bool json) {
@@ -7205,6 +7650,12 @@ dav_err_t dav_nextcloud_dispatch(dav_store_t *store, const dav_request_t *req,
     }
     if (ri.route == NC_ROUTE_PUBLIC) {
         return nc_handle_public(store, options, req, &ri, resp);
+    }
+    if (ri.route == NC_ROUTE_PUB_UPLOADS) {
+        return nc_handle_pub_uploads(store, options, req, &ri, resp);
+    }
+    if (ri.route == NC_ROUTE_PUB_BULK) {
+        return nc_handle_pub_bulk(store, options, req, &ri, resp);
     }
     if (ri.route == NC_ROUTE_SHARES) {
         return nc_handle_shares(store, options, req, &ri, resp);

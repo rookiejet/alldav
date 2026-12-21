@@ -317,9 +317,8 @@ list (gate exclusions included, since they are also targets).
   (`oc:favorite` + `filter-files`, bulk upload
   (`POST /remote.php/dav/bulk`, buffered bodies only), comments
   endpoints, client discovery, trashbin, versions, public
-  links (incl. password-protected links), and webcal
-  subscriptions); public chunking/bulk uploads remain as a
-  follow-up, individually gated with client-contract tests.
+  links (incl. password-protected links and public
+  chunking/bulk uploads), and webcal subscriptions.
 - **Nextcloud public links** (DESIGN Sec. 10, shape revised
   2026-12-19): **shipped** - mutable per-user grant store
   (`[nextcloud] public_links_dir`, `0700` dir with per-user
@@ -341,9 +340,10 @@ list (gate exclusions included, since they are also targets).
   Basic `anonymous:<password>` with a 401 challenge,
   `has_password` in share documents,
   `files_sharing.public.password` true, and
-  `alldav-admin public-link add --password`. Remaining
-  follow-up: public chunking/bulk uploads
-  (`public_shares_chunking` now answers false).
+  `alldav-admin public-link add --password`. Public
+  chunking/bulk uploads shipped on top: token-scoped upload
+  sessions under the token mount, bulk parts confined to the
+  grant root, `public_shares_chunking` true.
 - ~~**Performance baselines.**~~ **done 2026-12-16**: dispatch
   and HTTP baselines refreshed in `docs/benchmarks.md`, including
   a same-harness Radicale 3.9.3 comparison (embedded wsgiref;
@@ -361,7 +361,13 @@ From DESIGN Sec. 0/9/10, restated so they are not re-litigated:
 - DeltaV versioning (RFC 3253).
 - Full RFC 3744 ACL storage/grant management (rights backends only).
 - Shares/federation, comments UI, thumbnails, WOPI, browser web UI
-  (native Nextcloud clients do not need server web pages).
+  (native Nextcloud clients do not need server web pages). The
+  public-link browser page (`/public.php/s/{token}`: file-grant
+  download, password form, folder listing) is part of that
+  deferred web UI work - implement it when the web UI shape is
+  settled, not before; until then the advertised share URL 404s
+  and browsers use the DAV public mount (Basic dialog for
+  protected links).
 - Multi-process sharing of one storage tree.
 - General OCS APIs beyond the client-discovery capability answers
   (DESIGN Sec. 10); 2FA flows (app passwords are the integration point).

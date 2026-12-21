@@ -503,15 +503,29 @@ bypasses the auth gate for a live token so that challenge
 comes from the mount handler, which owns the check. Share
 documents answer `has_password`, never the hash or plaintext,
 and the `files_sharing.public.password` capability answers
-`true` when the store is configured. Chunking-v2/bulk public
-uploads remain a follow-up. The
-`public_shares_chunking` capability answers `false` in the
-discovery documents until chunking works on the public mount
-(advertising `true` would promise a feature that is not there).
-The mount is served from a sub-store rooted at the grant path, so
-hrefs stay under the token mount and file grants address only the
-file itself; grant permission sets ride the `X-NC-Permissions`
-and `X-NC-OwnerId` response headers on downloads.
+`true` when the store is configured. Chunking v2 and bulk
+upload ride the token mount too (`{token}/uploads/{id}/...`
+sessions and `POST {token}/bulk`), shipped with the same
+confinement rules as plain writes: read-write collection
+grants only (read-only 403, file grants 409), the link
+password enforced exactly as on the plain mount, sessions
+token-scoped under `/public-links/{token}/{id}` in the main
+upload store with the same expiry sweep, `MOVE .file`
+destinations confined under this token mount, and bulk part
+targets resolved under the token mount (escaping targets are
+per-row errors, never writes outside the grant). The
+`public_shares_chunking` capability answers `true` when the
+store is configured.
+The `/public.php/s/{token}` browser page (file-grant download,
+password form for protected links, folder listing) belongs to
+the future web UI shape and is deferred with it (Sec. 10 out of
+scope): today the advertised share URL answers 404 and browsers
+reach files only through the DAV mount (native Basic dialog for
+protected links). The mount is served from a sub-store rooted at
+the grant path, so hrefs stay under the token mount and file
+grants address only the file itself; grant permission sets ride
+the `X-NC-Permissions` and `X-NC-OwnerId` response headers on
+downloads.
 
 Shipped so far from Tier 2: `oc:favorite` (dead prop) +
 `filter-files` REPORT (favorite rule, Depth-aware walk); bulk
@@ -540,15 +554,15 @@ restore, `files.versioning` capability advertised); public links
 (per-user grant store under `[nextcloud] public_links_dir`, the
 `shareType=3` OCS surface and the anonymous mount above, enabled
 only when the directory is configured). Still deferred, each
-individually gated: public chunking (fake-locker is
-unnecessary with real LOCK on, the default).
+(fake-locker is unnecessary with real LOCK on, the default).
 Webcal subscriptions shipped as
 Phase 6: GET on a calendar collection returns the merged feed.
 
 **Out of scope:** general OCS APIs beyond the client-discovery
 capability answers and the minimal public-link sharing calls above,
 sharing/federation (user/group/email/federated shares), the browser
-web UI (not needed by any native client), 2FA flows (app passwords
+web UI (not needed by any native client; deferred, not dropped -
+see the public-page note in Sec. 10), 2FA flows (app passwords
 are the integration point).
 
 ## 11. Authentication and authorisation
