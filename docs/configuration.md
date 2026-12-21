@@ -12,7 +12,21 @@ A worked example ships in `examples/alldavd.ini`.
 
 - `[storage] root` is required. `[storage] uid` switches from the
   plain filesystem tree to the Radicale-compatible vdir store
-  for that principal.
+  for that principal. `[storage] vdir_root` instead selects the
+  combined fs+vdir store (production multi-principal mode):
+  plain files serve from the fs tree at `[storage] root`, and
+  each vdir principal under `vdir_root` serves CalDAV/CardDAV
+  at `/principals/{uid}/...`. The principal URL prefix is
+  `[storage] principal_prefix` (default `/principals`; set it
+  empty for the bare legacy `/{uid}` shape). Under the prefix
+  the vdir store always wins, so fs top-level names stay
+  usable even when a principal shares the name; the bare
+  `/{uid}` and `/principals/users/{uid}` spellings remain
+  aliases only where the fs tree has no entry at that path.
+  Creating fs entries under the prefix is refused, so nothing
+  can be planted in the reserved namespace to be shadowed
+  when a principal is provisioned there. `uid` and `vdir_root`
+  are mutually exclusive.
 - Booleans are `yes`/`no` (also `true`/`false`, `1`/`0`).
   Integers are range-checked (`[server] port` 1-65535,
   `[limits] max_body_bytes` 1024 to 16 TiB).

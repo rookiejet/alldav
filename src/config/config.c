@@ -80,6 +80,7 @@ static const cfg_key_spec_t SCHEMA[] = {
     {S_STORAGE, "root", CT_STRING, 0, 0, NULL, true},
     {S_STORAGE, "uid", CT_STRING, 0, 0, NULL, false},
     {S_STORAGE, "vdir_root", CT_STRING, 0, 0, NULL, false},
+    {S_STORAGE, "principal_prefix", CT_STRING, 0, 0, "/principals", false},
     {S_STORAGE, "journal_keep_entries", CT_LONG, 0, (1L << 31), "0", false},
     /* [dav] */
     {S_DAV, "mount", CT_STRING, 0, 0, "", false},
@@ -226,6 +227,7 @@ void ad_config_view(const ad_config_t *cfg, ad_config_view_t *view) {
     view->storage_root = ad_config_get(cfg, S_STORAGE, "root");
     view->storage_uid = ad_config_get(cfg, S_STORAGE, "uid");
     view->storage_vdir_root = ad_config_get(cfg, S_STORAGE, "vdir_root");
+    view->storage_principal_prefix = ad_config_get(cfg, S_STORAGE, "principal_prefix");
     view->journal_keep_entries = ad_config_get_long(cfg, S_STORAGE, "journal_keep_entries", 0);
     view->rights_type = ad_config_get(cfg, S_RIGHTS, "type");
     view->rights_file = ad_config_get(cfg, S_RIGHTS, "file");

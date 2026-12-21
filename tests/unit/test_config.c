@@ -688,6 +688,7 @@ int main(void) {
                  "root = /var/lib/alldav\n"
                  "uid = alice\n"
                  "vdir_root = /var/lib/alldav-vdir\n"
+                 "principal_prefix = /cals\n"
                  "[dav]\n"
                  "mount = /dav\n"
                  "[nextcloud]\n"
@@ -707,6 +708,7 @@ int main(void) {
         CHECK(v.tls_key && strcmp(v.tls_key, secret) == 0);
         CHECK(v.storage_uid && strcmp(v.storage_uid, "alice") == 0);
         CHECK(v.storage_vdir_root && strcmp(v.storage_vdir_root, "/var/lib/alldav-vdir") == 0);
+        CHECK(v.storage_principal_prefix && strcmp(v.storage_principal_prefix, "/cals") == 0);
         CHECK(v.dav_mount && strcmp(v.dav_mount, "/dav") == 0);
         CHECK(v.nextcloud_enabled == true);
         CHECK(v.max_body_bytes == 1048576);
@@ -781,6 +783,9 @@ int main(void) {
                        &cfg) == AD_CFG_OK);
         ad_config_view(cfg, &lv);
         CHECK(lv.storage_root && strcmp(lv.storage_root, "/x") == 0);
+        /* principal_prefix defaults to the canonical namespace */
+        CHECK(lv.storage_principal_prefix &&
+              strcmp(lv.storage_principal_prefix, "/principals") == 0);
         ad_config_free(cfg);
         cfg = NULL;
     }

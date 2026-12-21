@@ -154,11 +154,31 @@ current-user-principal` → principal `PROPFIND calendar-home-set` /
 
 Combined serving (`[storage] vdir_root`, production-daemon
 multi-principal): one store fronts the plain fs tree and
-per-principal vdir stores under a Radicale-layout root. Paths
-under a known principal (`/{uid}/…`, plus the `/principals/`
-aliases) route to that principal's vdir store with the segment
-stripped; everything else stays on fs. Depth-1 root listing
-merges both backends; cross-backend MOVE/COPY is refused.
+per-principal vdir stores under a Radicale-layout root. The
+canonical principal namespace is `[storage] principal_prefix`
+(default `/principals`): paths under it (`{prefix}/{uid}/…`)
+route to that principal's vdir store with prefix and uid
+stripped and can never collide with fs data, so a root-mounted
+(`mount = /`) deployment keeps the full fs top level usable.
+The bare `/{uid}` and `/principals/users/{uid}` spellings stay
+readable aliases, but only where the fs tree carries no entry
+at the alias head: a real fs folder or file named like a
+principal serves from fs and does not shadow the principal,
+which remains reachable at its canonical path. An empty
+`principal_prefix` selects the bare `/{uid}` shape as
+canonical (legacy deployments). Writes that would create fs
+entries under the canonical prefix are refused, so nothing
+can be planted in the reserved namespace to be shadowed when
+a principal is provisioned there; an fs-owned bare subtree
+stays ordinary writable fs space. Everything else stays on
+fs. Depth-1 root listing merges both
+backends at their canonical paths; cross-backend MOVE/COPY is
+refused. When the Nextcloud layer is enabled at the same root
+mount, its fixed discovery paths (`/.well-known/nextcloud`,
+`/status.php`, `/ocs/...`) necessarily take precedence over
+same-named store entries; that is inherent to sharing one
+root between two discovery roots and is not resolved by store
+routing.
 
 ## 4. h2o integration and performance
 

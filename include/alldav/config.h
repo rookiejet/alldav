@@ -69,36 +69,39 @@ long ad_config_get_long(const ad_config_t *cfg, const char *section, const char 
 /* Convenience views matching DESIGN Sec. 12 sections. All strings are
  * owned by the config. */
 typedef struct {
-    const char *host;               /* bind address, default "127.0.0.1" */
-    long port;                      /* 1-65535, default 8080 */
-    bool proxy_protocol;            /* [server] proxy_protocol (v1+v2) */
-    long workers;                   /* [server] workers; 0 = auto (online CPUs) */
-    long job_workers;               /* [server] job_workers; 0 = same as workers,
-                                       -1 = inline execution (no handoff) */
-    long job_queue_capacity;        /* [server] job_queue_capacity; 0 = default 256 */
-    const char *drop_user;          /* [server] user; NULL = no privilege drop */
-    const char *drop_group;         /* [server] group; NULL = user's primary group */
-    bool tls_enabled;               /* [tls] enabled */
-    const char *tls_cert;           /* [tls] certificate_file */
-    const char *tls_key;            /* [tls] private_key_file */
-    bool tls_http3;                 /* [tls] http3 (requires enabled) */
-    const char *storage_root;       /* [storage] root (required) */
-    const char *storage_uid;        /* [storage] uid (vdir mode; may be NULL) */
-    const char *storage_vdir_root;  /* [storage] vdir_root (combined
-                                       fs+vdir mode; may be NULL) */
-    long journal_keep_entries;      /* [storage] journal_keep_entries;
-                                       0 = keep all (default) */
-    const char *rights_type;        /* [rights] type, default "owner_only" */
-    const char *rights_file;        /* [rights] file (type=file); may be NULL */
-    const char *ldap_uri;           /* [auth_ldap] uri; NULL = LDAP off */
-    const char *ldap_bind_dn;       /* [auth_ldap] bind_dn */
-    const char *ldap_bind_password; /* secret-file contents (owned by cfg) */
-    const char *ldap_base_dn;       /* [auth_ldap] base_dn */
-    const char *ldap_user_filter;   /* [auth_ldap] user_filter */
-    bool ldap_use_start_tls;        /* [auth_ldap] use_start_tls (default yes) */
-    bool ldap_allow_plaintext;      /* [auth_ldap] allow_plaintext (default no):
-                                       permits ldap:// without StartTLS */
-    bool nextcloud_enabled;         /* [nextcloud] enabled */
+    const char *host;                     /* bind address, default "127.0.0.1" */
+    long port;                            /* 1-65535, default 8080 */
+    bool proxy_protocol;                  /* [server] proxy_protocol (v1+v2) */
+    long workers;                         /* [server] workers; 0 = auto (online CPUs) */
+    long job_workers;                     /* [server] job_workers; 0 = same as workers,
+                                             -1 = inline execution (no handoff) */
+    long job_queue_capacity;              /* [server] job_queue_capacity; 0 = default 256 */
+    const char *drop_user;                /* [server] user; NULL = no privilege drop */
+    const char *drop_group;               /* [server] group; NULL = user's primary group */
+    bool tls_enabled;                     /* [tls] enabled */
+    const char *tls_cert;                 /* [tls] certificate_file */
+    const char *tls_key;                  /* [tls] private_key_file */
+    bool tls_http3;                       /* [tls] http3 (requires enabled) */
+    const char *storage_root;             /* [storage] root (required) */
+    const char *storage_uid;              /* [storage] uid (vdir mode; may be NULL) */
+    const char *storage_vdir_root;        /* [storage] vdir_root (combined
+                                             fs+vdir mode; may be NULL) */
+    const char *storage_principal_prefix; /* [storage] principal_prefix
+                                             (combined mode; default
+                                             "/principals", "" = bare) */
+    long journal_keep_entries;            /* [storage] journal_keep_entries;
+                                             0 = keep all (default) */
+    const char *rights_type;              /* [rights] type, default "owner_only" */
+    const char *rights_file;              /* [rights] file (type=file); may be NULL */
+    const char *ldap_uri;                 /* [auth_ldap] uri; NULL = LDAP off */
+    const char *ldap_bind_dn;             /* [auth_ldap] bind_dn */
+    const char *ldap_bind_password;       /* secret-file contents (owned by cfg) */
+    const char *ldap_base_dn;             /* [auth_ldap] base_dn */
+    const char *ldap_user_filter;         /* [auth_ldap] user_filter */
+    bool ldap_use_start_tls;              /* [auth_ldap] use_start_tls (default yes) */
+    bool ldap_allow_plaintext;            /* [auth_ldap] allow_plaintext (default no):
+                                             permits ldap:// without StartTLS */
+    bool nextcloud_enabled;               /* [nextcloud] enabled */
     const char *nextcloud_user;
     const char *nextcloud_productname;      /* [nextcloud] productname */
     const char *nextcloud_public_links_dir; /* [nextcloud] public_links_dir */

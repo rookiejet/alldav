@@ -255,16 +255,24 @@ dav_store_t *dav_store_open_fs(const char *root, dav_err_t *err_out);
 dav_store_t *dav_store_open_vdir(const char *root, const char *uid, dav_err_t *err_out);
 /* Combined production store: the plain fs tree at fs_root plus
  * per-principal vdir stores under vdir_root (the Radicale
- * multifilesystem layout). Paths under a known principal
- * (/{uid}/... where <vdir_root>/collection-root/{uid} exists,
- * and the /principals/ aliases) route to that principal's
- * vdir store with the principal segment stripped, so every
- * delegate sees its own store-root-relative paths and the
- * core's principal synthesis applies per principal. Everything
- * else routes to the fs store unchanged. Cross-backend
- * MOVE/COPY is refused. */
+ * multifilesystem layout). principal_prefix (NULL means the
+ * default "/principals"; "" means the bare legacy shape
+ * "/{uid}") names the canonical vdir
+ * namespace: paths under it such as "/principals/{uid}/..."
+ * route to that principal's vdir store with the prefix and uid
+ * stripped, so every delegate sees its own store-root-relative
+ * paths and the core's principal synthesis applies per
+ * principal. The bare "/{uid}" and Nextcloud-style
+ * "/principals/users/{uid}" spellings stay readable aliases,
+ * but only where the fs tree carries no entry at that path:
+ * a real fs folder or file named like a principal keeps
+ * serving from fs. Creating fs entries under the principal
+ * prefix is refused (DAV_ERR_EXISTS) so nothing can be
+ * planted there to be shadowed later. Everything else routes
+ * to the fs store unchanged. Cross-backend MOVE/COPY is
+ * refused. */
 dav_store_t *dav_store_open_combined(const char *fs_root, const char *vdir_root,
-                                     dav_err_t *err_out);
+                                     const char *principal_prefix, dav_err_t *err_out);
 void dav_store_close(dav_store_t *s);
 
 /* Set the per-owner quota in bytes (0 = unlimited). Thread-safe;

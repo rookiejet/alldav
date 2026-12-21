@@ -669,7 +669,9 @@ int main(int argc, char **argv) {
                 fprintf(stderr, "ALLDAV_VDIR_ROOT conflicts with ALLDAV_UID/ALLDAV_UIDS\n");
                 return 1;
             }
-            g_store = dav_store_open_combined(root, vdir_root, &err);
+            const char *pprefix = getenv("ALLDAV_PRINCIPAL_PREFIX");
+            g_store =
+                dav_store_open_combined(root, vdir_root, pprefix ? pprefix : "/principals", &err);
         }
     }
     if (g_store) {

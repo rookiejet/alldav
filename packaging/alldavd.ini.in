@@ -29,6 +29,11 @@ root = @ALLDAV_STATE_DIR@
 # per collection worst case and far beyond any sane client
 # offline window; raise it for high-churn shared calendars.
 journal_keep_entries = 100000
+# Combined fs+vdir mode ([storage] vdir_root): canonical URL
+# prefix for per-principal vdir stores, default /principals;
+# empty selects the bare legacy /{uid} shape.
+# vdir_root = /var/lib/alldav-vdir
+# principal_prefix = /principals
 
 [dav]
 mount = /dav

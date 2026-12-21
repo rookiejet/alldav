@@ -37,6 +37,31 @@ list (gate exclusions included, since they are also targets).
   2026-12-21: `[storage] vdir_root` opens the combined
   fs+vdir routing store (`dav_store_open_combined`); principal
   paths route to per-principal vdir stores, the rest to fs.
+  **Reserved-name collisions at a root mount fixed
+  2026-12-21**: `[storage] principal_prefix` (default
+  `/principals`, empty = bare legacy `/{uid}`) names the
+  canonical vdir namespace in the combined store; it always
+  routes to vdir and can never shadow (or be shadowed by) fs
+  data, while bare/`users/` alias spellings route to vdir
+  only where the fs tree has no entry at the alias head, so
+  an fs folder or file named like a principal keeps serving
+  from fs and the principal stays reachable at its canonical
+  path. Writes creating fs entries under the canonical
+  prefix are refused (an fs-owned bare subtree stays ordinary
+  writable fs space), root listings synthesize canonical
+  principal paths, and home-set/address synthesis understands
+  the prefixed shapes. Remaining follow-ups from the root-mount
+  review: (1) fix the `alldavd` SIGTERM drain wedge (service
+  stop can hang for minutes; jail stop inherits it) by bounding
+  or fixing the drain path; (2) investigate duplicate
+  `alldavd` process pairs sharing :8080 after jail create and
+  fix the rc start race if it recurs; (3) serve
+  `/.well-known/caldav` and `/.well-known/carddav` redirects
+  to the DAV mount in both adapters. Known limitation left
+  as-is: per-owner rights/quota attribution in the h2o
+  adapter keys on the first path segment, so under a prefixed
+  canonical path the owner reads as the prefix segment; the
+  production `authenticated` rights mode is unaffected.
   Filesystem-backed scheduling
   collections shipped 2026-12-16: the plain fs store gained
   collection_info/mkcol_ex via a .collinfo sidecar and the CalDAV

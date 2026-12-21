@@ -2898,17 +2898,31 @@ dav_store_t *dav_store_open_vdir(const char *root, const char *uid, dav_err_t *e
  * first) so the Nextcloud layer's store-root read keeps working:
  * nc_store_root() is the FS root. Routing is by path shape:
  *
- *   /{uid}/...            vdir store of uid, uid segment stripped
- *   /principals/{uid}/... same, alias spelling
+ *   {prefix}/{uid}/...    vdir store of uid, prefix+uid stripped
+ *                         (canonical namespace, default
+ *                         /principals; empty prefix = bare /{uid})
+ *   /{uid}/...            legacy alias, same store
+ *   /principals/{uid}/... legacy alias, same store
  *   /principals/users/{uid}/... same, Nextcloud spelling
  *   everything else       the fs store, unchanged
  *
- * A principal routes only when its collection-root dir exists,
- * so an fs directory that happens to share a name with a
- * directory user keeps serving from fs. Depth-1 listing of "/"
- * merges both backends (principals the fs tree does not already
- * carry). Cross-backend MOVE/COPY is refused with
- * DAV_ERR_FORBIDDEN: no single rename can span the trees.
+ * Collision rule: the canonical prefix always routes to vdir
+ * and can never shadow (or be shadowed by) an fs entry. Legacy
+ * alias spellings route to vdir only where the fs tree carries
+ * no entry at that exact path, so a real fs folder or file
+ * named like a principal keeps serving from fs; the principal
+ * stays reachable at its canonical path. In bare-prefix mode
+ * there is no canonical alternative, so the bare shape keeps
+ * its legacy principal-first meaning. A principal routes only
+ * when its collection-root dir exists, so an unknown segment
+ * never creates a phantom principal. Depth-1 listing of "/"
+ * merges both backends at their canonical paths. Writes that
+ * would land on fs under the canonical prefix (unknown-uid
+ * fall-through) are refused with DAV_ERR_EXISTS, so no fs
+ * entry can be planted in the reserved namespace only to be
+ * shadowed when that principal is provisioned.
+ * Cross-backend MOVE/COPY is refused with DAV_ERR_FORBIDDEN:
+ * no single rename can span the trees.
  * Scheduling delivery resolves through the delegate vdir
  * stores' own sibling machinery. */
 
@@ -2935,75 +2949,88 @@ typedef struct {
     comb_principal_t *principals;
     size_t nprincipals;
     uint64_t journal_keep;
+    char *principal_prefix; /* normalized: "" = bare /{uid} shape,
+                               else "/sec[/sec...]" no trailing slash */
+    size_t principal_prefix_len;
     pthread_mutex_t mu;
 } comb_impl_t;
 
-/* Resolve path to (delegate store, delegate path). Delegate path
- * is a malloc'd string only when a principal segment was
- * stripped; borrowed (path itself) for the fs store. Returns
- * NULL store with *err_out set on refusal. */
-static dav_store_t *comb_route(comb_impl_t *im, const char *path, const char **dpath,
-                               char **stripped_out, dav_err_t *err_out) {
-    *stripped_out = NULL;
-    *dpath = path;
-    if (err_out)
-        *err_out = DAV_OK;
-    if (!path || path[0] != '/' || path[1] == '\0')
-        return im->fs_store;
-    /* principal segment: /{uid}/... or the /principals aliases */
-    const char *seg1 = path + 1;
-    const char *seg1_end = strchr(seg1, '/');
-    size_t n1 = seg1_end ? (size_t)(seg1_end - seg1) : strlen(seg1);
-    const char *uid = NULL;
-    size_t uidlen = 0;
-    const char *rest = NULL;
-    if (n1 == strlen("principals") && strncmp(seg1, "principals", n1) == 0 && seg1_end) {
-        const char *p = seg1_end + 1;
-        const char *users = "users/";
-        if (strncmp(p, users, 6) == 0)
-            p += 6;
-        uid = p;
-        const char *e = strchr(p, '/');
-        uidlen = e ? (size_t)(e - p) : strlen(p);
-        rest = e ? e : "/";
-        if (uidlen == 0)
-            return im->fs_store;
-    } else {
-        uid = seg1;
-        uidlen = n1;
-        rest = seg1_end ? seg1_end : "/";
+/* Normalize a configured principal prefix into impl form:
+ * "" for the bare shape, else "/sec[/sec...]" with no trailing
+ * slash. Returns false on an invalid spelling. */
+static bool comb_normalize_prefix(const char *prefix, char **out, size_t *outlen) {
+    *out = NULL;
+    *outlen = 0;
+    if (!prefix)
+        prefix = "/principals"; /* the production default shape */
+    if (prefix[0] == '\0' || (prefix[0] == '/' && prefix[1] == '\0')) {
+        *out = ad_xstrdup("");
+        return *out != NULL;
     }
-    if (uidlen == 0 || uidlen >= 256 || !ad_segment_valid(uid, uidlen))
-        return im->fs_store;
-    char ubuf[256];
-    memcpy(ubuf, uid, uidlen);
-    ubuf[uidlen] = '\0';
+    if (prefix[0] != '/' || strlen(prefix) >= 1024)
+        return false;
+    size_t n = strlen(prefix);
+    while (n > 1 && prefix[n - 1] == '/')
+        n--;
+    if (n <= 1)
+        return false;
+    /* every segment must be a plain segment (no dots, no empty) */
+    for (size_t i = 1; i < n;) {
+        const char *s = prefix + i;
+        const char *e = memchr(s, '/', n - i);
+        size_t sl = e ? (size_t)(e - s) : n - i;
+        if (!ad_segment_valid(s, sl))
+            return false;
+        i += sl + 1;
+    }
+    *out = strndup(prefix, n);
+    if (!*out)
+        return false;
+    *outlen = n;
+    return true;
+}
+
+/* Does the fs delegate carry an entry at this exact path? */
+static bool comb_fs_has(comb_impl_t *im, const char *path) {
+    dav_meta_t m;
+    dav_meta_init(&m);
+    dav_store_t *fs = im->fs_store;
+    bool r = fs && fs->ops->stat && fs->ops->stat(fs, path, &m) == DAV_OK;
+    dav_meta_free(&m);
+    return r;
+}
+
+/* Does a vdir principal directory exist for uid (segment-len
+ * bounded, NUL-terminated ubuf)? */
+static bool comb_principal_exists(comb_impl_t *im, const char *ubuf) {
+    char udir[4096];
+    int wn = snprintf(udir, sizeof(udir), "%s/collection-root/%s", im->vdir_root, ubuf);
+    struct stat st;
+    return wn >= 0 && (size_t)wn < sizeof(udir) && stat(udir, &st) == 0 && S_ISDIR(st.st_mode);
+}
+
+/* Find (or lazily open) the vdir delegate for uid ubuf. Returns
+ * the delegate store, or NULL with *err_out set on failure;
+ * *found reports whether the principal exists at all. */
+static dav_store_t *comb_principal_for(comb_impl_t *im, const char *ubuf, bool *found,
+                                       dav_err_t *err_out) {
+    *found = false;
     pthread_mutex_lock(&im->mu);
     for (size_t i = 0; i < im->nprincipals; i++) {
         if (strcmp(im->principals[i].uid, ubuf) == 0) {
             dav_store_t *st = im->principals[i].store;
             pthread_mutex_unlock(&im->mu);
-            char *stripped = ad_xstrdup(rest);
-            if (!stripped) {
-                if (err_out)
-                    *err_out = DAV_ERR_NOMEM;
-                return NULL;
-            }
-            *stripped_out = stripped;
-            *dpath = stripped;
+            *found = true;
             return st;
         }
     }
     /* Existence check before opening: dav_store_open_vdir would
      * mkdir the principal dir, and a stray path segment must not
      * create phantom principals (the vdir_sibling_for_address
-     * rule). Unknown names stay on the fs store. */
-    char udir[4096];
-    int wn = snprintf(udir, sizeof(udir), "%s/collection-root/%s", im->vdir_root, ubuf);
-    struct stat st;
-    if (wn < 0 || (size_t)wn >= sizeof(udir) || stat(udir, &st) != 0 || !S_ISDIR(st.st_mode)) {
+     * rule). Unknown names report not-found. */
+    if (!comb_principal_exists(im, ubuf)) {
         pthread_mutex_unlock(&im->mu);
-        return im->fs_store;
+        return NULL;
     }
     dav_err_t oerr = DAV_OK;
     dav_store_t *ps = dav_store_open_vdir(im->vdir_root, ubuf, &oerr);
@@ -3025,18 +3052,198 @@ static dav_store_t *comb_route(comb_impl_t *im, const char *path, const char **d
     }
     im->principals = np;
     im->principals[im->nprincipals].uid = ad_xstrdup(ubuf);
-    im->principals[im->nprincipals].store = ps;
-    im->nprincipals++;
-    pthread_mutex_unlock(&im->mu);
-    char *stripped = ad_xstrdup(rest);
-    if (!stripped) {
+    if (!im->principals[im->nprincipals].uid) {
+        dav_store_close(ps);
+        pthread_mutex_unlock(&im->mu);
         if (err_out)
             *err_out = DAV_ERR_NOMEM;
         return NULL;
     }
+    im->principals[im->nprincipals].store = ps;
+    im->nprincipals++;
+    pthread_mutex_unlock(&im->mu);
+    *found = true;
+    return ps;
+}
+
+/* Copy the uid segment starting at p into ubuf (must hold 256
+ * bytes). Returns the segment length, or 0 when there is no uid
+ * segment at p; *rest_out points at the remainder ("/" at the
+ * principal root). */
+static size_t comb_uid_segment(const char *p, char *ubuf, const char **rest_out) {
+    const char *e = strchr(p, '/');
+    size_t n = e ? (size_t)(e - p) : strlen(p);
+    /* remainder: the slash at e when present, else the
+     * terminating NUL inside p (callers may measure the head
+     * length as rest - path_start, so this must stay in-bounds) */
+    *rest_out = e ? e : p + n;
+    if (n == 0 || n >= 256 || !ad_segment_valid(p, n))
+        return 0;
+    memcpy(ubuf, p, n);
+    ubuf[n] = '\0';
+    return n;
+}
+
+/* Hand back the vdir delegate for ubuf with the delegate path
+ * set to a stripped copy of rest. NULL means "fall through to
+ * fs" when no principal matches; on allocation failure returns
+ * NULL with *err_out set and *fatal true. */
+static dav_store_t *comb_try_principal(comb_impl_t *im, const char *ubuf, const char *rest,
+                                       const char **dpath, char **stripped_out, dav_err_t *err_out,
+                                       bool *fatal) {
+    *fatal = false;
+    bool found = false;
+    dav_store_t *st = comb_principal_for(im, ubuf, &found, err_out);
+    if (!st) {
+        if (!found && err_out && *err_out != DAV_OK)
+            *fatal = true;
+        return NULL;
+    }
+    /* rest is "" when the uid ended the path: the delegate
+     * sees its root "/" */
+    char *stripped = ad_xstrdup(rest[0] ? rest : "/");
+    if (!stripped) {
+        if (err_out)
+            *err_out = DAV_ERR_NOMEM;
+        *fatal = true;
+        return NULL;
+    }
     *stripped_out = stripped;
     *dpath = stripped;
-    return ps;
+    return st;
+}
+
+/* Parse the canonical prefix at the head of path. When path is
+ * the prefix itself or sits under it, reports via *is_prefix
+ * and fills uid/rest for "{prefix}/{uid}/..." (with the
+ * Nextcloud "users/" infix accepted). */
+static void comb_parse_prefix(comb_impl_t *im, const char *path, bool *is_prefix, char *ubuf,
+                              const char **rest) {
+    *is_prefix = false;
+    ubuf[0] = '\0';
+    *rest = NULL;
+    size_t pl = im->principal_prefix_len;
+    if (pl == 0)
+        return;
+    if (strncmp(path, im->principal_prefix, pl) != 0)
+        return;
+    char c = path[pl];
+    if (c == '\0') {
+        *is_prefix = true;
+        return;
+    }
+    if (c != '/')
+        return;
+    *is_prefix = true;
+    const char *p = path + pl + 1;
+    if (strncmp(p, "users/", 6) == 0)
+        p += 6;
+    if (comb_uid_segment(p, ubuf, rest) == 0)
+        *rest = NULL;
+}
+
+/* Parse a legacy alias shape ("/principals/{uid}", optional
+ * "users/" infix, or bare "/{uid}") at the head of path.
+ * Returns true when a uid segment was extracted. */
+static bool comb_parse_legacy(comb_impl_t *im, const char *path, char *ubuf, const char **rest) {
+    (void)im;
+    const char *seg1 = path + 1;
+    const char *seg1_end = strchr(seg1, '/');
+    size_t n1 = seg1_end ? (size_t)(seg1_end - seg1) : strlen(seg1);
+    if (n1 == strlen("principals") && seg1_end && strncmp(seg1, "principals", n1) == 0) {
+        const char *p = seg1_end + 1;
+        if (strncmp(p, "users/", 6) == 0)
+            p += 6;
+        return comb_uid_segment(p, ubuf, rest) != 0;
+    }
+    return comb_uid_segment(seg1, ubuf, rest) != 0;
+}
+
+/* Does path sit under the canonical principal prefix? This is
+ * the one namespace routing alone cannot protect: an unknown
+ * uid there falls through to fs, and an fs entry created there
+ * would be silently shadowed the moment that principal is
+ * provisioned (the canonical path always routes to vdir).
+ * Bare alias spellings need no guard: without an fs head they
+ * route to vdir, and with one they legitimately belong to fs. */
+static bool comb_reserved_write(comb_impl_t *im, const char *path) {
+    bool is_prefix = false;
+    char ubuf[256];
+    const char *rest = NULL;
+    comb_parse_prefix(im, path, &is_prefix, ubuf, &rest);
+    return is_prefix;
+}
+
+/* Write guard for fs-bound creation ops: refuse (DAV_ERR_EXISTS)
+ * when path is inside a reserved principal namespace and the
+ * route did not already hand it to a vdir delegate. */
+static dav_err_t comb_write_guard(comb_impl_t *im, dav_store_t *d, const char *path) {
+    if (d != im->fs_store)
+        return DAV_OK;
+    return comb_reserved_write(im, path) ? DAV_ERR_EXISTS : DAV_OK;
+}
+
+/* Resolve path to (delegate store, delegate path). Delegate path
+ * is a malloc'd string only when a principal segment was
+ * stripped; borrowed (path itself) for the fs store. Returns
+ * NULL store with *err_out set on refusal. */
+static dav_store_t *comb_route(comb_impl_t *im, const char *path, const char **dpath,
+                               char **stripped_out, dav_err_t *err_out) {
+    *stripped_out = NULL;
+    *dpath = path;
+    if (err_out)
+        *err_out = DAV_OK;
+    if (!path || path[0] != '/' || path[1] == '\0')
+        return im->fs_store;
+    char ubuf[256];
+    const char *rest = NULL;
+    /* 1. canonical prefix: always vdir when the principal
+     * exists, never shadowed by fs data. */
+    bool is_prefix = false;
+    comb_parse_prefix(im, path, &is_prefix, ubuf, &rest);
+    if (is_prefix) {
+        if (!rest)
+            return im->fs_store; /* the prefix root itself */
+        bool fatal = false;
+        dav_store_t *st = comb_try_principal(im, ubuf, rest, dpath, stripped_out, err_out, &fatal);
+        if (st)
+            return st;
+        if (fatal)
+            return NULL;
+        return im->fs_store; /* unknown uid under the prefix */
+    }
+    /* 2. legacy aliases (bare /{uid}, /principals/{uid},
+     * /principals/users/{uid}): an fs entry at the alias head
+     * (/{uid} for the bare shape, /principals/{uid} or the
+     * users spelling for the others) owns the whole subtree, so
+     * files under a colliding fs directory keep serving from
+     * fs. Otherwise an existing principal still routes to
+     * vdir. In bare-prefix mode the bare shape itself is
+     * canonical, so it keeps routing principal-first; only the
+     * /principals alias spellings go through the fs-head check. */
+    if (!comb_parse_legacy(im, path, ubuf, &rest))
+        return im->fs_store;
+    bool is_principals_alias = path[1] != '\0' && strncmp(path + 1, "principals/", 11) == 0;
+    bool bare_canonical = im->principal_prefix_len == 0 && !is_principals_alias;
+    if (!bare_canonical) {
+        /* alias head path inside the request path */
+        const char *after_uid = rest;
+        char head[1400];
+        size_t hl = (size_t)(after_uid - path);
+        if (hl >= sizeof(head))
+            return im->fs_store;
+        memcpy(head, path, hl);
+        head[hl] = '\0';
+        if (comb_fs_has(im, head))
+            return im->fs_store;
+    }
+    bool fatal = false;
+    dav_store_t *st = comb_try_principal(im, ubuf, rest, dpath, stripped_out, err_out, &fatal);
+    if (st)
+        return st;
+    if (fatal)
+        return NULL;
+    return im->fs_store;
 }
 
 static dav_err_t comb_stat(dav_store_t *s, const char *path, dav_meta_t *out) {
@@ -3117,7 +3324,9 @@ static dav_err_t comb_list(dav_store_t *s, const char *path, dav_meta_t **out, s
     if (strcmp(path, "/") != 0)
         return r;
     /* Depth-1 at the combined root: merge principal collections
-     * the fs tree does not already carry. */
+     * at their canonical paths (prefix/{uid}, or bare /{uid}
+     * when no prefix is configured and the fs tree carries no
+     * same-named entry to shadow them). */
     char croot[4096];
     int wn = snprintf(croot, sizeof(croot), "%s/collection-root", im->vdir_root);
     if (wn < 0 || (size_t)wn >= sizeof(croot))
@@ -3132,10 +3341,27 @@ static dav_err_t comb_list(dav_store_t *s, const char *path, dav_meta_t **out, s
         const char *nm = de->d_name;
         if (nm[0] == '.' || !ad_segment_valid(nm, strlen(nm)))
             continue;
+        /* Canonical child path for this principal. */
+        char want[1280];
+        if (im->principal_prefix_len > 0) {
+            int ww = snprintf(want, sizeof(want), "%s/%s", im->principal_prefix, nm);
+            if (ww < 0 || (size_t)ww >= sizeof(want))
+                continue;
+        } else {
+            int ww = snprintf(want, sizeof(want), "/%s", nm);
+            if (ww < 0 || (size_t)ww >= sizeof(want))
+                continue;
+        }
         bool have = false;
         for (size_t i = 0; i < nk; i++) {
             const char *mp = kids[i].path ? kids[i].path : "";
-            if (mp[0] == '/') {
+            if (strcmp(mp, want) == 0) {
+                have = true;
+                break;
+            }
+            if (im->principal_prefix_len == 0 && mp[0] == '/') {
+                /* bare mode: an fs entry with this name owns the
+                 * bare slot and suppresses the synthetic one */
                 mp++;
                 size_t ml = strcspn(mp, "/");
                 if (ml == strlen(nm) && strncmp(mp, nm, ml) == 0) {
@@ -3153,11 +3379,11 @@ static dav_err_t comb_list(dav_store_t *s, const char *path, dav_meta_t **out, s
             continue;
         dav_meta_t m;
         dav_meta_init(&m);
-        size_t need = strlen(nm) + 2;
+        size_t need = strlen(want) + 2;
         m.path = malloc(need);
         if (!m.path)
             continue;
-        snprintf(m.path, need, "/%s", nm);
+        snprintf(m.path, need, "%s", want);
         m.kind = DAV_RES_COLLECTION;
         m.size = (uint64_t)st.st_size;
         m.mtime_ns = (int64_t)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
@@ -3243,7 +3469,9 @@ static dav_err_t comb_write_new(dav_store_t *s, const char *path, const char *da
     char *strip = NULL;
     dav_err_t e = DAV_OK;
     dav_store_t *d = comb_route(im, path, &dp, &strip, &e);
-    dav_err_t r = d ? d->ops->write_new(d, dp, data, len, meta_out) : e;
+    dav_err_t r = d ? comb_write_guard(im, d, path) : e;
+    if (d && r == DAV_OK)
+        r = d->ops->write_new(d, dp, data, len, meta_out);
     if (d && r == DAV_OK && strip && meta_out) {
         free(meta_out->path);
         meta_out->path = ad_xstrdup(path);
@@ -3261,7 +3489,9 @@ static dav_err_t comb_write_new_fd(dav_store_t *s, const char *path, int fd, uin
     char *strip = NULL;
     dav_err_t e = DAV_OK;
     dav_store_t *d = comb_route(im, path, &dp, &strip, &e);
-    dav_err_t r = d ? d->ops->write_new_fd(d, dp, fd, len, meta_out) : e;
+    dav_err_t r = d ? comb_write_guard(im, d, path) : e;
+    if (d && r == DAV_OK)
+        r = d->ops->write_new_fd(d, dp, fd, len, meta_out);
     if (d && r == DAV_OK && strip && meta_out) {
         free(meta_out->path);
         meta_out->path = ad_xstrdup(path);
@@ -3278,7 +3508,9 @@ static dav_err_t comb_mkcol(dav_store_t *s, const char *path) {
     char *strip = NULL;
     dav_err_t e = DAV_OK;
     dav_store_t *d = comb_route(im, path, &dp, &strip, &e);
-    dav_err_t r = d ? d->ops->mkcol(d, dp) : e;
+    dav_err_t r = d ? comb_write_guard(im, d, path) : e;
+    if (d && r == DAV_OK)
+        r = d->ops->mkcol(d, dp);
     free(strip);
     return r;
 }
@@ -3302,7 +3534,8 @@ static dav_err_t comb_move(dav_store_t *s, const char *src, const char *dst, boo
     dav_store_t *dsrc = comb_route(im, src, &sdp, &ss, &e1);
     dav_store_t *ddst = dsrc ? comb_route(im, dst, &ddp, &ds, &e2) : NULL;
     dav_err_t r = DAV_ERR_FORBIDDEN;
-    if (dsrc && ddst && dsrc == ddst && dsrc->ops->move)
+    if (dsrc && ddst && dsrc == ddst && dsrc->ops->move &&
+        comb_write_guard(im, ddst, dst) == DAV_OK)
         r = dsrc->ops->move(dsrc, sdp, ddp, overwrite);
     free(ss);
     free(ds);
@@ -3318,7 +3551,8 @@ static dav_err_t comb_copy(dav_store_t *s, const char *src, const char *dst, boo
     dav_store_t *dsrc = comb_route(im, src, &sdp, &ss, &e1);
     dav_store_t *ddst = dsrc ? comb_route(im, dst, &ddp, &ds, &e2) : NULL;
     dav_err_t r = DAV_ERR_FORBIDDEN;
-    if (dsrc && ddst && dsrc == ddst && dsrc->ops->copy)
+    if (dsrc && ddst && dsrc == ddst && dsrc->ops->copy &&
+        comb_write_guard(im, ddst, dst) == DAV_OK)
         r = dsrc->ops->copy(dsrc, sdp, ddp, overwrite, depth);
     free(ss);
     free(ds);
@@ -3394,7 +3628,9 @@ static dav_err_t comb_mkcol_ex(dav_store_t *s, const char *path, const char *tag
     char *strip = NULL;
     dav_err_t e = DAV_OK;
     dav_store_t *d = comb_route(im, path, &dp, &strip, &e);
-    dav_err_t r = d ? d->ops->mkcol_ex(d, dp, tag, extra_json_pairs) : e;
+    dav_err_t r = d ? comb_write_guard(im, d, path) : e;
+    if (d && r == DAV_OK)
+        r = d->ops->mkcol_ex(d, dp, tag, extra_json_pairs);
     free(strip);
     return r;
 }
@@ -3433,8 +3669,11 @@ static dav_store_t *comb_sibling_for_address(dav_store_t *s, const char *cu_addr
     const char *dp = NULL;
     char *strip = NULL;
     dav_err_t e = DAV_OK;
-    char upath[300];
-    snprintf(upath, sizeof(upath), "/%s", uid);
+    char upath[1400];
+    if (im->principal_prefix_len > 0)
+        snprintf(upath, sizeof(upath), "%s/%s", im->principal_prefix, uid);
+    else
+        snprintf(upath, sizeof(upath), "/%s", uid);
     dav_store_t *d = comb_route(im, upath, &dp, &strip, &e);
     /* The core files into the returned store with delegate-relative
      * paths (/inbox/...), so hand back the principal's own vdir
@@ -3461,6 +3700,7 @@ static void comb_close(dav_store_t *s) {
     close(im->root_fd);
     free(im->root);
     free(im->vdir_root);
+    free(im->principal_prefix);
     free(im);
     free(s);
 }
@@ -3489,7 +3729,7 @@ static const dav_store_ops_t comb_ops = {
 };
 
 dav_store_t *dav_store_open_combined(const char *fs_root, const char *vdir_root,
-                                     dav_err_t *err_out) {
+                                     const char *principal_prefix, dav_err_t *err_out) {
     if (err_out)
         *err_out = DAV_OK;
     if (!fs_root || !fs_root[0] || !vdir_root || !vdir_root[0]) {
@@ -3497,13 +3737,23 @@ dav_store_t *dav_store_open_combined(const char *fs_root, const char *vdir_root,
             *err_out = DAV_ERR_INVALID;
         return NULL;
     }
-    dav_store_t *fs = dav_store_open_fs(fs_root, err_out);
-    if (!fs)
+    char *norm_prefix = NULL;
+    size_t norm_prefix_len = 0;
+    if (!comb_normalize_prefix(principal_prefix, &norm_prefix, &norm_prefix_len)) {
+        if (err_out)
+            *err_out = DAV_ERR_INVALID;
         return NULL;
+    }
+    dav_store_t *fs = dav_store_open_fs(fs_root, err_out);
+    if (!fs) {
+        free(norm_prefix);
+        return NULL;
+    }
     comb_impl_t *im = calloc(1, sizeof(*im));
     dav_store_t *s = calloc(1, sizeof(*s));
     if (!im || !s) {
         dav_store_close(fs);
+        free(norm_prefix);
         free(im);
         free(s);
         if (err_out)
@@ -3524,11 +3774,14 @@ dav_store_t *dav_store_open_combined(const char *fs_root, const char *vdir_root,
         vl--;
     im->vdir_root = strndup(vdir_root, vl);
     im->fs_store = fs;
+    im->principal_prefix = norm_prefix;
+    im->principal_prefix_len = norm_prefix_len;
     if (!im->root || !im->vdir_root) {
         dav_store_close(s);
         dav_store_close(fs);
         free(im->root);
         free(im->vdir_root);
+        free(norm_prefix);
         free(im);
         if (err_out)
             *err_out = DAV_ERR_NOMEM;

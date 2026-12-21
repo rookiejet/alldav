@@ -231,6 +231,16 @@ visible in gate output, never silent):
   separators failed to load (every PUT 500ed after writing),
   and namespaced props keys (D:/C:/ICAL:) did not surface as
   live props.
+  Measured 2026-12-21 after the reserved-name collision fix:
+  davcore-fs 89.5% (2892/3230 lines) - the floor was reset to
+  the measured value on the enlarged denominator (covered lines
+  rose 2749 -> 2892 while the canonical-prefix routing grew
+  fs.c by ~250 lines); overall 91.7% (21790/23756 lines). The
+  collision tests drive an fs directory named like a principal
+  beside its canonical path, both alias spellings, the
+  bare-prefix mode, reserved-prefix write refusals, and
+  prefixed home-set synthesis. The remaining uncovered arms
+  are the same NOMEM/IO refusal corners.
   The ratchet plan toward the Sec. 14 targets is in `TODO.md`
   (lift replay coverage first; make a library blocking only
   once it crosses 90% on the replay metric). The push toward

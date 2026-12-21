@@ -153,6 +153,17 @@ static void test_combined_store(void) {
         CHECK(f != NULL);
         CHECK(fputs("seed", f) >= 0);
         fclose(f);
+        /* an fs directory named like the alice principal below:
+         * the collision case. The bare path must keep serving
+         * this fs tree; the principal lives at /principals/alice. */
+        char cmd[1200];
+        snprintf(cmd, sizeof(cmd), "mkdir -p %s/alice/sub", fdir);
+        CHECK(system(cmd) == 0);
+        snprintf(pbuf, sizeof(pbuf), "%s/alice/notes.txt", fdir);
+        f = fopen(pbuf, "w");
+        CHECK(f != NULL);
+        CHECK(fputs("fs-alice", f) >= 0);
+        fclose(f);
     }
     /* seed a vdir principal the way Radicale writes it */
     {
@@ -179,7 +190,7 @@ static void test_combined_store(void) {
         fclose(f);
     }
     dav_err_t err = DAV_OK;
-    dav_store_t *cs = dav_store_open_combined(fdir, vdir, &err);
+    dav_store_t *cs = dav_store_open_combined(fdir, vdir, NULL, &err);
     CHECK(cs != NULL && err == DAV_OK);
     CHECK((cs->caps & DAV_CAP_CARDDAV) != 0);
     CHECK((cs->caps & DAV_CAP_RANGES) != 0);
@@ -189,20 +200,37 @@ static void test_combined_store(void) {
     CHECK(cs->ops->stat(cs, "/hello.txt", &m) == DAV_OK);
     CHECK(m.path && strcmp(m.path, "/hello.txt") == 0);
     dav_meta_free(&m);
-    /* principal path routes to vdir, public path preserved */
+    /* collision: the fs tree owns the bare /alice path (fs data
+     * wins at alias spellings); the principal serves at its
+     * canonical /principals/alice path, public path preserved */
     dav_meta_init(&m);
     CHECK(cs->ops->stat(cs, "/alice", &m) == DAV_OK);
     CHECK(m.kind == DAV_RES_COLLECTION);
     CHECK(m.path && strcmp(m.path, "/alice") == 0);
     dav_meta_free(&m);
-    dav_meta_init(&m);
-    CHECK(cs->ops->stat(cs, "/alice/personal/e1.ics", &m) == DAV_OK);
-    CHECK(m.path && strcmp(m.path, "/alice/personal/e1.ics") == 0);
-    dav_meta_free(&m);
-    /* aliases route to the same principal store */
+    {
+        ad_buf_t content;
+        ad_buf_init(&content);
+        dav_meta_t rm;
+        dav_meta_init(&rm);
+        CHECK(cs->ops->read_all(cs, "/alice/notes.txt", &content, &rm) == DAV_OK);
+        CHECK(content.data && strcmp(content.data, "fs-alice") == 0);
+        dav_meta_free(&rm);
+        ad_buf_free(&content);
+    }
     dav_meta_init(&m);
     CHECK(cs->ops->stat(cs, "/principals/alice", &m) == DAV_OK);
+    CHECK(m.kind == DAV_RES_COLLECTION);
+    CHECK(m.path && strcmp(m.path, "/principals/alice") == 0);
     dav_meta_free(&m);
+    dav_meta_init(&m);
+    CHECK(cs->ops->stat(cs, "/principals/alice/personal/e1.ics", &m) == DAV_OK);
+    CHECK(m.path && strcmp(m.path, "/principals/alice/personal/e1.ics") == 0);
+    dav_meta_free(&m);
+    dav_meta_init(&m);
+    CHECK(cs->ops->stat(cs, "/alice/personal/e1.ics", &m) == DAV_ERR_NOTFOUND);
+    dav_meta_free(&m);
+    /* Nextcloud-style alias routes to the same principal store */
     dav_meta_init(&m);
     CHECK(cs->ops->stat(cs, "/principals/users/alice/personal", &m) == DAV_OK);
     dav_meta_free(&m);
@@ -210,45 +238,67 @@ static void test_combined_store(void) {
     dav_meta_init(&m);
     CHECK(cs->ops->stat(cs, "/nosuchuser/thing", &m) == DAV_ERR_NOTFOUND);
     dav_meta_free(&m);
-    /* depth-1 root listing merges both backends */
+    /* depth-1 root listing merges both backends: the fs entries
+     * at their own paths, the principal at its canonical path
+     * (no bare duplicate for the colliding name) */
     {
         dav_meta_t *kids = NULL;
         size_t nk = 0;
         CHECK(cs->ops->list(cs, "/", &kids, &nk) == DAV_OK);
-        bool saw_file = false, saw_principal = false;
+        bool saw_file = false, saw_principal = false, saw_bare = false;
         for (size_t i = 0; i < nk; i++) {
             if (kids[i].path && strcmp(kids[i].path, "/hello.txt") == 0)
                 saw_file = true;
-            if (kids[i].path && strcmp(kids[i].path, "/alice") == 0)
+            if (kids[i].path && strcmp(kids[i].path, "/principals/alice") == 0)
                 saw_principal = true;
+            if (kids[i].path && strcmp(kids[i].path, "/alice") == 0 &&
+                kids[i].kind == DAV_RES_COLLECTION && kids[i].size > 0 && kids[i].etag &&
+                strcmp(kids[i].etag, "\"\"") == 0)
+                saw_bare = true;
             dav_meta_free(&kids[i]);
         }
         free(kids);
         CHECK(saw_file && saw_principal);
+        CHECK(!saw_bare);
     }
-    /* principal listing re-roots member paths */
+    /* canonical principal listing re-roots member paths; the
+     * fs-owned bare path lists the fs tree instead */
     {
         dav_meta_t *kids = NULL;
         size_t nk = 0;
-        CHECK(cs->ops->list(cs, "/alice/", &kids, &nk) == DAV_OK);
+        CHECK(cs->ops->list(cs, "/principals/alice/", &kids, &nk) == DAV_OK);
         bool saw = false;
         for (size_t i = 0; i < nk; i++) {
-            if (kids[i].path && strcmp(kids[i].path, "/alice/personal") == 0)
+            if (kids[i].path && strcmp(kids[i].path, "/principals/alice/personal") == 0)
                 saw = true;
             dav_meta_free(&kids[i]);
         }
         free(kids);
         CHECK(saw);
+        kids = NULL;
+        nk = 0;
+        CHECK(cs->ops->list(cs, "/alice/", &kids, &nk) == DAV_OK);
+        saw = false;
+        bool saw_vdir = false;
+        for (size_t i = 0; i < nk; i++) {
+            if (kids[i].path && strcmp(kids[i].path, "/alice/notes.txt") == 0)
+                saw = true;
+            if (kids[i].path && strcmp(kids[i].path, "/alice/personal") == 0)
+                saw_vdir = true;
+            dav_meta_free(&kids[i]);
+        }
+        free(kids);
+        CHECK(saw && !saw_vdir);
     }
     /* collection listing re-roots without duplicating the
      * collection segment, and members read back through it */
     {
         dav_meta_t *kids = NULL;
         size_t nk = 0;
-        CHECK(cs->ops->list(cs, "/alice/personal", &kids, &nk) == DAV_OK);
+        CHECK(cs->ops->list(cs, "/principals/alice/personal", &kids, &nk) == DAV_OK);
         bool saw = false;
         for (size_t i = 0; i < nk; i++) {
-            if (kids[i].path && strcmp(kids[i].path, "/alice/personal/e1.ics") == 0)
+            if (kids[i].path && strcmp(kids[i].path, "/principals/alice/personal/e1.ics") == 0)
                 saw = true;
             dav_meta_free(&kids[i]);
         }
@@ -258,24 +308,43 @@ static void test_combined_store(void) {
         ad_buf_init(&content);
         dav_meta_t rm;
         dav_meta_init(&rm);
-        CHECK(cs->ops->read_all(cs, "/alice/personal/e1.ics", &content, &rm) == DAV_OK);
+        CHECK(cs->ops->read_all(cs, "/principals/alice/personal/e1.ics", &content, &rm) == DAV_OK);
         CHECK(content.data && strstr(content.data, "UID:e1@x") != NULL);
         dav_meta_free(&rm);
         ad_buf_free(&content);
     }
     /* typed collection create through the router lands on vdir */
-    CHECK(cs->ops->mkcol_ex(cs, "/alice/work", "VCALENDAR", "\"displayname\":\"Work\"") == DAV_OK);
+    CHECK(cs->ops->mkcol_ex(cs, "/principals/alice/work", "VCALENDAR",
+                            "\"displayname\":\"Work\"") == DAV_OK);
     {
         dav_collection_info_t ci;
         dav_collection_info_init(&ci);
-        CHECK(cs->ops->collection_info(cs, "/alice/work", &ci) == DAV_OK);
+        CHECK(cs->ops->collection_info(cs, "/principals/alice/work", &ci) == DAV_OK);
         CHECK(ci.tag && strcmp(ci.tag, "VCALENDAR") == 0);
         dav_collection_info_free(&ci);
     }
+    /* reserved-namespace writes refused: creating under the
+     * canonical prefix (unknown uid falls through to fs there,
+     * and an fs entry planted there would be shadowed once the
+     * principal is provisioned). The fs-owned bare /alice
+     * subtree, by contrast, is ordinary writable fs space. */
+    {
+        dav_meta_t wm;
+        dav_meta_init(&wm);
+        CHECK(cs->ops->write_new(cs, "/principals/newuser/x.txt", "x", 1, &wm) == DAV_ERR_EXISTS);
+        dav_meta_free(&wm);
+        CHECK(cs->ops->mkcol(cs, "/principals/alice") == DAV_ERR_EXISTS);
+        CHECK(cs->ops->mkcol(cs, "/principals/newuser") == DAV_ERR_EXISTS);
+        CHECK(cs->ops->move(cs, "/hello.txt", "/principals/newuser/x.txt", false) != DAV_OK);
+        dav_meta_init(&wm);
+        CHECK(cs->ops->write_new(cs, "/alice/more.txt", "more", 4, &wm) == DAV_OK);
+        dav_meta_free(&wm);
+        CHECK(cs->ops->remove(cs, "/alice/more.txt") == DAV_OK);
+    }
     /* cross-backend move/copy refused; same-backend works */
-    CHECK(cs->ops->move(cs, "/hello.txt", "/alice/personal/x.txt", false) != DAV_OK);
-    CHECK(cs->ops->copy(cs, "/hello.txt", "/alice/personal/x.txt", false, 0) != DAV_OK);
-    CHECK(cs->ops->move(cs, "/alice/work", "/alice/work2", false) == DAV_OK);
+    CHECK(cs->ops->move(cs, "/hello.txt", "/principals/alice/personal/x.txt", false) != DAV_OK);
+    CHECK(cs->ops->copy(cs, "/hello.txt", "/principals/alice/personal/x.txt", false, 0) != DAV_OK);
+    CHECK(cs->ops->move(cs, "/principals/alice/work", "/principals/alice/work2", false) == DAV_OK);
 
     /* remaining routed ops: streamed read, both write shapes,
      * plain mkcol, remove, dead props, sync-since, sibling */
@@ -284,9 +353,9 @@ static void test_combined_store(void) {
         dav_meta_t om;
         dav_meta_init(&om);
         dav_err_t oe = DAV_OK;
-        CHECK(cs->ops->open_read(cs, "/alice/personal/e1.ics", &fd, &om, &oe) == 0);
+        CHECK(cs->ops->open_read(cs, "/principals/alice/personal/e1.ics", &fd, &om, &oe) == 0);
         CHECK(fd >= 0 && oe == DAV_OK);
-        CHECK(om.path && strcmp(om.path, "/alice/personal/e1.ics") == 0);
+        CHECK(om.path && strcmp(om.path, "/principals/alice/personal/e1.ics") == 0);
         char buf[64];
         ssize_t nr = pread(fd, buf, sizeof(buf) - 1, 0);
         CHECK(nr > 0);
@@ -300,8 +369,9 @@ static void test_combined_store(void) {
                            "DTSTART:20260102T100000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
         dav_meta_t wm;
         dav_meta_init(&wm);
-        CHECK(cs->ops->write_new(cs, "/alice/personal/e2.ics", ics2, strlen(ics2), &wm) == DAV_OK);
-        CHECK(wm.path && strcmp(wm.path, "/alice/personal/e2.ics") == 0);
+        CHECK(cs->ops->write_new(cs, "/principals/alice/personal/e2.ics", ics2, strlen(ics2),
+                                 &wm) == DAV_OK);
+        CHECK(wm.path && strcmp(wm.path, "/principals/alice/personal/e2.ics") == 0);
         dav_meta_free(&wm);
         /* streamed write from a spool fd positioned at 0 */
         char tmpl2[] = "/tmp/alldav-combspool-XXXXXX";
@@ -310,14 +380,14 @@ static void test_combined_store(void) {
         CHECK(write(sfd, ics2, strlen(ics2)) == (ssize_t)strlen(ics2));
         CHECK(lseek(sfd, 0, SEEK_SET) == 0);
         dav_meta_init(&wm);
-        CHECK(cs->ops->write_new_fd(cs, "/alice/personal/e3.ics", sfd, strlen(ics2), &wm) ==
-              DAV_OK);
+        CHECK(cs->ops->write_new_fd(cs, "/principals/alice/personal/e3.ics", sfd, strlen(ics2),
+                                    &wm) == DAV_OK);
         dav_meta_free(&wm);
         close(sfd);
         unlink(tmpl2);
-        CHECK(cs->ops->remove(cs, "/alice/personal/e3.ics") == DAV_OK);
-        CHECK(cs->ops->mkcol(cs, "/alice/plain") == DAV_OK);
-        CHECK(cs->ops->remove(cs, "/alice/plain") == DAV_OK);
+        CHECK(cs->ops->remove(cs, "/principals/alice/personal/e3.ics") == DAV_OK);
+        CHECK(cs->ops->mkcol(cs, "/principals/alice/plain") == DAV_OK);
+        CHECK(cs->ops->remove(cs, "/principals/alice/plain") == DAV_OK);
     }
     {
         CHECK(cs->ops->props_set(cs, "/hello.txt", "D:dead", DAV_NS, "dead", "v1") == DAV_OK);
@@ -335,7 +405,7 @@ static void test_combined_store(void) {
     {
         dav_sync_changes_t ch;
         memset(&ch, 0, sizeof(ch));
-        CHECK(cs->ops->sync_since(cs, "/alice/personal", NULL, 16, &ch) == DAV_OK);
+        CHECK(cs->ops->sync_since(cs, "/principals/alice/personal", NULL, 16, &ch) == DAV_OK);
         CHECK(ch.count >= 1);
         dav_sync_changes_free(&ch);
         /* fs path has no sync support: delegate refuses */
@@ -389,18 +459,20 @@ static void test_combined_store(void) {
         CHECK(cs->ops->sync_since(cs, "/hello.txt", NULL, 4, &ch2) != DAV_OK);
         dav_sync_changes_free(&ch2);
     }
-    /* dispatch sees principal synthesis on the vdir delegate */
+    /* dispatch sees principal synthesis on the vdir delegate at
+     * the canonical path (the bare /alice now serves fs data) */
     dav_store_t *save = g_store;
     g_store = cs;
     dav_response_t r;
-    CHECK(do_req("PROPFIND", "/alice", NULL, &r) == DAV_OK);
+    CHECK(do_req("PROPFIND", "/principals/alice", NULL, &r) == DAV_OK);
     CHECK(r.status == 207);
     CHECK(body_contains(&r, "calendar-home-set"));
+    CHECK(body_contains(&r, "href>/principals/alice/<"));
     CHECK(body_contains(&r, "addressbook-home-set"));
     CHECK(body_contains(&r, "mailto:alice@localhost"));
     dav_response_free(&r);
     /* Radicale-namespaced collection props surface as live props */
-    CHECK(do_req("PROPFIND", "/alice/personal", NULL, &r) == DAV_OK);
+    CHECK(do_req("PROPFIND", "/principals/alice/personal", NULL, &r) == DAV_OK);
     CHECK(r.status == 207);
     CHECK(body_contains(&r, "Personal"));
     CHECK(body_contains(&r, "America/Toronto"));
@@ -413,12 +485,64 @@ static void test_combined_store(void) {
     /* sync token on a vdir collection through the router */
     {
         char *tok = NULL;
-        CHECK(cs->ops->sync_token_current(cs, "/alice/personal", &tok) == DAV_OK);
+        CHECK(cs->ops->sync_token_current(cs, "/principals/alice/personal", &tok) == DAV_OK);
         CHECK(tok != NULL);
         free(tok);
     }
-    g_store = save;
+    /* bare alias still routes where fs carries no entry: bob has
+     * a principal dir but no fs bob, so /bob/... is vdir */
+    dav_meta_init(&m);
+    CHECK(cs->ops->stat(cs, "/bob", &m) == DAV_OK);
+    CHECK(m.path && strcmp(m.path, "/bob") == 0);
+    dav_meta_free(&m);
     dav_store_close(cs);
+
+    /* bare-prefix mode (empty prefix): /{uid} is canonical again
+     * and routes principal-first as before, synthesized root
+     * entries keep the bare shape, and the /principals aliases
+     * still resolve */
+    {
+        dav_store_t *bs = dav_store_open_combined(fdir, vdir, "", &err);
+        CHECK(bs != NULL && err == DAV_OK);
+        dav_meta_init(&m);
+        CHECK(bs->ops->stat(bs, "/alice", &m) == DAV_OK);
+        CHECK(m.kind == DAV_RES_COLLECTION);
+        CHECK(m.path && strcmp(m.path, "/alice") == 0);
+        dav_meta_free(&m);
+        /* bare mode: the vdir principal owns /alice even though
+         * the fs tree carries a directory of that name */
+        dav_meta_init(&m);
+        CHECK(bs->ops->stat(bs, "/alice/personal", &m) == DAV_OK);
+        dav_meta_free(&m);
+        dav_meta_init(&m);
+        CHECK(bs->ops->stat(bs, "/alice/notes.txt", &m) == DAV_ERR_NOTFOUND);
+        dav_meta_free(&m);
+        dav_meta_init(&m);
+        CHECK(bs->ops->stat(bs, "/principals/alice/personal", &m) == DAV_OK);
+        dav_meta_free(&m);
+        {
+            dav_meta_t *kids = NULL;
+            size_t nk = 0;
+            CHECK(bs->ops->list(bs, "/", &kids, &nk) == DAV_OK);
+            bool saw_bare = false, saw_canonical = false;
+            for (size_t i = 0; i < nk; i++) {
+                if (kids[i].path && strcmp(kids[i].path, "/alice") == 0)
+                    saw_bare = true;
+                if (kids[i].path && strcmp(kids[i].path, "/principals/alice") == 0)
+                    saw_canonical = true;
+                dav_meta_free(&kids[i]);
+            }
+            free(kids);
+            CHECK(saw_bare && !saw_canonical);
+        }
+        dav_store_close(bs);
+    }
+    /* invalid prefix spellings are refused at open */
+    CHECK(dav_store_open_combined(fdir, vdir, "principals", &err) == NULL &&
+          err == DAV_ERR_INVALID);
+    CHECK(dav_store_open_combined(fdir, vdir, "/../evil", &err) == NULL && err == DAV_ERR_INVALID);
+    CHECK(dav_store_open_combined(fdir, vdir, "/a//b", &err) == NULL && err == DAV_ERR_INVALID);
+    g_store = save;
 }
 
 static void test_scheduling(void) {

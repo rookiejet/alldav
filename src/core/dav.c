@@ -1250,10 +1250,22 @@ static int collect_live_props(dav_store_t *store, const char *mount, const dav_m
             bool have_owner =
                 store->ops->owner_id && store->ops->owner_id(store, &uid) == DAV_OK && uid != NULL;
             if (!have_owner && strcmp(meta->path, "/") != 0) {
-                /* Routing store: the principal root's first segment
-                 * is the owner id (/{uid} shape). */
+                /* Routing store: the owner id is the principal
+                 * segment of the public path: segment 1 in the
+                 * bare /{uid} shape, segment 2 under a canonical
+                 * /principals prefix, segment 3 with the
+                 * Nextcloud users/ infix. */
                 const char *seg = meta->path + 1;
                 size_t sl = strcspn(seg, "/");
+                if (sl == strlen("principals") && strncmp(seg, "principals", sl) == 0 &&
+                    seg[sl] == '/') {
+                    seg += sl + 1;
+                    sl = strcspn(seg, "/");
+                    if (sl == strlen("users") && strncmp(seg, "users", sl) == 0 && seg[sl] == '/') {
+                        seg += sl + 1;
+                        sl = strcspn(seg, "/");
+                    }
+                }
                 if (sl > 0 && sl < 256) {
                     uid = ad_xstrndup(seg, sl);
                     have_owner = uid != NULL;
