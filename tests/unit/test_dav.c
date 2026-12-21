@@ -8439,6 +8439,21 @@ static void test_fs_edges5(void) {
         dav_meta_free(&wm);
         close(sfd);
         CHECK(we == DAV_OK);
+        /* over-long source (len below the fd content) is refused
+         * outright: never store a silent prefix */
+        sfd = open(sp, O_RDONLY);
+        CHECK(sfd >= 0);
+        dav_meta_init(&wm);
+        we = a->ops->write_new_fd(a, "/spool-dst3.bin", sfd, 2, &wm);
+        dav_meta_free(&wm);
+        close(sfd);
+        CHECK(we == DAV_ERR_IO);
+        {
+            dav_meta_t sm;
+            dav_meta_init(&sm);
+            CHECK(a->ops->stat(a, "/spool-dst3.bin", &sm) == DAV_ERR_NOTFOUND);
+            dav_meta_free(&sm);
+        }
         dav_store_close(a);
     }
     /* open/close guards */

@@ -738,6 +738,16 @@ static dav_err_t fs_write_new_fd(dav_store_t *s, const char *path, int src_fd, u
         }
         off += (uint64_t)r;
     }
+    /* Invariant: the source holds exactly the accounted length.
+     * One probe byte past len: an over-long source means the
+     * caller's accounting diverged from the bytes that arrived,
+     * and storing the prefix would silently corrupt the resource.
+     * (Short sources already fail in the loop above.) */
+    if (!bad) {
+        char probe;
+        if (read(src_fd, &probe, 1) != 0)
+            bad = 1;
+    }
     return fs_write_finish(im, s, path, pfd, tmpname, fd, bad, segs, copy, n, meta_out);
 }
 
@@ -2266,6 +2276,14 @@ static dav_err_t vdir_write_new_fd(dav_store_t *s, const char *path, int src_fd,
             return DAV_ERR_NOMEM;
         }
         off += (uint64_t)r;
+    }
+    /* Same over-long-source probe as fs_write_new_fd. */
+    {
+        char probe;
+        if (read(src_fd, &probe, 1) != 0) {
+            ad_buf_free(&buf);
+            return DAV_ERR_IO;
+        }
     }
     dav_err_t e = vdir_write_new(s, path, buf.data ? buf.data : "", buf.len, meta_out);
     ad_buf_free(&buf);

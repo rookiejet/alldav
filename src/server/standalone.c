@@ -162,6 +162,12 @@ static int sa_reader_line(sa_reader_t *r, char *out, size_t outcap) {
             r->buffered -= r->pos;
             r->pos = 0;
         }
+        if (r->pos >= r->buffered) {
+            /* fully consumed: restart at buf[0] so a full buffer
+             * does not make conn_fill refuse the refill */
+            r->pos = 0;
+            r->buffered = 0;
+        }
         if (conn_fill(r->fd, r->buf, r->cap, &r->buffered) <= 0)
             return 0;
     }

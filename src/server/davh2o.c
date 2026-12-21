@@ -358,17 +358,37 @@ typedef struct {
     uint64_t off;     /* remaining offset into file */
     uint64_t left;    /* remaining bytes */
     int sent_headers; /* response headers already installed */
+    bool detached;    /* resources released by gen_dispose/gen_stop */
     char *pending;    /* chunk buffer handed to h2o_send; freed at the
                          next proceed/stop (the ostream may reference it
                          until then - notably under HTTP/2 flow control) */
 } adapter_gen_t;
 
+/* Detach-once release shared by generator stop and pool disposal.
+ * h2o clears req->_generator before invoking the ostream for a
+ * final send, so normal completion does not reliably reach
+ * gen.stop; the shared chunk's pool disposal is the guaranteed
+ * end-of-request hook (the same ownership pattern h2o's file
+ * handler uses). detach also owns the pending chunk buffer and
+ * the plan fd moved out of the response. */
+static void gen_detach(adapter_gen_t *ag) {
+    if (ag->detached)
+        return;
+    ag->detached = true;
+    free(ag->pending);
+    ag->pending = NULL;
+    if (ag->fd >= 0) {
+        close(ag->fd);
+        ag->fd = -1;
+    }
+    dav_response_free(&ag->resp);
+}
+
+static void gen_dispose(void *p) { gen_detach((adapter_gen_t *)p); }
+
 static void gen_stop(h2o_generator_t *gen, h2o_req_t *req) {
     (void)req;
-    adapter_gen_t *ag = (adapter_gen_t *)gen;
-    free(ag->pending);
-    dav_response_free(&ag->resp);
-    free(ag);
+    gen_detach((adapter_gen_t *)gen);
 }
 
 static void gen_proceed(h2o_generator_t *gen, h2o_req_t *req) {
@@ -413,10 +433,9 @@ static void gen_proceed(h2o_generator_t *gen, h2o_req_t *req) {
     h2o_send(req, NULL, 0, H2O_SEND_STATE_FINAL);
 }
 
-static adapter_gen_t *make_generator(dav_response_t *resp) {
-    adapter_gen_t *ag = calloc(1, sizeof(*ag));
-    if (!ag)
-        return NULL;
+static adapter_gen_t *make_generator(h2o_req_t *req, dav_response_t *resp) {
+    adapter_gen_t *ag = h2o_mem_alloc_shared(&req->pool, sizeof(*ag), gen_dispose);
+    memset(ag, 0, sizeof(*ag));
     ag->gen.proceed = gen_proceed;
     ag->gen.stop = gen_stop;
     ag->resp = *resp;
@@ -1606,7 +1625,7 @@ static void install_response(h2o_req_t *req, dav_response_t *resp, long long cor
         h2o_add_header_by_str(&req->pool, &req->res.headers, H2O_STRLIT("alt-svc"), 1, "alt-svc",
                               altval.base, altval.len);
     }
-    adapter_gen_t *ag = make_generator(resp);
+    adapter_gen_t *ag = make_generator(req, resp);
     if (!ag) {
         req->res.status = 500;
         h2o_send_inline(req, "", 0);
@@ -1751,6 +1770,31 @@ static int spool_finish(dav_spool_t *sp) {
         install_response(req, &resp, -1, sp->peer, sp->method, sp->logpath,
                          auth_enabled() ? "fail" : "none", NULL);
         return 0;
+    }
+    /* Body-accounting invariants, checked before any dispatch: the
+     * spool must hold exactly the bytes accounted from fragments,
+     * and a declared Content-Length (when the framing carries one)
+     * must match that total. A mismatch is a framing/accounting
+     * divergence; storing the body anyway would corrupt the
+     * resource under a success status. */
+    {
+        struct stat st = {0};
+        bool fd_bad = sp->fd < 0 || fstat(sp->fd, &st) != 0 || (uint64_t)st.st_size != sp->total;
+        bool cl_bad = req->content_length != SIZE_MAX && (uint64_t)req->content_length != sp->total;
+        if (fd_bad || cl_bad) {
+            davh2o_logf(DAVLOG_WARN,
+                        "spool length mismatch path=%s accounted=%llu ondisk=%lld declared_cl=%lld",
+                        sp->logpath, (unsigned long long)sp->total,
+                        fd_bad ? -1LL : (long long)st.st_size,
+                        req->content_length == SIZE_MAX ? -1LL : (long long)req->content_length);
+            dav_response_t resp;
+            dav_response_init(&resp);
+            resp.status = cl_bad && !fd_bad ? 400 : 500;
+            spool_close_unlink(sp);
+            install_response(req, &resp, -1, sp->peer, sp->method, sp->logpath,
+                             auth_enabled() ? "fail" : "none", NULL);
+            return 0;
+        }
     }
     if (!sp->stream_fd) {
         /* Materialize: read the spool back (already cap-checked
