@@ -19,6 +19,16 @@
 #include <sys/time.h>
 #include <sys/types.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/mount.h>
+#include <sys/syscall.h>
+#ifndef CLONE_NEWNS
+#define CLONE_NEWNS 0x00020000
+#endif
+#ifndef CLONE_NEWUSER
+#define CLONE_NEWUSER 0x10000000
+#endif
+#endif
 
 /* If-header parser fuzz/test surface (src/core/internal.h). */
 int dav_if_header_wellformed(const char *v);
@@ -3317,6 +3327,101 @@ static void test_copy_move(void) {
     CHECK(do_req("GET", "/litmus/coll2/inner.txt", NULL, &r) == DAV_OK);
     CHECK(r.status == 200 && body_contains(&r, "inner"));
     dav_response_free(&r);
+    /* precondition gates on COPY/MOVE: a failing If-Match on the
+     * source answers 412 before anything is copied; the same
+     * condition evaluated at the destination gates the
+     * overwrite; a stale If-Schedule-Tag-Match on the source is
+     * 412 too (RFC 6638 Sec. 3.2.10.2: the header names the
+     * source). None of the refused requests may touch the store. */
+    {
+        dav_request_init(&req);
+        req.method = "MOVE";
+        req.path = strdup("/litmus/src.txt");
+        dav_request_set_header(&req, "Destination", "/litmus/dst2.txt");
+        dav_request_set_header(&req, "If-Match", "\"no-such-etag\"");
+        dav_response_init(&r);
+        CHECK(dav_dispatch(g_store, &req, NULL, &r) == DAV_OK);
+        CHECK(r.status == 412);
+        dav_request_free(&req);
+        dav_response_free(&r);
+        /* destination gate: an If header whose only list is
+         * tagged for the existing destination and carries a
+         * non-matching etag is evaluated there and fails the
+         * destination precondition -> 412, source untouched. The
+         * mount here is NULL, so the tag names the store path. */
+        dav_request_init(&req);
+        req.method = "COPY";
+        req.path = strdup("/litmus/src.txt");
+        dav_request_set_header(&req, "Destination", "/litmus/dst.txt");
+        dav_request_set_header(&req, "If", "</litmus/dst.txt> ([\"no-such-etag\"])");
+        dav_response_init(&r);
+        CHECK(dav_dispatch(g_store, &req, NULL, &r) == DAV_OK);
+        CHECK(r.status == 412);
+        dav_request_free(&req);
+        dav_response_free(&r);
+        /* source If-None-Match "*" matches the existing source */
+        dav_request_init(&req);
+        req.method = "COPY";
+        req.path = strdup("/litmus/src.txt");
+        dav_request_set_header(&req, "Destination", "/litmus/dst3.txt");
+        dav_request_set_header(&req, "If-None-Match", "*");
+        dav_response_init(&r);
+        CHECK(dav_dispatch(g_store, &req, NULL, &r) == DAV_OK);
+        CHECK(r.status == 412);
+        dav_request_free(&req);
+        dav_response_free(&r);
+        /* schedule-tag gate on the source: a plain (untagged)
+         * file never matches a presented tag -> 412 */
+        dav_request_init(&req);
+        req.method = "COPY";
+        req.path = strdup("/litmus/src.txt");
+        dav_request_set_header(&req, "Destination", "/litmus/dst4.txt");
+        dav_request_set_header(&req, "If-Schedule-Tag-Match", "\"stale\"");
+        dav_response_init(&r);
+        CHECK(dav_dispatch(g_store, &req, NULL, &r) == DAV_OK);
+        CHECK(r.status == 412);
+        dav_request_free(&req);
+        dav_response_free(&r);
+        /* nothing was created by the refused requests */
+        CHECK(do_req("GET", "/litmus/dst2.txt", NULL, &r) == DAV_OK);
+        CHECK(r.status == 404);
+        dav_response_free(&r);
+        CHECK(do_req("GET", "/litmus/dst3.txt", NULL, &r) == DAV_OK);
+        CHECK(r.status == 404);
+        dav_response_free(&r);
+        CHECK(do_req("GET", "/litmus/dst4.txt", NULL, &r) == DAV_OK);
+        CHECK(r.status == 404);
+        dav_response_free(&r);
+        /* the source is intact (status only: the streamed body
+         * was already asserted at the top of this function), and
+         * the refused destination COPY created nothing at dst.txt
+         * (that name was moved away earlier in this function) */
+        CHECK(do_req("GET", "/litmus/src.txt", NULL, &r) == DAV_OK);
+        CHECK(r.status == 200);
+        dav_response_free(&r);
+        CHECK(do_req("GET", "/litmus/dst.txt", NULL, &r) == DAV_OK);
+        CHECK(r.status == 404);
+        dav_response_free(&r);
+    }
+    /* Depth spellings on a file COPY: Depth: 0 still copies the
+     * file (depth only constrains collections); an explicit
+     * Depth: 1 behaves the same */
+    {
+        const char *cd0[] = {"Destination: http://example.com/dav/litmus/depth0.txt", "Depth: 0"};
+        CHECK(do_req_h("COPY", "/litmus/src.txt", NULL, cd0, 2, &r) == DAV_OK);
+        CHECK(r.status == 201);
+        dav_response_free(&r);
+        CHECK(do_req("GET", "/litmus/depth0.txt", NULL, &r) == DAV_OK);
+        CHECK(r.status == 200 && body_contains(&r, "copy-me"));
+        dav_response_free(&r);
+        const char *cd1[] = {"Destination: http://example.com/dav/litmus/depth1.txt", "Depth: 1"};
+        CHECK(do_req_h("COPY", "/litmus/src.txt", NULL, cd1, 2, &r) == DAV_OK);
+        CHECK(r.status == 201);
+        dav_response_free(&r);
+        CHECK(do_req("GET", "/litmus/depth1.txt", NULL, &r) == DAV_OK);
+        CHECK(r.status == 200 && body_contains(&r, "copy-me"));
+        dav_response_free(&r);
+    }
     printf("copy/move ok\n");
 }
 
@@ -8517,6 +8622,115 @@ static void test_fs_fault_ladders(void) {
 }
 #endif
 
+/* Cross-device MOVE fallback (fs_move EXDEV arm + the recursive
+ * delete of the source tree). Runs last in main: it enters a
+ * private user+mount namespace and mounts a tmpfs inside a
+ * scratch store root, so a rename across the mount point fails
+ * with EXDEV and the store must copy+delete instead. Skipped
+ * silently where unprivileged namespaces are unavailable. */
+static void test_fs_xdev_move(void) {
+#if defined(__linux__)
+    uid_t myuid = getuid();
+    gid_t mygid = getgid();
+    if (syscall(SYS_unshare, CLONE_NEWUSER | CLONE_NEWNS) != 0)
+        return; /* no unprivileged namespaces here */
+    {
+        int fd = open("/proc/self/setgroups", O_WRONLY);
+        if (fd >= 0) {
+            ssize_t w = write(fd, "deny", 4);
+            (void)w;
+            close(fd);
+        }
+        char map[64];
+        int n = snprintf(map, sizeof(map), "0 %d 1", (int)myuid);
+        fd = open("/proc/self/uid_map", O_WRONLY);
+        if (fd < 0 || write(fd, map, (size_t)n) != n)
+            return;
+        close(fd);
+        n = snprintf(map, sizeof(map), "0 %d 1", (int)mygid);
+        fd = open("/proc/self/gid_map", O_WRONLY);
+        if (fd < 0 || write(fd, map, (size_t)n) != n)
+            return;
+        close(fd);
+    }
+    if (mount(NULL, "/", NULL, MS_REC | MS_PRIVATE, NULL) != 0)
+        return;
+    char tmpl[] = "/tmp/alldav-xdev-XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    CHECK(dir != NULL);
+    char xdev[512];
+    snprintf(xdev, sizeof(xdev), "%s/xdev", dir);
+    CHECK(mkdir(xdev, 0755) == 0);
+    if (mount("tmpfs", xdev, "tmpfs", 0, NULL) != 0)
+        return; /* cannot mount here; nothing else runs after us */
+    dav_err_t err = DAV_OK;
+    dav_store_t *s = dav_store_open_fs(dir, &err);
+    CHECK(s != NULL && err == DAV_OK);
+    dav_meta_t m;
+    CHECK(s->ops->mkcol(s, "/xdev/dir") == DAV_OK);
+    CHECK(s->ops->write_new(s, "/xdev/dir/inner.txt", "payload", 7, &m) == DAV_OK);
+    dav_meta_free(&m);
+    CHECK(s->ops->write_new(s, "/xdev/f.txt", "filedata", 8, &m) == DAV_OK);
+    dav_meta_free(&m);
+    CHECK(s->ops->props_set(s, "/xdev/dir/inner.txt", "Z:note", "urn:test:z", "note", "xval") ==
+          DAV_OK);
+    /* cross-device directory move: renameat fails EXDEV, so the
+     * store copies the tree and deletes the source recursively */
+    CHECK(s->ops->move(s, "/xdev/dir", "/moved-dir", false) == DAV_OK);
+    dav_meta_init(&m);
+    CHECK(s->ops->stat(s, "/moved-dir/inner.txt", &m) == DAV_OK);
+    dav_meta_free(&m);
+    {
+        ad_buf_t b;
+        ad_buf_init(&b);
+        dav_meta_init(&m);
+        CHECK(s->ops->read_all(s, "/moved-dir/inner.txt", &b, &m) == DAV_OK);
+        CHECK(b.len == 7 && memcmp(b.data, "payload", 7) == 0);
+        ad_buf_free(&b);
+        dav_meta_free(&m);
+    }
+    /* dead props travelled with the copied tree */
+    {
+        dav_prop_list_t pl2;
+        dav_props_init(&pl2);
+        CHECK(s->ops->props_get_all(s, "/moved-dir/inner.txt", &pl2) == DAV_OK);
+        bool found = false;
+        for (size_t i = 0; i < pl2.nprops; i++)
+            if (strcmp(pl2.props[i].local, "note") == 0 && strcmp(pl2.props[i].value, "xval") == 0)
+                found = true;
+        CHECK(found);
+        dav_props_free(&pl2);
+    }
+    /* source tree gone */
+    dav_meta_init(&m);
+    CHECK(s->ops->stat(s, "/xdev/dir", &m) == DAV_ERR_NOTFOUND);
+    dav_meta_free(&m);
+    /* cross-device single-file move */
+    CHECK(s->ops->move(s, "/xdev/f.txt", "/f2.txt", false) == DAV_OK);
+    {
+        ad_buf_t b;
+        ad_buf_init(&b);
+        dav_meta_init(&m);
+        CHECK(s->ops->read_all(s, "/f2.txt", &b, &m) == DAV_OK);
+        CHECK(b.len == 8 && memcmp(b.data, "filedata", 8) == 0);
+        ad_buf_free(&b);
+        dav_meta_free(&m);
+    }
+    dav_meta_init(&m);
+    CHECK(s->ops->stat(s, "/xdev/f.txt", &m) == DAV_ERR_NOTFOUND);
+    dav_meta_free(&m);
+    dav_store_close(s);
+    CHECK(umount(xdev) == 0);
+    {
+        char cmd[512];
+        snprintf(cmd, sizeof(cmd), "rm -rf '%s'", dir);
+        int rc = system(cmd);
+        (void)rc;
+    }
+    printf("fs xdev move ok\n");
+#endif
+}
+
 int main(void) {
     char tmpl[] = "/tmp/alldav-davtest-XXXXXX";
     char *dir = mkdtemp(tmpl);
@@ -8567,6 +8781,8 @@ int main(void) {
 #if defined(__GLIBC__) && !defined(SFX_SANITIZED)
     test_fs_fault_ladders();
 #endif
+    /* last: enters a private mount namespace where it can */
+    test_fs_xdev_move();
 
     dav_store_close(g_store);
     char cmd[512];

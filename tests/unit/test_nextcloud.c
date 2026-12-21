@@ -6514,6 +6514,109 @@ int main(void) {
               DAV_NC_PUB_ERR_NOTFOUND);
         /* NULL dir -> INVALID (list guards its arguments) */
         CHECK(dav_nextcloud_public_list(NULL, "alice", &pdl, &pdn) == DAV_NC_PUB_ERR_INVALID);
+        /* validation corners: empty/over-long user, over-long id,
+         * over-long display name, empty id */
+        {
+            char biguser[160], bigid[80], bigname[160];
+            memset(biguser, 'u', sizeof(biguser) - 1);
+            biguser[sizeof(biguser) - 1] = '\0';
+            memset(bigid, 'i', sizeof(bigid) - 1);
+            bigid[sizeof(bigid) - 1] = '\0';
+            memset(bigname, 'n', sizeof(bigname) - 1);
+            bigname[sizeof(bigname) - 1] = '\0';
+            CHECK(dav_nextcloud_public_add(pdir, "", "/pubfile.txt", "r", 0, NULL, NULL, &pl) ==
+                  DAV_NC_PUB_ERR_INVALID);
+            CHECK(dav_nextcloud_public_add(pdir, biguser, "/pubfile.txt", "r", 0, NULL, NULL,
+                                           &pl) == DAV_NC_PUB_ERR_INVALID);
+            CHECK(dav_nextcloud_public_add(pdir, "alice", "/pubfile.txt", "r", 0, biguser, NULL,
+                                           &pl) == DAV_NC_PUB_ERR_INVALID);
+            CHECK(dav_nextcloud_public_revoke(pdir, "alice", bigid) == DAV_NC_PUB_ERR_INVALID);
+            CHECK(dav_nextcloud_public_revoke(pdir, "alice", "") == DAV_NC_PUB_ERR_INVALID);
+            CHECK(dav_nextcloud_public_update(pdir, "alice", bigid, NULL, NULL, -2, NULL) ==
+                  DAV_NC_PUB_ERR_INVALID);
+            CHECK(dav_nextcloud_public_resolve_id(pdir, "alice", "", 0, &r1) ==
+                  DAV_NC_PUB_ERR_INVALID);
+            CHECK(dav_nextcloud_public_list(pdir, biguser, &pdl, &pdn) == DAV_NC_PUB_ERR_INVALID);
+            /* absent user file: revoke/update read NOTFOUND */
+            CHECK(dav_nextcloud_public_revoke(pdir, "ghost71", "0123abcd") ==
+                  DAV_NC_PUB_ERR_NOTFOUND);
+            CHECK(dav_nextcloud_public_update(pdir, "ghost71", "0123abcd", "x", NULL, -2, NULL) ==
+                  DAV_NC_PUB_ERR_NOTFOUND);
+            /* token resolve against a missing store dir reads
+             * absent (1), never a crash */
+            CHECK(dav_nextcloud_public_resolve_token("/definitely/not/a/real/dir", tok_ro, 0,
+                                                     &r1) == 1);
+        }
+        /* a trailing-slash dir that does not exist yet is created
+         * (parent chain walk), and the grant persists */
+        {
+            char slashdir[1024];
+            snprintf(slashdir, sizeof(slashdir), "%s/newstore/", g_dir);
+            dav_nc_public_link_t sl;
+            CHECK(dav_nextcloud_public_add(slashdir, "carol", "/pubfile.txt", "r", 0, NULL, NULL,
+                                           &sl) == DAV_NC_PUB_OK);
+            dav_nextcloud_public_link_free(&sl);
+            struct stat st;
+            char clean[1024];
+            snprintf(clean, sizeof(clean), "%s/newstore", g_dir);
+            CHECK(stat(clean, &st) == 0 && S_ISDIR(st.st_mode));
+        }
+        /* scan robustness: blank lines in a grant file are skipped;
+         * dot-prefixed and over-long *.links names are ignored by
+         * the token scan; a directory masquerading as a user file
+         * fails the scan/list reads with IO */
+        {
+            char gp[1024];
+            snprintf(gp, sizeof(gp), "%s/alice.links", pdir);
+            FILE *gf = fopen(gp, "a");
+            CHECK(gf != NULL);
+            fputs("\n", gf);
+            fclose(gf);
+            dav_nc_public_link_t *bl = NULL;
+            size_t bn2 = 0;
+            CHECK(dav_nextcloud_public_list(pdir, "alice", &bl, &bn2) == DAV_NC_PUB_OK);
+            dav_nextcloud_public_links_free(bl, bn2);
+            /* skip-shaped neighbours */
+            char skip1[1024], skip2[1024];
+            snprintf(skip1, sizeof(skip1), "%s/.hidden.links", pdir);
+            gf = fopen(skip1, "w");
+            CHECK(gf != NULL);
+            fclose(gf);
+            char longname[160];
+            memset(longname, 'x', 140);
+            longname[140] = '\0';
+            snprintf(skip2, sizeof(skip2), "%s/%s.links", pdir, longname);
+            gf = fopen(skip2, "w");
+            CHECK(gf != NULL);
+            fclose(gf);
+            /* token scan still answers NOTFOUND for a token that
+             * matches nothing (skip-shaped neighbours ignored) */
+            CHECK(dav_nextcloud_public_resolve_token(pdir, "AAAAAAAAAAAAAAAAAAAAAA",
+                                                     (int64_t)time(NULL),
+                                                     &r1) == DAV_NC_PUB_ERR_NOTFOUND);
+            /* broken user entry: an unreadable grant file fails
+             * the load, so the token scan and list report IO
+             * (skipped as root, who reads regardless) */
+            if (geteuid() != 0) {
+                char brokendir[1024];
+                snprintf(brokendir, sizeof(brokendir), "%s/broken71.links", pdir);
+                gf = fopen(brokendir, "w");
+                CHECK(gf != NULL);
+                fclose(gf);
+                CHECK(chmod(brokendir, 0000) == 0);
+                CHECK(dav_nextcloud_public_resolve_token(pdir, "AAAAAAAAAAAAAAAAAAAAAA",
+                                                         (int64_t)time(NULL), &r1) == -1);
+                CHECK(dav_nextcloud_public_list(pdir, "broken71", &bl, &bn2) == DAV_NC_PUB_ERR_IO);
+                CHECK(chmod(brokendir, 0600) == 0);
+                CHECK(unlink(brokendir) == 0);
+                /* scan answers again once the broken entry is gone */
+                CHECK(dav_nextcloud_public_resolve_token(pdir, "AAAAAAAAAAAAAAAAAAAAAA",
+                                                         (int64_t)time(NULL),
+                                                         &r1) == DAV_NC_PUB_ERR_NOTFOUND);
+            }
+            CHECK(unlink(skip1) == 0);
+            CHECK(unlink(skip2) == 0);
+        }
 
         /* ---- OCS shares surface ---- */
         const char *shares = "/ocs/v2.php/apps/files_sharing/api/v1/shares";
@@ -6909,6 +7012,36 @@ int main(void) {
             CHECK(rec2 != NULL && strcmp(rec, rec2) != 0);
             CHECK(dav_nextcloud_public_password_verify(rec2, "hunter2"));
             free(rec2);
+            /* malformed records never verify (and never crash):
+             * over-long record, empty/non-digit/zero/huge iteration
+             * counts, short salt, wrong-length derived key, and a
+             * salt field with a character outside the alphabet */
+            {
+                char longrec[512];
+                memset(longrec, 'A', sizeof(longrec) - 1);
+                longrec[sizeof(longrec) - 1] = '\0';
+                CHECK(!dav_nextcloud_public_password_verify(longrec, "hunter2"));
+                CHECK(!dav_nextcloud_public_password_verify(NULL, "hunter2"));
+            }
+            CHECK(!dav_nextcloud_public_password_verify("pbkdf2-sha256$$x$y", "hunter2"));
+            CHECK(!dav_nextcloud_public_password_verify("pbkdf2-sha256$0$AAAA$AAAA", "hunter2"));
+            CHECK(!dav_nextcloud_public_password_verify("pbkdf2-sha256$99999999$AAAA$AAAA",
+                                                        "hunter2"));
+            CHECK(
+                !dav_nextcloud_public_password_verify("pbkdf2-sha256$210000$AAAA$AAAA", "hunter2"));
+            CHECK(!dav_nextcloud_public_password_verify(
+                "pbkdf2-sha256$210000$AAAAAAAAAAAAAAAAAAAAAA$AAAA", "hunter2"));
+            CHECK(
+                !dav_nextcloud_public_password_verify("pbkdf2-sha256$210000$AAA*AAAAAAAAAAAAAAAAAA$"
+                                                      "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                                                      "hunter2"));
+            CHECK(!dav_nextcloud_public_password_verify(
+                "pbkdf2-sha256$210000$AAAAAAAAAAAAAAAAAAAAAA$"
+                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "hunter2"));
+            /* NULL link free is a safe no-op */
+            dav_nextcloud_public_link_free(NULL);
+            dav_nextcloud_public_links_free(NULL, 0);
             /* mint a protected link on the folder via the store */
             dav_nc_public_link_t pw_l;
             CHECK(dav_nextcloud_public_add(pdir, "alice", "/pubdir", "r", 0, "Locked", "opensesame",
@@ -7660,6 +7793,601 @@ int main(void) {
             dav_response_free(&pr);
             dav_request_free(&q);
             dav_nextcloud_public_link_free(&pwl);
+
+            /* ---- chunk refusal arms + assemble checksum/mtime/hash ---- */
+            {
+                /* MKCOL without Destination -> 400 */
+                snprintf(mnt, sizeof(mnt), "/public.php/dav/files/%s/uploads/c5", ctok);
+                dav_request_init(&q);
+                q.method = "MKCOL";
+                q.path = strdup(mnt);
+                dav_response_init(&pr);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
+                CHECK(pr.status == 400);
+                dav_response_free(&pr);
+                dav_request_free(&q);
+                /* MKCOL the session, then again -> 405 */
+                dav_request_init(&q);
+                q.method = "MKCOL";
+                q.path = strdup(mnt);
+                snprintf(dst, sizeof(dst), "http://example.com%s/big.bin", mnt);
+                CHECK(dav_request_set_header(&q, "Destination", dst) == 0);
+                dav_response_init(&pr);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
+                CHECK(pr.status == 201);
+                dav_response_free(&pr);
+                dav_request_free(&q);
+                dav_request_init(&q);
+                q.method = "MKCOL";
+                q.path = strdup(mnt);
+                CHECK(dav_request_set_header(&q, "Destination", dst) == 0);
+                dav_response_init(&pr);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
+                CHECK(pr.status == 405);
+                dav_response_free(&pr);
+                dav_request_free(&q);
+                /* PUT with a non-numeric chunk name -> 400 */
+                {
+                    char cp[700];
+                    snprintf(cp, sizeof(cp), "%s/notnum", mnt);
+                    dav_request_init(&q);
+                    q.method = "PUT";
+                    q.path = strdup(cp);
+                    q.body = "x";
+                    q.body_len = 1;
+                    q.has_body = true;
+                    dav_response_init(&pr);
+                    CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
+                    CHECK(pr.status == 400);
+                    dav_response_free(&pr);
+                    dav_request_free(&q);
+                }
+                /* PUT before MKCOL (no session) -> 409 */
+                {
+                    char cp[700];
+                    snprintf(cp, sizeof(cp), "/public.php/dav/files/%s/uploads/c6/1", ctok);
+                    dav_request_init(&q);
+                    q.method = "PUT";
+                    q.path = strdup(cp);
+                    q.body = "x";
+                    q.body_len = 1;
+                    q.has_body = true;
+                    dav_response_init(&pr);
+                    CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
+                    CHECK(pr.status == 409);
+                    dav_response_free(&pr);
+                    dav_request_free(&q);
+                }
+                /* MOVE of a non-.file tail -> 400 */
+                {
+                    char mp[700];
+                    snprintf(mp, sizeof(mp), "%s/1", mnt);
+                    dav_request_init(&q);
+                    q.method = "MOVE";
+                    q.path = strdup(mp);
+                    CHECK(dav_request_set_header(&q, "Destination", dst) == 0);
+                    dav_response_init(&pr);
+                    CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
+                    CHECK(pr.status == 400);
+                    dav_response_free(&pr);
+                    dav_request_free(&q);
+                }
+                /* MOVE .file with no session -> 404 */
+                {
+                    char mp[700];
+                    snprintf(mp, sizeof(mp), "/public.php/dav/files/%s/uploads/c6/.file", ctok);
+                    dav_request_init(&q);
+                    q.method = "MOVE";
+                    q.path = strdup(mp);
+                    snprintf(dst, sizeof(dst), "http://example.com/public.php/dav/files/%s/x.bin",
+                             ctok);
+                    CHECK(dav_request_set_header(&q, "Destination", dst) == 0);
+                    dav_response_init(&pr);
+                    CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
+                    CHECK(pr.status == 404);
+                    dav_response_free(&pr);
+                    dav_request_free(&q);
+                }
+                /* seed chunks 1+2 of c5 ("helloworld") */
+                {
+                    const char *cc[][2] = {{"1", "hello"}, {"2", "world"}};
+                    for (size_t ci = 0; ci < 2; ci++) {
+                        char cp[700];
+                        snprintf(cp, sizeof(cp), "%s/%s", mnt, cc[ci][0]);
+                        dav_request_init(&q);
+                        q.method = "PUT";
+                        q.path = strdup(cp);
+                        q.body = cc[ci][1];
+                        q.body_len = strlen(cc[ci][1]);
+                        q.has_body = true;
+                        dav_response_init(&pr);
+                        CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
+                        CHECK(pr.status == 201);
+                        dav_response_free(&pr);
+                        dav_request_free(&q);
+                    }
+                }
+                /* MOVE .file to a destination whose parent is not
+                 * inside the grant -> 409, session kept */
+                {
+                    char mp[700];
+                    snprintf(mp, sizeof(mp), "%s/.file", mnt);
+                    dav_request_init(&q);
+                    q.method = "MOVE";
+                    q.path = strdup(mp);
+                    snprintf(dst, sizeof(dst),
+                             "http://example.com/public.php/dav/files/%s/nodir/x.bin", ctok);
+                    CHECK(dav_request_set_header(&q, "Destination", dst) == 0);
+                    dav_response_init(&pr);
+                    CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
+                    CHECK(pr.status == 409);
+                    dav_response_free(&pr);
+                    dav_request_free(&q);
+                }
+                /* MOVE .file with a wrong OC-Checksum -> 400, the
+                 * assembled file is rolled back, session kept */
+                {
+                    char mp[700];
+                    snprintf(mp, sizeof(mp), "%s/.file", mnt);
+                    dav_request_init(&q);
+                    q.method = "MOVE";
+                    q.path = strdup(mp);
+                    snprintf(dst, sizeof(dst), "http://example.com/public.php/dav/files/%s/big.bin",
+                             ctok);
+                    CHECK(dav_request_set_header(&q, "Destination", dst) == 0);
+                    CHECK(dav_request_set_header(&q, "OC-Checksum",
+                                                 "md5:00000000000000000000000000000000") == 0);
+                    dav_response_init(&pr);
+                    CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
+                    CHECK(pr.status == 400);
+                    dav_response_free(&pr);
+                    dav_request_free(&q);
+                    CHECK(nc_req("GET", "/remote.php/dav/files/alice/pubdir/big.bin", NULL, NULL, 0,
+                                 &resp) == DAV_OK);
+                    CHECK(resp.status == 404);
+                    dav_response_free(&resp);
+                }
+                /* retry with the right checksum over the (now
+                 * absent) destination: 201, checksum stored,
+                 * X-OC-MTime accepted, X-Hash all answered */
+                {
+                    char mp[700];
+                    snprintf(mp, sizeof(mp), "%s/.file", mnt);
+                    dav_request_init(&q);
+                    q.method = "MOVE";
+                    q.path = strdup(mp);
+                    snprintf(dst, sizeof(dst), "http://example.com/public.php/dav/files/%s/big.bin",
+                             ctok);
+                    CHECK(dav_request_set_header(&q, "Destination", dst) == 0);
+                    CHECK(dav_request_set_header(&q, "OC-Checksum",
+                                                 "md5:fc5e038d38a57032085441e7fe7010b0") == 0);
+                    CHECK(dav_request_set_header(&q, "X-OC-MTime", "1700000002") == 0);
+                    CHECK(dav_request_set_header(&q, "X-Hash", "all") == 0);
+                    dav_response_init(&pr);
+                    CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
+                    CHECK(pr.status == 201);
+                    CHECK(hdr(&pr, "X-OC-MTime") != NULL &&
+                          strcmp(hdr(&pr, "X-OC-MTime"), "accepted") == 0);
+                    CHECK(hdr(&pr, "X-Hash-MD5") != NULL &&
+                          strcmp(hdr(&pr, "X-Hash-MD5"), "fc5e038d38a57032085441e7fe7010b0") == 0);
+                    CHECK(hdr(&pr, "X-Hash-SHA1") != NULL &&
+                          strcmp(hdr(&pr, "X-Hash-SHA1"),
+                                 "6adfb183a4a2c94a2f92dab5ade762a47889a5a1") == 0);
+                    CHECK(hdr(&pr, "X-Hash-SHA256") != NULL &&
+                          strcmp(
+                              hdr(&pr, "X-Hash-SHA256"),
+                              "936a185caaa266bb9cbe981e9e05cb78cd732b0b3280eb944412bb6f8f8f07af") ==
+                              0);
+                    dav_response_free(&pr);
+                    dav_request_free(&q);
+                    /* checksum persisted as a dead prop */
+                    CHECK(nc_req("GET", "/remote.php/dav/files/alice/pubdir/big.bin", NULL, NULL, 0,
+                                 &resp) == DAV_OK);
+                    CHECK(resp.status == 200);
+                    CHECK(hdr(&resp, "OC-Checksum") != NULL &&
+                          strcmp(hdr(&resp, "OC-Checksum"),
+                                 "MD5:fc5e038d38a57032085441e7fe7010b0") == 0);
+                    dav_response_free(&resp);
+                }
+                /* DELETE one chunk inside a live session -> 204 */
+                snprintf(mnt, sizeof(mnt), "/public.php/dav/files/%s/uploads/c7", ctok);
+                dav_request_init(&q);
+                q.method = "MKCOL";
+                q.path = strdup(mnt);
+                snprintf(dst, sizeof(dst), "http://example.com%s/x", mnt);
+                CHECK(dav_request_set_header(&q, "Destination", dst) == 0);
+                dav_response_init(&pr);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
+                CHECK(pr.status == 201);
+                dav_response_free(&pr);
+                dav_request_free(&q);
+                {
+                    char cp[700];
+                    snprintf(cp, sizeof(cp), "%s/1", mnt);
+                    dav_request_init(&q);
+                    q.method = "PUT";
+                    q.path = strdup(cp);
+                    q.body = "z";
+                    q.body_len = 1;
+                    q.has_body = true;
+                    dav_response_init(&pr);
+                    CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
+                    CHECK(pr.status == 201);
+                    dav_response_free(&pr);
+                    dav_request_free(&q);
+                    dav_request_init(&q);
+                    q.method = "DELETE";
+                    q.path = strdup(cp);
+                    dav_response_init(&pr);
+                    CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
+                    CHECK(pr.status == 204);
+                    dav_response_free(&pr);
+                    dav_request_free(&q);
+                    /* DELETE the same chunk again -> 404 */
+                    dav_request_init(&q);
+                    q.method = "DELETE";
+                    q.path = strdup(cp);
+                    dav_response_init(&pr);
+                    CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
+                    CHECK(pr.status == 404);
+                    dav_response_free(&pr);
+                    dav_request_free(&q);
+                }
+                /* DELETE a session that never existed -> 404 */
+                dav_request_init(&q);
+                q.method = "DELETE";
+                q.path = strdup("/public.php/dav/files/deadbeefdeaddeadbeef/uploads/c7");
+                dav_response_init(&pr);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
+                /* unknown tokens are refused at grant resolution
+                 * (404) before the session logic runs */
+                CHECK(pr.status == 404);
+                dav_response_free(&pr);
+                dav_request_free(&q);
+            }
+
+            /* ---- bulk refusal arms + root grant ---- */
+            {
+                /* unknown token -> 404 at grant resolution */
+                dav_request_init(&q);
+                q.method = "POST";
+                q.path = strdup("/public.php/dav/files/deadbeefdeaddeadbeef/bulk");
+                q.body = "--BND--\r\n";
+                q.body_len = strlen(q.body);
+                q.has_body = true;
+                CHECK(dav_request_set_header(&q, "Content-Type",
+                                             "multipart/related; boundary=BND") == 0);
+                dav_response_init(&pr);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
+                CHECK(pr.status == 404);
+                dav_response_free(&pr);
+                dav_request_free(&q);
+                /* grant whose path vanished from the store -> 404 */
+                dav_nc_public_link_t gl;
+                CHECK(dav_nextcloud_public_add(pdir, "alice", "/ghostdir", "rw", 0, NULL, NULL,
+                                               &gl) == DAV_NC_PUB_OK);
+                snprintf(mnt, sizeof(mnt), "/public.php/dav/files/%s/bulk", gl.token);
+                dav_request_init(&q);
+                q.method = "POST";
+                q.path = strdup(mnt);
+                q.body = "--BND--\r\n";
+                q.body_len = strlen(q.body);
+                q.has_body = true;
+                CHECK(dav_request_set_header(&q, "Content-Type",
+                                             "multipart/related; boundary=BND") == 0);
+                dav_response_init(&pr);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
+                CHECK(pr.status == 404);
+                dav_response_free(&pr);
+                dav_request_free(&q);
+                /* same vanished grant on the chunk surface -> 404 */
+                snprintf(mnt, sizeof(mnt), "/public.php/dav/files/%s/uploads/g1", gl.token);
+                dav_request_init(&q);
+                q.method = "MKCOL";
+                q.path = strdup(mnt);
+                snprintf(dst, sizeof(dst), "http://example.com%s/x", mnt);
+                CHECK(dav_request_set_header(&q, "Destination", dst) == 0);
+                dav_response_init(&pr);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
+                CHECK(pr.status == 404);
+                dav_response_free(&pr);
+                dav_request_free(&q);
+                dav_nextcloud_public_link_free(&gl);
+                /* file grant bulk -> 409 */
+                dav_nc_public_link_t fg2;
+                CHECK(dav_nextcloud_public_add(pdir, "alice", "/pubfile.txt", "rw", 0, NULL, NULL,
+                                               &fg2) == DAV_NC_PUB_OK);
+                snprintf(mnt, sizeof(mnt), "/public.php/dav/files/%s/bulk", fg2.token);
+                dav_request_init(&q);
+                q.method = "POST";
+                q.path = strdup(mnt);
+                q.body = "--BND--\r\n";
+                q.body_len = strlen(q.body);
+                q.has_body = true;
+                CHECK(dav_request_set_header(&q, "Content-Type",
+                                             "multipart/related; boundary=BND") == 0);
+                dav_response_init(&pr);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
+                CHECK(pr.status == 409);
+                dav_response_free(&pr);
+                dav_request_free(&q);
+                dav_nextcloud_public_link_free(&fg2);
+                /* root grant ("/"): bulk good part lands at the
+                 * store root; a part naming the grant root itself
+                 * and a part with a bad percent escape are
+                 * per-row errors */
+                dav_nc_public_link_t rl3;
+                CHECK(dav_nextcloud_public_add(pdir, "alice", "/", "rw", 0, NULL, NULL, &rl3) ==
+                      DAV_NC_PUB_OK);
+                char rtok[128], rpath[700], badpath[700];
+                snprintf(rtok, sizeof(rtok), "%s", rl3.token);
+                snprintf(rpath, sizeof(rpath), "/public.php/dav/files/%s/rootfile.txt", rtok);
+                snprintf(badpath, sizeof(badpath), "/public.php/dav/files/%s/bad%%zz.txt", rtok);
+                char body[4096];
+                int bn = snprintf(body, sizeof(body),
+                                  "--BND\r\n"
+                                  "X-File-Path: %s\r\n"
+                                  "X-File-MD5: d888befc7af49987977e9560a44c02c2\r\n"
+                                  "Content-Length: 8\r\n"
+                                  "\r\n"
+                                  "rootdata\r\n"
+                                  "--BND\r\n"
+                                  "X-File-Path: /public.php/dav/files/%s\r\n"
+                                  "X-File-MD5: d888befc7af49987977e9560a44c02c2\r\n"
+                                  "Content-Length: 8\r\n"
+                                  "\r\n"
+                                  "rootdata\r\n"
+                                  "--BND\r\n"
+                                  "X-File-Path: %s\r\n"
+                                  "X-File-MD5: d888befc7af49987977e9560a44c02c2\r\n"
+                                  "Content-Length: 8\r\n"
+                                  "\r\n"
+                                  "rootdata\r\n"
+                                  "--BND--\r\n",
+                                  rpath, rtok, badpath);
+                CHECK(bn > 0 && (size_t)bn < sizeof(body));
+                snprintf(mnt, sizeof(mnt), "/public.php/dav/files/%s/bulk", rtok);
+                dav_request_init(&q);
+                q.method = "POST";
+                q.path = strdup(mnt);
+                q.body = body;
+                q.body_len = (size_t)bn;
+                q.has_body = true;
+                CHECK(dav_request_set_header(&q, "Content-Type",
+                                             "multipart/related; boundary=BND") == 0);
+                dav_response_init(&pr);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
+                CHECK(pr.status == 200);
+                CHECK(contains(&pr, "\"error\":false"));
+                CHECK(contains(&pr, "\"error\":true"));
+                dav_response_free(&pr);
+                dav_request_free(&q);
+                /* bytes at the store root, readable by the owner */
+                CHECK(nc_req("GET", "/remote.php/dav/files/alice/rootfile.txt", NULL, NULL, 0,
+                             &resp) == DAV_OK);
+                CHECK(resp.status == 200 && contains(&resp, "rootdata"));
+                dav_response_free(&resp);
+                /* chunk assemble on the root grant: destination
+                 * joins at the store root (link.path == "/") */
+                snprintf(mnt, sizeof(mnt), "/public.php/dav/files/%s/uploads/rc1", rtok);
+                dav_request_init(&q);
+                q.method = "MKCOL";
+                q.path = strdup(mnt);
+                snprintf(dst, sizeof(dst), "http://example.com%s/rootbig.bin", mnt);
+                CHECK(dav_request_set_header(&q, "Destination", dst) == 0);
+                dav_response_init(&pr);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
+                CHECK(pr.status == 201);
+                dav_response_free(&pr);
+                dav_request_free(&q);
+                {
+                    char cp[700];
+                    snprintf(cp, sizeof(cp), "%s/1", mnt);
+                    dav_request_init(&q);
+                    q.method = "PUT";
+                    q.path = strdup(cp);
+                    q.body = "rootchunk";
+                    q.body_len = 9;
+                    q.has_body = true;
+                    dav_response_init(&pr);
+                    CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
+                    CHECK(pr.status == 201);
+                    dav_response_free(&pr);
+                    dav_request_free(&q);
+                    char mp[700];
+                    snprintf(mp, sizeof(mp), "%s/.file", mnt);
+                    dav_request_init(&q);
+                    q.method = "MOVE";
+                    q.path = strdup(mp);
+                    snprintf(dst, sizeof(dst),
+                             "http://example.com/public.php/dav/files/%s/rootbig.bin", rtok);
+                    CHECK(dav_request_set_header(&q, "Destination", dst) == 0);
+                    dav_response_init(&pr);
+                    CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
+                    CHECK(pr.status == 201);
+                    dav_response_free(&pr);
+                    dav_request_free(&q);
+                }
+                CHECK(nc_req("GET", "/remote.php/dav/files/alice/rootbig.bin", NULL, NULL, 0,
+                             &resp) == DAV_OK);
+                CHECK(resp.status == 200 && contains(&resp, "rootchunk"));
+                dav_response_free(&resp);
+                dav_nextcloud_public_link_free(&rl3);
+            }
+        }
+
+        /* ---- shares format/error arms ---- */
+        {
+            /* CSRF gate without the header, JSON flavour: 412 with
+             * the JSON 998 envelope */
+            dav_request_init(&q);
+            q.method = M;
+            q.path = strdup(shares);
+            CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+            dav_response_init(&pr);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
+            CHECK(pr.status == 412);
+            CHECK(contains(&pr, "\"statuscode\":998"));
+            CHECK(contains(&pr, "CSRF check failed"));
+            dav_response_free(&pr);
+            dav_request_free(&q);
+            /* GET single share, JSON flavour */
+            {
+                char ip[512];
+                snprintf(ip, sizeof(ip), "%s/%s", shares, created_id);
+                dav_request_init(&q);
+                q.method = M;
+                q.path = strdup(ip);
+                CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+                CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+                dav_response_init(&pr);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
+                CHECK(pr.status == 200);
+                CHECK(contains(&pr, "\"share_type\":3"));
+                CHECK(contains(&pr, "\"id\":\""));
+                dav_response_free(&pr);
+                dav_request_free(&q);
+            }
+            /* PUT with a malformed expireDate (non-digit, then
+             * month out of range) -> 400 invalid share parameters */
+            {
+                char ip[512];
+                snprintf(ip, sizeof(ip), "%s/%s", shares, created_id);
+                const char *bads[] = {"expireDate=20x0-01-01", "expireDate=2999-13-01",
+                                      "expireDate=2999-12-40"};
+                for (size_t i = 0; i < sizeof(bads) / sizeof(bads[0]); i++) {
+                    dav_request_init(&q);
+                    q.method = "PUT";
+                    q.path = strdup(ip);
+                    q.body = bads[i];
+                    q.body_len = strlen(bads[i]);
+                    q.has_body = true;
+                    CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+                    CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+                    dav_response_init(&pr);
+                    CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
+                    CHECK(pr.status == 400);
+                    CHECK(contains(&pr, "\"statuscode\":400"));
+                    dav_response_free(&pr);
+                    dav_request_free(&q);
+                }
+                /* set a far-future expiry, then render it in XML
+                 * on both the single-GET and the collection list */
+                const char *b = "expireDate=2999-12-31";
+                dav_request_init(&q);
+                q.method = "PUT";
+                q.path = strdup(ip);
+                q.body = b;
+                q.body_len = strlen(b);
+                q.has_body = true;
+                CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+                dav_response_init(&pr);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
+                CHECK(pr.status == 200);
+                dav_response_free(&pr);
+                dav_request_free(&q);
+                dav_request_init(&q);
+                q.method = M;
+                q.path = strdup(ip);
+                CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+                dav_response_init(&pr);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
+                CHECK(pr.status == 200);
+                CHECK(contains(&pr, "<expireDate>2999-12-31"));
+                dav_response_free(&pr);
+                dav_request_free(&q);
+                dav_request_init(&q);
+                q.method = M;
+                q.path = strdup(shares);
+                CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+                dav_response_init(&pr);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
+                CHECK(pr.status == 200);
+                CHECK(contains(&pr, "<expireDate>2999-12-31"));
+                dav_response_free(&pr);
+                dav_request_free(&q);
+                /* clear it again so the DELETE probe below sees
+                 * the share in its original shape */
+                const char *bc = "expireDate=";
+                dav_request_init(&q);
+                q.method = "PUT";
+                q.path = strdup(ip);
+                q.body = bc;
+                q.body_len = strlen(bc);
+                q.has_body = true;
+                CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+                dav_response_init(&pr);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
+                CHECK(pr.status == 200);
+                dav_response_free(&pr);
+                dav_request_free(&q);
+            }
+            /* POST form decoding: lower-case hex escapes decode;
+             * a bad escape makes the path un-normalizable -> 400 */
+            {
+                const char *bgood = "path=%2fpubfile.txt&shareType=3&permissions=1";
+                dav_request_init(&q);
+                q.method = "POST";
+                q.path = strdup(shares);
+                q.body = bgood;
+                q.body_len = strlen(bgood);
+                q.has_body = true;
+                CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+                CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+                dav_response_init(&pr);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
+                CHECK(pr.status == 200);
+                CHECK(contains(&pr, "\"path\":\"/pubfile.txt\""));
+                /* remember the id to revoke it below */
+                char nid[128];
+                nid[0] = '\0';
+                if (pr.body.data) {
+                    const char *iu = strstr(pr.body.data, "\"id\":\"");
+                    if (iu) {
+                        iu += strlen("\"id\":\"");
+                        size_t il = 0;
+                        while (iu[il] && iu[il] != '"' && il < sizeof(nid) - 1) {
+                            nid[il] = iu[il];
+                            il++;
+                        }
+                        nid[il] = '\0';
+                    }
+                }
+                dav_response_free(&pr);
+                dav_request_free(&q);
+                CHECK(nid[0] != '\0');
+                CHECK(dav_nextcloud_public_revoke(pdir, "alice", nid) == DAV_NC_PUB_OK);
+                const char *bbad = "path=%2gpubfile.txt&shareType=3&permissions=1";
+                dav_request_init(&q);
+                q.method = "POST";
+                q.path = strdup(shares);
+                q.body = bbad;
+                q.body_len = strlen(bbad);
+                q.has_body = true;
+                CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+                CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+                dav_response_init(&pr);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
+                CHECK(pr.status == 400);
+                dav_response_free(&pr);
+                dav_request_free(&q);
+            }
+            /* capabilities XML advertises the public-sharing block
+             * when a links dir is configured */
+            {
+                dav_request_init(&q);
+                q.method = M;
+                q.path = strdup("/ocs/v2.php/cloud/capabilities");
+                CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+                dav_response_init(&pr);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
+                CHECK(pr.status == 200);
+                CHECK(contains(&pr, "<files_sharing><public>"));
+                CHECK(contains(&pr, "<enabled>true</enabled>"));
+                CHECK(contains(&pr, "<password>true</password>"));
+                dav_response_free(&pr);
+                dav_request_free(&q);
+            }
         }
 
         /* shares with no configured store -> 404 */

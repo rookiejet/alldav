@@ -104,9 +104,14 @@ visible in gate output, never silent):
   DESIGN Sec. 14 target (>=90% lines on parsers/path/auth/
   sync): those are blocking below their floor in
   `stage_coverage` (`BLOCKING_FLOORS`). Current floors
-  (source-based, measured 2026-12-16): alldav-util 100.0%,
-  davxml 100.0%, davconfig 97.2%, adical 91.8%, davcore 90.6%,
-  lockdav 94.1%, nextcloud 91.4%, davcore-fs 90.0%, vdir 90.7%, davappauth 92.2% (all blocking; davcore-fs was reset
+  (source-based; davcore/nextcloud/davcore-fs re-measured
+  2026-12-20, the rest 2026-12-16): alldav-util 100.0%,
+  davxml 100.0%, davconfig 97.2%, adical 91.8%, davcore 91.1%,
+  lockdav 94.1%, nextcloud 92.8%, davcore-fs 91.4%, vdir 90.7%, davappauth 92.2% (all blocking; davcore was
+  raised to 91.1% and davcore-fs to 91.4% when the 2026-12-20
+  coverage ratchet covered the COPY/MOVE precondition gates and
+  the cross-device move fallback (see the measured note below);
+  davcore-fs was reset
   to its measured value when the fs-backed scheduling collections
   grew fs.c by ~520 lines - covered lines rose 1701 -> 2157, the
   percentage dipped on the larger denominator, and the remaining
@@ -182,6 +187,23 @@ visible in gate output, never silent):
   remaining uncovered arms are the same classes in the new
   handlers (non-fs 501 guards, over-long join guard, checksum
   rollback and hash-answer corners).
+  Measured 2026-12-20 after the coverage-ratchet tranche (tests
+  only): nextcloud 92.8% (7053/7597 lines), davcore-fs 91.4%
+  (2310/2528 lines), davcore 91.1% (5457/5991 lines); overall
+  92.5% (20533/22198 lines). Floors raised to the measured
+  values. The tranche covered the public chunk/bulk refusal
+  arms (missing Destination, repeat MKCOL, bad chunk name,
+  missing session/parent, checksum rollback and retry with
+  X-OC-MTime/X-Hash answers, root-grant bulk and assembly),
+  grant-store validation and malformed password-record arms,
+  shares XML/JSON expiry rendering and form-decode corners,
+  the COPY/MOVE source and destination precondition gates, and
+  the fs cross-device move fallback (driven in a private mount
+  namespace with a tmpfs inside the store root; skipped where
+  unprivileged namespaces are unavailable, so hosts without
+  them measure davcore-fs a few points lower). The remaining
+  uncovered lines are overwhelmingly NOMEM/IO cleanup corners,
+  EINTR retries, and non-fs 501 guards.
   The ratchet plan toward the Sec. 14 targets is in `TODO.md`
   (lift replay coverage first; make a library blocking only
   once it crosses 90% on the replay metric). The push toward
