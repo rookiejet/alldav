@@ -100,6 +100,7 @@ typedef struct {
     const char *nextcloud_user;
     const char *nextcloud_productname;      /* [nextcloud] productname */
     const char *nextcloud_public_links_dir; /* [nextcloud] public_links_dir */
+    const char *nextcloud_login_flow_dir;   /* [nextcloud] login_flow_dir */
     const char *dav_mount;                  /* [dav] mount, default "" */
     long max_body_bytes;                    /* [limits] max_body_bytes, default 16 MiB */
     long quota_bytes;                       /* [limits] quota_bytes per owner; 0 = unlimited */

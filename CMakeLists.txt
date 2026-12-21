@@ -312,7 +312,12 @@ if(ALLDAV_USE_NEXTCLOUD AND OpenSSL_FOUND)
   add_library(nextcloud STATIC
     src/nextcloud/nextcloud.c
     src/nextcloud/publiclinks.c
+    src/nextcloud/loginflow.c
   )
+  if(ALLDAV_HAVE_ARGON2)
+    target_link_libraries(nextcloud PUBLIC davappauth)
+    target_compile_definitions(nextcloud PRIVATE ALLDAV_HAVE_ARGON2=1)
+  endif()
   target_include_directories(nextcloud PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
   target_link_libraries(nextcloud PUBLIC davcore OpenSSL::Crypto)
   target_compile_definitions(nextcloud PRIVATE ALLDAV_HAVE_LIBCRYPTO=1)
@@ -409,6 +414,13 @@ if(ALLDAV_HAVE_NEXTCLOUD)
   target_compile_definitions(alldavd-standalone PRIVATE ALLDAV_HAVE_LIBCRYPTO=1)
 endif()
 alldav_harden(alldavd-standalone)
+
+if(ALLDAV_BUILD_TESTS)
+  add_executable(test-auth-backoff tests/unit/test_auth_backoff.c)
+  target_include_directories(test-auth-backoff PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/server)
+alldav_harden(test-auth-backoff)
+  add_test(NAME auth-backoff COMMAND test-auth-backoff)
+endif()
 
 if(ALLDAV_BUILD_TESTS AND ALLDAV_HAVE_NEXTCLOUD)
   add_executable(test-nextcloud tests/unit/test_nextcloud.c)

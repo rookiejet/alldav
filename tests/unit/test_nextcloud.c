@@ -1,5 +1,6 @@
 #define _POSIX_C_SOURCE 200809L
 #define _DEFAULT_SOURCE 1
+#include "alldav/auth.h"
 #include "alldav/dav.h"
 #include "alldav/nextcloud.h"
 #include <errno.h>
@@ -45,7 +46,8 @@ static char g_dir[256];
 int dav_clone_file_fd(int sfd, int dfd);
 int dav_copy_bytes_fd(int sfd, int dfd);
 
-static const dav_nextcloud_options_t g_nc = {"/remote.php/dav", "alice", 0, NULL, NULL, NULL};
+static const dav_nextcloud_options_t g_nc = {
+    "/remote.php/dav", "alice", 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
 
 #if defined(__GLIBC__) && !defined(SFX_SANITIZED)
 /* Fault injection under an RLIMIT_AS cap: trim the arena, read the
@@ -180,6 +182,18 @@ static dav_err_t nc_test_mkcol_fail(dav_store_t *s, const char *path) {
     (void)s;
     (void)path;
     return DAV_ERR_IO;
+}
+
+/* Test auth_verify for the login-flow fixture: alice/hunter2 only,
+ * canonical principal "alice". */
+static bool nc_test_auth_verify(void *ud, const char *user, const char *password,
+                                char *principal_out, size_t principal_outsz) {
+    (void)ud;
+    if (!user || !password || strcmp(user, "alice") != 0 || strcmp(password, "hunter2") != 0)
+        return false;
+    if (principal_out && principal_outsz > 0)
+        snprintf(principal_out, principal_outsz, "%s", "alice");
+    return true;
 }
 
 static bool contains(const dav_response_t *r, const char *needle) {
@@ -662,7 +676,8 @@ int main(void) {
         snprintf(pathbuf, sizeof(pathbuf), "%s/.alldav.d/uploads/alice/old1", g_dir);
         CHECK(utime(pathbuf, &oldt) == 0);
 
-        dav_nextcloud_options_t ncdefault = {"/remote.php/dav", "alice", 0, NULL, NULL, NULL};
+        dav_nextcloud_options_t ncdefault = {
+            "/remote.php/dav", "alice", 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
         CHECK(dav_nextcloud_sweep_uploads(g_store, &ncdefault) == 1);
         /* aged session gone (PROPFIND on the uploads area), fresh kept */
         const char *h0[] = {"Depth: 0"};
@@ -676,7 +691,8 @@ int main(void) {
         dav_response_free(&resp);
         /* nothing left to sweep; negative expiry disables the sweep */
         CHECK(dav_nextcloud_sweep_uploads(g_store, &ncdefault) == 0);
-        dav_nextcloud_options_t ncdisabled = {"/remote.php/dav", "alice", -1, NULL, NULL, NULL};
+        dav_nextcloud_options_t ncdisabled = {
+            "/remote.php/dav", "alice", -1, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
         snprintf(pathbuf, sizeof(pathbuf), "%s/.alldav.d/uploads/alice/fresh1", g_dir);
         CHECK(utime(pathbuf, &oldt) == 0);
         CHECK(dav_nextcloud_sweep_uploads(g_store, &ncdisabled) == 0);
@@ -755,7 +771,8 @@ int main(void) {
         }
         /* any-user options: bare /files and other users route */
         {
-            dav_nextcloud_options_t anyu = {"/remote.php/dav", NULL, 0, NULL, NULL, NULL};
+            dav_nextcloud_options_t anyu = {
+                "/remote.php/dav", NULL, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
             dav_request_t req;
             dav_request_init(&req);
             req.method = "GET";
@@ -1040,7 +1057,8 @@ int main(void) {
         /* options with NULL mount falls back to the default mount;
            a trailing-slash mount is trimmed */
         {
-            const dav_nextcloud_options_t defopt = {NULL, NULL, 0, NULL, NULL, NULL};
+            const dav_nextcloud_options_t defopt = {NULL, NULL, 0,    NULL, NULL,
+                                                    NULL, NULL, NULL, NULL, NULL};
             dav_request_t rq;
             dav_request_init(&rq);
             rq.method = "GET";
@@ -1050,7 +1068,7 @@ int main(void) {
         }
         {
             const dav_nextcloud_options_t slopt = {
-                "/remote.php/dav/", "alice", 0, NULL, NULL, NULL};
+                "/remote.php/dav/", "alice", 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
             dav_request_t rq;
             dav_request_init(&rq);
             rq.method = "GET";
@@ -1065,7 +1083,8 @@ int main(void) {
             memset(bigmount, 'm', sizeof(bigmount) - 1);
             bigmount[0] = '/';
             bigmount[sizeof(bigmount) - 1] = '\0';
-            const dav_nextcloud_options_t bigopt = {bigmount, NULL, 0, NULL, NULL, NULL};
+            const dav_nextcloud_options_t bigopt = {bigmount, NULL, 0,    NULL, NULL,
+                                                    NULL,     NULL, NULL, NULL, NULL};
             snprintf(bigpath, sizeof(bigpath), "%s/principals/users/alice/x", bigmount);
             dav_request_t rq;
             dav_request_init(&rq);
@@ -1287,7 +1306,8 @@ int main(void) {
         ub.actime = ub.modtime = time(NULL) - 7200;
         CHECK(utime(sess, &ub) == 0);
         CHECK(utime(c1, &ub) == 0);
-        const dav_nextcloud_options_t shopt = {"/remote.php/dav", "alice", 3600, NULL, NULL, NULL};
+        const dav_nextcloud_options_t shopt = {
+            "/remote.php/dav", "alice", 3600, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
         CHECK(dav_nextcloud_sweep_uploads(g_store, &shopt) == 0);
         CHECK(access(sess, F_OK) == 0);
         /* age the nested chunk too: now the session is swept */
@@ -1538,7 +1558,8 @@ int main(void) {
         dav_err_t e2 = DAV_OK;
         dav_store_t *store2 = dav_store_open_fs(dir2, &e2);
         CHECK(store2 != NULL);
-        const dav_nextcloud_options_t sopt = {"/remote.php/dav", "alice", 60, NULL, NULL, NULL};
+        const dav_nextcloud_options_t sopt = {
+            "/remote.php/dav", "alice", 60, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
         /* layout <root>/.alldav.d/uploads/{user}/{session} */
         char cmd[1024];
         snprintf(cmd, sizeof(cmd), "mkdir -p %s/.alldav.d/uploads/alice/goodsess", dir2);
@@ -2541,7 +2562,8 @@ int main(void) {
                 moff += 511;
                 longmount[moff] = '\0';
             }
-            const dav_nextcloud_options_t longopts = {longmount, "alice", 0, NULL, NULL, NULL};
+            const dav_nextcloud_options_t longopts = {longmount, "alice", 0,    NULL, NULL,
+                                                      NULL,      NULL,    NULL, NULL, NULL};
             static char bigdest[3 * DAV_MAX_PATH];
             char seg[256];
             memset(seg, 'a', sizeof(seg) - 2);
@@ -2579,7 +2601,7 @@ int main(void) {
     /* ------------------------------------------------------------------ */
     {
         static const dav_nextcloud_options_t bob_nc = {
-            "/remote.php/dav", "bob", 0, NULL, NULL, NULL};
+            "/remote.php/dav", "bob", 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
         const char *cmnt = "/remote.php/dav/comments/files/42";
         const char *json_ct[] = {"Content-Type: application/json"};
         const char *post1 = "{\"actorType\":\"users\",\"verb\":\"comment\","
@@ -3403,7 +3425,7 @@ int main(void) {
             /* no actor configured (user NULL, no principal) -> 400 */
             {
                 static const dav_nextcloud_options_t any_nc = {
-                    "/remote.php/dav", NULL, 0, NULL, NULL, NULL};
+                    "/remote.php/dav", NULL, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
                 dav_request_t areq;
                 dav_request_init(&areq);
                 areq.method = "POST";
@@ -3640,10 +3662,11 @@ int main(void) {
          * slash trimmed */
         {
             const dav_nextcloud_options_t sub = {
-                "/nextcloud/remote.php/dav", "alice", 0, NULL, NULL, NULL};
+                "/nextcloud/remote.php/dav", "alice", 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
             CHECK(dav_nextcloud_is_discovery_request("/nextcloud/status.php", &sub));
             CHECK(!dav_nextcloud_is_discovery_request("/status.php", &sub));
-            const dav_nextcloud_options_t exp = {"/remote.php/dav", "alice", 0, "/nc/", NULL, NULL};
+            const dav_nextcloud_options_t exp = {
+                "/remote.php/dav", "alice", 0, "/nc/", NULL, NULL, NULL, NULL, NULL, NULL};
             CHECK(dav_nextcloud_is_discovery_request("/nc/status.php", &exp));
             CHECK(!dav_nextcloud_is_discovery_request("/status.php", &exp));
         }
@@ -3787,7 +3810,7 @@ int main(void) {
             /* no caller (user unset, no principal) -> 404 */
             {
                 const dav_nextcloud_options_t nouser = {
-                    "/remote.php/dav", NULL, 0, NULL, NULL, NULL};
+                    "/remote.php/dav", NULL, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
                 dav_request_t q;
                 dav_request_init(&q);
                 q.method = "GET";
@@ -3886,8 +3909,8 @@ int main(void) {
         }
         /* XML escaping of the product name (angle brackets, amp) */
         {
-            const dav_nextcloud_options_t named = {"/remote.php/dav", "alice", 0, NULL,
-                                                   "A<B>&C>D",        NULL};
+            const dav_nextcloud_options_t named = {
+                "/remote.php/dav", "alice", 0, NULL, "A<B>&C>D", NULL, NULL, NULL, NULL, NULL};
             dav_request_t q;
             dav_request_init(&q);
             q.method = "GET";
@@ -3903,16 +3926,17 @@ int main(void) {
         /* "/dav"-suffixed mount root derivation + trailing-slash
          * mount trimming */
         {
-            const dav_nextcloud_options_t davm = {"/dav", "alice", 0, NULL, NULL, NULL};
+            const dav_nextcloud_options_t davm = {"/dav", "alice", 0,    NULL, NULL,
+                                                  NULL,   NULL,    NULL, NULL, NULL};
             CHECK(dav_nextcloud_is_discovery_request("/status.php", &davm));
             const dav_nextcloud_options_t slashm = {
-                "/remote.php/dav/", "alice", 0, NULL, NULL, NULL};
+                "/remote.php/dav/", "alice", 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
             CHECK(dav_nextcloud_is_discovery_request("/status.php", &slashm));
         }
         /* productname from options (escaping) */
         {
-            const dav_nextcloud_options_t named = {"/remote.php/dav", "alice", 0, NULL,
-                                                   "My\"Cloud",       NULL};
+            const dav_nextcloud_options_t named = {
+                "/remote.php/dav", "alice", 0, NULL, "My\"Cloud", NULL, NULL, NULL, NULL, NULL};
             dav_request_t q;
             dav_request_init(&q);
             q.method = "GET";
@@ -3938,7 +3962,7 @@ int main(void) {
          * it; redirect target carries the prefix */
         {
             const dav_nextcloud_options_t sub = {
-                "/nextcloud/remote.php/dav", "alice", 0, NULL, NULL, NULL};
+                "/nextcloud/remote.php/dav", "alice", 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
             dav_request_t q;
             dav_request_init(&q);
             q.method = "GET";
@@ -6409,7 +6433,8 @@ int main(void) {
         char pdir[512];
         snprintf(pdir, sizeof(pdir), "%s/publinks", g_dir);
         CHECK(mkdir(pdir, 0700) == 0);
-        const dav_nextcloud_options_t popt = {"/remote.php/dav", "alice", 0, NULL, NULL, pdir};
+        const dav_nextcloud_options_t popt = {
+            "/remote.php/dav", "alice", 0, NULL, NULL, pdir, NULL, NULL, NULL, NULL};
         const char *M = "GET";
         dav_request_t q;
         dav_response_t pr;
@@ -6543,9 +6568,15 @@ int main(void) {
             CHECK(dav_nextcloud_public_update(pdir, "ghost71", "0123abcd", "x", NULL, -2, NULL) ==
                   DAV_NC_PUB_ERR_NOTFOUND);
             /* token resolve against a missing store dir reads
-             * absent (1), never a crash */
-            CHECK(dav_nextcloud_public_resolve_token("/definitely/not/a/real/dir", tok_ro, 0,
-                                                     &r1) == 1);
+             * absent (1), never a crash. The missing path lives
+             * under this test's own store root: a fixed absolute
+             * path may exist on the host (Mercury has /definitely
+             * from an earlier run) and would read NOTFOUND instead. */
+            {
+                char missdir[1024];
+                snprintf(missdir, sizeof(missdir), "%s/no-such-store-dir", g_dir);
+                CHECK(dav_nextcloud_public_resolve_token(missdir, tok_ro, 0, &r1) == 1);
+            }
         }
         /* a trailing-slash dir that does not exist yet is created
          * (parent chain walk), and the grant persists */
@@ -6791,7 +6822,8 @@ int main(void) {
             CHECK(dav_nextcloud_is_public_request(u, &popt));
             CHECK(!dav_nextcloud_is_public_request("/public.php/dav/files/deadbeef/", &popt));
             CHECK(!dav_nextcloud_is_public_request("/remote.php/dav/files/alice/", &popt));
-            const dav_nextcloud_options_t nopt = {"/remote.php/dav", "alice", 0, NULL, NULL, NULL};
+            const dav_nextcloud_options_t nopt = {
+                "/remote.php/dav", "alice", 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
             CHECK(!dav_nextcloud_is_public_request(u, &nopt));
         }
 
@@ -7396,7 +7428,7 @@ int main(void) {
             dav_request_free(&q);
             /* principal-scoped caller (options user unset) */
             const dav_nextcloud_options_t princ_opt = {
-                "/remote.php/dav", NULL, 0, NULL, NULL, pdir};
+                "/remote.php/dav", NULL, 0, NULL, NULL, pdir, NULL, NULL, NULL, NULL};
             dav_nc_public_link_t bob_l;
             CHECK(dav_nextcloud_public_add(pdir, "bob", "/pubfile.txt", "r", 0, NULL, NULL,
                                            &bob_l) == DAV_NC_PUB_OK);
@@ -8429,6 +8461,491 @@ int main(void) {
         }
     }
 
+    /* --- login flow v2 (Tier 2) --- */
+    {
+        char lfdir[512], apdir[512];
+        snprintf(lfdir, sizeof(lfdir), "%s/loginflow", g_dir);
+        snprintf(apdir, sizeof(apdir), "%s/apppw", g_dir);
+        dav_nextcloud_options_t lf_opt;
+        memset(&lf_opt, 0, sizeof(lf_opt));
+        lf_opt.mount = "/remote.php/dav";
+        lf_opt.user = "alice";
+        lf_opt.login_flow_dir = lfdir;
+        lf_opt.app_passwords_dir = apdir;
+        lf_opt.auth_verify = nc_test_auth_verify;
+        const char *init_path = "/index.php/login/v2";
+        const char *poll_path = "/index.php/login/v2/poll";
+        dav_request_t q;
+        dav_response_t pr;
+
+        /* adapter probe: enabled only when the store is configured */
+        CHECK(dav_nextcloud_is_login_flow_request(init_path, &lf_opt));
+        CHECK(dav_nextcloud_is_login_flow_request(poll_path, &lf_opt));
+        CHECK(dav_nextcloud_is_login_flow_request("/remote.php/dav/index.php/login/v2", &lf_opt));
+        CHECK(!dav_nextcloud_is_login_flow_request(init_path, &g_nc));
+        CHECK(!dav_nextcloud_is_login_flow_request(NULL, &lf_opt));
+        CHECK(!dav_nextcloud_is_login_flow_request("/index.php/login/", &lf_opt));
+        CHECK(!dav_nextcloud_is_login_flow_request("/index.php/login/v2/", &lf_opt));
+        CHECK(!dav_nextcloud_is_login_flow_request("/index.php/login/v2/flow/", &lf_opt));
+        CHECK(!dav_nextcloud_is_login_flow_request("/index.php/login/v2/flow/x/extra", &lf_opt));
+
+        /* disabled store: dispatch falls through (no route) */
+        dav_request_init(&q);
+        q.method = "POST";
+        q.path = strdup(init_path);
+        dav_response_init(&pr);
+        CHECK(dav_nextcloud_dispatch(g_store, &q, &g_nc, &pr) == DAV_ERR_NOSUPP);
+        dav_response_free(&pr);
+        dav_request_free(&q);
+
+        /* init: wrong method -> 405 */
+        dav_request_init(&q);
+        q.method = "GET";
+        q.path = strdup(init_path);
+        dav_response_init(&pr);
+        CHECK(dav_nextcloud_dispatch(g_store, &q, &lf_opt, &pr) == DAV_OK);
+        CHECK(pr.status == 405);
+        dav_response_free(&pr);
+        dav_request_free(&q);
+
+        /* init: JSON with poll token/endpoint and login URL */
+        char poll_token[256], login_token[256];
+        {
+            dav_request_init(&q);
+            q.method = "POST";
+            q.path = strdup(init_path);
+            CHECK(dav_request_set_header(&q, "User-Agent", "Nextcloud-iOS/test") == 0);
+            CHECK(dav_request_set_header(&q, "Host", "cloud.example.com") == 0);
+            dav_response_init(&pr);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &lf_opt, &pr) == DAV_OK);
+            CHECK(pr.status == 200);
+            CHECK(hdr(&pr, "Content-Type") != NULL &&
+                  strstr(hdr(&pr, "Content-Type"), "application/json") != NULL);
+            CHECK(pr.body.data != NULL);
+            CHECK(contains(&pr, "\"poll\":{\"token\":\""));
+            CHECK(
+                contains(&pr, "\"endpoint\":\"http://cloud.example.com/index.php/login/v2/poll\""));
+            CHECK(contains(&pr, "\"login\":\"http://cloud.example.com/index.php/login/v2/flow/"));
+            const char *pt = strstr(pr.body.data, "\"token\":\"");
+            CHECK(pt != NULL);
+            pt += strlen("\"token\":\"");
+            size_t pl = 0;
+            while (pt[pl] && pt[pl] != '"' && pl < sizeof(poll_token) - 1) {
+                poll_token[pl] = pt[pl];
+                pl++;
+            }
+            poll_token[pl] = '\0';
+            CHECK(pl == 128);
+            const char *lt = strstr(pr.body.data, "/index.php/login/v2/flow/");
+            CHECK(lt != NULL);
+            lt += strlen("/index.php/login/v2/flow/");
+            size_t ll2 = 0;
+            while (lt[ll2] && lt[ll2] != '"' && ll2 < sizeof(login_token) - 1) {
+                login_token[ll2] = lt[ll2];
+                ll2++;
+            }
+            login_token[ll2] = '\0';
+            CHECK(ll2 == 128);
+            dav_response_free(&pr);
+            dav_request_free(&q);
+        }
+
+        /* poll before grant (form token) -> 404 [] */
+        {
+            char body[512];
+            snprintf(body, sizeof(body), "token=%s", poll_token);
+            dav_request_init(&q);
+            q.method = "POST";
+            q.path = strdup(poll_path);
+            q.body = body;
+            q.body_len = strlen(body);
+            q.has_body = true;
+            CHECK(dav_request_set_header(&q, "User-Agent", "Nextcloud-iOS/test") == 0);
+            dav_response_init(&pr);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &lf_opt, &pr) == DAV_OK);
+            CHECK(pr.status == 404);
+            CHECK(pr.body.data != NULL && strcmp(pr.body.data, "[]") == 0);
+            dav_response_free(&pr);
+            dav_request_free(&q);
+        }
+
+        /* browser landing page for a live flow */
+        {
+            char u[640];
+            snprintf(u, sizeof(u), "/index.php/login/v2/flow/%s", login_token);
+            dav_request_init(&q);
+            q.method = "GET";
+            q.path = strdup(u);
+            dav_response_init(&pr);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &lf_opt, &pr) == DAV_OK);
+            CHECK(pr.status == 200);
+            CHECK(hdr(&pr, "Content-Type") != NULL &&
+                  strstr(hdr(&pr, "Content-Type"), "text/html") != NULL);
+            CHECK(contains(&pr, "<form method=\"post\""));
+            CHECK(contains(&pr, "name=\"user\""));
+            CHECK(contains(&pr, "name=\"password\""));
+            CHECK(contains(&pr, "/grant"));
+            dav_response_free(&pr);
+            dav_request_free(&q);
+            /* unknown login token -> 404 [] */
+            dav_request_init(&q);
+            q.method = "GET";
+            q.path = strdup("/index.php/login/v2/flow/no-such-token");
+            dav_response_init(&pr);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &lf_opt, &pr) == DAV_OK);
+            CHECK(pr.status == 404);
+            CHECK(pr.body.data != NULL && strcmp(pr.body.data, "[]") == 0);
+            dav_response_free(&pr);
+            dav_request_free(&q);
+        }
+
+        /* grant with bad credentials -> 401, flow stays pending */
+        {
+            char u[700], body[256];
+            snprintf(u, sizeof(u), "/index.php/login/v2/flow/%s/grant", login_token);
+            snprintf(body, sizeof(body), "user=alice&password=wrong");
+            dav_request_init(&q);
+            q.method = "POST";
+            q.path = strdup(u);
+            q.body = body;
+            q.body_len = strlen(body);
+            q.has_body = true;
+            dav_response_init(&pr);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &lf_opt, &pr) == DAV_OK);
+            CHECK(pr.status == 401);
+            CHECK(contains(&pr, "Invalid username or password"));
+            dav_response_free(&pr);
+            dav_request_free(&q);
+        }
+
+        /* grant with good credentials -> 200 and a minted app password */
+        {
+            char u[700], body[256];
+            snprintf(u, sizeof(u), "/index.php/login/v2/flow/%s/grant", login_token);
+            snprintf(body, sizeof(body), "user=alice&password=hunter2");
+            dav_request_init(&q);
+            q.method = "POST";
+            q.path = strdup(u);
+            q.body = body;
+            q.body_len = strlen(body);
+            q.has_body = true;
+            CHECK(dav_request_set_header(&q, "Host", "cloud.example.com") == 0);
+            dav_response_init(&pr);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &lf_opt, &pr) == DAV_OK);
+            CHECK(pr.status == 200);
+            CHECK(contains(&pr, "Access granted"));
+            dav_response_free(&pr);
+            dav_request_free(&q);
+        }
+
+        /* poll with the wrong User-Agent -> still 404 (not consumed) */
+        {
+            char body[512];
+            snprintf(body, sizeof(body), "token=%s", poll_token);
+            dav_request_init(&q);
+            q.method = "POST";
+            q.path = strdup(poll_path);
+            q.body = body;
+            q.body_len = strlen(body);
+            q.has_body = true;
+            CHECK(dav_request_set_header(&q, "User-Agent", "SomebodyElse/1.0") == 0);
+            dav_response_init(&pr);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &lf_opt, &pr) == DAV_OK);
+            CHECK(pr.status == 404);
+            dav_response_free(&pr);
+            dav_request_free(&q);
+        }
+
+        /* poll with the right UA via the query header (iOS shape)
+         * consumes exactly once and returns working credentials */
+        char minted[256];
+        minted[0] = '\0';
+        {
+            char qh[512];
+            snprintf(qh, sizeof(qh), "token=%s", poll_token);
+            dav_request_init(&q);
+            q.method = "POST";
+            q.path = strdup(poll_path);
+            CHECK(dav_request_set_header(&q, "User-Agent", "Nextcloud-iOS/test") == 0);
+            CHECK(dav_request_set_header(&q, "Host", "cloud.example.com") == 0);
+            CHECK(dav_request_set_header(&q, "X-Alldav-Query", qh) == 0);
+            dav_response_init(&pr);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &lf_opt, &pr) == DAV_OK);
+            CHECK(pr.status == 200);
+            CHECK(contains(&pr, "\"server\":\"http://cloud.example.com\""));
+            CHECK(contains(&pr, "\"loginName\":\"alice\""));
+            const char *ap = pr.body.data ? strstr(pr.body.data, "\"appPassword\":\"") : NULL;
+            CHECK(ap != NULL);
+            ap += strlen("\"appPassword\":\"");
+            size_t al = 0;
+            while (ap[al] && ap[al] != '"' && al < sizeof(minted) - 1) {
+                minted[al] = ap[al];
+                al++;
+            }
+            minted[al] = '\0';
+            CHECK(al == 43);
+            dav_response_free(&pr);
+            dav_request_free(&q);
+            /* the minted password verifies against the app-password store */
+            CHECK(ad_apppw_verify_user(apdir, "alice", minted) == AD_AUTH_OK);
+            CHECK(ad_apppw_verify_user(apdir, "alice", "nope-nope") != AD_AUTH_OK);
+            ad_apppw_entry_t *ents = NULL;
+            size_t nents = 0;
+            CHECK(ad_apppw_list(apdir, "alice", &ents, &nents) == AD_AUTH_OK);
+            CHECK(nents == 1);
+            CHECK(ents[0].label && strcmp(ents[0].label, "nextcloud-login-flow") == 0);
+            ad_apppw_entries_free(ents, nents);
+        }
+
+        /* second poll -> 404 (consumed exactly once) */
+        {
+            char body[512];
+            snprintf(body, sizeof(body), "token=%s", poll_token);
+            dav_request_init(&q);
+            q.method = "POST";
+            q.path = strdup(poll_path);
+            q.body = body;
+            q.body_len = strlen(body);
+            q.has_body = true;
+            CHECK(dav_request_set_header(&q, "User-Agent", "Nextcloud-iOS/test") == 0);
+            dav_response_init(&pr);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &lf_opt, &pr) == DAV_OK);
+            CHECK(pr.status == 404);
+            dav_response_free(&pr);
+            dav_request_free(&q);
+        }
+
+        /* store API: expiry reads absent; malformed shapes INVALID;
+         * plaintext tokens never appear in the record file */
+        {
+            dav_nc_login_flow_t rec;
+            char *pt2 = NULL, *lt2 = NULL;
+            int64_t t0 = (int64_t)time(NULL);
+            CHECK(dav_nextcloud_login_flow_create(lfdir, "UA/1", t0, 60, &rec, &pt2, &lt2) ==
+                  DAV_NC_FLOW_OK);
+            CHECK(rec.poll_hash && strlen(rec.poll_hash) == 64);
+            CHECK(rec.login_hash && strlen(rec.login_hash) == 64);
+            CHECK(pt2 && strlen(pt2) == 128);
+            CHECK(lt2 && strlen(lt2) == 128);
+            CHECK(rec.granted == 0);
+            /* scan the store: no plaintext token on disk */
+            {
+                char fpath[1024];
+                snprintf(fpath, sizeof(fpath), "%s/%s.flow", lfdir, rec.login_hash);
+                FILE *ff = fopen(fpath, "r");
+                CHECK(ff != NULL);
+                char *line = NULL;
+                size_t lc = 0;
+                CHECK(getline(&line, &lc, ff) >= 0);
+                fclose(ff);
+                CHECK(strstr(line, pt2) == NULL);
+                CHECK(strstr(line, lt2) == NULL);
+                free(line);
+            }
+            /* expired -> NOTFOUND by both keys */
+            dav_nc_login_flow_t got;
+            CHECK(dav_nextcloud_login_flow_poll_lookup(lfdir, pt2, t0 + 120, &got) ==
+                  DAV_NC_FLOW_ERR_NOTFOUND);
+            CHECK(dav_nextcloud_login_flow_login_lookup(lfdir, lt2, t0 + 120, &got) ==
+                  DAV_NC_FLOW_ERR_NOTFOUND);
+            /* malformed token -> INVALID */
+            CHECK(dav_nextcloud_login_flow_poll_lookup(lfdir, "bad token!", t0, &got) ==
+                  DAV_NC_FLOW_ERR_INVALID);
+            {
+                dav_nc_login_flow_t bad;
+                CHECK(dav_nextcloud_login_flow_create(lfdir, "UA/1", t0, 0, &bad, NULL, NULL) ==
+                      DAV_NC_FLOW_ERR_INVALID);
+                dav_nextcloud_login_flow_free(&bad);
+            }
+            CHECK(dav_nextcloud_login_flow_grant(lfdir, lt2, t0, "http://h", "alice", "") ==
+                  DAV_NC_FLOW_ERR_INVALID);
+            dav_nextcloud_login_flow_free(&rec);
+            free(pt2);
+            free(lt2);
+        }
+
+        /* Direct store lifecycle beyond the HTTP legs: both token
+         * lookups resolve the same pending record, a pending flow
+         * cannot be consumed, a grant makes it consumable only for
+         * the bound User-Agent, and consumption is exactly-once.
+         * The expiry sweep in create also removes stale files,
+         * including the expired one just created above. */
+        {
+            dav_nc_login_flow_t rec, got;
+            char *pt = NULL, *lt = NULL;
+            int64_t t0 = (int64_t)time(NULL);
+            CHECK(dav_nextcloud_login_flow_create(lfdir, "UA/store", t0, 60, &rec, &pt, &lt) ==
+                  DAV_NC_FLOW_OK);
+            CHECK(access(lfdir, F_OK) == 0);
+            CHECK(dav_nextcloud_login_flow_poll_lookup(lfdir, pt, t0, &got) == DAV_NC_FLOW_OK);
+            CHECK(got.poll_hash && strcmp(got.poll_hash, rec.poll_hash) == 0);
+            CHECK(got.login_hash && strcmp(got.login_hash, rec.login_hash) == 0);
+            CHECK(got.user_agent && strcmp(got.user_agent, "UA/store") == 0);
+            CHECK(got.granted == 0);
+            dav_nextcloud_login_flow_free(&got);
+            CHECK(dav_nextcloud_login_flow_login_lookup(lfdir, lt, t0, &got) == DAV_NC_FLOW_OK);
+            CHECK(got.poll_hash && strcmp(got.poll_hash, rec.poll_hash) == 0);
+            dav_nextcloud_login_flow_free(&got);
+            /* Missing store and malformed token shapes. */
+            CHECK(dav_nextcloud_login_flow_poll_lookup(NULL, pt, t0, &got) ==
+                  DAV_NC_FLOW_ERR_INVALID);
+            CHECK(dav_nextcloud_login_flow_poll_lookup(lfdir, pt, t0, NULL) ==
+                  DAV_NC_FLOW_ERR_INVALID);
+            CHECK(dav_nextcloud_login_flow_login_lookup(lfdir, "bad token!", t0, &got) ==
+                  DAV_NC_FLOW_ERR_INVALID);
+            CHECK(dav_nextcloud_login_flow_create(NULL, "UA", t0, 60, &got, NULL, NULL) ==
+                  DAV_NC_FLOW_ERR_INVALID);
+            dav_nextcloud_login_flow_free(&got);
+            {
+                dav_nc_login_flow_t bad;
+                char longua[514];
+                memset(longua, 'a', sizeof(longua) - 1);
+                longua[sizeof(longua) - 1] = '\0';
+                CHECK(dav_nextcloud_login_flow_create(lfdir, longua, t0, 60, &bad, NULL, NULL) ==
+                      DAV_NC_FLOW_ERR_INVALID);
+                dav_nextcloud_login_flow_free(&bad);
+            }
+            /* A token minted for another flow is unknown here. */
+            {
+                dav_nc_login_flow_t other;
+                char *opt = NULL, *olt = NULL;
+                CHECK(dav_nextcloud_login_flow_create(lfdir, "UA/other", t0, 60, &other, &opt,
+                                                      &olt) == DAV_NC_FLOW_OK);
+                CHECK(dav_nextcloud_login_flow_consume(lfdir, opt, "UA/other", t0, &got) ==
+                      DAV_NC_FLOW_ERR_NOTFOUND);
+                dav_nextcloud_login_flow_free(&got);
+                dav_nextcloud_login_flow_free(&other);
+                free(opt);
+                free(olt);
+            }
+            /* Pending, then granted but wrong User-Agent: NOTFOUND
+             * and the record survives both refusals. */
+            CHECK(dav_nextcloud_login_flow_consume(lfdir, pt, "UA/store", t0, &got) ==
+                  DAV_NC_FLOW_ERR_NOTFOUND);
+            dav_nextcloud_login_flow_free(&got);
+            CHECK(dav_nextcloud_login_flow_grant(lfdir, lt, t0, "https://cloud.example", "alice",
+                                                 "minted-app-password") == DAV_NC_FLOW_OK);
+            CHECK(dav_nextcloud_login_flow_consume(lfdir, pt, "UA/wrong", t0, &got) ==
+                  DAV_NC_FLOW_ERR_NOTFOUND);
+            dav_nextcloud_login_flow_free(&got);
+            CHECK(dav_nextcloud_login_flow_consume(lfdir, pt, "UA/store", t0, &got) ==
+                  DAV_NC_FLOW_OK);
+            CHECK(got.granted == 1);
+            CHECK(got.server && strcmp(got.server, "https://cloud.example") == 0);
+            CHECK(got.login_name && strcmp(got.login_name, "alice") == 0);
+            CHECK(got.app_password && strcmp(got.app_password, "minted-app-password") == 0);
+            dav_nextcloud_login_flow_free(&got);
+            /* Exactly once: record gone, both keys read absent. */
+            CHECK(dav_nextcloud_login_flow_poll_lookup(lfdir, pt, t0, &got) ==
+                  DAV_NC_FLOW_ERR_NOTFOUND);
+            CHECK(dav_nextcloud_login_flow_consume(lfdir, pt, "UA/store", t0, &got) ==
+                  DAV_NC_FLOW_ERR_NOTFOUND);
+            dav_nextcloud_login_flow_free(&got);
+            CHECK(dav_nextcloud_login_flow_grant(lfdir, lt, t0, "https://cloud.example", "alice",
+                                                 "again") == DAV_NC_FLOW_ERR_NOTFOUND);
+            CHECK(dav_nextcloud_login_flow_grant(lfdir, "bad token!", t0, "s", "u", "p") ==
+                  DAV_NC_FLOW_ERR_INVALID);
+            CHECK(dav_nextcloud_login_flow_grant(lfdir, lt, t0, "bad\tserver", "alice", "pw") ==
+                  DAV_NC_FLOW_ERR_INVALID);
+            CHECK(dav_nextcloud_login_flow_poll_lookup(lfdir, "", t0, &got) ==
+                  DAV_NC_FLOW_ERR_INVALID);
+            {
+                char longtok[130];
+                memset(longtok, 'a', sizeof(longtok) - 1);
+                longtok[sizeof(longtok) - 1] = '\0';
+                CHECK(dav_nextcloud_login_flow_poll_lookup(lfdir, longtok, t0, &got) ==
+                      DAV_NC_FLOW_ERR_INVALID);
+                dav_nc_login_flow_t bad;
+                CHECK(dav_nextcloud_login_flow_create(lfdir, "bad\tua", t0, 60, &bad, NULL, NULL) ==
+                      DAV_NC_FLOW_ERR_INVALID);
+                dav_nextcloud_login_flow_free(&bad);
+                CHECK(dav_nextcloud_login_flow_consume(lfdir, "bad token!", "UA", t0, &got) ==
+                      DAV_NC_FLOW_ERR_INVALID);
+            }
+            dav_nextcloud_login_flow_free(&rec);
+            free(pt);
+            free(lt);
+        }
+
+        /* Nested store creation, expiry sweep of hand-written stale
+         * records, malformed neighbours skipped by the scan, and an
+         * unreadable record reported as IO. */
+        {
+            char nested[1024];
+            snprintf(nested, sizeof(nested), "%s/a/b/c", lfdir);
+            dav_nc_login_flow_t rec;
+            char *pt = NULL, *lt = NULL;
+            int64_t t0 = (int64_t)time(NULL);
+            CHECK(dav_nextcloud_login_flow_create(nested, NULL, t0, 60, &rec, &pt, &lt) ==
+                  DAV_NC_FLOW_OK);
+            CHECK(rec.user_agent && rec.user_agent[0] == '\0');
+            dav_nextcloud_login_flow_free(&rec);
+            /* Stale record swept by the next create in this dir. */
+            char stale[2048];
+            snprintf(stale, sizeof(stale), "%s/%064d.flow", nested, 7);
+            {
+                FILE *sf = fopen(stale, "w");
+                CHECK(sf != NULL);
+                CHECK(fprintf(sf, "%064d\t%064d\t%lld\t%lld\t0\t\t\t\tUA\n", 1, 2,
+                              (long long)(t0 - 120), (long long)(t0 - 60)) > 0);
+                fclose(sf);
+            }
+            {
+                dav_nc_login_flow_t rec2;
+                char *pt2 = NULL, *lt2 = NULL;
+                CHECK(dav_nextcloud_login_flow_create(nested, "UA", t0, 60, &rec2, &pt2, &lt2) ==
+                      DAV_NC_FLOW_OK);
+                CHECK(access(stale, F_OK) != 0);
+                dav_nextcloud_login_flow_free(&rec2);
+                free(pt2);
+                free(lt2);
+            }
+            /* Malformed and non-flow neighbours are skipped, then a
+             * chmod-0000 record surfaces as IO (skipped as root). */
+            {
+                char junk[2048];
+                snprintf(junk, sizeof(junk), "%s/nothex.flow", nested);
+                FILE *jf = fopen(junk, "w");
+                CHECK(jf != NULL);
+                CHECK(fputs("garbage\trow\n", jf) >= 0);
+                fclose(jf);
+                snprintf(junk, sizeof(junk), "%s/%064d.flow", nested, 9);
+                jf = fopen(junk, "w");
+                CHECK(jf != NULL);
+                CHECK(fputs("too\tfew\tfields\n", jf) >= 0);
+                fclose(jf);
+                dav_nc_login_flow_t got;
+                CHECK(dav_nextcloud_login_flow_poll_lookup(nested, pt, t0, &got) == DAV_NC_FLOW_OK);
+                dav_nextcloud_login_flow_free(&got);
+                {
+                    char emptypath[2048];
+                    snprintf(emptypath, sizeof(emptypath), "%s/%064d.flow", nested, 13);
+                    FILE *ef = fopen(emptypath, "w");
+                    CHECK(ef != NULL);
+                    fclose(ef);
+                    CHECK(dav_nextcloud_login_flow_poll_lookup(nested, pt, t0, &got) ==
+                          DAV_NC_FLOW_OK);
+                    dav_nextcloud_login_flow_free(&got);
+                }
+                if (geteuid() != 0) {
+                    char badpath[2048];
+                    snprintf(badpath, sizeof(badpath), "%s/%064d.flow", nested, 11);
+                    jf = fopen(badpath, "w");
+                    CHECK(jf != NULL);
+                    CHECK(fprintf(jf, "%064d\t%064d\t%lld\t%lld\t1\ts\tu\tp\tUA\n", 3, 4,
+                                  (long long)t0, (long long)(t0 + 600)) > 0);
+                    fclose(jf);
+                    CHECK(chmod(badpath, 0000) == 0);
+                    CHECK(dav_nextcloud_login_flow_poll_lookup(nested, pt, t0, &got) ==
+                          DAV_NC_FLOW_ERR_IO);
+                    dav_nextcloud_login_flow_free(&got);
+                    CHECK(chmod(badpath, 0600) == 0);
+                }
+            }
+            free(pt);
+            free(lt);
+        }
+    }
     dav_store_close(g_store);
     fprintf(stderr, "test_nextcloud: ok\n");
     return 0;

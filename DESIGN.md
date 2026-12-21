@@ -596,7 +596,12 @@ request Basic creds
   revoke via `alldav-admin`; the Nextcloud-client credential path when
   present, never a password bypass.
 - **Rate limiting:** per-(IP,user) token bucket + exponential backoff in
-  memory; structured auth-failure log lines for fail2ban.
+  memory; structured auth-failure log lines for fail2ban. The
+  failed-verification hold (`auth_backoff.h`) is capped at 5 s so the
+  `401` (and the eventual `429`) stays visible to Basic-auth clients
+  instead of reading as a timeout, and requests with no username
+  (unauthenticated probes) are never held: they still spend a token
+  and audit, but deliver their `401` immediately.
 - Backends (`ad_authn_ops_t`): `ldap` (default), `app_password` (always
   composed after ldap), `htpasswd` (Radicale-config interop, test/admin),
   `none`/`denyall` (tests; `none` refused off-loopback). `X-Remote-User`

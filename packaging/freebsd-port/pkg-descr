@@ -1,11 +1,17 @@
-alldav (alldavd) is a CalDAV, CardDAV and WebDAV server written in
-C17 on a vendored libh2o, with a Radicale-compatible vdir store,
-LDAP and app-password authentication, and an optional
-Nextcloud-compatible DAV extension layer for file-sync clients.
+alldavd is a CalDAV, CardDAV and WebDAV server in C, built on
+libh2o, with LDAP and app-password authentication backends and
+optional Nextcloud-compatible DAV extensions (client discovery,
+chunked and bulk uploads, comments, trashbin, versions, public
+links and the login-flow v2 browser handshake).
 
-The production daemon is configured by a strict INI file
-(/usr/local/etc/alldavd.ini after the sample is adapted:
-cp alldavd.ini.sample alldavd.ini). It is disabled by default and
-binds loopback until TLS or PROXY protocol is configured.
+This package installs the production daemon (alldavd), the
+alldav-admin credential tool, the static libraries and headers,
+and a FreeBSD rc.d service script. It is disabled by default and
+binds loopback until configured: copy
+/usr/local/share/examples/alldavd/alldavd.ini.sample to
+/usr/local/etc/alldavd/alldavd.ini, set
+[server] user = alldav so the daemon drops privileges after
+bind, then enable the service with alldavd_enable="YES" in
+rc.conf.
 
 WWW: https://github.com/rookiejet/alldav

@@ -65,7 +65,8 @@ static size_t g_nprincipals = 0;
  * files/{user} segment (ALLDAV_NC_USER). Per-connection children
  * inherit these (fork snapshot). */
 static int g_nextcloud = 0;
-static dav_nextcloud_options_t g_nc_options = {"/remote.php/dav", NULL, 0, NULL, NULL, NULL};
+static dav_nextcloud_options_t g_nc_options = {
+    "/remote.php/dav", NULL, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
 
 static int dav_dispatch_or_nextcloud(dav_store_t *store, const dav_request_t *req,
                                      const char *mount, dav_response_t *resp) {
@@ -201,6 +202,44 @@ static bool basic_enabled(void) {
     return u && u[0];
 }
 
+#ifdef ALLDAV_HAVE_LIBCRYPTO
+/* Login-flow grant verification for the standalone adapter: the
+ * browser form's user/password against the same test stub as
+ * basic_ok_user (ALLDAV_BASIC_USER/PASS, or any ALLDAV_UIDS
+ * principal with the shared pass). The library mints into the
+ * app-password store named by ALLDAV_NC_APP_PASSWORDS_DIR. */
+static bool standalone_verify_login_flow(void *ud, const char *user, const char *password,
+                                         char *principal_out, size_t principal_outsz) {
+    (void)ud;
+    if (!user || !user[0] || !password || !password[0])
+        return false;
+    /* Dedicated login-flow stub credentials win when set; they
+     * do not enable the adapter-wide Basic gate (basic_enabled
+     * keys on ALLDAV_BASIC_USER only). */
+    const char *lf_u = getenv("ALLDAV_NC_LOGIN_FLOW_USER");
+    const char *lf_p = getenv("ALLDAV_NC_LOGIN_FLOW_PASS");
+    if (lf_u && lf_u[0]) {
+        bool ok = strcmp(user, lf_u) == 0 && strcmp(password, lf_p ? lf_p : "") == 0;
+        if (ok && principal_out && principal_outsz > 0)
+            snprintf(principal_out, principal_outsz, "%s", user);
+        return ok;
+    }
+    const char *want_p = getenv("ALLDAV_BASIC_PASS");
+    bool ok = false;
+    if (g_nprincipals > 0) {
+        for (size_t i = 0; i < g_nprincipals && !ok; i++)
+            ok = strcmp(user, g_principals[i].uid) == 0 &&
+                 strcmp(password, want_p ? want_p : "") == 0;
+    } else {
+        const char *want_u = getenv("ALLDAV_BASIC_USER");
+        ok = want_u && strcmp(user, want_u) == 0 && strcmp(password, want_p ? want_p : "") == 0;
+    }
+    if (ok && principal_out && principal_outsz > 0)
+        snprintf(principal_out, principal_outsz, "%s", user);
+    return ok;
+}
+#endif
+
 /* Serve one connection. Returns 0 normally, -1 if the caller must close the
  * fd immediately (peer gone / write failure). Borrows no caller state. */
 static int handle_conn(int fd) {
@@ -272,6 +311,21 @@ static int handle_conn(int fd) {
         dav_request_t req;
         dav_request_init(&req);
         req.method = strdup(method);
+        /* split the query off before normalizing (dav_normalize_path
+         * rejects '?'); the login-flow poll token rides there on
+         * the iOS client, stamped below as an internal header */
+        char rawquery[DAV_MAX_PATH] = {0};
+        {
+            char *qm = strchr(rawpath, '?');
+            if (qm) {
+                size_t ql = strlen(qm + 1);
+                if (ql >= sizeof(rawquery))
+                    ql = sizeof(rawquery) - 1;
+                memcpy(rawquery, qm + 1, ql);
+                rawquery[ql] = '\0';
+                *qm = '\0';
+            }
+        }
         char norm[DAV_MAX_PATH];
         if (!req.method || dav_normalize_path(rawpath, norm, sizeof(norm)) != 0) {
             send_error_close(fd, 400);
@@ -285,6 +339,11 @@ static int handle_conn(int fd) {
         if (ml > 0 && strncmp(norm, g_mount, ml) == 0 && (norm[ml] == '/' || norm[ml] == '\0'))
             store_path = norm[ml] ? norm + ml : "/";
         req.path = strdup(store_path);
+#ifdef ALLDAV_HAVE_LIBCRYPTO
+        if (g_nextcloud && rawquery[0] &&
+            dav_nextcloud_is_login_flow_request(store_path, &g_nc_options))
+            dav_request_set_header(&req, "X-Alldav-Query", rawquery);
+#endif
 
         long content_length = -1;
         bool conn_close = strcmp(version, "HTTP/1.0") == 0;
@@ -418,7 +477,8 @@ static int handle_conn(int fd) {
          * the DAV mount, so the stripped form is the public form. */
         if (g_nextcloud && req.path &&
             (dav_nextcloud_is_discovery_request(req.path, &g_nc_options) ||
-             dav_nextcloud_is_public_request(req.path, &g_nc_options))) {
+             dav_nextcloud_is_public_request(req.path, &g_nc_options) ||
+             dav_nextcloud_is_login_flow_request(req.path, &g_nc_options))) {
             auth_bad = false;
         }
 #endif
@@ -587,6 +647,16 @@ int main(int argc, char **argv) {
         const char *pl = getenv("ALLDAV_NC_PUBLIC_LINKS_DIR");
         if (pl && pl[0])
             g_nc_options.public_links_dir = pl;
+        const char *lf = getenv("ALLDAV_NC_LOGIN_FLOW_DIR");
+        if (lf && lf[0])
+            g_nc_options.login_flow_dir = lf;
+        const char *ap = getenv("ALLDAV_NC_APP_PASSWORDS_DIR");
+        if (ap && ap[0])
+            g_nc_options.app_passwords_dir = ap;
+        if (g_nc_options.login_flow_dir) {
+            g_nc_options.auth_verify = standalone_verify_login_flow;
+            g_nc_options.auth_verify_ud = NULL;
+        }
         if (g_nextcloud)
             fprintf(stderr, "alldavd-standalone nextcloud=on user=%s\n",
                     g_nc_options.user ? g_nc_options.user : "(any)");

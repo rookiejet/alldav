@@ -58,6 +58,28 @@ typedef struct {
      * endpoints answer as if unconfigured, and no
      * files_sharing.public capability is advertised. */
     const char *public_links_dir;
+    /* Login-flow v2 pending-flow store directory (DESIGN Sec. 10;
+     * [nextcloud] login_flow_dir). NULL/empty disables the
+     * /index.php/login/v2 handshake (init/poll/flow answer 404 /
+     * fall through to the adapter auth gate as if unconfigured).
+     * Holds one 0600 file per pending flow with token hashes
+     * only; the minted app password is held only between the
+     * browser grant and the single consuming poll. */
+    const char *login_flow_dir;
+    /* App-password store the flow mints into (the adapter's
+     * apppw_store_dir, e.g. [auth_app_password] store_dir).
+     * NULL/empty: the grant endpoint answers 501 (the flow has
+     * nowhere to mint). */
+    const char *app_passwords_dir;
+    /* Verify (user, password) for the browser grant form.
+     * Adapters supply their existing credential composition
+     * (LDAP, then app passwords, then the test stub); the
+     * library never sees backend details. NULL = grant refused
+     * (501). On success *principal_out (when given, >= 256
+     * bytes) holds the canonical principal. */
+    bool (*auth_verify)(void *ud, const char *user, const char *password, char *principal_out,
+                        size_t principal_outsz);
+    void *auth_verify_ud;
 } dav_nextcloud_options_t;
 
 bool dav_nextcloud_chunk_name(const char *name, long *out);
@@ -383,5 +405,85 @@ int dav_nextcloud_public_resolve_id(const char *dir, const char *user, const cha
  * anonymous handling: only a live token bypasses the auth gate;
  * an unknown token falls through to normal auth. */
 bool dav_nextcloud_is_public_request(const char *path, const dav_nextcloud_options_t *options);
+
+/* ---- login flow v2 pending-flow store (DESIGN Sec. 10) ---- */
+
+/* Return codes for the login-flow store surface (0 = ok;
+ * DAV_NC_FLOW_ERR_NOTFOUND covers unknown, expired and
+ * already-consumed flows indistinguishably, mirroring the
+ * upstream poll contract). */
+#define DAV_NC_FLOW_OK 0
+#define DAV_NC_FLOW_ERR_INVALID (-2)
+#define DAV_NC_FLOW_ERR_NOTFOUND (-3)
+#define DAV_NC_FLOW_ERR_IO (-4)
+#define DAV_NC_FLOW_ERR_NOMEM (-5)
+
+/* One pending (or approved, not yet polled) login flow. All
+ * strings are owned by the caller. The hex digests are
+ * SHA-256(token) in lowercase hex; plaintext tokens never
+ * touch disk. user_agent is the init request's User-Agent
+ * ("" when absent); the poll must present the same value.
+ * server/login_name/app_password stay empty until the browser
+ * grant; app_password is the plaintext minted credential,
+ * held only until the single consuming poll. */
+typedef struct {
+    char *poll_hash;    /* 64 hex chars */
+    char *login_hash;   /* 64 hex chars */
+    char *user_agent;   /* raw init User-Agent, "" when absent */
+    char *server;       /* scheme://host(+root) at grant time */
+    char *login_name;   /* canonical principal at grant time */
+    char *app_password; /* plaintext; "" until granted */
+    int64_t created;    /* epoch seconds */
+    int64_t expiry;     /* epoch seconds */
+    int granted;        /* 1 once the browser grant minted */
+} dav_nc_login_flow_t;
+
+void dav_nextcloud_login_flow_free(dav_nc_login_flow_t *f);
+
+/* Create a pending flow in dir (0700, created when absent).
+ * A fresh 128-char poll token and login token are drawn; their
+ * SHA-256 hex digests are stored. *out (when given) owns the
+ * record with EMPTY credential fields; *poll_token_out and
+ * *login_token_out (when given) receive malloc'd plaintext
+ * tokens. user_agent may be NULL (stored empty). */
+int dav_nextcloud_login_flow_create(const char *dir, const char *user_agent, int64_t now,
+                                    int64_t ttl_seconds, dav_nc_login_flow_t *out,
+                                    char **poll_token_out, char **login_token_out);
+
+/* Resolve a flow by plaintext poll token. Returns
+ * DAV_NC_FLOW_OK found (*out filled), NOTFOUND absent/expired,
+ * INVALID for a malformed token, other negative codes IO/OOM. */
+int dav_nextcloud_login_flow_poll_lookup(const char *dir, const char *poll_token, int64_t now,
+                                         dav_nc_login_flow_t *out);
+
+/* Resolve a flow by plaintext login token (browser landing and
+ * grant). Same contract as the poll lookup. */
+int dav_nextcloud_login_flow_login_lookup(const char *dir, const char *login_token, int64_t now,
+                                          dav_nc_login_flow_t *out);
+
+/* Mark the flow approved: store server/login_name/app_password
+ * (the library keeps the plaintext only until consumption).
+ * Returns OK on success, NOTFOUND when the flow vanished or
+ * expired mid-flight, INVALID for bad shapes. */
+int dav_nextcloud_login_flow_grant(const char *dir, const char *login_token, int64_t now,
+                                   const char *server, const char *login_name,
+                                   const char *app_password);
+
+/* Consuming poll: when the flow at poll_token is granted and
+ * live, fill *out with the credentials and delete the record
+ * (exactly-once). Any other state - unknown, expired, pending,
+ * wrong User-Agent - reads as NOTFOUND and leaves the record
+ * in place (pending flows survive wrong-UA polls; the upstream
+ * server binds UA at init and poll alike). */
+int dav_nextcloud_login_flow_consume(const char *dir, const char *poll_token,
+                                     const char *user_agent, int64_t now, dav_nc_login_flow_t *out);
+
+/* True when path names a login-flow v2 endpoint (init/poll/flow
+ * at /index.php/login/v2 below the discovery root, or its
+ * mount-relative spelling) and the flow store is configured.
+ * Exported for the adapters' anonymous handling: init and poll
+ * run without credentials; the browser flow/grant endpoints
+ * self-authenticate inside the handler. */
+bool dav_nextcloud_is_login_flow_request(const char *path, const dav_nextcloud_options_t *options);
 
 #endif /* ALLDAV_NEXTCLOUD_H */

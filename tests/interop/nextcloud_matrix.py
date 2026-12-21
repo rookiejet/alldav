@@ -39,6 +39,10 @@ desktop/Android clients use:
      confined to the grant root (read-only 403 on writes,
      read-write PUT lands), unknown token 404; caps advertise
      files_sharing.public only when configured.
+ 12. Login flow v2: POST /index.php/login/v2 init JSON, pending
+     poll 404, browser grant page, form grant mints an app
+     password, consuming poll (form token and ?token= query)
+     returns credentials exactly once.
 
 Run: python3 tests/interop/nextcloud_matrix.py
 Requires: build/alldavd-standalone and build/alldavd-h2o.
@@ -130,10 +134,16 @@ def run_adapter(label, binary, port, workdir):
     os.makedirs(root)
     links_dir = os.path.join(workdir, label + "-links")
     os.makedirs(links_dir)
+    lf_dir = os.path.join(workdir, label + "-loginflow")
+    ap_dir = os.path.join(workdir, label + "-apppw")
     if label == "standalone":
         argv = [binary, root, str(port)]
         env = dict(os.environ, ALLDAV_NEXTCLOUD="1", ALLDAV_NC_USER=USER,
-                   ALLDAV_NC_PUBLIC_LINKS_DIR=links_dir)
+                   ALLDAV_NC_PUBLIC_LINKS_DIR=links_dir,
+                   ALLDAV_NC_LOGIN_FLOW_DIR=lf_dir,
+                   ALLDAV_NC_APP_PASSWORDS_DIR=ap_dir,
+                   ALLDAV_NC_LOGIN_FLOW_USER=USER,
+                   ALLDAV_NC_LOGIN_FLOW_PASS="hunter2")
     else:
         cfg = os.path.join(workdir, label + ".ini")
         with open(cfg, "w") as f:
@@ -144,10 +154,14 @@ def run_adapter(label, binary, port, workdir):
                 "[dav]\nmount = /\n"
                 "[nextcloud]\nenabled = yes\nuser = alice\n"
                 f"public_links_dir = {links_dir}\n"
+                f"login_flow_dir = {lf_dir}\n"
+                "[auth_app_password]\n"
+                f"store_dir = {ap_dir}\n"
                 "[log]\nlevel = error\n"
             )
         argv = [binary, cfg]
-        env = dict(os.environ)
+        env = dict(os.environ, ALLDAV_NC_LOGIN_FLOW_USER=USER,
+                   ALLDAV_NC_LOGIN_FLOW_PASS="hunter2")
     logpath = os.path.join(workdir, label + ".log")
     with open(logpath, "wb") as log:
         proc = subprocess.Popen(
@@ -487,6 +501,76 @@ def run_adapter(label, binary, port, workdir):
         # discovery documents are GET/HEAD only
         st, hd2, _ = req(port, "POST", "/status.php")
         check(st == 405, f"{p} POST /status.php -> 405 (got {st})")
+        # 12. login flow v2: init -> pending poll -> browser grant
+        # -> consuming poll returns a working app password once.
+        p = f"{label}: nc-loginflow"
+        ua = {"User-Agent": "Nextcloud-iOS/matrix"}
+        st, hd2, body = req(port, "POST", "/index.php/login/v2", b"", ua)
+        check(st == 200, f"{p} init POST -> 200 (got {st})")
+        try:
+            init_doc = json.loads(body.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            init_doc = {}
+        poll_info = init_doc.get("poll", {})
+        poll_token = poll_info.get("token", "")
+        login_url = init_doc.get("login", "")
+        check(len(poll_token) == 128, f"{p} init poll token len 128 (got {len(poll_token)})")
+        check(str(poll_info.get("endpoint", "")).endswith("/index.php/login/v2/poll"),
+              f"{p} init poll endpoint (got {poll_info.get('endpoint')!r})")
+        check("/index.php/login/v2/flow/" in login_url,
+              f"{p} init login URL names a flow (got {login_url!r})")
+        login_token = login_url.rsplit("/", 1)[-1] if login_url else ""
+        check(len(login_token) == 128, f"{p} login token len 128 (got {len(login_token)})")
+        # pending poll (desktop form shape) -> 404 []
+        st, hd2, body = req(port, "POST", "/index.php/login/v2/poll",
+                            urllib.parse.urlencode({"token": poll_token}).encode(), ua)
+        check(st == 404 and body == b"[]",
+              f"{p} pending poll -> 404 [] (got {st} {body!r})")
+        # browser landing page names the grant form
+        st, hd2, body = req(port, "GET", f"/index.php/login/v2/flow/{login_token}")
+        check(st == 200 and b"<form" in body and b'name="password"' in body,
+              f"{p} flow page -> 200 form (got {st})")
+        # bad grant -> 401, flow stays pending
+        st, hd2, body = req(port, "POST", f"/index.php/login/v2/flow/{login_token}/grant",
+                            urllib.parse.urlencode(
+                                {"user": USER, "password": "wrong"}).encode())
+        check(st == 401, f"{p} bad grant -> 401 (got {st})")
+        # good grant mints (standalone: ALLDAV_BASIC_* stub;
+        # h2o: the same credentials via app-passwords/LDAP comp)
+        st, hd2, body = req(port, "POST", f"/index.php/login/v2/flow/{login_token}/grant",
+                            urllib.parse.urlencode(
+                                {"user": USER, "password": "hunter2"}).encode())
+        check(st == 200 and b"Access granted" in body,
+              f"{p} good grant -> 200 (got {st})")
+        # wrong-UA poll does not consume
+        st, hd2, body = req(port, "POST", "/index.php/login/v2/poll",
+                            urllib.parse.urlencode({"token": poll_token}).encode(),
+                            {"User-Agent": "Other/1.0"})
+        check(st == 404, f"{p} wrong-UA poll -> 404 (got {st})")
+        # consuming poll via the iOS query shape returns credentials
+        st, hd2, body = req(port, "POST",
+                            f"/index.php/login/v2/poll?token={urllib.parse.quote(poll_token)}",
+                            b"", ua)
+        check(st == 200, f"{p} consume poll (?token=) -> 200 (got {st})")
+        try:
+            creds = json.loads(body.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            creds = {}
+        check(creds.get("loginName") == USER,
+              f"{p} consume loginName == {USER} (got {creds!r})")
+        check(bool(creds.get("server")), f"{p} consume server present (got {creds.get('server')!r})")
+        app_pw = creds.get("appPassword", "")
+        check(len(app_pw) == 43, f"{p} consume appPassword len 43 (got {len(app_pw)})")
+        # second poll -> 404 (exactly once)
+        st, hd2, body = req(port, "POST", "/index.php/login/v2/poll",
+                            urllib.parse.urlencode({"token": poll_token}).encode(), ua)
+        check(st == 404, f"{p} second poll -> 404 (got {st})")
+        # the minted app password authenticates on DAV
+        import base64 as _b64
+        auth = "Basic " + _b64.b64encode(f"{USER}:{app_pw}".encode()).decode()
+        st, hd2, body = req(port, "PROPFIND", f"{NC}/files/{USER}/",
+                            headers={"Depth": "1", "Authorization": auth})
+        check(st == 207, f"{p} minted app password PROPFIND -> 207 (got {st})")
         # 9. trashbin: DELETE on the files mount moves to trash
         p = f"{label}: nc-trashbin"
         trash_root = f"{NC}/trashbin/{USER}"

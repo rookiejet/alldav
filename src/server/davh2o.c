@@ -26,6 +26,7 @@
 #include "alldav/auth.h"
 #include "alldav/config.h"
 #include "alldav/dav.h"
+#include "auth_backoff.h"
 #ifdef ALLDAV_HAVE_LIBCRYPTO
 #include "alldav/nextcloud.h"
 #endif
@@ -551,6 +552,68 @@ static auth_outcome_t auth_try(const dav_request_t *req, char *principal_out,
     return out;
 }
 
+/* Login-flow grant verification callback (dav_nextcloud_options_t
+ * .auth_verify): the same credential composition as auth_try,
+ * driven by the browser form's user/password instead of a Basic
+ * header. Runs on a job worker (or inline), where tls_worker
+ * carries this thread's LDAP handle exactly like auth_try. */
+static bool auth_verify_login_flow(void *ud, const char *user, const char *password,
+                                   char *principal_out, size_t principal_outsz) {
+    (void)ud;
+    if (!user || !user[0] || !password || !password[0])
+        return false;
+    /* Dedicated login-flow test stub (adapter tests): when set,
+     * it is the grant's only credential source and does not
+     * enable the adapter-wide Basic gate. */
+    {
+        const char *lf_u = getenv("ALLDAV_NC_LOGIN_FLOW_USER");
+        const char *lf_p = getenv("ALLDAV_NC_LOGIN_FLOW_PASS");
+        if (lf_u && lf_u[0]) {
+            bool ok = strcmp(user, lf_u) == 0 && strcmp(password, lf_p ? lf_p : "") == 0;
+            if (ok && principal_out && principal_outsz > 0)
+                snprintf(principal_out, principal_outsz, "%s", user);
+            return ok;
+        }
+    }
+    bool saw_unavailable = false;
+    bool ok = false;
+#ifdef ALLDAV_HAVE_LDAP
+    ad_ldap_t *ld = tls_worker ? tls_worker->ldap : NULL;
+    if (ld) {
+        char princ[256];
+        ad_ldap_err_t e = ad_ldap_verify(ld, user, password, princ, sizeof(princ));
+        if (e == AD_LDAP_OK) {
+            if (principal_out && principal_outsz > 0)
+                snprintf(principal_out, principal_outsz, "%s", princ);
+            ok = true;
+        } else if (e == AD_LDAP_UNAVAILABLE) {
+            saw_unavailable = true;
+        }
+    }
+#endif
+#ifdef ALLDAV_HAVE_ARGON2
+    if (!ok && g_h2o && g_h2o->apppw_store_dir && g_h2o->apppw_store_dir[0]) {
+        if (ad_apppw_verify_user(g_h2o->apppw_store_dir, user, password) == AD_AUTH_OK) {
+            if (principal_out && principal_outsz > 0)
+                snprintf(principal_out, principal_outsz, "%s", user);
+            ok = true;
+        }
+    }
+#endif
+    if (!ok) {
+        const char *want_u = g_h2o ? g_h2o->basic_user : NULL;
+        const char *want_p = g_h2o ? g_h2o->basic_pass : NULL;
+        if (want_u && want_u[0] && strcmp(user, want_u) == 0 &&
+            strcmp(password, want_p ? want_p : "") == 0) {
+            if (principal_out && principal_outsz > 0)
+                snprintf(principal_out, principal_outsz, "%s", user);
+            ok = true;
+        }
+    }
+    (void)saw_unavailable; /* grant refuses closed either way */
+    return ok;
+}
+
 /* ---------- observability: access log + /metrics (Sec. 12) ---------- */
 
 /* Make a string safe for single-line log output: anything outside
@@ -1054,32 +1117,30 @@ static bool rl_limited(const char *peer, const char *user, long *retry_after) {
     return true;
 }
 
-/* Spend one token, bump the failure streak, and return the
- * response-hold delay in milliseconds: 250ms * 2^(streak-1),
- * capped at 30s, jittered +-25% so identical delays do not
- * synchronise a botnet's retries. The caller (loop thread at
- * delivery time) holds the 401 that long. */
+/* Spend one token and return the response-hold delay in
+ * milliseconds (auth_backoff.h): credential failures bump the
+ * streak and hold 250ms * 2^(streak-1), jittered +-25% and
+ * capped at 5s so the 401 stays visible to clients; failures
+ * with no username (unauthenticated probes) spend their token
+ * and audit but never hold and never advance the streak. The
+ * caller (loop thread at delivery time) holds the 401 that
+ * long; a zero delay delivers it immediately. */
 static uint32_t rl_fail(const char *peer, const char *user) {
+    bool has_user = user && user[0] != '\0';
+    unsigned streak = 0;
     pthread_mutex_lock(&g_h2o->rl_mu);
     int idx = rl_bucket(peer, user);
     if (g_h2o->rl_buckets[idx].tokens > 0)
         g_h2o->rl_buckets[idx].tokens -= 1.0;
-    unsigned streak = ++g_h2o->rl_buckets[idx].streak;
+    if (has_user)
+        streak = ++g_h2o->rl_buckets[idx].streak;
     pthread_mutex_unlock(&g_h2o->rl_mu);
-    uint64_t ms = 250;
-    for (unsigned i = 1; i < streak && ms < 30000; i++)
-        ms *= 2;
-    if (ms > 30000)
-        ms = 30000;
-    uint32_t base = (uint32_t)ms;
     /* jitter: scale by (75..125)% using a cheap counter mix;
      * timing precision does not matter here. */
     static _Atomic uint64_t jit;
     uint64_t j = atomic_fetch_add_explicit(&jit, 2654435761u, memory_order_relaxed);
     uint32_t pct = 75 + (uint32_t)((j >> 16) % 51);
-    uint32_t delay = (uint32_t)((uint64_t)base * pct / 100);
-    if (delay == 0)
-        delay = 1;
+    uint32_t delay = ad_auth_fail_delay_ms(has_user, streak, pct);
     /* fail2ban-friendly audit line, emitted at every log level.
      * Sanitised like the access log; never carries the password. */
     pthread_mutex_lock(&g_h2o->log_mu);
@@ -1240,7 +1301,9 @@ static void job_execute(dav_job_t *job) {
         (dav_nextcloud_is_discovery_request(job->public_path ? job->public_path : "",
                                             &g_h2o->nc_options) ||
          dav_nextcloud_is_public_request(job->public_path ? job->public_path : "",
-                                         &g_h2o->nc_options))) {
+                                         &g_h2o->nc_options) ||
+         dav_nextcloud_is_login_flow_request(job->public_path ? job->public_path : "",
+                                             &g_h2o->nc_options))) {
         (void)dav_nextcloud_dispatch(g_h2o->store, &job->req, &g_h2o->nc_options, resp);
         job->executed = true;
         for (size_t i = 0; i < resp->nheaders; i++) {
@@ -1821,6 +1884,19 @@ static int dav_on_req(h2o_handler_t *self, h2o_req_t *req) {
 #ifdef ALLDAV_HAVE_LIBCRYPTO
     if (g_h2o->nextcloud_enabled)
         dreq_public_path = strdup(norm);
+    /* The query string is stripped above (the path form drops
+     * "?..." entirely); the login-flow poll carries its token
+     * there on the iOS client, so stamp it as an internal
+     * header for the library (see NC_QUERY_HEADER). */
+    if (g_h2o->nextcloud_enabled && req->query_at != SIZE_MAX && req->path.base &&
+        req->query_at + 1 <= req->path.len &&
+        dav_nextcloud_is_login_flow_request(norm, &g_h2o->nc_options)) {
+        char *q = h2o_strdup(&req->pool, req->path.base + req->query_at + 1,
+                             req->path.len - req->query_at - 1)
+                      .base;
+        if (q)
+            dav_request_set_header(&dreq, "X-Alldav-Query", q);
+    }
 #endif
     for (size_t i = 0; i < req->headers.size; i++) {
         h2o_header_t *hd = &req->headers.entries[i];
@@ -3711,6 +3787,14 @@ int davh2o_serve(const davh2o_options_t *options) {
     ctx.nc_options = options->nc_options;
     if (!ctx.nc_options.mount || !ctx.nc_options.mount[0])
         ctx.nc_options.mount = "/remote.php/dav";
+#ifdef ALLDAV_HAVE_LIBCRYPTO
+    /* the login-flow grant verifies browser credentials through
+     * this adapter's own composition (LDAP/apppw/stub) */
+    if (!ctx.nc_options.auth_verify) {
+        ctx.nc_options.auth_verify = auth_verify_login_flow;
+        ctx.nc_options.auth_verify_ud = NULL;
+    }
+#endif
     ctx.basic_user = options->basic_user ? strdup(options->basic_user) : NULL;
     ctx.basic_pass = options->basic_pass ? strdup(options->basic_pass) : NULL;
     ctx.apppw_store_dir = options->apppw_store_dir ? strdup(options->apppw_store_dir) : NULL;

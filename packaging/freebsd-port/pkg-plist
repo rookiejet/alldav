@@ -1,6 +1,7 @@
-bin/alldav-admin
 bin/alldavd
-etc/alldav/alldavd.ini.sample
+bin/alldav-admin
+bin/alldavd-standalone
+bin/alldavd-h2o
 etc/rc.d/alldavd
 lib/libadical.a
 lib/liballdav-util.a
@@ -25,11 +26,16 @@ lib/cmake/alldav/alldav-config-version.cmake
 lib/cmake/alldav/alldav-config.cmake
 lib/cmake/alldav/alldav-targets-release.cmake
 lib/cmake/alldav/alldav-targets.cmake
-man/man1/alldavd-standalone.1.gz
-man/man1/alldavd.1.gz
-man/man1/alldavd-h2o.1.gz
 share/doc/alldav/LICENSE
 share/doc/alldav/README.md
 share/doc/alldav/examples/freebsd/alldavd
 share/doc/alldav/examples/systemd/alldavd.service
-@dir etc/alldav
+@dir /var/db/alldav
+@dir /var/log
+@sample %%EXAMPLESDIR%%/alldavd.ini.sample
+@owner alldav
+@group alldav
+/var/log/alldavd.log
+/var/log/alldavd-daemon.log
+@owner
+@group

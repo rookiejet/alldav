@@ -24,6 +24,7 @@
  */
 
 #include "alldav/nextcloud.h"
+#include "alldav/auth.h" /* app-password mint for the login flow */
 #include "alldav/util.h"
 #include "alldav/xml.h"
 
@@ -1005,7 +1006,16 @@ typedef enum {
     /* public chunking/bulk under the token mount */
     NC_ROUTE_PUB_UPLOADS,
     NC_ROUTE_PUB_BULK,
-    NC_ROUTE_SHARES
+    NC_ROUTE_SHARES,
+    /* login flow v2 (DESIGN Sec. 10): POST {root}/index.php/login/v2
+     * (init), POST .../login/v2/poll, GET .../login/v2/flow/{token}
+     * (browser landing) and POST .../flow/{token}/grant. The init
+     * and poll endpoints are anonymous; the flow/grant endpoints
+     * self-authenticate in the handler. */
+    NC_ROUTE_LOGIN_INIT,
+    NC_ROUTE_LOGIN_POLL,
+    NC_ROUTE_LOGIN_FLOW,
+    NC_ROUTE_LOGIN_GRANT
 } nc_route_t;
 
 typedef struct {
@@ -1026,6 +1036,7 @@ typedef struct {
     char pub_token[129];             /* public route: grant token segment */
     char pub_upload_id[128];         /* pub-uploads route: session id segment */
     char share_id[65];               /* shares route: link id segment ("" on the collection) */
+    char login_token[129];           /* login-flow route: login-token segment ("" on init/poll) */
 } nc_route_info_t;
 
 /* Effective discovery root ("" = server root). Explicit
@@ -1117,6 +1128,9 @@ static dav_err_t nc_handle_pub_bulk(dav_store_t *store, const dav_nextcloud_opti
                                     const dav_request_t *req, nc_route_info_t *ri,
                                     dav_response_t *resp);
 static dav_store_t *nc_open_versions_store(dav_store_t *file_store);
+static dav_err_t nc_handle_login_flow(const dav_nextcloud_options_t *options,
+                                      const dav_request_t *req, nc_route_info_t *ri,
+                                      dav_response_t *resp);
 
 /* Match the public mount and the shares-with-id forms against
  * the discovery root (the part of the URL above the DAV mount).
@@ -1176,6 +1190,62 @@ static nc_route_t nc_public_root_match(const char *root, const char *path, nc_ro
     return NC_ROUTE_NONE;
 }
 
+/* Configured login-flow store directory (NULL when the flow is
+ * disabled); defined with the login-flow handlers below. */
+static bool nc_login_flow_enabled(const dav_nextcloud_options_t *options) {
+    const char *d = options && options->login_flow_dir ? options->login_flow_dir : NULL;
+    return d && d[0];
+}
+
+/* Match the login-flow v2 endpoints against the discovery root
+ * ("" or "/prefix"): {root}/index.php/login/v2[/poll|/flow/...].
+ * Only matched when the flow store is configured, so an
+ * unconfigured deployment falls through to the adapter auth
+ * gate exactly as before. Returns none otherwise. */
+static nc_route_t nc_login_flow_match(const char *root, const char *path,
+                                      const dav_nextcloud_options_t *opt, nc_route_info_t *ri) {
+    if (!nc_login_flow_enabled(opt))
+        return NC_ROUTE_NONE;
+    size_t rl = strlen(root);
+    if (strncmp(path, root, rl) != 0 || path[rl] != '/')
+        return NC_ROUTE_NONE;
+    const char *prest = path + rl;
+    static const char pfx[] = "/index.php/login/v2";
+    if (strncmp(prest, pfx, sizeof(pfx) - 1) != 0)
+        return NC_ROUTE_NONE;
+    const char *tail = prest + sizeof(pfx) - 1;
+    if (tail[0] == '\0') {
+        snprintf(ri->mount, sizeof(ri->mount), "%s", path);
+        ri->route = NC_ROUTE_LOGIN_INIT;
+        return NC_ROUTE_LOGIN_INIT;
+    }
+    if (strcmp(tail, "/poll") == 0) {
+        snprintf(ri->mount, sizeof(ri->mount), "%s", path);
+        ri->route = NC_ROUTE_LOGIN_POLL;
+        return NC_ROUTE_LOGIN_POLL;
+    }
+    if (strncmp(tail, "/flow/", 6) == 0) {
+        const char *tp = tail + 6;
+        char tok[129];
+        nc_first_segment(tp, tok, sizeof(tok));
+        const char *after = tp + strlen(tok);
+        if (!tok[0])
+            return NC_ROUTE_NONE;
+        snprintf(ri->login_token, sizeof(ri->login_token), "%s", tok);
+        if (strcmp(after, "/grant") == 0) {
+            snprintf(ri->mount, sizeof(ri->mount), "%s", path);
+            ri->route = NC_ROUTE_LOGIN_GRANT;
+            return NC_ROUTE_LOGIN_GRANT;
+        }
+        if (after[0] == '\0') {
+            snprintf(ri->mount, sizeof(ri->mount), "%s", path);
+            ri->route = NC_ROUTE_LOGIN_FLOW;
+            return NC_ROUTE_LOGIN_FLOW;
+        }
+    }
+    return NC_ROUTE_NONE;
+}
+
 static nc_route_t nc_route(const dav_nextcloud_options_t *opt, const char *path,
                            nc_route_info_t *ri) {
     /* opt is dereferenced null-safely below (mount and user are both
@@ -1193,6 +1263,11 @@ static nc_route_t nc_route(const dav_nextcloud_options_t *opt, const char *path,
         char rootbuf[DAV_MAX_PATH];
         const char *root = nc_discovery_root(opt, rootbuf, sizeof(rootbuf));
         nc_route_t dr = nc_discovery_match(root, path, ri);
+        if (dr != NC_ROUTE_NONE)
+            return dr;
+        /* login flow v2 handshake lives at the discovery root
+         * beside the shares/public surfaces */
+        dr = nc_login_flow_match(root, path, opt, ri);
         if (dr != NC_ROUTE_NONE)
             return dr;
         /* shares with an id and the public mount live beside the
@@ -1226,6 +1301,17 @@ static nc_route_t nc_route(const dav_nextcloud_options_t *opt, const char *path,
         nc_route_t dr = nc_discovery_match(root, rest, ri);
         if (dr != NC_ROUTE_NONE)
             return dr;
+    }
+
+    /* login flow v2, mount-relative spelling (the adapters strip
+     * the DAV mount before dispatch, so this is the form the
+     * standalone and h2o paths actually see) */
+    if (starts_with(rest, "/index.php/login/v2") >= 0) {
+        char rootbuf[DAV_MAX_PATH];
+        const char *root = nc_discovery_root(opt, rootbuf, sizeof(rootbuf));
+        nc_route_t lr = nc_login_flow_match(root, rest, opt, ri);
+        if (lr != NC_ROUTE_NONE)
+            return lr;
     }
 
     /* bulk (POST /dav/bulk): per-part X-File-Path values carry the
@@ -7231,6 +7317,307 @@ static const char *nc_form_get(const nc_form_field_t *f, size_t n, const char *k
     return v;
 }
 
+/* ------------------------------------------------------------------ */
+/* login flow v2 (Tier 2, DESIGN Sec. 10)                              */
+/* ------------------------------------------------------------------ */
+
+/* Flow lifetime, matching upstream (20 minutes). */
+#define NC_LOGIN_FLOW_TTL_SECONDS (20LL * 60)
+
+/* Synthetic internal header carrying the request query string
+ * ({name}={value}&...), stamped by the adapters: both adapters
+ * strip "?..." from the path before dispatch, and the query is
+ * the iOS client's only token channel on the poll endpoint. */
+#define NC_QUERY_HEADER "X-Alldav-Query"
+
+/* App-password label minted flows carry (visible in
+ * alldav-admin app-password list). */
+#define NC_LOGIN_FLOW_LABEL "nextcloud-login-flow"
+
+/* Absolute server base URL for the flow documents: scheme+host
+ * from the Host header (X-Forwarded-Proto wins for scheme, like
+ * the discovery redirect), plus the discovery root ("" or
+ * "/prefix"). Root-relative when no usable Host is present.
+ * Returns the length written (without NUL). */
+static size_t nc_login_base_url(const dav_request_t *req, const dav_nextcloud_options_t *options,
+                                char *out, size_t outcap) {
+    if (!out || outcap < 2)
+        return 0;
+    out[0] = '\0';
+    char rootbuf[DAV_MAX_PATH];
+    const char *root = nc_discovery_root(options, rootbuf, sizeof(rootbuf));
+    char hostpart[512];
+    int n;
+    if (nc_discovery_host(req, hostpart, sizeof(hostpart)))
+        n = snprintf(out, outcap, "%s%s", hostpart, root);
+    else
+        n = snprintf(out, outcap, "%s", root[0] ? root : "/");
+    if (n < 0)
+        return 0;
+    return (size_t)n < outcap ? (size_t)n : outcap - 1;
+}
+
+/* The polling sub-resource token: form body first (desktop),
+ * then the query header (iOS). Either may be absent. */
+static const char *nc_login_poll_token(const dav_request_t *req, nc_form_field_t **f_out,
+                                       size_t *nf_out) {
+    *f_out = NULL;
+    *nf_out = 0;
+    const char *tok = NULL;
+    if (req->body && req->body_len > 0 &&
+        nc_form_parse(req->body, req->body_len, f_out, nf_out) == 0)
+        tok = nc_form_get(*f_out, *nf_out, "token");
+    if (!tok) {
+        /* the query header carries the adapters' stripped
+         * "?..." verbatim; parse it with the same form reader
+         * (the field list is returned via f_out so the caller
+         * frees it uniformly) */
+        const char *q = dav_request_header(req, NC_QUERY_HEADER);
+        if (q && q[0] && nc_form_parse(q, strlen(q), f_out, nf_out) == 0)
+            tok = nc_form_get(*f_out, *nf_out, "token");
+    }
+    return tok;
+}
+
+static dav_err_t nc_handle_login_flow(const dav_nextcloud_options_t *options,
+                                      const dav_request_t *req, nc_route_info_t *ri,
+                                      dav_response_t *resp) {
+    const char *dir = options->login_flow_dir;
+    const char *method = req->method ? req->method : "";
+    int64_t now = (int64_t)time(NULL);
+    char base[DAV_MAX_PATH + 512];
+
+    if (ri->route == NC_ROUTE_LOGIN_INIT) {
+        if (strcmp(method, "POST") != 0) {
+            resp->status = 405;
+            dav_response_set_header(resp, "Allow", "POST");
+            return DAV_OK;
+        }
+        const char *ua = dav_request_header(req, "User-Agent");
+        char *poll_token = NULL, *login_token = NULL;
+        dav_nc_login_flow_t rec;
+        int rc = dav_nextcloud_login_flow_create(dir, ua ? ua : "", now, NC_LOGIN_FLOW_TTL_SECONDS,
+                                                 &rec, &poll_token, &login_token);
+        if (rc != DAV_NC_FLOW_OK || !poll_token || !login_token) {
+            dav_nextcloud_login_flow_free(&rec);
+            free(poll_token);
+            free(login_token);
+            resp->status = 500;
+            return DAV_OK;
+        }
+        dav_nextcloud_login_flow_free(&rec);
+        (void)nc_login_base_url(req, options, base, sizeof(base));
+        resp->status = 200;
+        dav_response_set_header(resp, "Content-Type", "application/json");
+        (void)ad_buf_append_str(&resp->body, "{\"poll\":{\"token\":\"");
+        (void)nc_json_escape(&resp->body, poll_token);
+        (void)ad_buf_append_str(&resp->body, "\",\"endpoint\":\"");
+        (void)ad_buf_append_str(&resp->body, base);
+        (void)ad_buf_append_str(&resp->body, "/index.php/login/v2/poll\"},\"login\":\"");
+        (void)ad_buf_append_str(&resp->body, base);
+        (void)ad_buf_append_str(&resp->body, "/index.php/login/v2/flow/");
+        (void)ad_buf_append_str(&resp->body, login_token);
+        (void)ad_buf_append_str(&resp->body, "\"}");
+        free(poll_token);
+        free(login_token);
+        return DAV_OK;
+    }
+
+    if (ri->route == NC_ROUTE_LOGIN_POLL) {
+        if (strcmp(method, "POST") != 0) {
+            resp->status = 405;
+            dav_response_set_header(resp, "Allow", "POST");
+            return DAV_OK;
+        }
+        nc_form_field_t *f = NULL;
+        size_t nf = 0;
+        const char *tok = nc_login_poll_token(req, &f, &nf);
+        const char *ua = dav_request_header(req, "User-Agent");
+        dav_nc_login_flow_t rec;
+        int rc = tok ? dav_nextcloud_login_flow_consume(dir, tok, ua ? ua : "", now, &rec) : -1;
+        if (f)
+            nc_form_free(f, nf);
+        if (rc != DAV_NC_FLOW_OK) {
+            /* pending, unknown, expired, wrong UA: all read as
+             * the upstream 404 with an empty JSON document */
+            resp->status = 404;
+            dav_response_set_header(resp, "Content-Type", "application/json");
+            (void)ad_buf_append_str(&resp->body, "[]");
+            return DAV_OK;
+        }
+        (void)nc_login_base_url(req, options, base, sizeof(base));
+        const char *server = rec.server && rec.server[0] ? rec.server : base;
+        resp->status = 200;
+        dav_response_set_header(resp, "Content-Type", "application/json");
+        (void)ad_buf_append_str(&resp->body, "{\"server\":\"");
+        (void)nc_json_escape(&resp->body, server);
+        (void)ad_buf_append_str(&resp->body, "\",\"loginName\":\"");
+        (void)nc_json_escape(&resp->body, rec.login_name ? rec.login_name : "");
+        (void)ad_buf_append_str(&resp->body, "\",\"appPassword\":\"");
+        (void)nc_json_escape(&resp->body, rec.app_password ? rec.app_password : "");
+        (void)ad_buf_append_str(&resp->body, "\"}");
+        dav_nextcloud_login_flow_free(&rec);
+        return DAV_OK;
+    }
+
+    if (ri->route == NC_ROUTE_LOGIN_FLOW) {
+        if (strcmp(method, "GET") != 0 && strcmp(method, "HEAD") != 0) {
+            resp->status = 405;
+            dav_response_set_header(resp, "Allow", "GET, HEAD");
+            return DAV_OK;
+        }
+        dav_nc_login_flow_t rec;
+        int rc = dav_nextcloud_login_flow_login_lookup(dir, ri->login_token, now, &rec);
+        if (rc != DAV_NC_FLOW_OK) {
+            resp->status = 404;
+            dav_response_set_header(resp, "Content-Type", "application/json");
+            (void)ad_buf_append_str(&resp->body, "[]");
+            return DAV_OK;
+        }
+        dav_nextcloud_login_flow_free(&rec);
+        /* minimal browser grant page: the user authenticates
+         * with the same credentials the DAV clients use; the
+         * form posts to the grant endpoint on this path */
+        resp->status = 200;
+        dav_response_set_header(resp, "Content-Type", "text/html; charset=utf-8");
+        dav_response_set_header(resp, "Cache-Control", "no-store");
+        (void)ad_buf_append_str(&resp->body,
+                                "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\">"
+                                "<meta name=\"viewport\" content=\"width=device-width, "
+                                "initial-scale=1\"><title>Sign in to alldav</title></head><body>"
+                                "<h1>Sign in to alldav</h1>"
+                                "<p>A Nextcloud client is asking to connect. Enter your "
+                                "alldav username and password to grant it access; an app "
+                                "password will be issued to the client.</p>"
+                                "<form method=\"post\" action=\"");
+        (void)ad_buf_append_str(&resp->body, ri->mount);
+        (void)ad_buf_append_str(&resp->body, "/grant\">"
+                                             "<label>Username <input name=\"user\" "
+                                             "autocomplete=\"username\" required></label><br>"
+                                             "<label>Password <input name=\"password\" "
+                                             "type=\"password\" autocomplete=\"current-password\" "
+                                             "required></label><br>"
+                                             "<button type=\"submit\">Grant access</button>"
+                                             "</form></body></html>\n");
+        return DAV_OK;
+    }
+
+    /* NC_ROUTE_LOGIN_GRANT */
+    if (strcmp(method, "POST") != 0) {
+        resp->status = 405;
+        dav_response_set_header(resp, "Allow", "POST");
+        return DAV_OK;
+    }
+    if (!options->app_passwords_dir || !options->app_passwords_dir[0] || !options->auth_verify) {
+        resp->status = 501;
+        return DAV_OK;
+    }
+    nc_form_field_t *f = NULL;
+    size_t nf = 0;
+    if (!req->body || nc_form_parse(req->body, req->body_len, &f, &nf) != 0) {
+        resp->status = 400;
+        return DAV_OK;
+    }
+    const char *user = nc_form_get(f, nf, "user");
+    const char *pass = nc_form_get(f, nf, "password");
+    const char *deny_page = "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\">"
+                            "<title>Sign in to alldav</title></head><body><h1>Sign in to "
+                            "alldav</h1><p>Invalid username or password.</p></body></html>\n";
+    if (!user || !user[0] || !pass || !pass[0]) {
+        nc_form_free(f, nf);
+        resp->status = 401;
+        dav_response_set_header(resp, "Content-Type", "text/html; charset=utf-8");
+        (void)ad_buf_append_str(&resp->body, deny_page);
+        return DAV_OK;
+    }
+    /* the flow must still be live before paying a verify */
+    dav_nc_login_flow_t rec;
+    if (dav_nextcloud_login_flow_login_lookup(dir, ri->login_token, now, &rec) != DAV_NC_FLOW_OK) {
+        nc_form_free(f, nf);
+        memset((char *)pass, 0, strlen(pass));
+        resp->status = 404;
+        dav_response_set_header(resp, "Content-Type", "application/json");
+        (void)ad_buf_append_str(&resp->body, "[]");
+        return DAV_OK;
+    }
+    dav_nextcloud_login_flow_free(&rec);
+    char principal[256];
+    principal[0] = '\0';
+    bool ok =
+        options->auth_verify(options->auth_verify_ud, user, pass, principal, sizeof(principal));
+    memset((char *)pass, 0, strlen(pass));
+    nc_form_free(f, nf);
+    if (!ok) {
+        resp->status = 401;
+        dav_response_set_header(resp, "Content-Type", "text/html; charset=utf-8");
+        (void)ad_buf_append_str(&resp->body, deny_page);
+        return DAV_OK;
+    }
+#ifdef ALLDAV_HAVE_ARGON2
+    char app_pass[44];
+    if (ad_app_password_generate(app_pass, sizeof(app_pass)) != AD_AUTH_OK) {
+        resp->status = 500;
+        return DAV_OK;
+    }
+    char *id_out = NULL;
+    ad_auth_err_t ae =
+        ad_apppw_add(options->app_passwords_dir, principal, NC_LOGIN_FLOW_LABEL, app_pass, &id_out);
+    free(id_out);
+    if (ae != AD_AUTH_OK) {
+        memset(app_pass, 0, sizeof(app_pass));
+        resp->status = 500;
+        return DAV_OK;
+    }
+    (void)nc_login_base_url(req, options, base, sizeof(base));
+    int grc = dav_nextcloud_login_flow_grant(dir, ri->login_token, now, base, principal, app_pass);
+    memset(app_pass, 0, sizeof(app_pass));
+    if (grc != DAV_NC_FLOW_OK) {
+        resp->status = grc == DAV_NC_FLOW_ERR_NOTFOUND ? 404 : 500;
+        return DAV_OK;
+    }
+    resp->status = 200;
+    dav_response_set_header(resp, "Content-Type", "text/html; charset=utf-8");
+    (void)ad_buf_append_str(&resp->body,
+                            "<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\">"
+                            "<title>Sign in to alldav</title></head><body><h1>Sign in to "
+                            "alldav</h1><p>Access granted. You can close this page and "
+                            "return to your client.</p></body></html>\n");
+    return DAV_OK;
+#else
+    resp->status = 501;
+    return DAV_OK;
+#endif
+}
+
+/* Login-flow probe for the adapters: true when path names a
+ * login-flow endpoint and the flow store is configured. Every
+ * such endpoint bypasses the adapter auth gate (init/poll are
+ * anonymous; the browser flow/grant endpoints authenticate in
+ * the handler). Matches both the root-relative and the
+ * mount-relative spellings, like the discovery matcher. */
+bool dav_nextcloud_is_login_flow_request(const char *path, const dav_nextcloud_options_t *options) {
+    if (!path || !options || !nc_login_flow_enabled(options))
+        return false;
+    char rootbuf[DAV_MAX_PATH];
+    const char *root = nc_discovery_root(options, rootbuf, sizeof(rootbuf));
+    nc_route_info_t ri;
+    memset(&ri, 0, sizeof(ri));
+    if (nc_login_flow_match(root, path, options, &ri) != NC_ROUTE_NONE)
+        return true;
+    const char *mount = options->mount && options->mount[0] ? options->mount : "/remote.php/dav";
+    size_t ml = strlen(mount);
+    while (ml > 0 && mount[ml - 1] == '/')
+        ml--;
+    if (ml > 0 && strncmp(path, mount, ml) == 0 && (path[ml] == '/' || path[ml] == '\0')) {
+        const char *rest = path + ml;
+        if (rest[0] == '\0')
+            rest = "/";
+        memset(&ri, 0, sizeof(ri));
+        return nc_login_flow_match(root, rest, options, &ri) != NC_ROUTE_NONE;
+    }
+    return false;
+}
+
 /* OCS meta + data envelope (success). json selects the shape;
  * the caller appends the data document and closes with
  * nc_ocs_close. */
@@ -7659,6 +8046,10 @@ dav_err_t dav_nextcloud_dispatch(dav_store_t *store, const dav_request_t *req,
     }
     if (ri.route == NC_ROUTE_SHARES) {
         return nc_handle_shares(store, options, req, &ri, resp);
+    }
+    if (ri.route == NC_ROUTE_LOGIN_INIT || ri.route == NC_ROUTE_LOGIN_POLL ||
+        ri.route == NC_ROUTE_LOGIN_FLOW || ri.route == NC_ROUTE_LOGIN_GRANT) {
+        return nc_handle_login_flow(options, req, &ri, resp);
     }
     bool is_propfind = strcmp(method, "PROPFIND") == 0;
     bool is_put = strcmp(method, "PUT") == 0;

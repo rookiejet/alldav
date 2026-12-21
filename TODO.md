@@ -313,6 +313,59 @@ list (gate exclusions included, since they are also targets).
   `/ocs/v1.php/cloud/user` identity endpoint clients fetch
   after login and pinned the `OC-Checksum` header casing to
   the client's upper-case algorithm constants.
+- **Well-known discovery paths (CalDAV/CardDAV).** The
+  Nextcloud clients the server is deployed for look for
+  `/.well-known/caldav` and `/.well-known/carddav` (and
+  Keepass-family clients probe the saved `/files/<user>/...`
+  path shape) before falling back to principal discovery;
+  today the two CalDAV/CardDAV paths return 404 when
+  authenticated (401 unauthenticated), so clients that insist
+  on the well-known redirect instead of PROPFIND discovery
+  fail to sign in even though the DAV root itself works.
+  Found in production on redstar (dav jail): KeePassium
+  signed in successfully against `https://dav.illumed.net`
+  (LDAP login accepted, `auth=ok principal=mazen`), then
+  probed `/files/mazen/keepass/personal.kdbx` (404), and a
+  second client hit the same prefix on
+  `/files/mazen/Violentmonkey/` (PROPFIND 404, MKCOL 409).
+  That prefix is the old Nextcloud/KaraDAV layout; the alldav
+  fs root is the plain tree, so the file lives at
+  `/keepass/personal.kdbx` (verified 200). Tasks:
+  (1) serve `/.well-known/caldav` and `/.well-known/carddav`
+  as 301 redirects to the DAV mount, matching the existing
+  `/.well-known/nextcloud` behavior, in both adapters;
+  (2) decide whether the legacy `/files/<user>/` prefix shape
+  is answered (redirect or mount alias) for compatibility
+  with clients configured against the old server, or left
+  404 with client-side reconfiguration as the documented
+  fix. KeePassium's plain root-DAV path
+  (`/keepass/personal.kdbx`) authenticates and PROPFINDs
+  fine once the saved path prefix is dropped.
+- **Auth-failure backoff masks the 401 from clients (UX): fixed.**
+  Failed verifications in the h2o adapter held their finished
+  401 (`rl_fail()` in `davh2o.c`: 250 ms doubling per
+  consecutive failure in the peer+username bucket, jittered
+  +-25%, capped at 30 s). A client that sends an
+  unauthenticated probe followed by its credentials burned
+  two streak steps per attempt, so by the fifth or sixth
+  failed attempt the hold exceeded the client's response
+  timeout: the client aborted and reported a timeout
+  ("WebDAV took too long to respond", seen from KeePassium on
+  redstar 2026-12-20) instead of the 401, and the token-bucket
+  429 (`rl_limited`, 10 failures, 6 s refill) was likewise
+  never seen. The hold now lives in `auth_backoff.h`: capped
+  at 5 s, and requests with no username are never held (they
+  still spend a token from the empty-username bucket and
+  still audit, so the 429 gate engages promptly), while
+  credential failures keep the exponential streak. Verified
+  live against the stub-auth adapter: repeated
+  no-credential probes answer 401 instantly and then 429
+  with Retry-After; repeated bad passwords plateau at the
+  5 s cap and keep answering 401 serviceably (the bucket
+  refills during each hold). Pinned by
+  `test-auth-backoff`. The standalone adapter never held
+  responses and is unchanged. No config knob: the cap is a
+  diagnosability bound, not a tuning surface.
 - **Nextcloud Tier 2** (DESIGN Sec. 10): shipped
   (`oc:favorite` + `filter-files`, bulk upload
   (`POST /remote.php/dav/bulk`, buffered bodies only), comments

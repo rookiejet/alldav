@@ -267,6 +267,7 @@ int main(int argc, char **argv) {
     opts.nc_options.user = v.nextcloud_user;
     opts.nc_options.productname = v.nextcloud_productname;
     opts.nc_options.public_links_dir = v.nextcloud_public_links_dir;
+    opts.nc_options.login_flow_dir = v.nextcloud_login_flow_dir;
 #else
     if (v.nextcloud_enabled) {
         fprintf(stderr, "alldavd: [nextcloud] enabled but built without libnextcloud\n");
@@ -276,15 +277,25 @@ int main(int argc, char **argv) {
     }
 #endif
 #ifdef ALLDAV_HAVE_ARGON2
-    if (ad_config_get_bool(cfg, "auth_app_password", "enabled", false)) {
+    {
         const char *sd = ad_config_get(cfg, "auth_app_password", "store_dir");
-        if (!sd || !sd[0]) {
-            fprintf(stderr, "alldavd: [auth_app_password] enabled requires store_dir\n");
-            dav_store_close(store);
-            ad_config_free(cfg);
-            return 1;
+        if (ad_config_get_bool(cfg, "auth_app_password", "enabled", false)) {
+            if (!sd || !sd[0]) {
+                fprintf(stderr, "alldavd: [auth_app_password] enabled requires store_dir\n");
+                dav_store_close(store);
+                ad_config_free(cfg);
+                return 1;
+            }
+            opts.apppw_store_dir = sd;
         }
-        opts.apppw_store_dir = sd;
+#ifdef ALLDAV_HAVE_LIBCRYPTO
+        /* Login-flow grants mint into the app-password store
+         * whenever one is named, even if the adapter auth gate
+         * itself is disabled (test deployments); production
+         * sets enabled = yes and verifies against the same store. */
+        if (sd && sd[0])
+            opts.nc_options.app_passwords_dir = sd;
+#endif
     }
 #endif
 #ifdef ALLDAV_HAVE_LDAP

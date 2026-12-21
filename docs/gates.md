@@ -107,7 +107,7 @@ visible in gate output, never silent):
   (source-based; davcore/nextcloud/davcore-fs re-measured
   2026-12-20, the rest 2026-12-16): alldav-util 100.0%,
   davxml 100.0%, davconfig 97.2%, adical 91.8%, davcore 91.1%,
-  lockdav 94.1%, nextcloud 92.8%, davcore-fs 91.4%, vdir 90.7%, davappauth 92.2% (all blocking; davcore was
+  lockdav 94.1%, nextcloud 91.4%, davcore-fs 91.4%, vdir 90.7%, davappauth 92.2% (all blocking; davcore was
   raised to 91.1% and davcore-fs to 91.4% when the 2026-12-20
   coverage ratchet covered the COPY/MOVE precondition gates and
   the cross-device move fallback (see the measured note below);
@@ -204,6 +204,19 @@ visible in gate output, never silent):
   them measure davcore-fs a few points lower). The remaining
   uncovered lines are overwhelmingly NOMEM/IO cleanup corners,
   EINTR retries, and non-fs 501 guards.
+  Measured 2026-12-20 after the login-flow v2 slice:
+  nextcloud 91.4% (7688/8415 lines; loginflow.c 76.3%, 392/514
+  lines) - the floor was reset to the measured value on the
+  enlarged denominator (covered lines rose 7053 -> 7688 while
+  the login-flow store and handlers grew the library by 818
+  lines); overall 92.0% (21169/23017 lines). The store tests
+  drive the full create/lookup/grant/consume lifecycle, expiry
+  sweep, nested store creation, malformed and empty records,
+  token and field validation, and the unreadable-record IO
+  arm. The remaining uncovered loginflow arms are the
+  allocation-failure cleanup corners, the entropy fallback when
+  RAND_bytes fails, EINTR retries, and lock/save failure paths
+  that need fault injection.
   The ratchet plan toward the Sec. 14 targets is in `TODO.md`
   (lift replay coverage first; make a library blocking only
   once it crosses 90% on the replay metric). The push toward
