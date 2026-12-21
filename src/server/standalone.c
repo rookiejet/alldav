@@ -127,6 +127,76 @@ static ssize_t conn_fill(int fd, char *buf, size_t cap, size_t *have) {
     return r;
 }
 
+/* Pull reader over the connection buffer (buf + socket) for the
+ * chunked-transfer decoder: cursor `pos` consumes buffered bytes,
+ * refills come from conn_fill. */
+typedef struct {
+    int fd;
+    char *buf;
+    size_t cap;
+    size_t buffered;
+    size_t pos;
+} sa_reader_t;
+
+/* Read one line (terminated by LF, optional CR stripped) into out,
+ * NUL-terminated. 1 ok, 0 EOF/error, -1 line too long. */
+static int sa_reader_line(sa_reader_t *r, char *out, size_t outcap) {
+    for (;;) {
+        if (r->pos < r->buffered) {
+            char *nl = memchr(r->buf + r->pos, '\n', r->buffered - r->pos);
+            if (nl) {
+                size_t linelen = (size_t)(nl - (r->buf + r->pos));
+                if (linelen > 0 && r->buf[r->pos + linelen - 1] == '\r')
+                    linelen--;
+                if (linelen >= outcap)
+                    return -1;
+                memcpy(out, r->buf + r->pos, linelen);
+                out[linelen] = '\0';
+                r->pos = (size_t)(nl - r->buf) + 1;
+                return 1;
+            }
+            if (r->buffered - r->pos + 1 >= outcap)
+                return -1; /* unterminated line past the cap */
+            /* compact and refill */
+            memmove(r->buf, r->buf + r->pos, r->buffered - r->pos);
+            r->buffered -= r->pos;
+            r->pos = 0;
+        }
+        if (conn_fill(r->fd, r->buf, r->cap, &r->buffered) <= 0)
+            return 0;
+    }
+}
+
+/* Append exactly n bytes to body. 1 ok, 0 EOF/error. */
+static int sa_reader_exact(sa_reader_t *r, ad_buf_t *body, size_t n) {
+    while (n > 0) {
+        if (r->pos >= r->buffered) {
+            r->pos = 0;
+            r->buffered = 0;
+            if (conn_fill(r->fd, r->buf, r->cap, &r->buffered) <= 0)
+                return 0;
+        }
+        size_t avail = r->buffered - r->pos;
+        size_t take = avail < n ? avail : n;
+        (void)ad_buf_append(body, r->buf + r->pos, take);
+        r->pos += take;
+        n -= take;
+    }
+    return 1;
+}
+
+/* Read one byte. 1 ok, 0 EOF/error. */
+static int sa_reader_getc(sa_reader_t *r, char *out) {
+    if (r->pos >= r->buffered) {
+        r->pos = 0;
+        r->buffered = 0;
+        if (conn_fill(r->fd, r->buf, r->cap, &r->buffered) <= 0)
+            return 0;
+    }
+    *out = r->buf[r->pos++];
+    return 1;
+}
+
 static int send_status_line(int fd, int status, const char *reason) {
     char line[256];
     int n = snprintf(line, sizeof(line), "HTTP/1.1 %d %s\r\n", status, reason);
@@ -387,6 +457,7 @@ static int handle_conn(int fd) {
 #endif
 
         long content_length = -1;
+        bool chunked_te = false;
         bool conn_close = strcmp(version, "HTTP/1.0") == 0;
         bool expect_continue = false;
         {
@@ -425,6 +496,18 @@ static int handle_conn(int fd) {
                 } else if (strcasecmp(line, "Expect") == 0 &&
                            strcasecmp(val, "100-continue") == 0) {
                     expect_continue = true;
+                } else if (strcasecmp(line, "Transfer-Encoding") == 0) {
+                    /* token match for "chunked" (comma/space bounded) */
+                    const char *p = val;
+                    while (*p) {
+                        while (*p == ' ' || *p == '\t' || *p == ',')
+                            p++;
+                        const char *tok = p;
+                        while (*p && *p != ',' && *p != ' ' && *p != '\t')
+                            p++;
+                        if ((size_t)(p - tok) == 7 && strncasecmp(tok, "chunked", 7) == 0)
+                            chunked_te = true;
+                    }
                 }
                 dav_request_set_header(&req, line, val);
             }
@@ -446,7 +529,7 @@ static int handle_conn(int fd) {
         }
 
         /* --- body: answer Expect before waiting for it --- */
-        if (expect_continue && content_length > 0) {
+        if (expect_continue && (content_length > 0 || chunked_te)) {
             static const char cont[] = "HTTP/1.1 100 Continue\r\n\r\n";
             if (send_all(fd, cont, sizeof(cont) - 1) != 0) {
                 free((void *)req.method);
@@ -456,50 +539,118 @@ static int handle_conn(int fd) {
         }
         ad_buf_t body;
         ad_buf_init(&body);
-        size_t want = content_length > 0 ? (size_t)content_length : 0;
-        /* bytes already buffered past the headers */
-        size_t avail = buffered - (size_t)hlen;
-        if (want > 0 && avail > 0) {
-            size_t take = avail < want ? avail : want;
-            (void)ad_buf_append(&body, buf + hlen, take);
-        }
-        while (body.len < want) {
-            char chunk[16384];
-            size_t w = want - body.len;
-            if (w > sizeof(chunk))
-                w = sizeof(chunk);
-            ssize_t r;
-            do {
-                r = recv(fd, chunk, w, 0);
-                if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && !g_stop &&
-                    (g_parent_pid == 0 || getppid() == g_parent_pid))
-                    continue; /* SO_RCVTIMEO tick while parent serves */
-            } while (r < 0 && errno == EINTR);
-            if (r <= 0)
-                break;
-            (void)ad_buf_append(&body, chunk, (size_t)r);
-        }
-        if (body.len < want) { /* peer vanished mid-body */
-            ad_buf_free(&body);
-            free((void *)req.method);
-            dav_request_free(&req);
-            goto done;
-        }
-        /* Leftover pipelined bytes: only what arrived inside buf beyond
-           this request's headers+body. Body bytes read straight from the
-           socket were never in buf, so they must not enter the arithmetic
-           (that underflow corrupted the heap under neon's send pattern). */
-        {
-            size_t from_buf = avail < want ? avail : want;
-            size_t leftover = avail - from_buf;
-            buffered = leftover;
-            if (leftover > 0)
-                memmove(buf, buf + (size_t)hlen + from_buf, leftover);
+        if (chunked_te) {
+            /* Transfer-Encoding: chunked overrides Content-Length.
+             * Decode chunk framing over the connection buffer;
+             * the cumulative body stays under MAX_BODY. */
+            sa_reader_t rdr;
+            rdr.fd = fd;
+            rdr.buf = buf;
+            rdr.cap = (size_t)CONN_BUF_MAX;
+            rdr.buffered = buffered;
+            rdr.pos = (size_t)hlen;
+            int chunked_status = 0; /* 0 ok, else adapter error status */
+            for (;;) {
+                char szline[64];
+                if (sa_reader_line(&rdr, szline, sizeof(szline)) != 1) {
+                    chunked_status = 400;
+                    break;
+                }
+                char *semi = strchr(szline, ';'); /* chunk extensions */
+                if (semi)
+                    *semi = '\0';
+                char *eptr = NULL;
+                unsigned long long csz = strtoull(szline, &eptr, 16);
+                if (eptr == szline || *eptr != '\0') {
+                    chunked_status = 400;
+                    break;
+                }
+                if (csz == 0) {
+                    /* trailers until the empty line */
+                    for (;;) {
+                        char tline[1024];
+                        if (sa_reader_line(&rdr, tline, sizeof(tline)) != 1) {
+                            chunked_status = 400;
+                            break;
+                        }
+                        if (tline[0] == '\0')
+                            break;
+                    }
+                    break;
+                }
+                if (csz > (16ull * 1024ull * 1024ull) - (unsigned long long)body.len) {
+                    chunked_status = 413;
+                    break;
+                }
+                if (sa_reader_exact(&rdr, &body, (size_t)csz) != 1) {
+                    chunked_status = 400;
+                    break;
+                }
+                char c1 = '\0', c2 = '\0';
+                if (sa_reader_getc(&rdr, &c1) != 1 || (c1 != '\r' && c1 != '\n') ||
+                    (c1 == '\r' && (sa_reader_getc(&rdr, &c2) != 1 || c2 != '\n'))) {
+                    chunked_status = 400;
+                    break;
+                }
+            }
+            if (chunked_status != 0) {
+                ad_buf_free(&body);
+                send_error_close(fd, chunked_status);
+                free((void *)req.method);
+                dav_request_free(&req);
+                ret = 0;
+                goto done;
+            }
+            /* pipelined leftovers stay in buf for the next request */
+            buffered = rdr.buffered - rdr.pos;
+            if (buffered > 0)
+                memmove(buf, buf + rdr.pos, buffered);
+        } else {
+            size_t want = content_length > 0 ? (size_t)content_length : 0;
+            /* bytes already buffered past the headers */
+            size_t avail = buffered - (size_t)hlen;
+            if (want > 0 && avail > 0) {
+                size_t take = avail < want ? avail : want;
+                (void)ad_buf_append(&body, buf + hlen, take);
+            }
+            while (body.len < want) {
+                char chunk[16384];
+                size_t w = want - body.len;
+                if (w > sizeof(chunk))
+                    w = sizeof(chunk);
+                ssize_t r;
+                do {
+                    r = recv(fd, chunk, w, 0);
+                    if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && !g_stop &&
+                        (g_parent_pid == 0 || getppid() == g_parent_pid))
+                        continue; /* SO_RCVTIMEO tick while parent serves */
+                } while (r < 0 && errno == EINTR);
+                if (r <= 0)
+                    break;
+                (void)ad_buf_append(&body, chunk, (size_t)r);
+            }
+            if (body.len < want) { /* peer vanished mid-body */
+                ad_buf_free(&body);
+                free((void *)req.method);
+                dav_request_free(&req);
+                goto done;
+            }
+            /* Leftover pipelined bytes: only what arrived inside buf beyond
+               this request's headers+body. Body bytes read straight from the
+               socket were never in buf, so they must not enter the arithmetic
+               (that underflow corrupted the heap under neon's send pattern). */
+            {
+                size_t from_buf = avail < want ? avail : want;
+                size_t leftover = avail - from_buf;
+                buffered = leftover;
+                if (leftover > 0)
+                    memmove(buf, buf + (size_t)hlen + from_buf, leftover);
+            }
         }
 
         req.body = body.data;
         req.body_len = body.len;
-        req.has_body = content_length > 0;
+        req.has_body = chunked_te || content_length > 0;
         dav_response_t resp;
         dav_response_init(&resp);
         char auth_user[256];

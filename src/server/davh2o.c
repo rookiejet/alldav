@@ -707,8 +707,8 @@ static void note_request(const char *peer, const char *method, char *path, int s
     log_sanitise(usrbuf);
     fprintf(g_h2o->log_fp,
             "%s peer=%s method=%s path=%s status=%d bytes=%llu auth=%s principal=%s\n", ts, pbuf,
-            method[0] ? method : "-", path[0] ? path : "-", status, (unsigned long long)bytes, auth,
-            usrbuf);
+            (method && method[0]) ? method : "-", (path && path[0]) ? path : "-", status,
+            (unsigned long long)bytes, auth, usrbuf);
     fflush(g_h2o->log_fp);
     pthread_mutex_unlock(&g_h2o->log_mu);
 }
@@ -1661,6 +1661,10 @@ typedef struct {
     char path[512];
     uint64_t total;
     bool failed;
+    /* true: hand the spool fd to the core (streamed PUT).
+     * false: materialize the spool into a memory body at finish
+     * and take the buffered submit tail with identical semantics. */
+    bool stream_fd;
     /* classification state carried from dav_on_req to spool_finish */
     dav_request_t dreq;
     char *public_path; /* unstripped public path (norm), or NULL */
@@ -1747,6 +1751,78 @@ static int spool_finish(dav_spool_t *sp) {
         install_response(req, &resp, -1, sp->peer, sp->method, sp->logpath,
                          auth_enabled() ? "fail" : "none", NULL);
         return 0;
+    }
+    if (!sp->stream_fd) {
+        /* Materialize: read the spool back (already cap-checked
+         * above) into the owned memory body the buffered tail
+         * expects, then submit exactly like a completed-entity
+         * request. Pool dispose frees the leftovers on the
+         * early-out paths below. */
+        char *copy = NULL;
+        if (sp->total > 0) {
+            copy = malloc((size_t)sp->total);
+            if (!copy) {
+                req->res.status = 500;
+                req->res.reason = "Internal Server Error";
+                h2o_send_inline(req, "", 0);
+                note_request(sp->peer, sp->method, sp->logpath, 500, 0, "none", NULL);
+                return 0;
+            }
+            size_t off = 0;
+            bool bad = false;
+            while (off < (size_t)sp->total) {
+                ssize_t r = pread(sp->fd, copy + off, (size_t)sp->total - off, (off_t)off);
+                if (r < 0) {
+                    if (errno == EINTR)
+                        continue;
+                    bad = true;
+                    break;
+                }
+                if (r == 0) {
+                    bad = true;
+                    break;
+                }
+                off += (size_t)r;
+            }
+            if (bad) {
+                free(copy);
+                req->res.status = 500;
+                req->res.reason = "Internal Server Error";
+                h2o_send_inline(req, "", 0);
+                note_request(sp->peer, sp->method, sp->logpath, 500, 0, "none", NULL);
+                return 0;
+            }
+        }
+        spool_close_unlink(sp);
+        sp->path[0] = '\0';
+        sp->body_copy = copy;
+        sp->dreq.body = copy;
+        sp->dreq.body_len = (size_t)sp->total;
+        sp->dreq.has_body = sp->total > 0;
+        sp->dreq.body_fd = -1;
+        /* Cheap rate-limit gate, for parity with the buffered
+         * tail (streamed PUTs had their gate at spool entry). */
+        if (auth_enabled()) {
+            char cand[256];
+            cand[0] = '\0';
+            basic_user_of(&sp->dreq, cand, sizeof(cand));
+            long ra_secs = 0;
+            if (rl_limited(sp->peer, cand, &ra_secs)) {
+                davh2o_logf(DAVLOG_WARN, "auth rate limited peer=%s user=%s retry_after=%ld",
+                            sp->peer, cand[0] ? cand : "-", ra_secs);
+                dav_response_t resp;
+                dav_response_init(&resp);
+                char ra[32];
+                snprintf(ra, sizeof(ra), "%ld", ra_secs);
+                resp.status = 429;
+                dav_response_set_header(&resp, "Retry-After", ra);
+                dav_response_set_header(&resp, "WWW-Authenticate", "Basic realm=\"alldav\"");
+                atomic_fetch_add_explicit(&g_h2o->n_rate_limited, 1, memory_order_relaxed);
+                install_response(req, &resp, -1, sp->peer, sp->method, sp->logpath, "fail", NULL);
+                return 0;
+            }
+        }
+        return spool_submit(sp);
     }
     sp->dreq.body = NULL;
     sp->dreq.body_len = (size_t)sp->total;
@@ -1993,22 +2069,24 @@ static int dav_on_req(h2o_handler_t *self, h2o_req_t *req) {
         if (hv)
             dav_request_set_header(&dreq, "Host", hv);
     }
-    /* Streaming decision (DESIGN Sec. 4): PUTs under the handoff
-     * spool to a temp file instead of RAM. Requires the protocol
-     * layer to have dispatched early (req->proceed_req set, body
-     * incomplete); the completed-entity case takes the buffered
-     * path below. CalDAV/CardDAV PUTs and Nextcloud routes keep
-     * the buffered path - their dispatch inspects the body. */
-    bool want_stream =
-        req->proceed_req != NULL && strcmp(req_method, "PUT") == 0 &&
-#ifdef ALLDAV_HAVE_LIBCRYPTO
-        !(g_h2o->nextcloud_enabled && dav_nextcloud_is_request(&g_h2o->nc_options, &dreq)) &&
-#endif
-        !(g_h2o->store->caps & (DAV_CAP_CALDAV | DAV_CAP_CARDDAV));
-    if (want_stream) {
+    /* Early dispatch (req->proceed_req set): h2o invoked us with
+     * the entity still incomplete - req->entity holds only the
+     * first fragment and the rest arrives via write_req callbacks
+     * as we pull with proceed_req. The buffered path below must
+     * never run in this state: it would store the fragment as if
+     * it were the whole body. So every early-dispatched request
+     * spool-accumulates its full body first. At finish, plain
+     * PUTs hand the spool fd to the core (DESIGN Sec. 4 streaming,
+     * no RAM copy); everything else (other methods, Nextcloud
+     * routes, CalDAV/CardDAV stores - dispatch inspects those
+     * bodies) materializes the spool into a memory body and takes
+     * the buffered tail with identical semantics. Completed-entity
+     * requests (proceed_req NULL) skip spooling entirely. */
+    if (req->proceed_req != NULL) {
+        bool is_put = req_method && strcmp(req_method, "PUT") == 0;
         /* Rate-limit gate first (cheap, no body needed): a
-         * limited client never gets its upload spooled. */
-        if (auth_enabled()) {
+         * limited PUT client never gets its upload spooled. */
+        if (auth_enabled() && is_put) {
             char cand[256];
             cand[0] = '\0';
             basic_user_of(&dreq, cand, sizeof(cand));
@@ -2042,6 +2120,15 @@ static int dav_on_req(h2o_handler_t *self, h2o_req_t *req) {
         snprintf(sp->logpath, sizeof(sp->logpath), "%s", norm);
         sp->loopw = tls_worker;
         sp->handoff = g_h2o->njob_workers > 0 && sp->loopw && !sp->loopw->queue_failed;
+        /* Streamed-fd representation only where the core consumes
+         * a body_fd identically to a memory body: plain PUTs on
+         * stores without scheduling collections. */
+        sp->stream_fd = is_put &&
+#ifdef ALLDAV_HAVE_LIBCRYPTO
+                        !(g_h2o->nextcloud_enabled &&
+                          dav_nextcloud_is_request(&g_h2o->nc_options, &sp->dreq)) &&
+#endif
+                        !(g_h2o->store->caps & (DAV_CAP_CALDAV | DAV_CAP_CARDDAV));
         /* spool temp file (unlinked at job free / dispose). The
            spool lives under the store root when known: /tmp may
            be a small tmpfs, which would cap real uploads far
