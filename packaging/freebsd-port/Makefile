@@ -30,7 +30,10 @@ LICENSE_FILE=	${WRKSRC}/LICENSE
 # Runtime dependencies mirror the CMake feature probes exactly:
 # libical (CalDAV/CardDAV), OpenLDAP (auth backend), libargon2
 # (app-password backend). OpenSSL comes from base (libssl.so.35
-# on FreeBSD 15); the ssl USES module is intentionally not used:
+# on FreeBSD 15) only, enforced by ALLDAV_OPENSSL_BASE_ONLY in
+# CMAKE_ARGS below: the configure fails if a ports OpenSSL under
+# /usr/local wins the find, so the package never depends on
+# pkg openssl. The ssl USES module is intentionally not used:
 # it resolves only the ports-tree provider names (openssl30/31)
 # and rejects the base provider this package is built against.
 LIB_DEPENDS=	libical.so:devel/libical \
@@ -53,7 +56,8 @@ BUILD_WRKSRC=	${WRKDIR}/.build
 CMAKE_ARGS=	-DALLDAV_USE_H2O=ON \
 		-DALLDAV_BUILD_TESTS=OFF \
 		-DALLDAV_BUILD_FUZZ=OFF \
-		-DALLDAV_WERROR=OFF
+		-DALLDAV_WERROR=OFF \
+		-DALLDAV_OPENSSL_BASE_ONLY=ON
 
 OPTIONS_DEFINE=	NEXTCLOUD
 OPTIONS_DEFAULT=	NEXTCLOUD

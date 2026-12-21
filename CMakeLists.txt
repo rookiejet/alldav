@@ -14,6 +14,14 @@ option(ALLDAV_BUILD_FUZZ "Build fuzz harnesses (requires Clang libFuzzer)" OFF)
 option(ALLDAV_WERROR "Treat warnings as errors" OFF)
 option(ALLDAV_SANITIZE "Enable ASan+UBSan" OFF)
 option(ALLDAV_USE_H2O "Build with vendored h2o (deps/h2o)" OFF)
+# FreeBSD deployments link the base-system OpenSSL only (libssl.so.35
+# from /usr/lib): forcing OPENSSL_ROOT_DIR=/usr before the first
+# find_package steers every consumer (ours, vendored h2o, picotls)
+# to the base headers/libraries, and the configure-time check below
+# fails the build if a ports OpenSSL under /usr/local still won.
+# The FreeBSD port turns this ON; the redstar jail build uses it too
+# so the jail needs no pkg openssl.
+option(ALLDAV_OPENSSL_BASE_ONLY "FreeBSD: link only the base-system OpenSSL under /usr (never ports /usr/local)" OFF)
 
 # Strict warnings and sanitizers apply to OUR targets only (per-target
 # below): vendored deps/h2o keeps its own flag set, so -Werror never
@@ -223,6 +231,34 @@ endif()
 target_include_directories(davcore PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
 target_link_libraries(davcore PUBLIC alldav-util davxml vdir lockdav)
 alldav_harden(davcore)
+
+# ---- OpenSSL resolution (every consumer shares this find) ----
+# Must run before any other find_package(OpenSSL): vendored h2o and
+# picotls do their own finds later and reuse these cached results.
+if(ALLDAV_OPENSSL_BASE_ONLY)
+  if(NOT CMAKE_SYSTEM_NAME STREQUAL "FreeBSD")
+    message(FATAL_ERROR "ALLDAV_OPENSSL_BASE_ONLY is FreeBSD-only (base OpenSSL under /usr); configure without it on this platform")
+  endif()
+  set(OPENSSL_ROOT_DIR "/usr" CACHE PATH "OpenSSL root (forced by ALLDAV_OPENSSL_BASE_ONLY)" FORCE)
+endif()
+find_package(OpenSSL QUIET)
+if(ALLDAV_OPENSSL_BASE_ONLY AND OpenSSL_FOUND)
+  foreach(_ssl_check_var OPENSSL_INCLUDE_DIR OPENSSL_SSL_LIBRARY OPENSSL_CRYPTO_LIBRARY)
+    set(_ssl_path "${${_ssl_check_var}}")
+    if(_ssl_path AND _ssl_path MATCHES "^/usr/local/")
+      message(FATAL_ERROR "ALLDAV_OPENSSL_BASE_ONLY: ${_ssl_check_var}=${_ssl_path} is under /usr/local (ports OpenSSL); refusing to link it - expected the base-system OpenSSL under /usr")
+    endif()
+  endforeach()
+  foreach(_ssl_target OpenSSL::SSL OpenSSL::Crypto)
+    if(TARGET ${_ssl_target})
+      get_target_property(_ssl_loc ${_ssl_target} IMPORTED_LOCATION)
+      if(_ssl_loc AND _ssl_loc MATCHES "^/usr/local/")
+        message(FATAL_ERROR "ALLDAV_OPENSSL_BASE_ONLY: ${_ssl_target} resolves to ${_ssl_loc} under /usr/local (ports OpenSSL); refusing to link it - expected the base-system OpenSSL under /usr")
+      endif()
+    endif()
+  endforeach()
+  message(STATUS "OpenSSL base-only: ${OPENSSL_SSL_LIBRARY} / ${OPENSSL_CRYPTO_LIBRARY} (${OPENSSL_VERSION})")
+endif()
 
 # ---- libdavauth app-password backend (needs libargon2) ----
 # Argon2id credential store (DESIGN Sec. 11.1). Optional like
