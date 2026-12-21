@@ -466,8 +466,8 @@ def run_adapter(label, binary, port, workdir):
         except (ValueError, UnicodeDecodeError):
             caps = {}
         ocs = caps.get("ocs", {})
-        check(ocs.get("meta", {}).get("statuscode") == 100,
-              f"{p} caps meta statuscode 100 (got {ocs.get('meta')!r})")
+        check(ocs.get("meta", {}).get("statuscode") == 200,
+              f"{p} caps meta statuscode 200 on v2 (got {ocs.get('meta')!r})")
         data = ocs.get("data", {})
         dav_caps = data.get("capabilities", {}).get("dav", {})
         check(dav_caps.get("chunking") == "1.0",
@@ -493,6 +493,23 @@ def run_adapter(label, binary, port, workdir):
         udata = userdoc.get("ocs", {}).get("data", {})
         check(udata.get("id") == USER, f"{p} cloud/user id == {USER} (got {udata!r})")
         check(udata.get("displayname") == USER, f"{p} cloud/user displayname == {USER}")
+        # v1 meta keeps the legacy 100; v2 mirrors the HTTP status.
+        # The iOS client gates login on v2 meta.statuscode == 200,
+        # so this distinction is what broke iOS logins before.
+        check(userdoc.get("ocs", {}).get("meta", {}).get("statuscode") == 100,
+              f"{p} cloud/user v1 meta statuscode 100")
+        st, hd2, body = req(port, "GET", "/ocs/v2.php/cloud/user",
+                            headers={"OCS-APIRequest": "true",
+                                     "Accept": "application/json"})
+        check(st == 200, f"{p} cloud/user v2 JSON -> 200 (got {st})")
+        try:
+            userdoc2 = json.loads(body.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            userdoc2 = {}
+        check(userdoc2.get("ocs", {}).get("meta", {}).get("statuscode") == 200,
+              f"{p} cloud/user v2 meta statuscode 200")
+        check(userdoc2.get("ocs", {}).get("data", {}).get("id") == USER,
+              f"{p} cloud/user v2 id == {USER}")
         st, hd2, body = req(port, "GET", "/ocs/v1.php/cloud/user",
                             headers={"OCS-APIRequest": "true"})
         text = body.decode("utf-8", "replace")

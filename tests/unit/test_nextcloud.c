@@ -3744,7 +3744,9 @@ int main(void) {
             static const char *const caph[] = {"OCS-APIRequest: true", "Accept: application/json"};
             CHECK(nc_req("GET", "/ocs/v2.php/cloud/capabilities", NULL, caph, 2, &resp) == DAV_OK);
             CHECK(resp.status == 200);
-            CHECK(contains(&resp, "\"statuscode\":100"));
+            /* v2 mirrors the HTTP status in meta (100 is v1-only):
+             * strict clients (iOS) reject 100 here */
+            CHECK(contains(&resp, "\"statuscode\":200"));
             CHECK(contains(&resp, "\"major\":33"));
             CHECK(contains(&resp, "\"string\":\"33.0.0\""));
             CHECK(contains(&resp, "\"edition\":\"alldav\""));
@@ -3758,9 +3760,10 @@ int main(void) {
             CHECK(hdr(&resp, "Content-Type") != NULL &&
                   strstr(hdr(&resp, "Content-Type"), "application/json") != NULL);
             dav_response_free(&resp);
-            /* v1 answers identically */
+            /* v1 answers identically, except the meta code: 100 */
             CHECK(nc_req("GET", "/ocs/v1.php/cloud/capabilities", NULL, caph, 2, &resp) == DAV_OK);
             CHECK(resp.status == 200);
+            CHECK(contains(&resp, "\"statuscode\":100"));
             CHECK(contains(&resp, "\"bulkupload\":\"1.0\""));
             dav_response_free(&resp);
         }
@@ -3783,11 +3786,16 @@ int main(void) {
             CHECK(contains(&resp, "<productname>alldav</productname>"));
             dav_response_free(&resp);
         }
-        /* OCS gate: no OCS-APIRequest header -> 412 + error envelope */
+        /* OCS gate: no OCS-APIRequest header -> 412 + error envelope;
+         * the meta code mirrors the HTTP status on v2, 998 on v1 */
         CHECK(nc_req("GET", "/ocs/v2.php/cloud/capabilities", NULL, NULL, 0, &resp) == DAV_OK);
         CHECK(resp.status == 412);
-        CHECK(contains(&resp, "\"statuscode\":998"));
+        CHECK(contains(&resp, "\"statuscode\":412"));
         CHECK(contains(&resp, "CSRF check failed"));
+        dav_response_free(&resp);
+        CHECK(nc_req("GET", "/ocs/v1.php/cloud/capabilities", NULL, NULL, 0, &resp) == DAV_OK);
+        CHECK(resp.status == 412);
+        CHECK(contains(&resp, "\"statuscode\":998"));
         dav_response_free(&resp);
         {
             static const char *const badh[] = {"OCS-APIRequest: false"};
@@ -3808,8 +3816,16 @@ int main(void) {
             CHECK(contains(&resp, "\"id\":\"alice\""));
             CHECK(contains(&resp, "\"displayname\":\"alice\""));
             dav_response_free(&resp);
+            /* v2 JSON: the shape the iOS client parses; its
+             * user-profile parser requires meta.statuscode 200 */
+            CHECK(nc_req("GET", "/ocs/v2.php/cloud/user", NULL, uj, 2, &resp) == DAV_OK);
+            CHECK(resp.status == 200);
+            CHECK(contains(&resp, "\"statuscode\":200"));
+            CHECK(contains(&resp, "\"id\":\"alice\""));
+            dav_response_free(&resp);
             CHECK(nc_req("GET", "/ocs/v2.php/cloud/user", NULL, ux, 1, &resp) == DAV_OK);
             CHECK(resp.status == 200);
+            CHECK(contains(&resp, "<statuscode>200</statuscode>"));
             CHECK(contains(&resp, "<id>alice</id>"));
             CHECK(contains(&resp, "<displayname>alice</displayname>"));
             dav_response_free(&resp);
@@ -6673,7 +6689,8 @@ int main(void) {
         dav_response_init(&pr);
         CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
         CHECK(pr.status == 412);
-        CHECK(contains(&pr, "998"));
+        /* v2 meta mirrors the HTTP status (998 is v1-only) */
+        CHECK(contains(&pr, "<statuscode>412</statuscode>"));
         dav_response_free(&pr);
         dav_request_free(&q);
         /* list (empty: store-API link revoked, expired one hidden) */
@@ -6684,7 +6701,8 @@ int main(void) {
         dav_response_init(&pr);
         CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
         CHECK(pr.status == 200);
-        CHECK(contains(&pr, "<statuscode>100</statuscode>"));
+        /* shares ride the v2 endpoint here: meta mirrors HTTP */
+        CHECK(contains(&pr, "<statuscode>200</statuscode>"));
         dav_response_free(&pr);
         dav_request_free(&q);
         /* POST parameter validation: wrong type / no path / bad
@@ -8266,7 +8284,7 @@ int main(void) {
         /* ---- shares format/error arms ---- */
         {
             /* CSRF gate without the header, JSON flavour: 412 with
-             * the JSON 998 envelope */
+             * the JSON envelope (meta mirrors HTTP on v2) */
             dav_request_init(&q);
             q.method = M;
             q.path = strdup(shares);
@@ -8274,7 +8292,7 @@ int main(void) {
             dav_response_init(&pr);
             CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
             CHECK(pr.status == 412);
-            CHECK(contains(&pr, "\"statuscode\":998"));
+            CHECK(contains(&pr, "\"statuscode\":412"));
             CHECK(contains(&pr, "CSRF check failed"));
             dav_response_free(&pr);
             dav_request_free(&q);

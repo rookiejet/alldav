@@ -378,7 +378,11 @@ list (gate exclusions included, since they are also targets).
   (`tests/interop/nextcloudcmd_smoke.sh`); that run added the
   `/ocs/v1.php/cloud/user` identity endpoint clients fetch
   after login and pinned the `OC-Checksum` header casing to
-  the client's upper-case algorithm constants.
+  the client's upper-case algorithm constants. **OCS meta
+  statuscode corrected 2026-12-21**: v2 envelopes now mirror
+  the HTTP status in `meta.statuscode` (v1 keeps `100`, CSRF
+  `998` v1-only); the iOS app requires `200` on its v2
+  cloud/user call and aborted login when handed `100`.
 - **Well-known discovery paths (CalDAV/CardDAV).** The
   Nextcloud clients the server is deployed for look for
   `/.well-known/caldav` and `/.well-known/carddav` (and

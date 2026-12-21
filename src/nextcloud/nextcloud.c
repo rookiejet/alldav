@@ -1037,7 +1037,19 @@ typedef struct {
     char pub_upload_id[128];         /* pub-uploads route: session id segment */
     char share_id[65];               /* shares route: link id segment ("" on the collection) */
     char login_token[129];           /* login-flow route: login-token segment ("" on init/poll) */
+    bool ocs_v2;                     /* OCS routes: true for /ocs/v2.php spellings */
 } nc_route_info_t;
+
+/* OCS meta statuscode for a successful response, by API version:
+ * v1 answers 100 ("In v1 all OK is 100"), v2 mirrors the HTTP
+ * status. Clients gate on this (NextcloudKit's user-profile
+ * parser requires meta.statuscode == 200 on the v2 endpoint it
+ * calls), so the distinction is load-bearing, not cosmetic. */
+static int nc_ocs_ok_code(const nc_route_info_t *ri) { return ri && ri->ocs_v2 ? 200 : 100; }
+
+/* OCS meta statuscode for the CSRF-gate rejection (HTTP 412):
+ * v2 mirrors the HTTP status, v1 keeps the legacy 998. */
+static int nc_ocs_csrf_code(const nc_route_info_t *ri) { return ri && ri->ocs_v2 ? 412 : 998; }
 
 /* Effective discovery root ("" = server root). Explicit
  * opt->root wins; otherwise it is derived from the DAV mount:
@@ -1083,15 +1095,16 @@ static nc_route_t nc_discovery_match(const char *root, const char *path, nc_rout
     static const struct {
         const char *suffix;
         nc_route_t route;
+        bool ocs_v2;
     } ep[] = {
-        {"/.well-known/nextcloud", NC_ROUTE_DISC_WELLKNOWN},
-        {"/status.php", NC_ROUTE_DISC_STATUS},
-        {"/ocs/v1.php/cloud/capabilities", NC_ROUTE_DISC_CAPS},
-        {"/ocs/v2.php/cloud/capabilities", NC_ROUTE_DISC_CAPS},
-        {"/ocs/v1.php/cloud/user", NC_ROUTE_DISC_USER},
-        {"/ocs/v2.php/cloud/user", NC_ROUTE_DISC_USER},
-        {"/ocs/v2.php/apps/files_sharing/api/v1/shares", NC_ROUTE_SHARES},
-        {"/ocs/v1.php/apps/files_sharing/api/v1/shares", NC_ROUTE_SHARES},
+        {"/.well-known/nextcloud", NC_ROUTE_DISC_WELLKNOWN, false},
+        {"/status.php", NC_ROUTE_DISC_STATUS, false},
+        {"/ocs/v1.php/cloud/capabilities", NC_ROUTE_DISC_CAPS, false},
+        {"/ocs/v2.php/cloud/capabilities", NC_ROUTE_DISC_CAPS, true},
+        {"/ocs/v1.php/cloud/user", NC_ROUTE_DISC_USER, false},
+        {"/ocs/v2.php/cloud/user", NC_ROUTE_DISC_USER, true},
+        {"/ocs/v2.php/apps/files_sharing/api/v1/shares", NC_ROUTE_SHARES, true},
+        {"/ocs/v1.php/apps/files_sharing/api/v1/shares", NC_ROUTE_SHARES, false},
     };
     size_t rl = strlen(root);
     if (strncmp(path, root, rl) != 0 || path[rl] != '/')
@@ -1102,6 +1115,7 @@ static nc_route_t nc_discovery_match(const char *root, const char *path, nc_rout
             continue;
         snprintf(ri->mount, sizeof(ri->mount), "%s", path);
         ri->route = ep[i].route;
+        ri->ocs_v2 = ep[i].ocs_v2;
         return ep[i].route;
     }
     return NC_ROUTE_NONE;
@@ -1175,10 +1189,12 @@ static nc_route_t nc_public_root_match(const char *root, const char *path, nc_ro
     static const char spfx[] = "/ocs/v2.php/apps/files_sharing/api/v1/shares/";
     static const char spfx1[] = "/ocs/v1.php/apps/files_sharing/api/v1/shares/";
     const char *sp = NULL;
-    if (strncmp(prest, spfx, sizeof(spfx) - 1) == 0)
+    if (strncmp(prest, spfx, sizeof(spfx) - 1) == 0) {
         sp = prest + sizeof(spfx) - 1;
-    else if (strncmp(prest, spfx1, sizeof(spfx1) - 1) == 0)
+        ri->ocs_v2 = true;
+    } else if (strncmp(prest, spfx1, sizeof(spfx1) - 1) == 0) {
         sp = prest + sizeof(spfx1) - 1;
+    }
     if (sp) {
         char sid[65];
         nc_first_segment(sp, sid, sizeof(sid));
@@ -3950,10 +3966,12 @@ static void nc_discovery_status_body(ad_buf_t *b, const dav_nextcloud_options_t 
  * the public-links handlers below. */
 static const char *nc_public_dir(const dav_nextcloud_options_t *options);
 
-static void nc_discovery_caps_body(ad_buf_t *b, const dav_nextcloud_options_t *opt) {
+static void nc_discovery_caps_body(ad_buf_t *b, const dav_nextcloud_options_t *opt, int ok_code) {
     char num[32];
-    (void)ad_buf_append_str(b, "{\"ocs\":{\"meta\":{\"status\":\"ok\",\"statuscode\":100,"
-                               "\"message\":\"OK\"},\"data\":{");
+    (void)ad_buf_append_str(b, "{\"ocs\":{\"meta\":{\"status\":\"ok\",\"statuscode\":");
+    snprintf(num, sizeof(num), "%d", ok_code);
+    (void)ad_buf_append_str(b, num);
+    (void)ad_buf_append_str(b, ",\"message\":\"OK\"},\"data\":{");
     nc_json_obj_open(b, "version", true);
     snprintf(num, sizeof(num), "%d", DAV_NC_PROTOCOL_MAJOR);
     nc_json_field(b, "major", num, true);
@@ -4044,9 +4062,10 @@ static void nc_xml_num(ad_buf_t *b, const char *tag, long value) {
 /* XML form of the capabilities document (the OCS default when the
  * client does not ask for JSON). Same key set as the JSON form;
  * booleans render "true"/"false". */
-static void nc_discovery_caps_xml(ad_buf_t *b, const dav_nextcloud_options_t *opt) {
-    (void)ad_buf_append_str(b, "<?xml version=\"1.0\"?><ocs><meta><status>ok</status>"
-                               "<statuscode>100</statuscode><message>OK</message>"
+static void nc_discovery_caps_xml(ad_buf_t *b, const dav_nextcloud_options_t *opt, int ok_code) {
+    (void)ad_buf_append_str(b, "<?xml version=\"1.0\"?><ocs><meta><status>ok</status>");
+    nc_xml_num(b, "statuscode", ok_code);
+    (void)ad_buf_append_str(b, "<message>OK</message>"
                                "<totalitems></totalitems><itemsperpage></itemsperpage></meta>"
                                "<data><version>");
     nc_xml_num(b, "major", DAV_NC_PROTOCOL_MAJOR);
@@ -4172,12 +4191,15 @@ static dav_err_t nc_handle_discovery(const dav_request_t *req, nc_route_info_t *
         else if (req->principal && req->principal[0])
             caller = req->principal;
         if (!ocs || strcasecmp(ocs, "true") != 0) {
+            char code[32];
+            snprintf(code, sizeof(code), "%d", nc_ocs_csrf_code(ri));
             resp->status = 412;
             dav_response_set_header(resp, "Content-Type", "application/json; charset=utf-8");
-            (void)ad_buf_append_str(&resp->body,
-                                    "{\"ocs\":{\"meta\":{\"status\":\"error\","
-                                    "\"statuscode\":998,\"message\":\"CSRF check failed\"},"
-                                    "\"data\":[]}}");
+            (void)ad_buf_append_str(&resp->body, "{\"ocs\":{\"meta\":{\"status\":\"error\","
+                                                 "\"statuscode\":");
+            (void)ad_buf_append_str(&resp->body, code);
+            (void)ad_buf_append_str(&resp->body, ",\"message\":\"CSRF check failed\"},"
+                                                 "\"data\":[]}}");
             return DAV_OK;
         }
         if (!caller) {
@@ -4192,10 +4214,13 @@ static dav_err_t nc_handle_discovery(const dav_request_t *req, nc_route_info_t *
         }
         resp->status = 200;
         if (nc_request_wants_json(req)) {
+            char code[32];
+            snprintf(code, sizeof(code), "%d", nc_ocs_ok_code(ri));
             dav_response_set_header(resp, "Content-Type", "application/json; charset=utf-8");
-            (void)ad_buf_append_str(&resp->body,
-                                    "{\"ocs\":{\"meta\":{\"status\":\"ok\","
-                                    "\"statuscode\":100,\"message\":\"OK\"},\"data\":{\"id\":\"");
+            (void)ad_buf_append_str(&resp->body, "{\"ocs\":{\"meta\":{\"status\":\"ok\","
+                                                 "\"statuscode\":");
+            (void)ad_buf_append_str(&resp->body, code);
+            (void)ad_buf_append_str(&resp->body, ",\"message\":\"OK\"},\"data\":{\"id\":\"");
             (void)nc_json_escape(&resp->body, caller);
             (void)ad_buf_append_str(&resp->body, "\",\"displayname\":\"");
             (void)nc_json_escape(&resp->body, caller);
@@ -4203,11 +4228,11 @@ static dav_err_t nc_handle_discovery(const dav_request_t *req, nc_route_info_t *
             (void)ad_buf_append_str(&resp->body, "\"}}}");
         } else {
             dav_response_set_header(resp, "Content-Type", "application/xml; charset=utf-8");
-            (void)ad_buf_append_str(&resp->body,
-                                    "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
-                                    "<ocs><meta><status>ok</status><statuscode>100</statuscode>"
-                                    "<message>OK</message><totalitems></totalitems>"
-                                    "<itemsperpage></itemsperpage></meta><data><id>");
+            (void)ad_buf_append_str(&resp->body, "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+                                                 "<ocs><meta><status>ok</status>");
+            nc_xml_num(&resp->body, "statuscode", nc_ocs_ok_code(ri));
+            (void)ad_buf_append_str(&resp->body, "<message>OK</message><totalitems></totalitems>"
+                                                 "<itemsperpage></itemsperpage></meta><data><id>");
             (void)nc_xml_text_append(&resp->body, caller);
             (void)ad_buf_append_str(&resp->body, "</id><displayname>");
             (void)nc_xml_text_append(&resp->body, caller);
@@ -4222,22 +4247,25 @@ static dav_err_t nc_handle_discovery(const dav_request_t *req, nc_route_info_t *
         {
             const char *ocs = dav_request_header(req, "OCS-APIRequest");
             if (!ocs || strcasecmp(ocs, "true") != 0) {
+                char code[32];
+                snprintf(code, sizeof(code), "%d", nc_ocs_csrf_code(ri));
                 resp->status = 412;
                 dav_response_set_header(resp, "Content-Type", "application/json; charset=utf-8");
-                (void)ad_buf_append_str(&resp->body,
-                                        "{\"ocs\":{\"meta\":{\"status\":\"error\","
-                                        "\"statuscode\":998,\"message\":\"CSRF check failed\"},"
-                                        "\"data\":[]}}");
+                (void)ad_buf_append_str(&resp->body, "{\"ocs\":{\"meta\":{\"status\":\"error\","
+                                                     "\"statuscode\":");
+                (void)ad_buf_append_str(&resp->body, code);
+                (void)ad_buf_append_str(&resp->body, ",\"message\":\"CSRF check failed\"},"
+                                                     "\"data\":[]}}");
                 return DAV_OK;
             }
         }
         resp->status = 200;
         if (nc_request_wants_json(req)) {
             dav_response_set_header(resp, "Content-Type", "application/json; charset=utf-8");
-            nc_discovery_caps_body(&resp->body, options);
+            nc_discovery_caps_body(&resp->body, options, nc_ocs_ok_code(ri));
         } else {
             dav_response_set_header(resp, "Content-Type", "application/xml; charset=utf-8");
-            nc_discovery_caps_xml(&resp->body, options);
+            nc_discovery_caps_xml(&resp->body, options, nc_ocs_ok_code(ri));
         }
         return DAV_OK;
     default:
@@ -7141,7 +7169,8 @@ static dav_err_t nc_handle_pub_bulk(dav_store_t *store, const dav_nextcloud_opti
 
 /* ---- OCS sharing (public links only) ---- */
 
-static bool nc_ocs_gate(const dav_request_t *req, dav_response_t *resp, bool json) {
+static bool nc_ocs_gate(const dav_request_t *req, dav_response_t *resp, bool json,
+                        const nc_route_info_t *ri) {
     const char *ocs = dav_request_header(req, "OCS-APIRequest");
     if (ocs && strcasecmp(ocs, "true") == 0)
         return true;
@@ -7149,16 +7178,23 @@ static bool nc_ocs_gate(const dav_request_t *req, dav_response_t *resp, bool jso
     dav_response_set_header(resp, "Content-Type",
                             json ? "application/json; charset=utf-8"
                                  : "application/xml; charset=utf-8");
-    if (json)
+    if (json) {
+        char code[32];
+        snprintf(code, sizeof(code), "%d", nc_ocs_csrf_code(ri));
         (void)ad_buf_append_str(&resp->body,
-                                "{\"ocs\":{\"meta\":{\"status\":\"error\",\"statuscode\":998,"
-                                "\"message\":\"CSRF check failed\"},\"data\":[]}}");
-    else
+                                "{\"ocs\":{\"meta\":{\"status\":\"error\",\"statuscode\":");
+        (void)ad_buf_append_str(&resp->body, code);
+        (void)ad_buf_append_str(&resp->body, ",\"message\":\"CSRF check failed\"},\"data\":[]}}");
+    } else {
         (void)ad_buf_append_str(
             &resp->body,
-            "<?xml version=\"1.0\" encoding=\"utf-8\"?><ocs><meta><status>error</status>"
-            "<statuscode>998</statuscode><message>CSRF check failed</message>"
-            "<totalitems></totalitems><itemsperpage></itemsperpage></meta><data/></ocs>");
+            "<?xml version=\"1.0\" encoding=\"utf-8\"?><ocs><meta><status>error</status>");
+        nc_xml_num(&resp->body, "statuscode", nc_ocs_csrf_code(ri));
+        (void)ad_buf_append_str(&resp->body,
+                                "<message>CSRF check failed</message>"
+                                "<totalitems></totalitems><itemsperpage></itemsperpage></meta>"
+                                "<data/></ocs>");
+    }
     return false;
 }
 
@@ -7656,8 +7692,12 @@ static void nc_ocs_close(ad_buf_t *b, bool json) {
     (void)ad_buf_append_str(b, json ? "}}" : "</data></ocs>");
 }
 
-static void nc_ocs_error(dav_response_t *resp, bool json, int status, int code,
-                         const char *message) {
+/* Error envelope. The meta statuscode is the HTTP status on
+ * both API versions (v1 getOCSStatus passes non-200 codes
+ * through, v2 mirrors the HTTP status), so status is the only
+ * code needed. */
+static void nc_ocs_error(dav_response_t *resp, bool json, int status, const char *message) {
+    int code = status;
     resp->status = status;
     dav_response_set_header(resp, "Content-Type",
                             json ? "application/json; charset=utf-8"
@@ -7760,14 +7800,14 @@ static dav_err_t nc_handle_shares(dav_store_t *store, const dav_nextcloud_option
     const char *dir = nc_public_dir(options);
     bool wants_json = nc_request_wants_json(req);
     if (!dir) {
-        nc_ocs_error(resp, wants_json, 404, 404, "sharing disabled");
+        nc_ocs_error(resp, wants_json, 404, "sharing disabled");
         return DAV_OK;
     }
-    if (!nc_ocs_gate(req, resp, wants_json))
+    if (!nc_ocs_gate(req, resp, wants_json, ri))
         return DAV_OK;
     const char *caller = nc_share_caller(options, req);
     if (!caller) {
-        nc_ocs_error(resp, wants_json, 401, 401, "authentication required");
+        nc_ocs_error(resp, wants_json, 401, "authentication required");
         return DAV_OK;
     }
     const char *method = req->method ? req->method : "";
@@ -7778,14 +7818,14 @@ static dav_err_t nc_handle_shares(dav_store_t *store, const dav_nextcloud_option
         dav_nc_public_link_t *list = NULL;
         size_t n = 0;
         if (dav_nextcloud_public_list(dir, caller, &list, &n) != DAV_NC_PUB_OK) {
-            nc_ocs_error(resp, wants_json, 500, 500, "internal error");
+            nc_ocs_error(resp, wants_json, 500, "internal error");
             return DAV_OK;
         }
         resp->status = 200;
         dav_response_set_header(resp, "Content-Type",
                                 wants_json ? "application/json; charset=utf-8"
                                            : "application/xml; charset=utf-8");
-        nc_ocs_open(&resp->body, wants_json, 100);
+        nc_ocs_open(&resp->body, wants_json, nc_ocs_ok_code(ri));
         if (wants_json) {
             (void)ad_buf_append_str(&resp->body, "[");
             for (size_t i = 0; i < n; i++)
@@ -7803,18 +7843,18 @@ static dav_err_t nc_handle_shares(dav_store_t *store, const dav_nextcloud_option
         dav_nc_public_link_t l;
         int rr = dav_nextcloud_public_resolve_id(dir, caller, id, now, &l);
         if (rr == DAV_NC_PUB_ERR_NOTFOUND || rr == DAV_NC_PUB_ERR_INVALID) {
-            nc_ocs_error(resp, wants_json, 404, 404, "share not found");
+            nc_ocs_error(resp, wants_json, 404, "share not found");
             return DAV_OK;
         }
         if (rr != DAV_NC_PUB_OK) {
-            nc_ocs_error(resp, wants_json, 500, 500, "internal error");
+            nc_ocs_error(resp, wants_json, 500, "internal error");
             return DAV_OK;
         }
         resp->status = 200;
         dav_response_set_header(resp, "Content-Type",
                                 wants_json ? "application/json; charset=utf-8"
                                            : "application/xml; charset=utf-8");
-        nc_ocs_open(&resp->body, wants_json, 100);
+        nc_ocs_open(&resp->body, wants_json, nc_ocs_ok_code(ri));
         if (wants_json)
             nc_share_json(&resp->body, &l, true);
         else
@@ -7827,7 +7867,7 @@ static dav_err_t nc_handle_shares(dav_store_t *store, const dav_nextcloud_option
         nc_form_field_t *f = NULL;
         size_t nf = 0;
         if (nc_form_parse(req->body ? req->body : "", req->body_len, &f, &nf) != 0) {
-            nc_ocs_error(resp, wants_json, 400, 400, "invalid request");
+            nc_ocs_error(resp, wants_json, 400, "invalid request");
             return DAV_OK;
         }
         const char *path = nc_form_get(f, nf, "path");
@@ -7846,7 +7886,7 @@ static dav_err_t nc_handle_shares(dav_store_t *store, const dav_nextcloud_option
             bad = 1;
         if (bad) {
             nc_form_free(f, nf);
-            nc_ocs_error(resp, wants_json, 400, 400, "invalid share parameters");
+            nc_ocs_error(resp, wants_json, 400, "invalid share parameters");
             return DAV_OK;
         }
         const char *perms = "r";
@@ -7859,14 +7899,14 @@ static dav_err_t nc_handle_shares(dav_store_t *store, const dav_nextcloud_option
         nc_form_free(f, nf);
         if (rc != DAV_NC_PUB_OK) {
             nc_ocs_error(resp, wants_json, rc == DAV_NC_PUB_ERR_INVALID ? 400 : 500,
-                         rc == DAV_NC_PUB_ERR_INVALID ? 400 : 500, "could not create share");
+                         "could not create share");
             return DAV_OK;
         }
         resp->status = 200;
         dav_response_set_header(resp, "Content-Type",
                                 wants_json ? "application/json; charset=utf-8"
                                            : "application/xml; charset=utf-8");
-        nc_ocs_open(&resp->body, wants_json, 100);
+        nc_ocs_open(&resp->body, wants_json, nc_ocs_ok_code(ri));
         if (wants_json)
             nc_share_json(&resp->body, &nl, true);
         else
@@ -7879,7 +7919,7 @@ static dav_err_t nc_handle_shares(dav_store_t *store, const dav_nextcloud_option
         nc_form_field_t *f = NULL;
         size_t nf = 0;
         if (nc_form_parse(req->body ? req->body : "", req->body_len, &f, &nf) != 0) {
-            nc_ocs_error(resp, wants_json, 400, 400, "invalid request");
+            nc_ocs_error(resp, wants_json, 400, "invalid request");
             return DAV_OK;
         }
         const char *expire = nc_form_get(f, nf, "expireDate");
@@ -7902,43 +7942,43 @@ static dav_err_t nc_handle_shares(dav_store_t *store, const dav_nextcloud_option
         }
         if (bad) {
             nc_form_free(f, nf);
-            nc_ocs_error(resp, wants_json, 400, 400, "invalid share parameters");
+            nc_ocs_error(resp, wants_json, 400, "invalid share parameters");
             return DAV_OK;
         }
         dav_nc_public_link_t cur;
         int rr = dav_nextcloud_public_resolve_id(dir, caller, id, now, &cur);
         if (rr == DAV_NC_PUB_ERR_NOTFOUND || rr == DAV_NC_PUB_ERR_INVALID) {
             nc_form_free(f, nf);
-            nc_ocs_error(resp, wants_json, 404, 404, "share not found");
+            nc_ocs_error(resp, wants_json, 404, "share not found");
             return DAV_OK;
         }
         if (rr != DAV_NC_PUB_OK) {
             nc_form_free(f, nf);
-            nc_ocs_error(resp, wants_json, 500, 500, "internal error");
+            nc_ocs_error(resp, wants_json, 500, "internal error");
             return DAV_OK;
         }
         dav_nextcloud_public_link_free(&cur);
         int rc = dav_nextcloud_public_update(dir, caller, id, name, perms, expiry, password);
         nc_form_free(f, nf);
         if (rc == DAV_NC_PUB_ERR_NOTFOUND) {
-            nc_ocs_error(resp, wants_json, 404, 404, "share not found");
+            nc_ocs_error(resp, wants_json, 404, "share not found");
             return DAV_OK;
         }
         if (rc != DAV_NC_PUB_OK) {
-            nc_ocs_error(resp, wants_json, 500, 500, "internal error");
+            nc_ocs_error(resp, wants_json, 500, "internal error");
             return DAV_OK;
         }
         dav_nc_public_link_t l;
         rr = dav_nextcloud_public_resolve_id(dir, caller, id, now, &l);
         if (rr != DAV_NC_PUB_OK) {
-            nc_ocs_error(resp, wants_json, 500, 500, "internal error");
+            nc_ocs_error(resp, wants_json, 500, "internal error");
             return DAV_OK;
         }
         resp->status = 200;
         dav_response_set_header(resp, "Content-Type",
                                 wants_json ? "application/json; charset=utf-8"
                                            : "application/xml; charset=utf-8");
-        nc_ocs_open(&resp->body, wants_json, 100);
+        nc_ocs_open(&resp->body, wants_json, nc_ocs_ok_code(ri));
         if (wants_json)
             nc_share_json(&resp->body, &l, true);
         else
@@ -7950,18 +7990,18 @@ static dav_err_t nc_handle_shares(dav_store_t *store, const dav_nextcloud_option
     if (strcmp(method, "DELETE") == 0 && id) {
         int rc = dav_nextcloud_public_revoke(dir, caller, id);
         if (rc == DAV_NC_PUB_ERR_NOTFOUND) {
-            nc_ocs_error(resp, wants_json, 404, 404, "share not found");
+            nc_ocs_error(resp, wants_json, 404, "share not found");
             return DAV_OK;
         }
         if (rc != DAV_NC_PUB_OK) {
-            nc_ocs_error(resp, wants_json, 500, 500, "internal error");
+            nc_ocs_error(resp, wants_json, 500, "internal error");
             return DAV_OK;
         }
         resp->status = 200;
         dav_response_set_header(resp, "Content-Type",
                                 wants_json ? "application/json; charset=utf-8"
                                            : "application/xml; charset=utf-8");
-        nc_ocs_open(&resp->body, wants_json, 100);
+        nc_ocs_open(&resp->body, wants_json, nc_ocs_ok_code(ri));
         (void)ad_buf_append_str(&resp->body, wants_json ? "[]" : "");
         nc_ocs_close(&resp->body, wants_json);
         return DAV_OK;

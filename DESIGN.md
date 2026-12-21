@@ -449,7 +449,14 @@ Comments, Sharing - mapped below).
   `[nextcloud] productname`, default `alldav`, CORS `*`).
   `/ocs/v1.php|v2.php/cloud/capabilities` requires the
   `OCS-APIRequest: true` header (412 + error envelope without it,
-  the server's CSRF gate) and answers the OCS envelope with the
+  the server's CSRF gate). The envelope meta `statuscode`
+  follows the API version, as on the reference server: `100`
+  for success on v1, the HTTP status mirrored on v2 (and the
+  v1-only `998` CSRF code kept on v1). This is load-bearing:
+  strict clients (the iOS app's user-profile parser) require
+  `200` on the v2 endpoint and treat `100` as failure, which
+  silently aborted iOS logins against a server that answered
+  every request with HTTP 200. Answers the OCS envelope with the
   `version` and `capabilities` (`core.status`, `core.webdav-root`,
   `dav`) blocks only: JSON with `Accept: application/json`, XML by
   default. `dav` advertises `chunking: 1.0` and `bulkupload: 1.0`
