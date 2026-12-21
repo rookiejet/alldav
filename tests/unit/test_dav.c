@@ -1364,13 +1364,29 @@ static void test_fs_scheduling(void) {
     /* RFC 6638 scheduling collections + typed collections on a
      * plain fs store (no owner id: discovery advertises the
      * inbox/outbox URLs but no calendar-user-address-set, and
-     * local delivery stays vdir-only). */
+     * local delivery stays vdir-only). The store runs with
+     * virtual scheduling collections: /inbox and /outbox are
+     * backed under .alldav.d/scheduling/, never as user folders. */
     char tmpl[] = "/tmp/alldav-fssched-XXXXXX";
     char *dir = mkdtemp(tmpl);
     CHECK(dir != NULL);
+    /* A pre-existing user folder named inbox, with a file in it:
+     * the reserved name must shadow it for DAV without touching
+     * it on disk. */
+    {
+        char p[1024];
+        snprintf(p, sizeof(p), "%s/inbox", dir);
+        CHECK(mkdir(p, 0755) == 0);
+        snprintf(p, sizeof(p), "%s/inbox/userfile.txt", dir);
+        FILE *f = fopen(p, "w");
+        CHECK(f != NULL);
+        CHECK(fputs("mine\n", f) >= 0);
+        fclose(f);
+    }
     dav_err_t err = DAV_OK;
     dav_store_t *fs = dav_store_open_fs(dir, &err);
     CHECK(fs != NULL && err == DAV_OK);
+    dav_store_set_sched_virtual(fs, true);
     dav_store_t *save = g_store;
     g_store = fs;
     dav_response_t r;
@@ -1395,6 +1411,134 @@ static void test_fs_scheduling(void) {
     CHECK(do_req("PROPFIND", "/outbox", NULL, &r) == DAV_OK);
     CHECK(body_contains(&r, "schedule-outbox"));
     dav_response_free(&r);
+    /* Virtual backing: collections live under .alldav.d/scheduling;
+       the user's real ~/inbox folder is untouched on disk and its
+       contents never surface through the virtual collection. */
+    {
+        char p[1024];
+        struct stat st;
+        snprintf(p, sizeof(p), "%s/.alldav.d/scheduling/inbox", dir);
+        CHECK(stat(p, &st) == 0 && S_ISDIR(st.st_mode));
+        snprintf(p, sizeof(p), "%s/.alldav.d/scheduling/outbox", dir);
+        CHECK(stat(p, &st) == 0 && S_ISDIR(st.st_mode));
+        snprintf(p, sizeof(p), "%s/inbox/userfile.txt", dir);
+        CHECK(stat(p, &st) == 0 && S_ISREG(st.st_mode));
+        /* root Depth:1 listing shows the virtual collections and
+           not the shadowed user folder's contents */
+        const char *d1[] = {"Depth: 1"};
+        CHECK(do_req_h("PROPFIND", "/", NULL, d1, 1, &r) == DAV_OK);
+        CHECK(r.status == 207);
+        CHECK(body_contains(&r, "/inbox"));
+        CHECK(body_contains(&r, "/outbox"));
+        CHECK(!body_contains(&r, "userfile"));
+        dav_response_free(&r);
+        /* store-level guards: the collections themselves are
+           server-managed (no write/move/copy onto or of them),
+           while members flow freely into the backing tree */
+        dav_meta_t m;
+        dav_meta_init(&m);
+        CHECK(fs->ops->write_new(fs, "/inbox", "x", 1, &m) == DAV_ERR_FORBIDDEN);
+        dav_meta_free(&m);
+        dav_meta_init(&m);
+        const char *msg = "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n";
+        CHECK(fs->ops->write_new(fs, "/inbox/msg.ics", msg, strlen(msg), &m) == DAV_OK);
+        dav_meta_free(&m);
+        snprintf(p, sizeof(p), "%s/.alldav.d/scheduling/inbox/msg.ics", dir);
+        CHECK(stat(p, &st) == 0 && S_ISREG(st.st_mode));
+        CHECK(fs->ops->move(fs, "/inbox", "/renamed-inbox", false) == DAV_ERR_FORBIDDEN);
+        CHECK(fs->ops->copy(fs, "/inbox/msg.ics", "/outbox", false, 0) == DAV_ERR_FORBIDDEN);
+        CHECK(fs->ops->copy(fs, "/outbox", "/copied-outbox", false, 0) == DAV_ERR_FORBIDDEN);
+        /* guard variants: fd-write onto the collection, trailing
+           slash spelling, NULL path */
+        CHECK(fs->ops->write_new_fd(fs, "/inbox", 0, 0, &m) == DAV_ERR_FORBIDDEN);
+        dav_meta_free(&m);
+        dav_meta_init(&m);
+        CHECK(fs->ops->write_new(fs, "/inbox/", "x", 1, &m) == DAV_ERR_FORBIDDEN);
+        dav_meta_free(&m);
+        dav_meta_init(&m);
+        CHECK(fs->ops->write_new(fs, NULL, "x", 1, &m) == DAV_ERR_INVALID);
+        dav_meta_free(&m);
+        /* member MOVE within the collection works */
+        CHECK(fs->ops->move(fs, "/inbox/msg.ics", "/inbox/msg2.ics", false) == DAV_OK);
+        /* member reads back through DAV */
+        CHECK(do_req("GET", "/inbox/msg2.ics", NULL, &r) == DAV_OK);
+        CHECK(r.status == 200);
+        CHECK(body_contains(&r, "VCALENDAR"));
+        dav_response_free(&r);
+        /* member DELETE works */
+        CHECK(do_req("DELETE", "/inbox/msg2.ics", NULL, &r) == DAV_OK);
+        CHECK(r.status == 204);
+        dav_response_free(&r);
+    }
+    /* Backing parent recreation on a throwaway store: with
+       .alldav.d gone, creating a scheduling collection recreates
+       the hidden parent chain. */
+    {
+        char tmpl2[] = "/tmp/alldav-fssched2-XXXXXX";
+        char *dir2 = mkdtemp(tmpl2);
+        CHECK(dir2 != NULL);
+        dav_store_t *fs2 = dav_store_open_fs(dir2, &err);
+        CHECK(fs2 != NULL && err == DAV_OK);
+        dav_store_set_sched_virtual(fs2, true);
+        /* setter guards: NULL and combined stores are no-ops */
+        dav_store_set_sched_virtual(NULL, true);
+        dav_store_t *comb = dav_store_open_combined(dir2, dir2, NULL, &err);
+        CHECK(comb != NULL);
+        dav_store_set_sched_virtual(comb, true);
+        dav_store_close(comb);
+        char p[1024];
+        /* ensure-parent failure arm: .alldav.d as a regular file */
+        snprintf(p, sizeof(p), "rm -rf '%s/.alldav.d'", dir2);
+        CHECK(system(p) == 0);
+        snprintf(p, sizeof(p), "%s/.alldav.d", dir2);
+        FILE *ff = fopen(p, "w");
+        CHECK(ff != NULL);
+        fclose(ff);
+        CHECK(fs2->ops->mkcol(fs2, "/inbox") != DAV_OK);
+        snprintf(p, sizeof(p), "rm -f '%s/.alldav.d'", dir2);
+        CHECK(system(p) == 0);
+        CHECK(fs2->ops->mkcol(fs2, "/inbox") == DAV_OK);
+        struct stat st;
+        snprintf(p, sizeof(p), "%s/.alldav.d/scheduling/inbox", dir2);
+        CHECK(stat(p, &st) == 0 && S_ISDIR(st.st_mode));
+        /* overlong scheduling member path: rewrite overflow -> NOMEM */
+        {
+            char longpath[8192];
+            strcpy(longpath, "/inbox/");
+            memset(longpath + 7, 'a', sizeof(longpath) - 8);
+            longpath[sizeof(longpath) - 1] = '\0';
+            dav_meta_t m;
+            dav_meta_init(&m);
+            CHECK(fs2->ops->stat(fs2, longpath, &m) == DAV_ERR_NOMEM);
+            dav_meta_free(&m);
+        }
+        /* root listing at a growth boundary: 32 files fill the
+           first allocation block exactly, so injecting the
+           virtual inbox grows it (cap*2 arm) */
+        for (int i = 0; i < 32; i++) {
+            snprintf(p, sizeof(p), "%s/f%02d.txt", dir2, i);
+            FILE *f = fopen(p, "w");
+            CHECK(f != NULL);
+            fclose(f);
+        }
+        {
+            dav_meta_t *kids = NULL;
+            size_t nk = 0;
+            CHECK(fs2->ops->list(fs2, "/", &kids, &nk) == DAV_OK);
+            bool saw_inbox = false;
+            for (size_t i = 0; i < nk; i++) {
+                if (kids[i].path && strcmp(kids[i].path, "/inbox") == 0)
+                    saw_inbox = true;
+                dav_meta_free(&kids[i]);
+            }
+            free(kids);
+            CHECK(saw_inbox);
+            CHECK(nk == 33); /* 32 files + virtual inbox (no outbox backing) */
+        }
+        dav_store_close(fs2);
+        snprintf(p, sizeof(p), "rm -rf '%s'", dir2);
+        CHECK(system(p) == 0);
+    }
     /* typed calendar via MKCALENDAR body: scalars persist */
     const char *mkc = "<?xml version=\"1.0\"?><C:mkcalendar xmlns:D=\"DAV:\" "
                       "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:set><D:prop>"

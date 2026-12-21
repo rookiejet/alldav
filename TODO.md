@@ -89,6 +89,13 @@ list (gate exclusions included, since they are also targets).
   cap, so typed calendars, inbox/outbox discovery and outbox POST
   work there too; local-address delivery stays vdir-only because
   the fs store has no owner id (no mailto:{owner}@localhost).
+  **Virtual scheduling collections 2026-12-21**: on the plain fs
+  backend `/inbox` and `/outbox` are now virtual, backed under
+  `.alldav.d/scheduling/` instead of as folders in the user tree
+  (previously discovery created real `~/inbox`/`~/outbox`, which
+  collided with same-named user folders). The names are reserved
+  at the fs root; the collections themselves refuse
+  write/move/copy, members flow freely.
 
 ## Upkeep promised by the design but not yet written
 

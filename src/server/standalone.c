@@ -897,9 +897,13 @@ int main(int argc, char **argv) {
         /* combined store opened above */
     } else if (g_nprincipals > 0)
         g_store = g_principals[0].store; /* already opened above */
-    else
-        g_store =
-            (uid && uid[0]) ? dav_store_open_vdir(root, uid, &err) : dav_store_open_fs(root, &err);
+    else if (uid && uid[0])
+        g_store = dav_store_open_vdir(root, uid, &err);
+    else {
+        g_store = dav_store_open_fs(root, &err);
+        if (g_store)
+            dav_store_set_sched_virtual(g_store, true);
+    }
     if (!g_store) {
         fprintf(stderr, "cannot open store %s (err %d)\n", root, (int)err);
         return 1;

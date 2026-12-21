@@ -39,6 +39,15 @@ typedef struct {
     char *root; /* absolute, no trailing slash */
     int root_fd;
     bool is_vdir;
+    /* Plain-fs deployments only (set via dav_store_set_sched_virtual
+       by the daemon entry points): the RFC 6638 scheduling
+       collections /inbox and /outbox are virtual - presented at the
+       store root but backed under .alldav.d/scheduling/, so they
+       can never collide with (or shadow) user folders of the same
+       name in the files tree. Off for vdir stores (their root is
+       already a private principal home), combined-store fs
+       delegates, and Nextcloud substores. */
+    bool sched_virtual;
     char *uid; /* vdir only */
     ad_vdir_t *vdir;
     /* vdir only: backend root (parent of collection-root/) for
@@ -71,8 +80,11 @@ static int mkdir_p_global(const char *path) {
 }
 
 /* Split a normalised store path. On success segs_out/copy_out owned by
- * caller (free_split). Returns segment count, -1 invalid, -2 nomem. */
-static int split_path(const char *path, char ***segs_out, char **copy_out) {
+ * caller (free_split). Returns segment count, -1 invalid, -2 nomem.
+ * The first nskip segments skip ad_segment_valid (used for the
+ * internally injected .alldav.d/scheduling prefix segments, which
+ * are dot-prefixed and would otherwise be rejected). */
+static int split_pathn(const char *path, char ***segs_out, char **copy_out, int nskip) {
     *segs_out = NULL;
     *copy_out = NULL;
     if (!path || path[0] != '/')
@@ -101,7 +113,7 @@ static int split_path(const char *path, char ***segs_out, char **copy_out) {
             p = slash + 1;
             continue;
         }
-        if (!ad_segment_valid(p, len)) {
+        if ((int)n >= nskip && !ad_segment_valid(p, len)) {
             free(segs);
             free(copy);
             return -1;
@@ -129,6 +141,69 @@ static int split_path(const char *path, char ***segs_out, char **copy_out) {
 static void free_split(char **segs, char *copy) {
     free(segs);
     free(copy);
+}
+
+/* Scheduling collection names reserved at the plain-fs store root
+ * (see sched_virtual in fs_impl_t). */
+static bool sched_coll_name(const char *seg, size_t len) {
+    return (len == 5 && memcmp(seg, "inbox", 5) == 0) ||
+           (len == 6 && memcmp(seg, "outbox", 6) == 0);
+}
+
+/* True when path names a scheduling collection itself ("/inbox" or
+ * "/outbox", trailing slashes tolerated), as opposed to a member
+ * below one. */
+static bool sched_reserved_path(const char *path) {
+    if (!path || path[0] != '/')
+        return false;
+    size_t len = strlen(path);
+    while (len > 1 && path[len - 1] == '/')
+        len--;
+    return sched_coll_name(path + 1, len - 1);
+}
+
+/* True when path is at or below a scheduling collection.
+ * Caller guarantees path[0] == '/'. */
+static bool sched_under_path(const char *path) {
+    const char *seg = path + 1;
+    size_t len = strcspn(seg, "/");
+    return sched_coll_name(seg, len);
+}
+
+/* Split with the scheduling rewrite applied for plain-fs stores
+ * with sched_virtual: "/inbox/..." resolves to segments
+ * [.alldav.d, scheduling, inbox, ...] so every consumer (fd walks,
+ * sidecar paths, recursive delete) lands in the hidden backing
+ * tree. im may be NULL (vdir_depth on vdir stores): no rewrite. */
+static int split_path(fs_impl_t *im, const char *path, char ***segs_out, char **copy_out) {
+    if (im && im->sched_virtual && !im->is_vdir && path && path[0] == '/' &&
+        sched_under_path(path)) {
+        char rewritten[DAV_MAX_PATH + 32];
+        int wn = snprintf(rewritten, sizeof(rewritten), "/.alldav.d/scheduling%s", path);
+        if (wn < 0 || (size_t)wn >= sizeof(rewritten)) {
+            *segs_out = NULL;
+            *copy_out = NULL;
+            return -2;
+        }
+        return split_pathn(rewritten, segs_out, copy_out, 2);
+    }
+    return split_pathn(path, segs_out, copy_out, 0);
+}
+
+/* Ensure the scheduling backing parent (.alldav.d/scheduling)
+ * exists under the store root. Best-effort: the caller's mkdirat
+ * surfaces any real failure. */
+static void sched_ensure_parent(fs_impl_t *im) {
+    int fd = openat(im->root_fd, ".alldav.d", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) {
+        if (mkdirat(im->root_fd, ".alldav.d", 0755) != 0)
+            return;
+        fd = openat(im->root_fd, ".alldav.d", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0)
+            return;
+    }
+    (void)mkdirat(fd, "scheduling", 0755);
+    close(fd);
 }
 
 /* Parent dir fd for segs[0..n-1] via O_NOFOLLOW walk. n==0 -> dup(root).
@@ -236,7 +311,7 @@ static dav_err_t fill_meta(fs_impl_t *im, const char *path, dav_meta_t *out) {
     dav_meta_init(out);
     char **segs = NULL;
     char *copy = NULL;
-    int n = split_path(path, &segs, &copy);
+    int n = split_path(im, path, &segs, &copy);
     if (n < 0) {
         free_split(segs, copy);
         return n == -2 ? DAV_ERR_NOMEM : DAV_ERR_INVALID;
@@ -340,7 +415,7 @@ static dav_err_t fs_list(dav_store_t *s, const char *path, dav_meta_t **out, siz
     *nout = 0;
     char **segs = NULL;
     char *copy = NULL;
-    int n = split_path(path, &segs, &copy);
+    int n = split_path(im, path, &segs, &copy);
     if (n < 0) {
         free_split(segs, copy);
         return n == -2 ? DAV_ERR_NOMEM : DAV_ERR_INVALID;
@@ -366,8 +441,14 @@ static dav_err_t fs_list(dav_store_t *s, const char *path, dav_meta_t **out, siz
     char **names = NULL;
     size_t nn = 0, ncap = 0;
     struct dirent *de;
+    const bool sched_root = im->sched_virtual && !im->is_vdir && n == 0;
     while ((de = readdir(d)) != NULL) {
         if (de->d_name[0] == '.')
+            continue;
+        /* Reserved names at the root: a real user folder called
+           inbox/outbox is shadowed by the virtual scheduling
+           collection (injected below when its backing exists). */
+        if (sched_root && sched_coll_name(de->d_name, strlen(de->d_name)))
             continue;
         if (!ad_segment_valid(de->d_name, strlen(de->d_name)))
             continue;
@@ -480,6 +561,47 @@ static dav_err_t fs_list(dav_store_t *s, const char *path, dav_meta_t **out, siz
         }
         arr[cnt++] = m;
     }
+    if (sched_root && dir_fd >= 0) {
+        /* Inject the virtual scheduling collections whose backing
+         * directories exist (created lazily at principal
+         * discovery). Meta mirrors fill_meta for a collection. */
+        static const char *const sched_names[] = {"inbox", "outbox"};
+        for (size_t si = 0; si < 2; si++) {
+            char rel[64];
+            snprintf(rel, sizeof(rel), ".alldav.d/scheduling/%s", sched_names[si]);
+            struct stat st;
+            if (fstatat(dir_fd, rel, &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISDIR(st.st_mode) ||
+                S_ISLNK(st.st_mode))
+                continue;
+            dav_meta_t m;
+            dav_meta_init(&m);
+            size_t need = strlen(sched_names[si]) + 2;
+            m.path = malloc(need);
+            if (!m.path)
+                continue;
+            snprintf(m.path, need, "/%s", sched_names[si]);
+            m.kind = DAV_RES_COLLECTION;
+            m.size = 0;
+            m.mtime_ns = (int64_t)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
+            m.etag = etag_for_stat(&st);
+            m.content_type = strdup("");
+            if (!m.etag || !m.content_type) {
+                dav_meta_free(&m);
+                continue;
+            }
+            if (cnt == cap) {
+                size_t nc = cap ? cap * 2 : 32;
+                dav_meta_t *na = realloc(arr, nc * sizeof(*na));
+                if (!na) {
+                    dav_meta_free(&m);
+                    continue;
+                }
+                arr = na;
+                cap = nc;
+            }
+            arr[cnt++] = m;
+        }
+    }
     closedir(d);
     for (size_t i = 0; i < nn; i++)
         free(names[i]);
@@ -510,7 +632,7 @@ static dav_err_t fs_read_all(dav_store_t *s, const char *path, ad_buf_t *out,
     }
     char **segs = NULL;
     char *copy = NULL;
-    int n = split_path(path, &segs, &copy);
+    int n = split_path(im, path, &segs, &copy);
     if (n <= 0) {
         free_split(segs, copy);
         return DAV_ERR_INVALID;
@@ -565,7 +687,7 @@ static int fs_open_read(dav_store_t *s, const char *path, int *fd_out, dav_meta_
     }
     char **segs = NULL;
     char *copy = NULL;
-    int n = split_path(path, &segs, &copy);
+    int n = split_path(im, path, &segs, &copy);
     if (n <= 0) {
         free_split(segs, copy);
         *err_out = DAV_ERR_INVALID;
@@ -646,9 +768,14 @@ static int fs_write_tmp_open(int pfd, char *tmpname, size_t tmpcap) {
 static dav_err_t fs_write_new(dav_store_t *s, const char *path, const char *data, size_t len,
                               dav_meta_t *meta_out) {
     fs_impl_t *im = (fs_impl_t *)s->impl;
+    /* The virtual scheduling collections are server-managed:
+       writing a resource onto the collection path itself is
+       refused (members below it are fine). */
+    if (im->sched_virtual && !im->is_vdir && sched_reserved_path(path))
+        return DAV_ERR_FORBIDDEN;
     char **segs = NULL;
     char *copy = NULL;
-    int n = split_path(path, &segs, &copy);
+    int n = split_path(im, path, &segs, &copy);
     if (n <= 0) {
         free_split(segs, copy);
         return DAV_ERR_INVALID;
@@ -684,9 +811,11 @@ static dav_err_t fs_write_new(dav_store_t *s, const char *path, const char *data
 static dav_err_t fs_write_new_fd(dav_store_t *s, const char *path, int src_fd, uint64_t len,
                                  dav_meta_t *meta_out) {
     fs_impl_t *im = (fs_impl_t *)s->impl;
+    if (im->sched_virtual && !im->is_vdir && sched_reserved_path(path))
+        return DAV_ERR_FORBIDDEN;
     char **segs = NULL;
     char *copy = NULL;
-    int n = split_path(path, &segs, &copy);
+    int n = split_path(im, path, &segs, &copy);
     if (n <= 0) {
         free_split(segs, copy);
         return DAV_ERR_INVALID;
@@ -753,9 +882,13 @@ static dav_err_t fs_write_new_fd(dav_store_t *s, const char *path, int src_fd, u
 
 static dav_err_t fs_mkcol(dav_store_t *s, const char *path) {
     fs_impl_t *im = (fs_impl_t *)s->impl;
+    /* Creating a virtual scheduling collection must first create
+       its hidden backing parent (.alldav.d/scheduling). */
+    if (im->sched_virtual && !im->is_vdir && sched_reserved_path(path))
+        sched_ensure_parent(im);
     char **segs = NULL;
     char *copy = NULL;
-    int n = split_path(path, &segs, &copy);
+    int n = split_path(im, path, &segs, &copy);
     if (n <= 0) {
         free_split(segs, copy);
         return DAV_ERR_INVALID;
@@ -788,7 +921,7 @@ static dav_err_t fs_remove(dav_store_t *s, const char *path) {
     fs_impl_t *im = (fs_impl_t *)s->impl;
     char **segs = NULL;
     char *copy = NULL;
-    int n = split_path(path, &segs, &copy);
+    int n = split_path(im, path, &segs, &copy);
     if (n <= 0) {
         free_split(segs, copy);
         return DAV_ERR_INVALID;
@@ -814,11 +947,17 @@ static dav_err_t fs_remove(dav_store_t *s, const char *path) {
             /* The members are gone but their dead-prop sidecars
                remain in <path>/.alldav.d (hidden from listings);
                purge that internals tree and retry the rmdir. A
-               genuinely non-empty directory still fails. */
+               genuinely non-empty directory still fails. Built
+               from the (possibly rewritten) segments so virtual
+               scheduling collections purge their backing tree,
+               never a same-named user directory. */
             ad_buf_t pb;
             ad_buf_init(&pb);
             ad_buf_append_str(&pb, im->root);
-            ad_buf_append_str(&pb, path);
+            for (int i = 0; i < n; i++) {
+                ad_buf_append_char(&pb, '/');
+                ad_buf_append_str(&pb, segs[i]);
+            }
             ad_buf_append_str(&pb, "/.alldav.d");
             if (pb.data)
                 (void)rm_tree_path(pb.data, 0);
@@ -1145,7 +1284,7 @@ static dav_err_t copy_tree(fs_impl_t *im, dav_store_t *store, const char *src, c
     dav_meta_free(&sm);
     if (!is_coll || depth == 0) {
         char **dsegs = NULL, *dcopy = NULL;
-        int dn = split_path(dst, &dsegs, &dcopy);
+        int dn = split_path(im, dst, &dsegs, &dcopy);
         if (dn <= 0) {
             free_split(dsegs, dcopy);
             return DAV_ERR_INVALID;
@@ -1158,7 +1297,7 @@ static dav_err_t copy_tree(fs_impl_t *im, dav_store_t *store, const char *src, c
         }
         if (!is_coll) {
             char **ssegs = NULL, *scopy = NULL;
-            int sn = split_path(src, &ssegs, &scopy);
+            int sn = split_path(im, src, &ssegs, &scopy);
             if (sn <= 0) {
                 free_split(ssegs, scopy);
                 close(dpfd);
@@ -1197,7 +1336,7 @@ static dav_err_t copy_tree(fs_impl_t *im, dav_store_t *store, const char *src, c
     /* collection: create dst dir, copy children */
     {
         char **dsegs = NULL, *dcopy = NULL;
-        int dn = split_path(dst, &dsegs, &dcopy);
+        int dn = split_path(im, dst, &dsegs, &dcopy);
         if (dn <= 0) {
             free_split(dsegs, dcopy);
             return DAV_ERR_INVALID;
@@ -1254,10 +1393,14 @@ static dav_err_t copy_tree(fs_impl_t *im, dav_store_t *store, const char *src, c
 static dav_err_t fs_move(dav_store_t *s, const char *src, const char *dst, bool overwrite) {
     (void)overwrite; /* core already deleted dst when overwriting */
     fs_impl_t *im = (fs_impl_t *)s->impl;
+    /* The virtual scheduling collections themselves cannot be
+       moved (or moved onto); their members move freely. */
+    if (im->sched_virtual && !im->is_vdir && (sched_reserved_path(src) || sched_reserved_path(dst)))
+        return DAV_ERR_FORBIDDEN;
     char **ssegs = NULL, *scopy = NULL;
-    int sn = split_path(src, &ssegs, &scopy);
+    int sn = split_path(im, src, &ssegs, &scopy);
     char **dsegs = NULL, *dcopy = NULL;
-    int dn = split_path(dst, &dsegs, &dcopy);
+    int dn = split_path(im, dst, &dsegs, &dcopy);
     if (sn <= 0 || dn <= 0) {
         free_split(ssegs, scopy);
         free_split(dsegs, dcopy);
@@ -1303,6 +1446,8 @@ static dav_err_t fs_copy(dav_store_t *s, const char *src, const char *dst, bool 
                          int depth) {
     (void)overwrite;
     fs_impl_t *im = (fs_impl_t *)s->impl;
+    if (im->sched_virtual && !im->is_vdir && (sched_reserved_path(src) || sched_reserved_path(dst)))
+        return DAV_ERR_FORBIDDEN;
     dav_meta_t dm;
     dav_meta_init(&dm);
     if (fill_meta(im, dst, &dm) == DAV_OK) {
@@ -1321,7 +1466,7 @@ static dav_err_t fs_copy(dav_store_t *s, const char *src, const char *dst, bool 
 static char *props_path_for(fs_impl_t *im, const char *path) {
     char **segs = NULL;
     char *copy = NULL;
-    int n = split_path(path, &segs, &copy);
+    int n = split_path(im, path, &segs, &copy);
     if (n < 0) {
         free_split(segs, copy);
         return NULL;
@@ -1350,7 +1495,7 @@ static char *props_path_for(fs_impl_t *im, const char *path) {
 static char *collinfo_path_for(fs_impl_t *im, const char *path) {
     char **segs = NULL;
     char *copy = NULL;
-    int n = split_path(path, &segs, &copy);
+    int n = split_path(im, path, &segs, &copy);
     if (n < 0) {
         free_split(segs, copy);
         return NULL;
@@ -2219,9 +2364,10 @@ static dav_err_t vdir_map_err(int r) {
     }
 }
 
-/* Split a vdir store path: returns segment count; segs/copy via split_path. */
+/* Split a vdir store path: returns segment count; segs/copy via split_path.
+ * NULL impl: vdir stores never take the scheduling rewrite. */
 static int vdir_depth(const char *path, char ***segs_out, char **copy_out) {
-    return split_path(path, segs_out, copy_out);
+    return split_path(NULL, path, segs_out, copy_out);
 }
 
 static dav_err_t vdir_write_new(dav_store_t *s, const char *path, const char *data, size_t len,
@@ -2424,8 +2570,8 @@ static dav_err_t vdir_mkcol(dav_store_t *s, const char *path) {
 static dav_err_t vdir_move(dav_store_t *s, const char *src, const char *dst, bool overwrite) {
     fs_impl_t *im = (fs_impl_t *)s->impl;
     char **ssegs = NULL, *scopy = NULL, **dsegs = NULL, *dcopy = NULL;
-    int sn = split_path(src, &ssegs, &scopy);
-    int dn = split_path(dst, &dsegs, &dcopy);
+    int sn = split_path(im, src, &ssegs, &scopy);
+    int dn = split_path(im, dst, &dsegs, &dcopy);
     dav_err_t rc;
     if (sn == 2 && dn == 2) {
         ad_buf_t content;
@@ -2462,8 +2608,8 @@ static dav_err_t vdir_copy(dav_store_t *s, const char *src, const char *dst, boo
                            int depth) {
     fs_impl_t *im = (fs_impl_t *)s->impl;
     char **ssegs = NULL, *scopy = NULL, **dsegs = NULL, *dcopy = NULL;
-    int sn = split_path(src, &ssegs, &scopy);
-    int dn = split_path(dst, &dsegs, &dcopy);
+    int sn = split_path(im, src, &ssegs, &scopy);
+    int dn = split_path(im, dst, &dsegs, &dcopy);
     dav_err_t rc;
     if (sn == 2 && dn == 2) {
         ad_buf_t content;
@@ -2550,7 +2696,7 @@ static dav_err_t vdir_props_set(dav_store_t *s, const char *path, const char *qn
     const char *key = NULL;
     if (vdir_coll_prop_key(ns_uri, local, &key)) {
         char **segs = NULL, *copy = NULL;
-        int n = split_path(path, &segs, &copy);
+        int n = split_path(im, path, &segs, &copy);
         if (n == 0 || n == 1) {
             const char *coll = n == 1 ? segs[0] : "";
             int r = ad_vdir_set_collection_prop(im->vdir, im->uid, coll, key, value);
@@ -2568,7 +2714,7 @@ static dav_err_t vdir_collection_info(dav_store_t *s, const char *path,
     fs_impl_t *im = (fs_impl_t *)s->impl;
     dav_collection_info_init(out);
     char **segs = NULL, *copy = NULL;
-    int n = split_path(path, &segs, &copy);
+    int n = split_path(im, path, &segs, &copy);
     const char *coll = NULL;
     if (n == 0)
         coll = "";
@@ -2646,7 +2792,7 @@ static dav_err_t vdir_sync_token_current(dav_store_t *s, const char *path, char 
     fs_impl_t *im = (fs_impl_t *)s->impl;
     *token_out = NULL;
     char **segs = NULL, *copy = NULL;
-    int n = split_path(path, &segs, &copy);
+    int n = split_path(im, path, &segs, &copy);
     if (n != 1) {
         free_split(segs, copy);
         return n == 0 ? DAV_ERR_NOSUPP : DAV_ERR_INVALID;
@@ -2661,7 +2807,7 @@ static dav_err_t vdir_sync_since(dav_store_t *s, const char *path, const char *t
     fs_impl_t *im = (fs_impl_t *)s->impl;
     memset(out, 0, sizeof(*out));
     char **segs = NULL, *copy = NULL;
-    int n = split_path(path, &segs, &copy);
+    int n = split_path(im, path, &segs, &copy);
     if (n != 1) {
         free_split(segs, copy);
         return n == 0 ? DAV_ERR_NOSUPP : DAV_ERR_INVALID;
@@ -3853,6 +3999,14 @@ void dav_store_set_journal_keep(dav_store_t *s, uint64_t keep_entries) {
     fs_impl_t *im = (fs_impl_t *)s->impl;
     if (im && im->vdir)
         ad_vdir_set_journal_keep(im->vdir, keep_entries);
+}
+
+void dav_store_set_sched_virtual(dav_store_t *s, bool on) {
+    if (!s || !s->ops || s->ops == &comb_ops)
+        return;
+    fs_impl_t *im = (fs_impl_t *)s->impl;
+    if (im && !im->is_vdir)
+        im->sched_virtual = on;
 }
 
 void dav_store_set_quota(dav_store_t *s, uint64_t quota_bytes) {

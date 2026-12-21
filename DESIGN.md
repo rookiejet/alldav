@@ -375,7 +375,13 @@ features actually pass their gates.
   `5.3`/`3.7`). Typed collections and the inbox/outbox machinery
   run on both backends (vdir `.Radicale.props`, fs `.collinfo`
   sidecar); local-address delivery needs a backend owner id and
-  stays vdir-only.
+  stays vdir-only. On the plain fs backend the scheduling
+  collections are *virtual*: presented at the store root but
+  backed under `.alldav.d/scheduling/`, never as user folders
+  (names `inbox`/`outbox` are reserved at the fs root, their
+  collections server-managed: writes/moves/copies onto or of them
+  are refused, members flow freely). Vdir stores need no such
+  indirection (their root is already a private principal home).
 
 ## 8. CardDAV (RFC 6352, vCard RFC 6350/2426)
 

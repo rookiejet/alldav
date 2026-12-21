@@ -254,8 +254,13 @@ int main(int argc, char **argv) {
                                         v.storage_principal_prefix, &derr);
     else if (v.storage_uid)
         store = dav_store_open_vdir(v.storage_root, v.storage_uid, &derr);
-    else
+    else {
         store = dav_store_open_fs(v.storage_root, &derr);
+        /* Plain-fs deployment: scheduling collections are virtual
+           (backed under .alldav.d/scheduling), never user folders. */
+        if (store)
+            dav_store_set_sched_virtual(store, true);
+    }
     if (store && v.journal_keep_entries > 0)
         dav_store_set_journal_keep(store, (uint64_t)v.journal_keep_entries);
     if (!store) {

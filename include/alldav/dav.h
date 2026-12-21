@@ -281,6 +281,13 @@ void dav_store_set_quota(dav_store_t *s, uint64_t quota_bytes);
 /* Set vdir journal retention in entries per collection (0 = keep
  * all; no-op on fs stores). */
 void dav_store_set_journal_keep(dav_store_t *s, uint64_t keep_entries);
+/* Enable virtual RFC 6638 scheduling collections on a plain fs
+ * store: /inbox and /outbox are presented at the store root but
+ * backed under .alldav.d/scheduling/, so they never collide with
+ * user folders of the same name. No-op on vdir/combined stores.
+ * Must be set before serving (not thread-safe against in-flight
+ * requests). */
+void dav_store_set_sched_virtual(dav_store_t *s, bool on);
 /* Current quota in bytes (0 = unlimited). */
 uint64_t dav_store_quota(const dav_store_t *s);
 bool dav_store_is_managed_name(const char *name);
