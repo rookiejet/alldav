@@ -334,12 +334,13 @@ static int nclf_scan(const char *dir, const char *target_hash, bool use_poll, in
         }
         dav_nc_login_flow_t rec;
         int lr = nclf_load(pathf, &rec);
-        if (lr < 0) {
-            free(pathf);
-            closedir(d);
-            return DAV_NC_FLOW_ERR_IO;
-        }
-        if (lr == 1) {
+        if (lr != 0) {
+            /* Absent, malformed, or unreadable (e.g. a stale file
+             * owned by another uid from before a privilege-drop
+             * change): skip it. One bad entry must never poison
+             * the scan for every other record - that turned
+             * every login lookup into a 404 while any foreign-
+             * owned .flow file sat in the store. */
             free(pathf);
             continue;
         }

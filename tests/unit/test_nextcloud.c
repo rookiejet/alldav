@@ -3658,6 +3658,21 @@ int main(void) {
         CHECK(!dav_nextcloud_is_discovery_request("/remote.php/dav/files/alice/", &g_nc));
         CHECK(!dav_nextcloud_is_discovery_request("/", &g_nc));
         CHECK(!dav_nextcloud_is_discovery_request(NULL, &g_nc));
+        /* cloud/user is post-login identity, not anonymous
+         * discovery: with no user pinned in the options it must
+         * NOT take the anonymous bypass (the adapters then run
+         * auth first and stamp the principal the handler answers
+         * from); the genuinely anonymous endpoints stay bypassed.
+         * With a pinned user the anonymous shape is kept. */
+        {
+            dav_nextcloud_options_t unpinned = g_nc;
+            unpinned.user = NULL;
+            CHECK(!dav_nextcloud_is_discovery_request("/ocs/v1.php/cloud/user", &unpinned));
+            CHECK(!dav_nextcloud_is_discovery_request("/ocs/v2.php/cloud/user", &unpinned));
+            CHECK(dav_nextcloud_is_discovery_request("/status.php", &unpinned));
+            CHECK(dav_nextcloud_is_discovery_request("/.well-known/nextcloud", &unpinned));
+            CHECK(dav_nextcloud_is_discovery_request("/ocs/v2.php/cloud/capabilities", &unpinned));
+        }
         /* dis[ensedir] options: explicit root honored, trailing
          * slash trimmed */
         {
@@ -8786,6 +8801,33 @@ int main(void) {
             CHECK(dav_nextcloud_login_flow_login_lookup(lfdir, lt, t0, &got) == DAV_NC_FLOW_OK);
             CHECK(got.poll_hash && strcmp(got.poll_hash, rec.poll_hash) == 0);
             dav_nextcloud_login_flow_free(&got);
+            /* An unreadable foreign .flow file must not poison
+             * scans: plant a mode-0000 decoy (e.g. a stale record
+             * owned by another uid) and verify lookups of the real
+             * record still succeed. Skipped as root (perms are
+             * bypassed, fopen would succeed and parse-fail-skip
+             * instead - same observable outcome, different path). */
+            if (geteuid() != 0) {
+                char decoy[1200];
+                snprintf(decoy, sizeof(decoy),
+                         "%s/0000000000000000000000000000000000000000000000000000000000000000.flow",
+                         lfdir);
+                FILE *df = fopen(decoy, "w");
+                CHECK(df != NULL);
+                if (df) {
+                    CHECK(fputs("not a record\n", df) >= 0);
+                    fclose(df);
+                    CHECK(chmod(decoy, 0) == 0);
+                    CHECK(dav_nextcloud_login_flow_login_lookup(lfdir, lt, t0, &got) ==
+                          DAV_NC_FLOW_OK);
+                    dav_nextcloud_login_flow_free(&got);
+                    CHECK(dav_nextcloud_login_flow_poll_lookup(lfdir, pt, t0, &got) ==
+                          DAV_NC_FLOW_OK);
+                    dav_nextcloud_login_flow_free(&got);
+                    CHECK(chmod(decoy, 0600) == 0);
+                    unlink(decoy);
+                }
+            }
             /* Missing store and malformed token shapes. */
             CHECK(dav_nextcloud_login_flow_poll_lookup(NULL, pt, t0, &got) ==
                   DAV_NC_FLOW_ERR_INVALID);
@@ -8936,8 +8978,12 @@ int main(void) {
                                   (long long)t0, (long long)(t0 + 600)) > 0);
                     fclose(jf);
                     CHECK(chmod(badpath, 0000) == 0);
+                    /* An unreadable entry is skipped, not fatal:
+                     * the scan must still find the real record
+                     * (regression: one foreign-owned .flow file
+                     * used to poison every lookup into a 404). */
                     CHECK(dav_nextcloud_login_flow_poll_lookup(nested, pt, t0, &got) ==
-                          DAV_NC_FLOW_ERR_IO);
+                          DAV_NC_FLOW_OK);
                     dav_nextcloud_login_flow_free(&got);
                     CHECK(chmod(badpath, 0600) == 0);
                 }

@@ -53,6 +53,7 @@
 #include <pthread.h>
 #include <pwd.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -712,6 +713,38 @@ static void note_request(const char *peer, const char *method, char *path, int s
     pthread_mutex_unlock(&g_h2o->log_mu);
 }
 
+/* Leveled diagnostic line to the log sink, gated by [log] level:
+ * emitted only when the configured level reaches `level`
+ * (DAVLOG_DEBUG lines appear only at level=debug; WARN lines at
+ * warn and above). The access log above is the info-level
+ * record; these lines carry the why behind interesting outcomes
+ * (auth backend unavailable, queue saturation, login-flow
+ * lookup misses) that the access log alone cannot explain.
+ * Thread-safe (same mutex as the access log); never logs
+ * credentials, tokens, or bodies. */
+static void davh2o_logf(davlog_level_t level, const char *fmt, ...)
+    __attribute__((format(printf, 2, 3)));
+static void davh2o_logf(davlog_level_t level, const char *fmt, ...) {
+    if (!g_h2o || g_h2o->log_level < level)
+        return;
+    pthread_mutex_lock(&g_h2o->log_mu);
+    if (g_h2o->log_fp) {
+        char ts[32];
+        time_t now = time(NULL);
+        struct tm tmv;
+        gmtime_r(&now, &tmv);
+        strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%SZ", &tmv);
+        fprintf(g_h2o->log_fp, "%s %s ", ts, level >= DAVLOG_DEBUG ? "debug" : "warn");
+        va_list ap;
+        va_start(ap, fmt);
+        vfprintf(g_h2o->log_fp, fmt, ap);
+        va_end(ap);
+        fputc('\n', g_h2o->log_fp);
+        fflush(g_h2o->log_fp);
+    }
+    pthread_mutex_unlock(&g_h2o->log_mu);
+}
+
 /* Render the Prometheus counters and serve them. Caller has
  * already verified: metrics enabled, exact /metrics path, GET,
  * loopback peer (the effective peer, so PROXY-supplied remote
@@ -1316,6 +1349,9 @@ static void job_execute(dav_job_t *job) {
          dav_nextcloud_is_login_flow_request(job->public_path ? job->public_path : "",
                                              &g_h2o->nc_options))) {
         (void)dav_nextcloud_dispatch(g_h2o->store, &job->req, &g_h2o->nc_options, resp);
+        if (resp->status == 404 && job->public_path &&
+            strstr(job->public_path, "/index.php/login/v2/flow/") != NULL)
+            davh2o_logf(DAVLOG_DEBUG, "login flow lookup miss path=%.64s...", job->public_path);
         job->executed = true;
         for (size_t i = 0; i < resp->nheaders; i++) {
             if (strcasecmp(resp->headers[i].name, "Content-Length") == 0) {
@@ -1336,6 +1372,10 @@ static void job_execute(dav_job_t *job) {
             job->auth_ok = true;
             rl_reset(job->peer, cand);
         } else if (oc == AUTH_UNAVAILABLE) {
+            char ubuf[272];
+            snprintf(ubuf, sizeof(ubuf), "%s", cand[0] ? cand : "-");
+            log_sanitise(ubuf);
+            davh2o_logf(DAVLOG_DEBUG, "auth backend unavailable peer=%s user=%s", job->peer, ubuf);
             auth_result = "fail";
             auth_unavailable = true;
         } else {
@@ -1497,10 +1537,9 @@ static void *job_worker_main(void *arg) {
     if (g_h2o->ldap_cfg) {
         ad_ldap_err_t le = ad_ldap_open(g_h2o->ldap_cfg, &jw->hdr.ldap);
         if (le != AD_LDAP_OK)
-            fprintf(
-                stderr,
-                "davh2o: job worker LDAP open failed (%d); LDAP auth unavailable on this thread\n",
-                (int)le);
+            davh2o_logf(DAVLOG_WARN,
+                        "job worker LDAP open failed (%d); LDAP auth unavailable on this thread",
+                        (int)le);
     }
 #endif
     for (;;) {
@@ -1792,6 +1831,7 @@ static int spool_submit(dav_spool_t *sp) {
     }
 
     if (!jobq_try_push(job)) {
+        davh2o_logf(DAVLOG_WARN, "job queue full, rejecting request");
         atomic_fetch_add_explicit(&g_h2o->n_jobs_rejected, 1, memory_order_relaxed);
         dav_response_t resp;
         dav_response_init(&resp);
@@ -2088,6 +2128,11 @@ static int dav_on_req(h2o_handler_t *self, h2o_req_t *req) {
         cand[0] = '\0';
         basic_user_of(&dreq, cand, sizeof(cand));
         if (rl_limited(peer, cand, &retry_after)) {
+            char ubuf[272];
+            snprintf(ubuf, sizeof(ubuf), "%s", cand[0] ? cand : "-");
+            log_sanitise(ubuf);
+            davh2o_logf(DAVLOG_WARN, "auth rate limited peer=%s user=%s retry_after=%ld", peer,
+                        ubuf, retry_after);
             dav_response_t resp;
             dav_response_init(&resp);
             char ra[32];
@@ -3694,9 +3739,9 @@ static void *worker_main(void *arg) {
     if (g_h2o->ldap_cfg) {
         ad_ldap_err_t le = ad_ldap_open(g_h2o->ldap_cfg, &w->ldap);
         if (le != AD_LDAP_OK)
-            fprintf(stderr,
-                    "davh2o: worker LDAP open failed (%d); LDAP auth unavailable on this thread\n",
-                    (int)le);
+            davh2o_logf(DAVLOG_WARN,
+                        "worker LDAP open failed (%d); LDAP auth unavailable on this thread",
+                        (int)le);
     }
 #endif
     h2o_socket_t *lsock =

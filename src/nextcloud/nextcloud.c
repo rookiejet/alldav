@@ -4253,7 +4253,21 @@ bool dav_nextcloud_is_discovery_request(const char *path, const dav_nextcloud_op
     const char *root = nc_discovery_root(options, rootbuf, sizeof(rootbuf));
     nc_route_info_t ri;
     memset(&ri, 0, sizeof(ri));
-    return nc_discovery_match(root, path, &ri) != NC_ROUTE_NONE;
+    nc_route_t route = nc_discovery_match(root, path, &ri);
+    if (route == NC_ROUTE_NONE)
+        return false;
+    /* cloud/user is the post-login identity fetch, not anonymous
+     * discovery: it answers from the authenticated caller. When
+     * no user is pinned in the NC options the adapters must run
+     * authentication first (401 challenge, then the client
+     * retries with its app password and the principal is stamped
+     * for the handler); answering it anonymously here made it
+     * 404 with no caller, which clients read as "not a Nextcloud
+     * server". A pinned options user keeps the anonymous shape
+     * for single-user deployments. */
+    if (route == NC_ROUTE_DISC_USER && !(options && options->user && options->user[0]))
+        return false;
+    return true;
 }
 
 /* Map a public Destination (under the NC mount) to (target kind,

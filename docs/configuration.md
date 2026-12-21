@@ -99,6 +99,14 @@ sanitised so a crafted path or username cannot forge lines.
 `[log] level` gates the access log (`info`/`debug` emit it,
 `warn`/`error` suppress it); `[log] file` sinks it to a file
 instead of stderr (append; an unwritable path refuses startup).
+Above the access log, `warn` adds leveled diagnostic lines for
+job-queue-full rejections, auth rate-limit hits and per-thread
+LDAP open failures, and `debug` additionally logs auth-backend-
+unavailable outcomes and login-flow lookup misses (the lines
+that explain a bare 404/503 in the access log). Credentials,
+tokens and bodies are never logged at any level. The
+standalone test adapter has no leveled logging (startup lines
+only).
 
 `[log] metrics = yes` enables `GET /metrics` (Prometheus text:
 requests by status class, response bytes, auth outcomes,
