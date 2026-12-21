@@ -50,14 +50,35 @@ list (gate exclusions included, since they are also targets).
   prefix are refused (an fs-owned bare subtree stays ordinary
   writable fs space), root listings synthesize canonical
   principal paths, and home-set/address synthesis understands
-  the prefixed shapes. Remaining follow-ups from the root-mount
-  review: (1) fix the `alldavd` SIGTERM drain wedge (service
-  stop can hang for minutes; jail stop inherits it) by bounding
-  or fixing the drain path; (2) investigate duplicate
-  `alldavd` process pairs sharing :8080 after jail create and
-  fix the rc start race if it recurs; (3) serve
-  `/.well-known/caldav` and `/.well-known/carddav` redirects
-  to the DAV mount in both adapters. Known limitation left
+  the prefixed shapes. The root-mount review follow-ups from
+  that slice all landed 2026-12-21: (1) the SIGTERM drain wedge
+  is bounded at the source (job workers stop taking queued work
+  at shutdown instead of draining the whole backlog into dead
+  loops, a second terminal signal terminates immediately, and a
+  watchdog caps total stop time at the `[limits]
+  shutdown_timeout` budget plus grace; the standalone adapter's
+  forked children now exit on orphan/timeout instead of
+  blocking in recv) and at the rc layer (see next item);
+  (2) duplicate `alldavd` pairs after jail create traced to the
+  rc script: the `su -m` chain broke SIGTERM forwarding (su
+  died, alldavd kept serving orphaned, service stop wedged in
+  the supervisor) and concurrent starts both passed rc.subr's
+  not-running check and co-bound :8080 under SO_REUSEPORT. The
+  production script and the packaged template now run the
+  daemon as daemon(8)'s direct `-u` child (or root supervisor
+  with INI self-drop in the template), track the supervisor in
+  procname/pidfile, avoid the `${name}_user` rc.subr kill-as
+  trap, and serialize starts behind an atomic-create token
+  with a liveness re-check (verified live on redstar: stop in
+  ~10s, triple parallel start yields one tree); (3)
+  `/.well-known/caldav` and `/.well-known/carddav` now answer
+  307 to the DAV mount root in both adapters, anonymously,
+  with the mount normalized at adapter init (a mount written
+  `/dav/` or `dav` strips and advertises correctly; a mount
+  that coincides with a store directory name is exposed
+  verbatim under that prefix, with the canonical principal
+  prefix keeping vdir paths collision-free beneath it).
+  Known limitation left
   as-is: per-owner rights/quota attribution in the h2o
   adapter keys on the first path segment, so under a prefixed
   canonical path the owner reads as the prefix segment; the
@@ -367,7 +388,12 @@ list (gate exclusions included, since they are also targets).
   404 with client-side reconfiguration as the documented
   fix. KeePassium's plain root-DAV path
   (`/keepass/personal.kdbx`) authenticates and PROPFINDs
-  fine once the saved path prefix is dropped.
+  fine once the saved path prefix is dropped. **Task (1)
+  done 2026-12-21**: both adapters now answer
+  `/.well-known/caldav` and `/.well-known/carddav` with a
+  method-preserving 307 to the DAV mount root (anonymous,
+  trailing slash tolerated; asserted anonymous in the
+  nc-matrix on both adapters). Task (2) remains open.
 - **Auth-failure backoff masks the 401 from clients (UX): fixed.**
   Failed verifications in the h2o adapter held their finished
   401 (`rl_fail()` in `davh2o.c`: 250 ms doubling per

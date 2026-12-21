@@ -20,6 +20,7 @@ desktop/Android clients use:
      filter-comments (207, newest first), PROPFIND collection/node,
      PROPPATCH readMarker/message, DELETE author rules, 415/400s.
   8. Client discovery: /.well-known/nextcloud 301 -> DAV mount,
+     /.well-known/caldav|carddav 307 -> mount root (RFC 6764),
      /status.php JSON (anon), /ocs/v{1,2}.php/cloud/capabilities
      JSON (Accept) and XML (default) with the dav capability block,
      /ocs/v1.php/cloud/user identity document (the real client's
@@ -443,6 +444,18 @@ def run_adapter(label, binary, port, workdir):
         loc = hd2.get("location", "")
         check(st == 301, f"{p} GET /.well-known/nextcloud -> 301 (got {st})")
         check(loc.endswith("/remote.php/dav"), f"{p} well-known Location -> DAV mount (got {loc!r})")
+        # CalDAV/CardDAV discovery (RFC 6764/5397): 307 to the DAV
+        # mount root (root mount in this matrix, so Location "/"),
+        # method-preserving (PROPFIND too) and slash-tolerant.
+        for name in ("caldav", "carddav"):
+            st, hd2, _ = req(port, "GET", f"/.well-known/{name}")
+            loc = hd2.get("location", "")
+            check(st == 307, f"{p} GET /.well-known/{name} -> 307 (got {st})")
+            check(loc == "/", f"{p} well-known/{name} Location -> mount root (got {loc!r})")
+            st, hd2, _ = req(port, "PROPFIND", f"/.well-known/{name}/")
+            loc = hd2.get("location", "")
+            check(st == 307 and loc == "/",
+                  f"{p} PROPFIND /.well-known/{name}/ -> 307 / (got {st} {loc!r})")
         # capabilities JSON via Accept (desktop JsonApiJob shape)
         st, hd2, body = req(port, "GET", "/ocs/v2.php/cloud/capabilities",
                             headers={"OCS-APIRequest": "true",

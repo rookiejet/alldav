@@ -42,6 +42,7 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #define MAX_BODY (16u * 1024u * 1024u)
@@ -49,6 +50,9 @@
 
 static dav_store_t *g_store;
 static const char *g_mount = "";
+/* Normalized mount buffer (see davh2o_normalize_mount): "" for
+ * root, else "/seg..." with leading slash, no trailing slash. */
+static char g_mount_buf[1024];
 /* Multi-principal mode (ALLDAV_UIDS): one vdir store per listed
  * uid, routed by Basic-authenticated user. g_store remains the
  * first principal's store (unauthenticated/default fallback,
@@ -78,6 +82,9 @@ static int dav_dispatch_or_nextcloud(dav_store_t *store, const dav_request_t *re
 }
 #endif
 static volatile sig_atomic_t g_stop;
+/* Parent pid as seen by a forked connection child (0 in the
+ * parent itself): lets conn_fill notice it was orphaned. */
+static pid_t g_parent_pid;
 
 static void on_sig(int sig) {
     (void)sig;
@@ -100,13 +107,20 @@ static ssize_t send_all(int fd, const char *data, size_t len) {
     return 0;
 }
 
-/* Refill buf[*have..cap) once; returns byte count (>0), 0 on EOF, -1 error. */
+/* Refill buf[*have..cap) once; returns byte count (>0), 0 on EOF, -1 error.
+ * A receive timeout (-1/EAGAIN from the child's SO_RCVTIMEO) is
+ * retried while the parent is alive and no stop was requested;
+ * forked connection children otherwise block in recv forever
+ * after the parent exits, which wedges service/jail stop. */
 static ssize_t conn_fill(int fd, char *buf, size_t cap, size_t *have) {
     if (*have >= cap)
         return -2;
     ssize_t r;
     do {
         r = recv(fd, buf + *have, cap - *have, 0);
+        if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && !g_stop &&
+            (g_parent_pid == 0 || getppid() == g_parent_pid))
+            continue; /* parent still serving; keep waiting for the request */
     } while (r < 0 && errno == EINTR);
     if (r > 0)
         *have += (size_t)r;
@@ -334,6 +348,33 @@ static int handle_conn(int fd) {
             ret = 0;
             goto done;
         }
+        /* CalDAV/CardDAV discovery (RFC 6764/5397): /.well-known/
+         * caldav|carddav at the public root redirects (307,
+         * method-preserving) to the DAV mount root. Answered
+         * anonymously here, before auth, like the h2o adapter. */
+        {
+            size_t wl = strlen(norm);
+            while (wl > 1 && norm[wl - 1] == '/')
+                wl--;
+            if ((wl == strlen("/.well-known/caldav") &&
+                 strncmp(norm, "/.well-known/caldav", wl) == 0) ||
+                (wl == strlen("/.well-known/carddav") &&
+                 strncmp(norm, "/.well-known/carddav", wl) == 0)) {
+                char loc[1200];
+                snprintf(loc, sizeof(loc), "%s/", g_mount);
+                (void)send_status_line(fd, 307, "Temporary Redirect");
+                char line[1400];
+                int ln = snprintf(line, sizeof(line), "Location: %s\r\n", loc);
+                if (ln > 0)
+                    (void)send_all(fd, line, (size_t)ln);
+                static const char tail2[] = "Content-Length: 0\r\nConnection: close\r\n\r\n";
+                (void)send_all(fd, tail2, sizeof(tail2) - 1);
+                free((void *)req.method);
+                dav_request_free(&req);
+                ret = 0;
+                goto done;
+            }
+        }
         const char *store_path = norm;
         size_t ml = strlen(g_mount);
         if (ml > 0 && strncmp(norm, g_mount, ml) == 0 && (norm[ml] == '/' || norm[ml] == '\0'))
@@ -430,6 +471,9 @@ static int handle_conn(int fd) {
             ssize_t r;
             do {
                 r = recv(fd, chunk, w, 0);
+                if (r < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) && !g_stop &&
+                    (g_parent_pid == 0 || getppid() == g_parent_pid))
+                    continue; /* SO_RCVTIMEO tick while parent serves */
             } while (r < 0 && errno == EINTR);
             if (r <= 0)
                 break;
@@ -599,8 +643,26 @@ int main(int argc, char **argv) {
         fprintf(stderr, "bad port\n");
         return 2;
     }
-    if (argc >= 4)
-        g_mount = argv[3];
+    if (argc >= 4) {
+        /* Normalize like the h2o adapter: trim trailing slashes,
+         * root "/" to "", prepend a missing leading slash. */
+        const char *m = argv[3];
+        size_t n = strlen(m);
+        while (n > 0 && m[n - 1] == '/')
+            n--;
+        if (n == 0) {
+            g_mount_buf[0] = '\0';
+        } else {
+            size_t o = 0;
+            if (m[0] != '/')
+                g_mount_buf[o++] = '/';
+            if (n >= sizeof(g_mount_buf) - o)
+                n = sizeof(g_mount_buf) - o - 1;
+            memcpy(g_mount_buf + o, m, n);
+            g_mount_buf[o + n] = '\0';
+        }
+        g_mount = g_mount_buf;
+    }
     dav_err_t err = DAV_OK;
     /* ALLDAV_UID=<uid> serves the vdir (CalDAV/CardDAV) store for that
        principal instead of the plain fs tree; the production daemon
@@ -747,6 +809,13 @@ int main(int argc, char **argv) {
         pid_t pid = fork();
         if (pid == 0) {
             close(ls);
+            g_parent_pid = getppid();
+            /* Bound recv so the child notices stop/orphan instead
+             * of blocking forever on an idle keep-alive client. */
+            struct timeval tv;
+            tv.tv_sec = 2;
+            tv.tv_usec = 0;
+            (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
             (void)handle_conn(fd);
             close(fd);
             _exit(0);

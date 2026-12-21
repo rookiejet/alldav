@@ -229,7 +229,8 @@ static _Thread_local davh2o_worker_t *tls_worker;
 
 typedef struct {
     dav_store_t *store;
-    const char *mount;
+    const char *mount; /* normalized mount prefix (ctx-owned via mount_owned) */
+    char *mount_owned; /* normalized mount copy; mount points here when set */
     bool nextcloud_enabled;
     dav_nextcloud_options_t nc_options;
     char *basic_user; /* copied; NULL/empty = stub disabled */
@@ -299,7 +300,9 @@ typedef struct {
     int *term_wfds;
     int nterm_wfds;
     _Atomic bool shutting_down;
-    long shutdown_timeout; /* drain budget once SIGTERM lands; <=0 = 10s */
+    _Atomic long shutting_down_since; /* time(NULL) of first term signal; 0 = none */
+    _Atomic bool serve_done;          /* set once davh2o_serve is past its joins */
+    long shutdown_timeout;            /* drain budget once SIGTERM lands; <=0 = 10s */
     time_t started_at;
     _Atomic uint64_t n_req, n_2xx, n_3xx, n_4xx, n_5xx, n_other, n_bytes;
     _Atomic uint64_t n_auth_ok, n_auth_fail, n_auth_none, n_rate_limited;
@@ -1198,7 +1201,15 @@ static dav_job_t *jobq_pop(void) {
     pthread_mutex_lock(&q->mu);
     while (q->count == 0 && !q->shutdown)
         pthread_cond_wait(&q->not_empty, &q->mu);
-    if (q->count == 0) { /* shutdown and drained */
+    if (q->shutdown) {
+        /* Stop executing queued-but-unstarted jobs. jobq_shutdown
+         * runs only after the loop threads are down, so the
+         * requests behind queued jobs are already dead: draining
+         * the backlog would only post completions to dead loops
+         * while the process waits in join. A worker finishes the
+         * job it is currently executing (if any), then exits;
+         * anything still queued leaks by design at shutdown,
+         * like undelivered completions already did. */
         pthread_mutex_unlock(&q->mu);
         return NULL;
     }
@@ -1848,6 +1859,35 @@ static int dav_on_req(h2o_handler_t *self, h2o_req_t *req) {
         snprintf(mpath, sizeof(mpath), "%s", norm);
         note_request(peer, req_method, mpath, 200, 0, "none", NULL);
         return 0;
+    }
+    /* CalDAV/CardDAV discovery (RFC 6764/5397): /.well-known/caldav
+     * and /.well-known/carddav at the public root redirect (307,
+     * method-preserving) to the DAV mount root, where clients then
+     * PROPFIND current-user-principal. Answered anonymously on the
+     * loop thread like /metrics: discovery precedes credentials.
+     * An optional trailing slash is accepted. */
+    {
+        size_t wl = strlen(norm);
+        while (wl > 1 && norm[wl - 1] == '/')
+            wl--;
+        if ((wl == strlen("/.well-known/caldav") &&
+             strncmp(norm, "/.well-known/caldav", wl) == 0) ||
+            (wl == strlen("/.well-known/carddav") &&
+             strncmp(norm, "/.well-known/carddav", wl) == 0)) {
+            req->res.status = 307;
+            req->res.reason = "Temporary Redirect";
+            const char *mnt = g_h2o->mount;
+            char loc[DAV_MAX_PATH + 2];
+            snprintf(loc, sizeof(loc), "%s/", mnt[0] ? mnt : "");
+            h2o_iovec_t locv = h2o_strdup(&req->pool, loc, strlen(loc));
+            h2o_add_header_by_str(&req->pool, &req->res.headers, H2O_STRLIT("location"), 1,
+                                  "location", locv.base, locv.len);
+            h2o_send_inline(req, "", 0);
+            char wpath[DAV_MAX_PATH];
+            snprintf(wpath, sizeof(wpath), "%s", norm);
+            note_request(peer, req_method, wpath, 307, 0, "none", NULL);
+            return 0;
+        }
     }
     /* dav paths are store-relative; norm is already decoded by h2o
        (path_normalized is percent-decoded). Treat it as the store path
@@ -3218,8 +3258,19 @@ static void sighup_handler(int sig) {
     }
 }
 
+/* Terminal-signal count: the second SIGTERM/SIGINT during
+ * shutdown is the operator saying "stop waiting" - reset the
+ * disposition to default and re-raise so the process dies by
+ * the signal instead of hanging in a join behind a wedged
+ * thread. All calls used are async-signal-safe. */
+static volatile sig_atomic_t g_term_signals;
+
 static void sigterm_handler(int sig) {
-    (void)sig;
+    if (++g_term_signals > 1) {
+        signal(sig, SIG_DFL);
+        kill(getpid(), sig);
+        _exit(128 + sig); /* unreachable unless the signal is blocked everywhere */
+    }
     int n = (int)g_nterm_wfds;
     if (n > DAVH2O_MAX_TERM_FDS)
         n = DAVH2O_MAX_TERM_FDS;
@@ -3544,8 +3595,10 @@ static void on_term_read(h2o_socket_t *sock, const char *err) {
     if (sock && sock->input)
         h2o_buffer_consume(&sock->input, sock->input->size);
     bool first = !atomic_exchange_explicit(&g_h2o->shutting_down, true, memory_order_acq_rel);
-    if (first)
+    if (first) {
+        atomic_store_explicit(&g_h2o->shutting_down_since, (long)time(NULL), memory_order_release);
         sd_notify_best_effort("STOPPING=1");
+    }
     /* Stop accepting new connections; in-flight requests keep
      * their connections (h2o finishes them, keep-alive disabled
      * by request_shutdown). Arm the drain deadline; worker_main
@@ -3563,6 +3616,50 @@ static void on_term_read(h2o_socket_t *sock, const char *err) {
     w->drain_deadline = time(NULL) + budget;
     w->drain_armed = true;
     h2o_timer_link(w->loop, (uint64_t)budget * 1000, &w->drain_timer);
+}
+
+/* Shutdown watchdog: once a terminal signal lands, total stop
+ * time is bounded to the drain budget plus a short grace. The
+ * loop threads exit at the drain deadline by construction and
+ * job workers now stop taking queued work at shutdown, but a
+ * thread stuck inside a callback or a single long execution
+ * would otherwise wedge davh2o_serve in pthread_join forever
+ * (and with it service/jail stop). On expiry the watchdog
+ * restores default dispositions and terminates the process by
+ * signal; if that somehow does not take, it escalates to
+ * _exit. Detached; runs for the serve lifetime and exits
+ * quietly once serve_done is set. */
+static void *shutdown_watchdog_main(void *arg) {
+    (void)arg;
+    davh2o_ctx_t *ctx = g_h2o;
+    if (!ctx)
+        return NULL;
+    long budget = ctx->shutdown_timeout > 0 ? ctx->shutdown_timeout : 10;
+    long deadline = 0;
+    for (;;) {
+        struct timespec ts = {0, 250L * 1000 * 1000};
+        nanosleep(&ts, NULL);
+        if (atomic_load_explicit(&ctx->serve_done, memory_order_acquire))
+            return NULL;
+        if (deadline == 0) {
+            long since = atomic_load_explicit(&ctx->shutting_down_since, memory_order_acquire);
+            if (since == 0 && atomic_load_explicit(&ctx->shutting_down, memory_order_acquire))
+                since = (long)time(NULL); /* signal raced the timestamp store */
+            if (since != 0)
+                deadline = since + budget + 2; /* budget + grace */
+            continue;
+        }
+        if (time(NULL) >= deadline) {
+            fprintf(stderr, "davh2o: shutdown drain exceeded its budget; terminating\n");
+            signal(SIGTERM, SIG_DFL);
+            signal(SIGINT, SIG_DFL);
+            kill(getpid(), SIGTERM);
+            /* Give the signal a moment to land, then force it. */
+            struct timespec g = {1, 0};
+            nanosleep(&g, NULL);
+            _exit(128 + SIGTERM);
+        }
+    }
 }
 
 static void on_drain_timeout(h2o_timer_t *timer) {
@@ -3785,13 +3882,41 @@ static int ensure_spool_dir(const char *path) {
     return 0;
 }
 
+/* Normalize a configured DAV mount into the shape the strip
+ * and href joins expect: "" for root, else "/seg[/seg...]" with
+ * a leading slash and no trailing slash. A mount written as
+ * "dav", "/dav/" or "/" therefore behaves exactly like "/dav"
+ * or "" resp. ("/dav/" would otherwise never strip, because the
+ * request path never contains the double slash the strip test
+ * would look for). Returns a malloc'd string ("" possible). */
+static char *davh2o_normalize_mount(const char *mount) {
+    if (!mount)
+        mount = "";
+    size_t n = strlen(mount);
+    while (n > 0 && mount[n - 1] == '/')
+        n--;
+    if (n == 0)
+        return ad_xstrdup("");
+    bool rooted = mount[0] == '/';
+    char *out = malloc(n + (rooted ? 1 : 2));
+    if (!out)
+        return NULL;
+    char *p = out;
+    if (!rooted)
+        *p++ = '/';
+    memcpy(p, mount, n);
+    p[n] = '\0';
+    return out;
+}
+
 int davh2o_serve(const davh2o_options_t *options) {
     if (!options || !options->store || options->port <= 0 || options->port > 65535)
         return -1;
     davh2o_ctx_t ctx;
     memset(&ctx, 0, sizeof(ctx));
     ctx.store = options->store;
-    ctx.mount = options->mount ? options->mount : "";
+    ctx.mount_owned = davh2o_normalize_mount(options->mount);
+    ctx.mount = ctx.mount_owned ? ctx.mount_owned : (options->mount ? options->mount : "");
     ctx.nextcloud_enabled = options->nextcloud_enabled;
     ctx.nc_options = options->nc_options;
     if (!ctx.nc_options.mount || !ctx.nc_options.mount[0])
@@ -3843,6 +3968,7 @@ int davh2o_serve(const davh2o_options_t *options) {
         ctx.jobq.buf = calloc((size_t)ctx.job_queue_capacity, sizeof(dav_job_t *));
         ctx.job_workers = calloc((size_t)ctx.njob_workers, sizeof(dav_job_worker_t));
         if (!ctx.jobq.buf || !ctx.job_workers) {
+            free(ctx.mount_owned);
             free(ctx.basic_user);
             free(ctx.basic_pass);
             free(ctx.apppw_store_dir);
@@ -3873,6 +3999,7 @@ int davh2o_serve(const davh2o_options_t *options) {
     pthread_mutex_init(&ctx.rights_mu, NULL);
     ctx.workers = calloc((size_t)ctx.nworkers, sizeof(davh2o_worker_t));
     if (!ctx.workers) {
+        free(ctx.mount_owned);
         free(ctx.basic_user);
         free(ctx.basic_pass);
         free(ctx.apppw_store_dir);
@@ -3903,6 +4030,7 @@ int davh2o_serve(const davh2o_options_t *options) {
         ad_ldap_err_t le = ad_ldap_open(options->ldap, &probe);
         if (le != AD_LDAP_OK) {
             fprintf(stderr, "davh2o: LDAP backend rejected configuration (%d)\n", (int)le);
+            free(ctx.mount_owned);
             free(ctx.basic_user);
             free(ctx.basic_pass);
             free(ctx.apppw_store_dir);
@@ -3924,6 +4052,7 @@ int davh2o_serve(const davh2o_options_t *options) {
 #else
     if (options->ldap) {
         fprintf(stderr, "davh2o: LDAP configured but built without libldap support\n");
+        free(ctx.mount_owned);
         free(ctx.basic_user);
         free(ctx.basic_pass);
         free(ctx.apppw_store_dir);
@@ -3945,6 +4074,7 @@ int davh2o_serve(const davh2o_options_t *options) {
             rights_parse_file(ctx.rights_file, &ctx.grants, &ctx.ngrants) != 0) {
             fprintf(stderr, "davh2o: cannot load rights file '%s'\n",
                     ctx.rights_file ? ctx.rights_file : "(none)");
+            free(ctx.mount_owned);
             free(ctx.basic_user);
             free(ctx.basic_pass);
             free(ctx.apppw_store_dir);
@@ -3973,6 +4103,7 @@ int davh2o_serve(const davh2o_options_t *options) {
         if (log_open_into(ctx.log_file, &fp, &owned) != 0) {
             fprintf(stderr, "davh2o: cannot open log file '%s': %s\n", ctx.log_file,
                     strerror(errno));
+            free(ctx.mount_owned);
             free(ctx.basic_user);
             free(ctx.basic_pass);
             free(ctx.apppw_store_dir);
@@ -3994,6 +4125,7 @@ int davh2o_serve(const davh2o_options_t *options) {
     }
     if ((ctx.tls_cert_file == NULL) != (ctx.tls_key_file == NULL)) {
         fprintf(stderr, "davh2o: TLS needs both cert and key files\n");
+        free(ctx.mount_owned);
         free(ctx.basic_user);
         free(ctx.basic_pass);
         free(ctx.apppw_store_dir);
@@ -4038,6 +4170,7 @@ int davh2o_serve(const davh2o_options_t *options) {
     if (ctx.http3_enabled && !(ctx.tls_cert_file && ctx.tls_key_file)) {
         fprintf(stderr, "davh2o: HTTP/3 requires a TLS certificate and key\n");
         g_h2o = NULL;
+        free(ctx.mount_owned);
         free(ctx.basic_user);
         free(ctx.basic_pass);
         free(ctx.apppw_store_dir);
@@ -4060,6 +4193,7 @@ int davh2o_serve(const davh2o_options_t *options) {
     if (ctx.tls_cert_file && ctx.tls_key_file &&
         setup_ssl_ctx(ctx.tls_cert_file, ctx.tls_key_file) != 0) {
         g_h2o = NULL;
+        free(ctx.mount_owned);
         free(ctx.basic_user);
         free(ctx.basic_pass);
         free(ctx.apppw_store_dir);
@@ -4081,6 +4215,7 @@ int davh2o_serve(const davh2o_options_t *options) {
     }
     if (ctx.http3_enabled && setup_quic_ctx(&ctx.config) != 0) {
         g_h2o = NULL;
+        free(ctx.mount_owned);
         free(ctx.basic_user);
         free(ctx.basic_pass);
         free(ctx.apppw_store_dir);
@@ -4158,6 +4293,7 @@ int davh2o_serve(const davh2o_options_t *options) {
         if (ctx.http3_enabled)
             teardown_quic_ctx();
         g_h2o = NULL;
+        free(ctx.mount_owned);
         free(ctx.basic_user);
         free(ctx.basic_pass);
         free(ctx.apppw_store_dir);
@@ -4191,6 +4327,7 @@ int davh2o_serve(const davh2o_options_t *options) {
         if (ctx.http3_enabled)
             teardown_quic_ctx();
         g_h2o = NULL;
+        free(ctx.mount_owned);
         free(ctx.basic_user);
         free(ctx.basic_pass);
         free(ctx.apppw_store_dir);
@@ -4334,6 +4471,7 @@ int davh2o_serve(const davh2o_options_t *options) {
         if (ctx.http3_enabled)
             teardown_quic_ctx();
         g_h2o = NULL;
+        free(ctx.mount_owned);
         free(ctx.basic_user);
         free(ctx.basic_pass);
         free(ctx.apppw_store_dir);
@@ -4362,6 +4500,20 @@ int davh2o_serve(const davh2o_options_t *options) {
      * (Type=notify units wait for this). No-op without
      * $NOTIFY_SOCKET. */
     sd_notify_best_effort("READY=1");
+    /* Shutdown bound: detached watchdog that terminates the
+     * process if a drain ever wedges past budget+grace (see
+     * shutdown_watchdog_main). Failure to spawn only loses the
+     * bound, never serving. */
+    {
+        pthread_t wtid;
+        pthread_attr_t attr;
+        if (pthread_attr_init(&attr) == 0) {
+            pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+            if (pthread_create(&wtid, &attr, shutdown_watchdog_main, NULL) != 0)
+                fprintf(stderr, "davh2o: shutdown watchdog spawn failed; drain unbounded\n");
+            pthread_attr_destroy(&attr);
+        }
+    }
     for (int i = 0; i < spawned; i++)
         pthread_join(ctx.workers[i].tid, NULL);
     /* Loops are down: no new jobs can arrive. Drain the queue
@@ -4375,6 +4527,9 @@ int davh2o_serve(const davh2o_options_t *options) {
         for (int i = 0; i < job_spawned; i++)
             pthread_join(ctx.job_workers[i].tid, NULL);
     }
+    /* Joins done: the watchdog stands down (it polls serve_done
+     * and exits without firing). */
+    atomic_store_explicit(&ctx.serve_done, true, memory_order_release);
     for (int i = 0; i < ctx.nworkers; i++)
         if (ctx.workers[i].listen_fd > 0)
             close(ctx.workers[i].listen_fd);
@@ -4402,6 +4557,7 @@ int davh2o_serve(const davh2o_options_t *options) {
         close(ctx.hup_rfd);
     if (ctx.hup_wfd >= 0)
         close(ctx.hup_wfd);
+    free(ctx.mount_owned);
     free(ctx.basic_user);
     free(ctx.basic_pass);
     free(ctx.apppw_store_dir);

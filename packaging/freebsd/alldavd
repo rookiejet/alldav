@@ -15,20 +15,20 @@
 #                     installs there. The long-running dav jail's
 #                     manual install lives in sbin/, override it
 #                     there.)
-#   alldavd_user     (default: alldav, the port's system user;
+#   alldavd_service_user
+#                    (default: alldav, the port's system user;
 #                     the long-running dav jail uses www)
 #   alldavd_group    (default: alldav)
 #   alldavd_secret   (default: /usr/local/etc/alldavd/ldap-bind.secret;
 #                     "" disables the secret ownership fixup)
 #
 # Privilege model: the rc script starts the daemon as root under
-# daemon(8); the daemon binds its listener, then drops to
-# alldavd_user itself (see [server] user in the INI) where the
-# jail securelevel permits it. In a securelevel>=2 jail the
-# self-drop is refused (initgroups EPERM) and the daemon keeps
-# running as root inside the jail boundary; that deployment
-# shape (no [server] user in the INI) is supported by simply
-# not configuring a drop. The
+# daemon(8); the daemon binds its listener, then drops to the
+# [server] user from the INI itself where the jail securelevel
+# permits it. In a securelevel>=2 jail the self-drop is refused
+# (initgroups EPERM) and the daemon keeps running as root inside
+# the jail boundary; that deployment shape (no [server] user in
+# the INI) is supported by simply not configuring a drop. The
 # -u flag below is NOT used: daemon -u <user> sets HOME/USER/
 # SHELL from the password entry, and for accounts whose home is
 # /var/empty (www) or /nonexistent (the alldav system user) the
@@ -36,11 +36,27 @@
 # some releases, and even where it succeeds the daemon runs
 # with HOME=/root inherited from the rc environment. su -m is
 # not used either: it keeps the root environment (HOME=/root,
-# USER=root) in the service process. The daemon needs no home
-# directory (it reads only its config and storage paths), so
-# root-start + self-drop is the clean shape: the bind happens
-# privileged, the process runs unprivileged with the account
-# it was configured for, and no home directory is required.
+# USER=root) in the service process and, worse, breaks signal
+# forwarding (su dies on SIGTERM without forwarding it, the
+# daemon keeps serving orphaned, and service stop hangs). The
+# daemon needs no home directory (it reads only its config and
+# storage paths), so root-start + self-drop is the clean shape:
+# the bind happens privileged, the process runs unprivileged
+# with the account it was configured for, and no home directory
+# is required.
+#
+# Supervisor contract: daemon(8) (-f foreground) is the pidfile
+# process and the daemon's direct parent; procname therefore
+# tracks /usr/sbin/daemon, so rc.subr's check_pidfile matches
+# the "daemon: <command>[pid] (daemon)" process title. Stop
+# signals the supervisor as root and daemon(8) forwards them
+# to the daemon. Two rc.subr traps are avoided by construction:
+# the service-user knob is not named ${name}_user (rc.subr
+# would wrap the stop kill in su to that user, which cannot
+# signal the root supervisor), and starts are serialized behind
+# an atomic-create token re-checked for liveness (concurrent
+# starts would otherwise both pass rc.subr's not-running check
+# and co-bind the port under SO_REUSEPORT).
 
 # PROVIDE: alldavd
 # REQUIRE: DAEMON
@@ -64,7 +80,7 @@ load_rc_config $name
 # shellcheck disable=SC2223  # rc.subr default-assignment idiom
 : ${alldavd_command:="/usr/local/bin/alldavd"}
 # shellcheck disable=SC2223  # rc.subr default-assignment idiom
-: ${alldavd_user:="alldav"}
+: ${alldavd_service_user:="alldav"}
 # shellcheck disable=SC2223  # rc.subr default-assignment idiom
 : ${alldavd_group:="alldav"}
 # shellcheck disable=SC2223  # rc.subr default-assignment idiom
@@ -76,16 +92,57 @@ command_path="${alldavd_command}"
 command_args="-P ${pidfile} -f -o /var/log/alldavd-daemon.log ${command_path} ${alldavd_config}"
 # shellcheck disable=SC2034  # consumed by rc.subr
 pidfile="/var/run/alldavd.pid"
-# shellcheck disable=SC2034  # consumed by rc.subr
-procname="${command_path}"
+# shellcheck disable=SC2034  # consumed by rc.subr; the pidfile pid is
+# the daemon(8) supervisor, matching the "daemon: ..." title.
+procname="/usr/sbin/daemon"
 # shellcheck disable=SC2034  # consumed by rc.subr
 extra_commands="reload"
 # shellcheck disable=SC2034  # consumed by rc.subr
 reload_cmd="alldavd_reload"
-# shellcheck disable=SC2034  # consumed by rc.subr
-start_precmd="alldavd_precmd"
+# shellcheck disable=SC2034  # consumed by rc.subr; see alldavd_start
+start_cmd="alldavd_start"
 # shellcheck disable=SC2034  # consumed by rc.subr
 required_files="${alldavd_config}"
+
+# Serialize starts: rc.subr's not-running check is not atomic
+# with launch, so concurrent starts (jail-create provisioning
+# plus rc boot) can both pass it. An atomic-create token elects
+# one starter; losers re-check liveness and return quietly. A
+# token left by a crashed starter is reclaimed once nothing is
+# running.
+alldavd_start()
+{
+	token=/var/run/alldavd.starting
+	if ! ( set -C; : > "$token" ) 2>/dev/null; then
+		if alldavd_running; then
+			return 0
+		fi
+		sleep 2
+		if alldavd_running; then
+			return 0
+		fi
+		rm -f "$token"	# stale token from a crashed starter
+		if ! ( set -C; : > "$token" ) 2>/dev/null; then
+			return 0	# lost the reclaim race; winner starts it
+		fi
+	fi
+	alldavd_precmd || { rm -f "$token"; return 1; }
+	# daemon -f stays in the foreground; background it the way
+	# rc.subr's default start does for pidfile services.
+	eval "$command $command_args" >/dev/null 2>&1 &
+	rm -f "$token"
+}
+
+alldavd_running()
+{
+	_pid=$(cat "$pidfile" 2>/dev/null) || return 1
+	[ -n "$_pid" ] || return 1
+	kill -0 "$_pid" 2>/dev/null || return 1
+	case "$(ps -o comm= -p "$_pid" 2>/dev/null)" in
+	*daemon*) return 0 ;;
+	esac
+	return 1
+}
 
 alldavd_precmd()
 {
@@ -93,27 +150,21 @@ alldavd_precmd()
 	# LDAP bind secret must be service-user-owned 0600 (the
 	# daemon enforces the mode at startup).
 	if [ -n "${alldavd_secret}" ] && [ -f "${alldavd_secret}" ]; then
-		chown "${alldavd_user}:${alldavd_group}" "${alldavd_secret}"
+		chown "${alldavd_service_user}:${alldavd_group}" "${alldavd_secret}"
 		chmod 0600 "${alldavd_secret}"
 	fi
 	# State directories the daemon writes to: app-password
 	# store, public-link grants and login-flow records. The
 	# parent needs +x for the service user to reach them.
-	install -d -o "${alldavd_user}" -g "${alldavd_group}" /var/db/alldav
-	install -d -o "${alldavd_user}" -g "${alldavd_group}" /var/db/alldav/app-passwords
-	install -d -o "${alldavd_user}" -g "${alldavd_group}" /var/db/alldav/public-links
-	install -d -o "${alldavd_user}" -g "${alldavd_group}" /var/db/alldav/login-flow
+	install -d -o "${alldavd_service_user}" -g "${alldavd_group}" /var/db/alldav
+	install -d -o "${alldavd_service_user}" -g "${alldavd_group}" /var/db/alldav/app-passwords
+	install -d -o "${alldavd_service_user}" -g "${alldavd_group}" /var/db/alldav/public-links
+	install -d -o "${alldavd_service_user}" -g "${alldavd_group}" /var/db/alldav/login-flow
 	chmod 0751 /var/db/alldav
-	# daemon(8) opens its log and supervisor pidfile before
-	# exec'ing the command; /var/log and /var/run are root-owned
-	# in a jail, so pre-create both files owned by the service
-	# user or the start dies with "open: Permission denied".
-	# install(1) (not touch+chown) keeps this idempotent across
-	# restarts and re-creates a missing file after newsyslog
-	# rotation.
-	install -o "${alldavd_user}" -g "${alldavd_group}" -m 0640 /dev/null /var/log/alldavd.log
-	install -o "${alldavd_user}" -g "${alldavd_group}" -m 0640 /dev/null /var/log/alldavd-daemon.log
-	install -o "${alldavd_user}" -g "${alldavd_group}" -m 0644 /dev/null "${pidfile}"
+	# Fresh log files owned by the service user (the daemon
+	# opens its own log by config path after dropping).
+	install -o "${alldavd_service_user}" -g "${alldavd_group}" -m 0640 /dev/null /var/log/alldavd.log
+	install -o "${alldavd_service_user}" -g "${alldavd_group}" -m 0640 /dev/null /var/log/alldavd-daemon.log
 	"${command_path}" -t "${alldavd_config}"
 }
 
@@ -121,7 +172,9 @@ alldavd_reload()
 {
 	# SIGHUP reloads [log], [limits], [rights] and auth
 	# rate-limit parameters in the production daemon (DESIGN
-	# Sec. 12); listeners and TLS need a restart.
+	# Sec. 12); listeners and TLS need a restart. The signal
+	# goes to the supervisor pid in the pidfile; daemon(8)
+	# forwards it to the daemon.
 	if [ -s "${pidfile}" ]; then
 		kill -HUP "$(cat "${pidfile}")"
 	fi
