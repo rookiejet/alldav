@@ -99,6 +99,17 @@ Probes kept under `build/`: `caldav_probe.py`, `report_probe.py`,
 `putval_probe.py`, `freebusy_probe.py`, `displayname_probe.py`,
 `recur_probe.py`, `list_probe.py`, `debug_probe.py`, `parse_probe.py`.
 
+The tester venv also carries `hypothesis==6.177.1` (pinned; the
+`property` gate stage's framing pilot imports it - see
+`docs/property-testing.md`). The stage derives deterministically
+from a fixed seed with the example database disabled, so a
+hypothesis patch bump that changes draws changes gate cases;
+bump the pin deliberately and re-run the stage when doing so.
+On a host without the venv (or without hypothesis installed
+there) the stage reports SKIP; the seeded randomized phase of
+the `framing` stage covers the same oracle without the
+dependency.
+
 ## Nextcloud Tier 1 (phase 4)
 
 `libnextcloud` (src/nextcloud/nextcloud.c) is enabled in both test

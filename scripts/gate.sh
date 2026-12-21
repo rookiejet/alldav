@@ -18,6 +18,7 @@
 #   docs-sync     TODO/docs/README agreement (scripts/check_docs.py)
 #   nc-matrix     Nextcloud Tier-1 client contract over HTTP (both adapters)
 #   framing       PUT/GET byte integrity across sizes and framings (both adapters)
+#   property      Hypothesis framing pilot over drawn cases (tester venv)
 #   fuzz-seed     replay the seed corpus on every harness
 #   fuzz-short    60s fuzz per harness (7 harnesses, about 7 min)
 #   coverage      clang source-based coverage (llvm-cov); blocking floors
@@ -414,6 +415,24 @@ stage_framing() {
     python3 tests/interop/framing_matrix.py
 }
 
+stage_property() {
+    ensure_server_build || return 1
+    # Hypothesis lives in the tester venv (created by CI with a
+    # pinned install; see docs/deps.md). A host without the venv
+    # reports SKIP loudly rather than passing silently - the
+    # seeded framing phase in stage_framing covers the same
+    # oracle without the dependency.
+    if [ ! -x "$TESTER_VENV/bin/python" ]; then
+        echo "property: SKIP (no tester venv at $TESTER_VENV; see docs/deps.md)"
+        return 0
+    fi
+    if ! "$TESTER_VENV/bin/python" -c 'import hypothesis' 2>/dev/null; then
+        echo "property: SKIP (hypothesis not installed in $TESTER_VENV; see docs/deps.md)"
+        return 0
+    fi
+    "$TESTER_VENV/bin/python" tests/property/framing_property.py
+}
+
 setup_fuzz_build() {
     [ -x build-fuzz/fuzz-xml ] && return 0
     configure fuzz build-fuzz && build build-fuzz
@@ -620,6 +639,7 @@ run_stage interop     stage_interop
 run_stage docs-sync   stage_docs_sync
 run_stage nc-matrix   stage_nc_matrix
 run_stage framing     stage_framing
+run_stage property    stage_property
 run_stage fuzz-seed   stage_fuzz_seed
 run_stage fuzz-short  stage_fuzz_short
 run_stage coverage    stage_coverage

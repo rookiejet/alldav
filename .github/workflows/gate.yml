@@ -49,7 +49,7 @@ jobs:
         run: |
           python3 -m venv .venvs/tester-venv
           .venvs/tester-venv/bin/pip install --upgrade pip
-          .venvs/tester-venv/bin/pip install caldav==3.7.0 icalendar vobject
+          .venvs/tester-venv/bin/pip install caldav==3.7.0 icalendar vobject hypothesis==6.177.1
           git clone https://github.com/python-caldav/caldav-server-tester deps/caldav-server-tester
           .venvs/tester-venv/bin/pip install deps/caldav-server-tester
           python3 -m venv .venvs/radicale-venv
@@ -74,9 +74,11 @@ jobs:
   # on FreeBSD, so the measured floors cannot hold there; the
   # remaining stages (format, cppcheck, tidy, builds, ctest,
   # asan, tsan, docs-sync, fuzz-seed) run for real. litmus,
-  # tester, interop and nc-matrix are also skipped - they need
-  # the python venvs and loopback server fixtures the Ubuntu job
-  # provides; fuzz-short is skipped for VM wall-time.
+  # tester, interop, nc-matrix and property are also skipped -
+  # they need the python venvs and loopback server fixtures the
+  # Ubuntu job provides; fuzz-short is skipped for VM wall-time.
+  # The property stage additionally self-reports SKIP without a
+  # tester venv, so the skip list is belt-and-braces.
   gate-freebsd:
     runs-on: ubuntu-latest
     timeout-minutes: 90
@@ -115,4 +117,4 @@ jobs:
             # VM user; git refuses it as dubious ownership and every
             # stage that runs git ls-files dies on that first.
             git config --global --add safe.directory "$PWD" || true
-            scripts/gate.sh --keep-going --skip coverage,litmus,tester,interop,nc-matrix,fuzz-short
+            scripts/gate.sh --keep-going --skip coverage,litmus,tester,interop,nc-matrix,property,fuzz-short

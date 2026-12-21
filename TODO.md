@@ -306,14 +306,29 @@ list (gate exclusions included, since they are also targets).
   and multi-level-implicit-pointer-conversion (49 idiomatic realloc
   growth assignments left uncast by design). Revisit only if a real
   hit appears in one of these families.
-- **Property-based testing adoption.** Drafted 2026-12-21 in
-  `docs/property-testing.md`: seeded randomized differential
-  phases first (framing landed 2026-12-21; descriptor-stability
-  check next), then a Hypothesis pilot on the framing property,
-  then a filesystem state-model property. Hegel (the Hypothesis
-  authors' universal engine, C ABI plus Python/C++ frontends,
-  beta at 0.x) is the candidate cross-language engine if the
-  pilot pays off; revisit yearly. Not scheduled.
+- ~~**Property-based testing adoption (phases 1-2).**~~ **done
+  2026-12-21**: descriptor-stability joined the `framing` gate
+  stage (server process tree fd count must not grow across
+  GET/PROPFIND/PUT/one-shot churn cycles; Linux `/proc` probe,
+  recorded skip where `/proc` is absent), and the Hypothesis
+  framing pilot landed as the `property` stage
+  (`tests/property/framing_property.py` on the shared
+  `server_fixture.py`): 60 drawn cases per adapter from a fixed
+  seed, example database disabled, hypothesis 6.177.1 pinned in
+  the tester venv; first run green on both adapters (~12 s),
+  deterministic across runs, no new defect beyond the seeded
+  phase. Details in `docs/property-testing.md`.
+- **Filesystem state-model property (phase 3).** Next property
+  candidate per `docs/property-testing.md`: a state machine
+  over MKCOL/PUT/GET/DELETE/MOVE/COPY/LOCK/UNLOCK against a
+  model filesystem (Hypothesis `stateful` or Hegel, decided
+  when scheduled). Also pending from the same review: path
+  normalization round-trips, XML write/read round-trips, and
+  combined-store routing agreement at the C unit level. Hegel
+  (the Hypothesis authors' universal engine, C ABI plus
+  Python/C++ frontends, beta at 0.x) stays the candidate
+  cross-language engine if the pilot pays off; revisit yearly.
+  Not scheduled.
 
 ## Deployment and Phase 6 (individually gated)
 

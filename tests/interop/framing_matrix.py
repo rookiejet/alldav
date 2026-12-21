@@ -11,9 +11,12 @@ on both adapters, comparing what GET returns against what was
 sent. It also covers the non-PUT materialize path (a >16 KiB
 PROPFIND body), a >16 KiB calendar-object PUT, a PROXY-protocol
 listener phase (preamble coalesced with request bytes in one
-write, straddling the old whole-buffer bound), and a seeded
+write, straddling the old whole-buffer bound), a seeded
 randomized differential phase (random sizes, framings, chunk
-draws and write fragmentation; seed printed per failure).
+draws and write fragmentation; seed printed per failure), and a
+descriptor-stability phase (open-fd count of the server process
+tree must not grow across churn cycles; Linux /proc probe,
+skipped where /proc is absent).
 
 Regression origin: the h2o adapter once treated the first entity
 fragment of an early-dispatched request as the complete body,
@@ -142,6 +145,75 @@ def close_conns():
         _drop_conn(port)
 
 
+def _fd_count(pid):
+    try:
+        return len(os.listdir(f"/proc/{pid}/fd"))
+    except OSError:
+        return None
+
+
+def _descendants(pid):
+    """All descendant pids of pid (the standalone adapter forks a
+    child per connection; the h2o adapter is one process)."""
+    children = {}
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/stat") as f:
+                # comm may contain spaces/parens; ppid follows it.
+                ppid = int(f.read().rsplit(") ", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            continue
+        children.setdefault(ppid, []).append(int(name))
+    out = []
+    stack = list(children.get(pid, []))
+    while stack:
+        p = stack.pop()
+        out.append(p)
+        stack.extend(children.get(p, []))
+    return out
+
+
+def fd_snapshot(root_pid):
+    """Total open descriptors over root_pid and its descendants,
+    or None where /proc is unavailable (a pure-massacre count
+    would be meaningless there; callers skip the phase)."""
+    if not os.path.isdir("/proc"):
+        return None
+    total = 0
+    seen = False
+    for pid in [root_pid, *_descendants(root_pid)]:
+        n = _fd_count(pid)
+        if n is not None:
+            total += n
+            seen = True
+    return total if seen else None
+
+
+def _settle_fds(root_pid, rounds=20, interval=0.1):
+    """Poll until the fd total stops changing (or rounds run out)
+    and return it. Connection teardown is asynchronous on both
+    adapters (the standalone child exits after its timeout, h2o
+    reaps sockets on its loop), so a single read right after
+    churn can catch a transient that is not a leak."""
+    prev = None
+    stable = 0
+    for _ in range(rounds):
+        cur = fd_snapshot(root_pid)
+        if cur is None:
+            return None
+        if cur == prev:
+            stable += 1
+            if stable >= 2:
+                return cur
+        else:
+            stable = 0
+        prev = cur
+        time.sleep(interval)
+    return prev
+
+
 def raw_dribble_put(port, path, body, chunk_sizes=None, pause=0.05):
     """Raw socket PUT: headers, pause, body in odd-sized writes.
     Forces early dispatch with a partial entity on any adapter
@@ -171,6 +243,60 @@ def raw_dribble_put(port, path, body, chunk_sizes=None, pause=0.05):
         return out
     finally:
         s.close()
+
+
+def descriptor_phase(name, port, proc):
+    """Descriptor stability: after warmup, drive churn cycles of
+    each request shape and require the server process tree to
+    hold no more open descriptors than at baseline. Regression
+    origin: the h2o file-response generator leaked one descriptor
+    per GET (moved out of the response, never closed); the leak
+    only bites after roughly ten thousand GETs, so no fixed-size
+    suite counted it. Strict equality after settling: a leak of
+    even one descriptor per request shape is a failure, while
+    teardown transients are given time to drain first.
+
+    Oracle note: the baseline is taken after one warmup cycle in
+    an identical connection state (pooled connection open on this
+    harness), so steady-state pools the server keeps per
+    connection direction are already counted and only growth
+    across cycles fails. Skipped (recorded, not failed) where
+    /proc is unavailable, e.g. the FreeBSD gate job."""
+    # Warmup in the same pooled-connection state the cycles run in,
+    # so pools the server legitimately keeps per connection are
+    # already in the baseline.
+    request(port, "GET", "/f.bin")
+    base = fd_snapshot(proc.pid)
+    if base is None:
+        print(f"  [{name}] descriptor phase skipped (no /proc fd probe)")
+        return
+    cycles = int(os.environ.get("FRAMING_FD_CYCLES", "3"))
+    per_cycle = int(os.environ.get("FRAMING_FD_PER_CYCLE", "25"))
+    path = "/f.bin"  # created by the fixed phase on this adapter
+    for cyc in range(cycles):
+        for _ in range(per_cycle):
+            request(port, "GET", path)
+            request(port, "PROPFIND", "/", b"",
+                    {"Depth": "0", "Content-Type": "application/xml"})
+            request(port, "PUT", "/fdchurn.bin", payload(70000))
+            request(port, "GET", "/fdchurn.bin")
+        # Fresh one-shot connections: each exercises the accept /
+        # fork / close path the pooled connection never touches.
+        for _ in range(5):
+            s = socket.create_connection(("127.0.0.1", port), timeout=30)
+            try:
+                s.sendall(b"GET /f.bin HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+                          b"Content-Length: 0\r\nConnection: close\r\n\r\n")
+                while s.recv(65536):
+                    pass
+            finally:
+                s.close()
+        cur = _settle_fds(proc.pid)
+        check(f"{name} descriptor stability cycle {cyc + 1}/{cycles}",
+              cur is not None and cur <= base,
+              f"(baseline {base} after {per_cycle} pooled + 5 one-shot "
+              f"cycles: {cur})" if cur is not None else "(no fd probe)")
+        base = cur if cur is not None else base
 
 
 def randomized_phase(name, port, seed):
@@ -340,6 +466,7 @@ def run_adapter(name, bindir, workdir):
         seed = int(os.environ.get("FRAMING_SEED",
                                   "20261221" if name == "standalone" else "20261222"))
         randomized_phase(name, port, seed)
+        descriptor_phase(name, port, proc)
     finally:
         proc.send_signal(signal.SIGTERM)
         try:

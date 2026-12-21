@@ -1,7 +1,9 @@
 # Property-based testing: fit review and proposal
 
-Status: proposal, not scheduled. Written 2026-12-21 after the framing
-truncation incident (see the `framing` gate stage).
+Status: phases 1-2 landed 2026-12-21 (descriptor-stability in the
+`framing` stage; Hypothesis pilot as the `property` stage). Written
+2026-12-21 after the framing truncation incident (see the
+`framing` gate stage).
 
 ## Why this review exists
 
@@ -117,16 +119,37 @@ Phased, cheapest value first:
 
 1. **Now (done):** seeded randomized differential phases in the
    existing Python harnesses, per property, inside the default
-   gate. Framing landed 2026-12-21. Add the descriptor-stability
-   check to the framing stage next (small, targeted).
-2. **Next:** one Hypothesis pilot on the framing property:
-   replace the hand-rolled draws with `@given` strategies for
-   size, chunking, and write fragmentation, keep the same
-   oracle, run it in the gate. Success criteria: it finds
-   anything the seeded phase missed within a fixed case budget,
-   and the FreeBSD gate stays green with the dependency pinned
-   in the test venv. This is a two-hour experiment that prices
-   Hypothesis for this repo concretely.
+   gate. Framing landed 2026-12-21. Descriptor-stability landed
+   with it 2026-12-21: after warmup, churn cycles of GET,
+   PROPFIND, PUT and one-shot raw connections must not grow the
+   server process tree's open-descriptor count (Linux `/proc`
+   probe; the phase records a skip where `/proc` is absent -
+   the FreeBSD gate job, which also skips the stage's server
+   fixtures). The oracle is strict (no growth after settling),
+   with the baseline taken in the same pooled-connection state
+   the cycles run in, so per-connection pools the server keeps
+   are counted before growth is judged. Verified on both
+   adapters (h2o steady at 19 descriptors across cycles).
+2. **Next (done 2026-12-21):** one Hypothesis pilot on the framing
+   property: the hand-rolled draws re-expressed as `@given`
+   strategies for size, chunking, and write fragmentation, same
+   oracle, in the gate as the `property` stage
+   (`tests/property/framing_property.py`, server fixture in
+   `tests/property/server_fixture.py`). The pilot draws 60
+   cases per adapter from a fixed seed with the example
+   database disabled (deterministic, tree-clean; hypothesis
+   6.177.1 pinned in the tester venv - see `docs/deps.md`).
+   First run: 120 drawn cases green on both adapters in about
+   12 s, no new defect beyond what the seeded phase already
+   covers, and byte-identical output across repeated runs.
+   Success criteria restated honestly: the drawn cases pass on
+   budget and the dependency is priced (one pinned wheel in the
+   existing venv; the stage self-reports SKIP, loudly, on hosts
+   without it, and the seeded phase covers the same oracle
+   there). Shrinking is unexercised until a drawn case fails;
+   the fixed seed keeps any future failure reproducible.
+   The FreeBSD job skips the stage (no tester venv there; see
+   `.github/workflows/gate.yml`).
 3. **Later, if the pilot pays off:** the filesystem state-model
    property (Hypothesis stateful or Hegel, decided by then) and
    the C-level round-trip properties. Re-evaluate Hegel at that
