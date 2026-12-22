@@ -211,13 +211,35 @@ static bool parse_datetime_literal(const char *s, int64_t *out) {
     } else if (z[0] == '+' || z[0] == '-') {
         long sign = (z[0] == '-') ? -1 : 1;
         int zh = 0, zm = 0;
-        if (sscanf(z + 1, "%2d:%2d", &zh, &zm) == 2) {
-            /* "+HH:MM" */
-        } else if (strlen(z + 1) == 4 && sscanf(z + 1, "%2d%2d", &zh, &zm) == 2) {
-            /* "+HHMM" */
-        } else {
-            return false;
+        bool zparsed = false;
+        {
+            char *e1 = NULL, *e2 = NULL;
+            long v1, v2;
+            v1 = strtol(z + 1, &e1, 10);
+            if (e1 > z + 1 && v1 >= 0) {
+                /* "+HH:MM" */
+                if (*e1 == ':' && v1 <= 23) {
+                    v2 = strtol(e1 + 1, &e2, 10);
+                    if (e2 > e1 + 1 && *e2 == '\0' && v2 >= 0 && v2 <= 59) {
+                        zh = (int)v1;
+                        zm = (int)v2;
+                        zparsed = true;
+                    }
+                } else if (strlen(z + 1) == 4 && *e1 == '\0') {
+                    /* "+HHMM": strtol consumed all 4 digits
+                     * (v1 is HHMM packed, e.g. 530 for +0530 - the
+                     * HH <= 23 check happens after the split) */
+                    v2 = v1 % 100;
+                    if (v1 / 100 <= 23 && v2 >= 0 && v2 <= 59) {
+                        zh = (int)(v1 / 100);
+                        zm = (int)v2;
+                        zparsed = true;
+                    }
+                }
+            }
         }
+        if (!zparsed)
+            return false;
         if (zh < 0 || zh > 23 || zm < 0 || zm > 59)
             return false;
         zoff = sign * (zh * 3600L + zm * 60L);
