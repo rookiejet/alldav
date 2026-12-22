@@ -252,7 +252,7 @@ int dav_nextcloud_trash_resolve(dav_store_t *store, const char *name, dav_nc_tra
  * name. Returns 0 ok (*out may be NULL when empty) or -1 on IO. */
 int dav_nextcloud_trash_list(dav_store_t *store, dav_nc_trash_item_t **out, size_t *nout);
 
-/* Build the three trashbin properties for one item (oc:trashbin-
+/* Build the three trashbin properties for one item (nc:trashbin-
  * filename/-original-location/-deletion-time, server order) into
  * all. Returns 0 ok, -1 on failure. */
 int dav_nextcloud_trash_put_response(dav_prop_list_t *all, const dav_nc_trash_item_t *t);

@@ -3245,16 +3245,21 @@ static long nc_parse_long_clamped(const char *s, long lo, long hi) {
     return v;
 }
 
-static int nc_comment_add_prop(dav_prop_list_t *all, const char *qname, const char *local,
-                               const char *value) {
+static int nc_add_prop_ns(dav_prop_list_t *all, const char *qname, const char *ns_uri,
+                          const char *local, const char *value) {
     char *v = ad_xstrdup(value ? value : "");
     if (!v)
         return -1;
-    if (dav_props_add(all, qname, DAV_NS_OWNCLOUD, local, v) != 0) {
+    if (dav_props_add(all, qname, ns_uri, local, v) != 0) {
         free(v);
         return -1;
     }
     return 0;
+}
+
+static int nc_comment_add_prop(dav_prop_list_t *all, const char *qname, const char *local,
+                               const char *value) {
+    return nc_add_prop_ns(all, qname, DAV_NS_OWNCLOUD, local, value);
 }
 
 int dav_nextcloud_comment_put_response(dav_prop_list_t *all, const dav_nc_comment_t *c,
@@ -4956,7 +4961,13 @@ int dav_nextcloud_trash_put_response(dav_prop_list_t *all, const dav_nc_trash_it
         }
     }
     int ok = 1;
-    ok &= nc_comment_add_prop(all, "oc:trashbin-filename", "trashbin-filename", orig_base) == 0;
+    /* The trashbin props live in the Nextcloud namespace
+     * (http://nextcloud.org/ns): clients request and decode them
+     * as nc:trashbin-* (e.g. NextcloudKit's convertDataTrash).
+     * Emitting them under oc: (owncloud) put them in the 404
+     * propstat and left the trash rows blank. */
+    ok &= nc_add_prop_ns(all, "nc:trashbin-filename", DAV_NS_NEXTCLOUD, "trashbin-filename",
+                         orig_base) == 0;
     {
         /* location in meta is a bare store path ("/sub/file");
          * upstream reports "/files/{user}/sub/file". The mount
@@ -4970,11 +4981,12 @@ int dav_nextcloud_trash_put_response(dav_prop_list_t *all, const dav_nc_trash_it
             snprintf(full_loc, sizeof(full_loc), "/files%s", t->location);
         else
             snprintf(full_loc, sizeof(full_loc), "%s", "");
-        ok &= nc_comment_add_prop(all, "oc:trashbin-original-location",
-                                  "trashbin-original-location", full_loc) == 0;
+        ok &= nc_add_prop_ns(all, "nc:trashbin-original-location", DAV_NS_NEXTCLOUD,
+                             "trashbin-original-location", full_loc) == 0;
     }
     snprintf(num, sizeof(num), "%lld", (long long)t->deletion_time);
-    ok &= nc_comment_add_prop(all, "oc:trashbin-deletion-time", "trashbin-deletion-time", num) == 0;
+    ok &= nc_add_prop_ns(all, "nc:trashbin-deletion-time", DAV_NS_NEXTCLOUD,
+                         "trashbin-deletion-time", num) == 0;
     return ok ? 0 : -1;
 }
 
@@ -5067,6 +5079,21 @@ static int nc_trash_write_response_dn(ad_xmlw_t *w, const char *mount, dav_store
     }
     if (t && dav_nextcloud_trash_put_response(&all, t) != 0)
         return (dav_props_free(&all), -1);
+    if (t) {
+        /* Clients key trash rows by oc:id/oc:fileid and show
+         * oc:size; the trash store carries no oc props, so supply
+         * them: id/fileid from the meta file_id (or the trash
+         * name when absent), size from the live meta. */
+        char numbuf[32];
+        const char *fid = (t->file_id && t->file_id[0]) ? t->file_id : (t->name ? t->name : "");
+        if (nc_find_prop(&all, DAV_NS_OWNCLOUD, "id") == NULL)
+            (void)nc_add_prop_ns(&all, "oc:id", DAV_NS_OWNCLOUD, "id", fid);
+        if (nc_find_prop(&all, DAV_NS_OWNCLOUD, "fileid") == NULL)
+            (void)nc_add_prop_ns(&all, "oc:fileid", DAV_NS_OWNCLOUD, "fileid", fid);
+        snprintf(numbuf, sizeof(numbuf), "%lld", (long long)meta->size);
+        if (nc_find_prop(&all, DAV_NS_OWNCLOUD, "size") == NULL)
+            (void)nc_add_prop_ns(&all, "oc:size", DAV_NS_OWNCLOUD, "size", numbuf);
+    }
     int rc;
     if (vpath && meta->path && strcmp(vpath, meta->path) != 0) {
         dav_meta_t vmeta = *meta;

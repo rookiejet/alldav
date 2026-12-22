@@ -675,10 +675,11 @@ def run_adapter(label, binary, port, workdir):
         tname = _trash_item(text)
         check(bool(tname), f"{p} trash item listed (hrefs {_hrefs(text)!r})")
         check("trashbin-filename" in text and ">junk.txt<" in text,
-              f"{p} oc:trashbin-filename = junk.txt")
+              f"{p} nc:trashbin-filename = junk.txt")
         check("trashbin-original-location" in text and ">/files/alice/junk.txt<" in text,
-              f"{p} oc:trashbin-original-location recorded")
-        check("trashbin-deletion-time" in text, f"{p} oc:trashbin-deletion-time present")
+              f"{p} nc:trashbin-original-location recorded")
+        check("trashbin-deletion-time" in text, f"{p} nc:trashbin-deletion-time present")
+        check("http://nextcloud.org/ns" in text, f"{p} trashbin props in nextcloud ns")
         # restore via MOVE to the restore collection; oc:id survives
         if tname:
             st, hd2, _ = req(port, "MOVE", f"{trash_root}/trash/{tname}",

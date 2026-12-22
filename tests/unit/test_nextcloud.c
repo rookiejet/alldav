@@ -4111,14 +4111,19 @@ int main(void) {
             CHECK(dav_nextcloud_trash_put_response(&all, &tl[0]) == 0);
             bool saw_fn = false, saw_loc = false, saw_dt = false;
             for (size_t i = 0; i < all.nprops; i++) {
+                /* namespace matters: clients decode nc:trashbin-*
+                 * (nextcloud.org/ns), not oc: (owncloud.org/ns) */
                 if (strcmp(all.props[i].local, "trashbin-filename") == 0 && all.props[i].value &&
-                    strcmp(all.props[i].value, "trashme.txt") == 0)
+                    strcmp(all.props[i].value, "trashme.txt") == 0 &&
+                    strcmp(all.props[i].ns_uri, "http://nextcloud.org/ns") == 0)
                     saw_fn = true;
                 if (strcmp(all.props[i].local, "trashbin-original-location") == 0 &&
                     all.props[i].value &&
-                    strcmp(all.props[i].value, "/files/alice/trashme.txt") == 0)
+                    strcmp(all.props[i].value, "/files/alice/trashme.txt") == 0 &&
+                    strcmp(all.props[i].ns_uri, "http://nextcloud.org/ns") == 0)
                     saw_loc = true;
-                if (strcmp(all.props[i].local, "trashbin-deletion-time") == 0)
+                if (strcmp(all.props[i].local, "trashbin-deletion-time") == 0 &&
+                    strcmp(all.props[i].ns_uri, "http://nextcloud.org/ns") == 0)
                     saw_dt = true;
             }
             CHECK(saw_fn && saw_loc && saw_dt);
@@ -4141,7 +4146,14 @@ int main(void) {
         CHECK(contains(&resp, "trashbin-filename"));
         CHECK(contains(&resp, "trashbin-original-location"));
         CHECK(contains(&resp, "trashbin-deletion-time"));
+        /* served in the nextcloud namespace, never oc: */
+        CHECK(!contains(&resp, ":trashbin-filename xmlns:P") ||
+              contains(&resp, "http://nextcloud.org/ns"));
+        CHECK(contains(&resp, "trashme.txt"));
         CHECK(contains(&resp, "/files/alice/trashme.txt"));
+        /* clients key rows by oc:id/oc:fileid and show oc:size;
+         * prefix letters vary with slot order, so match loosely */
+        CHECK(contains(&resp, ":id>") && contains(&resp, ":size>"));
         /* hrefs are URL-space ({mount}/trash/{name}), never the
          * internal store layout */
         CHECK(!contains(&resp, "/files//"));
@@ -4387,7 +4399,8 @@ int main(void) {
             static const char *const prop_h[] = {"Depth: 1", "Content-Type: text/xml"};
             const char *body = "<?xml version=\"1.0\"?>\n<D:propfind xmlns:D=\"DAV:\" "
                                "xmlns:oc=\"http://nextcloud.org/ns\"><D:prop>"
-                               "<oc:trashbin-filename/><D:displayname/></D:prop></D:propfind>";
+                               "<nc:trashbin-filename xmlns:nc=\"http://nextcloud.org/ns\"/>"
+                               "<D:displayname/></D:prop></D:propfind>";
             CHECK(nc_req("PROPFIND", "/remote.php/dav/trashbin/alice/trash", body, prop_h, 2,
                          &resp) == DAV_OK);
             CHECK(resp.status == 207);
