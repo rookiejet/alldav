@@ -7095,6 +7095,12 @@ int main(void) {
             CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
             CHECK(pr.status == 200);
             CHECK(contains(&pr, "\"files_sharing\":{\"public\":{\"enabled\":true"));
+            /* password is an object, never a bare bool: strict
+             * clients (NextcloudKit) decode it into a struct and
+             * reject the whole document on a type mismatch */
+            CHECK(contains(&pr, "\"password\":{\"enforced\":false,"
+                                "\"askForOptionalPassword\":false}"));
+            CHECK(!contains(&pr, "\"password\":true"));
             dav_response_free(&pr);
             dav_request_free(&q);
             dav_request_init(&q);
@@ -7371,7 +7377,7 @@ int main(void) {
             CHECK(contains(&pr, "<has_password>true</has_password>"));
             dav_response_free(&pr);
             dav_request_free(&q);
-            /* caps advertise password support now */
+            /* caps advertise password support now (object form) */
             dav_request_init(&q);
             q.method = M;
             q.path = strdup("/ocs/v2.php/cloud/capabilities");
@@ -7380,7 +7386,8 @@ int main(void) {
             dav_response_init(&pr);
             CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
             CHECK(pr.status == 200);
-            CHECK(contains(&pr, "\"password\":true"));
+            CHECK(contains(&pr, "\"password\":{\"enforced\":false"));
+            CHECK(!contains(&pr, "\"password\":true"));
             dav_response_free(&pr);
             dav_request_free(&q);
         }
@@ -8502,7 +8509,9 @@ int main(void) {
                 CHECK(pr.status == 200);
                 CHECK(contains(&pr, "<files_sharing><public>"));
                 CHECK(contains(&pr, "<enabled>true</enabled>"));
-                CHECK(contains(&pr, "<password>true</password>"));
+                CHECK(contains(&pr, "<password><enforced>false</enforced>"
+                                    "<askForOptionalPassword>false</askForOptionalPassword>"
+                                    "</password>"));
                 dav_response_free(&pr);
                 dav_request_free(&q);
             }

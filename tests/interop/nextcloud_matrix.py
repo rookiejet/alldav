@@ -917,8 +917,9 @@ def run_adapter(label, binary, port, workdir):
         st, hd2, body = req(
             port, "GET", "/ocs/v2.php/cloud/capabilities",
             headers={"OCS-APIRequest": "true", "Accept": "application/json"})
-        check(st == 200 and b'"password":true' in body,
-              f"{p} caps files_sharing.public.password true (got {st})")
+        check(st == 200 and b'"password":{"enforced":false' in body
+              and b'"password":true' not in body,
+              f"{p} caps files_sharing.public.password object (got {st})")
 
         # 11c. public chunking v2 + bulk on an rw grant
         p = f"{label}: nc-publinks-chunk"

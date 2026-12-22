@@ -4032,7 +4032,12 @@ static void nc_discovery_caps_body(ad_buf_t *b, const dav_nextcloud_options_t *o
         nc_json_obj_open(b, "files_sharing", false);
         nc_json_obj_open(b, "public", true);
         nc_json_field(b, "enabled", "true", true);
-        nc_json_field(b, "password", "true", false);
+        /* password is an object (enforced/askForOptionalPassword),
+         * never a bare bool: strict clients (NextcloudKit)
+         * decode it into a Password struct and reject the whole
+         * capabilities document on a type mismatch. */
+        nc_json_field(b, "password", "{\"enforced\":false,\"askForOptionalPassword\":false}",
+                      false);
         nc_json_field(b, "supports_upload_only", "false", false);
         (void)ad_buf_append_str(b, "}}");
     }
@@ -4121,7 +4126,9 @@ static void nc_discovery_caps_xml(ad_buf_t *b, const dav_nextcloud_options_t *op
     if (nc_public_dir(opt)) {
         (void)ad_buf_append_str(b, "<files_sharing><public>");
         nc_xml_elem(b, "enabled", "true");
-        nc_xml_elem(b, "password", "true");
+        (void)ad_buf_append_str(
+            b, "<password><enforced>false</enforced>"
+               "<askForOptionalPassword>false</askForOptionalPassword></password>");
         nc_xml_elem(b, "supports_upload_only", "false");
         (void)ad_buf_append_str(b, "</public></files_sharing>");
     }
