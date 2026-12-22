@@ -1292,8 +1292,38 @@ static nc_route_t nc_login_flow_match(const char *root, const char *path,
     return NC_ROUTE_NONE;
 }
 
+/* Per-user identity binding for the {user}-segment file areas.
+ * In per-user mode the segment must name the authenticated
+ * principal exactly (req->principal, stamped by the adapter
+ * before dispatch); an absent stamp never matches, so
+ * unauthenticated files routes fail closed. Outside per-user
+ * mode the historic pin rule applies. Destination routing goes
+ * through this same helper, so cross-user MOVE/COPY targets
+ * decline here rather than dispatching into another tree. */
+static bool nc_user_ok(const dav_nextcloud_options_t *opt, const dav_request_t *req,
+                       const char *usr) {
+    if (!usr)
+        return false;
+    if (opt && opt->per_user_files) {
+        const char *p = req && req->principal ? req->principal : "";
+        return usr[0] && p[0] && strcmp(usr, p) == 0;
+    }
+    /* Historic pin rule, including the bare /files form: an
+     * empty segment matches only an unpinned deployment. */
+    return opt == NULL || opt->user == NULL || strcmp(usr, opt->user) == 0;
+}
+
+static nc_route_t nc_route_r(const dav_nextcloud_options_t *opt, const dav_request_t *req,
+                             const char *path, nc_route_info_t *ri);
 static nc_route_t nc_route(const dav_nextcloud_options_t *opt, const char *path,
                            nc_route_info_t *ri) {
+    nc_route_info_t tri;
+    (void)tri;
+    return nc_route_r(opt, NULL, path, ri);
+}
+
+static nc_route_t nc_route_r(const dav_nextcloud_options_t *opt, const dav_request_t *req,
+                             const char *path, nc_route_info_t *ri) {
     /* opt is dereferenced null-safely below (mount and user are both
        guarded); callers always pass a live options struct. */
     if (!opt || !path || !ri) /* NOLINT(clang-analyzer-core.NullDereference) */
@@ -1407,7 +1437,7 @@ static nc_route_t nc_route(const dav_nextcloud_options_t *opt, const char *path,
         char usr[128];
         nc_first_segment(userp, usr, sizeof(usr));
         const char *p2 = userp + strlen(usr);
-        bool user_ok = usr[0] && (opt->user == NULL || strcmp(usr, opt->user) == 0);
+        bool user_ok = nc_user_ok(opt, req, usr);
         if (!user_ok)
             return NC_ROUTE_NONE;
         snprintf(ri->user, sizeof(ri->user), "%s", usr);
@@ -1447,7 +1477,7 @@ static nc_route_t nc_route(const dav_nextcloud_options_t *opt, const char *path,
         char usr[128];
         nc_first_segment(userp, usr, sizeof(usr));
         const char *p2 = userp + strlen(usr);
-        bool user_ok = usr[0] && (opt->user == NULL || strcmp(usr, opt->user) == 0);
+        bool user_ok = nc_user_ok(opt, req, usr);
         if (!user_ok)
             return NC_ROUTE_NONE;
         snprintf(ri->user, sizeof(ri->user), "%s", usr);
@@ -1503,7 +1533,7 @@ static nc_route_t nc_route(const dav_nextcloud_options_t *opt, const char *path,
         char usr[128];
         nc_first_segment(userp, usr, sizeof(usr));
         const char *after = userp + strlen(usr);
-        if (opt->user && strcmp(usr, opt->user) != 0)
+        if (!nc_user_ok(opt, req, usr))
             return NC_ROUTE_NONE;
         snprintf(ri->user, sizeof(ri->user), "%s", usr);
         snprintf(ri->store_path, sizeof(ri->store_path), "%s", after[0] ? after : "/");
@@ -1522,7 +1552,7 @@ static nc_route_t nc_route(const dav_nextcloud_options_t *opt, const char *path,
         char id[128];
         nc_first_segment(p2, id, sizeof(id));
         const char *after = p2 + strlen(id);
-        if (opt->user && strcmp(usr, opt->user) != 0)
+        if (!nc_user_ok(opt, req, usr))
             return NC_ROUTE_NONE;
         if (nc_upload_session_path(usr, id, ri->store_path, sizeof(ri->store_path)) != 0)
             return NC_ROUTE_NONE;
@@ -4355,7 +4385,7 @@ static int nc_destination_route(const dav_nextcloud_options_t *opt, const dav_re
     char dst[DAV_MAX_PATH];
     if (!nc_parse_destination(req, dst, sizeof(dst)))
         return -1;
-    return nc_route(opt, dst, ri) == NC_ROUTE_NONE ? -1 : 0;
+    return nc_route_r(opt, req, dst, ri) == NC_ROUTE_NONE ? -1 : 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -5571,7 +5601,7 @@ static dav_err_t nc_handle_trash(dav_store_t *store, const dav_nextcloud_options
         nc_route_info_t dri;
         if (have_name && tail_after_name[0] == '\0' &&
             nc_parse_destination(req, dstbuf, sizeof(dstbuf)) &&
-            nc_route(options, dstbuf, &dri) == NC_ROUTE_TRASH &&
+            nc_route_r(options, req, dstbuf, &dri) == NC_ROUTE_TRASH &&
             strcmp(dri.trash_area, "restore") == 0) {
             return nc_trash_restore_one(store, name, resp);
         }
@@ -6496,7 +6526,7 @@ static dav_err_t nc_handle_versions(dav_store_t *store, const dav_nextcloud_opti
             char dstbuf[DAV_MAX_PATH];
             nc_route_info_t dri;
             if (nc_parse_destination(req, dstbuf, sizeof(dstbuf)) &&
-                nc_route(options, dstbuf, &dri) == NC_ROUTE_VERSIONS &&
+                nc_route_r(options, req, dstbuf, &dri) == NC_ROUTE_VERSIONS &&
                 strcmp(dri.ver_area, "restore") == 0 && ri->ver_rev[0] &&
                 strcmp(dri.ver_fileid, ri->ver_fileid) == 0) {
                 return nc_version_restore_one(store, ri->ver_fileid, ri->ver_rev, resp);
@@ -6567,7 +6597,7 @@ static dav_err_t nc_handle_versions(dav_store_t *store, const dav_nextcloud_opti
         char dstbuf[DAV_MAX_PATH];
         nc_route_info_t dri;
         if (ri->ver_rev[0] && nc_parse_destination(req, dstbuf, sizeof(dstbuf)) &&
-            nc_route(options, dstbuf, &dri) == NC_ROUTE_VERSIONS &&
+            nc_route_r(options, req, dstbuf, &dri) == NC_ROUTE_VERSIONS &&
             strcmp(dri.ver_area, "restore") == 0 && strcmp(dri.ver_fileid, ri->ver_fileid) == 0) {
             return nc_version_restore_one(store, ri->ver_fileid, ri->ver_rev, resp);
         }
@@ -6737,6 +6767,19 @@ static bool nc_public_password_ok(const dav_request_t *req, const dav_nc_public_
  * itself). The grant root is served from a sub-store rooted at
  * the granted directory, so ordinary dispatch sees the tail as
  * the store path and hrefs stay under the token mount. */
+/* Owner store for a public grant: in per-user mode the grant
+ * path is relative to the owner's delegate, resolved through
+ * the adapter callback; otherwise the dispatch store itself.
+ * Returns NULL when the callback declines (handler answers 404). */
+static dav_store_t *nc_public_owner_store(dav_store_t *dispatch,
+                                          const dav_nextcloud_options_t *options,
+                                          const dav_nc_public_link_t *link) {
+    if (options && options->store_for_owner)
+        return options->store_for_owner(options->store_for_owner_ud,
+                                        link && link->owner ? link->owner : "");
+    return dispatch;
+}
+
 static dav_err_t nc_handle_public(dav_store_t *store, const dav_nextcloud_options_t *options,
                                   const dav_request_t *req, nc_route_info_t *ri,
                                   dav_response_t *resp) {
@@ -6775,16 +6818,23 @@ static dav_err_t nc_handle_public(dav_store_t *store, const dav_nextcloud_option
         resp->status = 403;
         return DAV_OK;
     }
-    const char *root = nc_store_root(store);
+    dav_store_t *owner_store = nc_public_owner_store(store, options, &link);
+    if (!owner_store) {
+        dav_nextcloud_public_link_free(&link);
+        resp->status = 404;
+        return DAV_OK;
+    }
+    const char *root = nc_store_root(owner_store);
     if (!root) {
         dav_nextcloud_public_link_free(&link);
         resp->status = 501; /* public mount needs an fs-backed store */
         return DAV_OK;
     }
-    /* locate the grant root in the main store */
+    /* locate the grant root in the owner's store (per-user mode:
+     * grant paths are delegate-relative) */
     dav_meta_t gm;
     dav_meta_init(&gm);
-    dav_err_t ge = store->ops->stat(store, link.path, &gm);
+    dav_err_t ge = owner_store->ops->stat(owner_store, link.path, &gm);
     bool grant_coll = ge == DAV_OK && gm.kind == DAV_RES_COLLECTION;
     dav_meta_free(&gm);
     if (ge != DAV_OK) {
@@ -6917,7 +6967,13 @@ static dav_err_t nc_handle_pub_uploads(dav_store_t *store, const dav_nextcloud_o
     dav_nc_public_link_t link;
     if (nc_public_resolve_grant(store, options, req, ri, &link, resp) != 0)
         return DAV_OK;
-    const char *root = nc_store_root(store);
+    dav_store_t *owner_store = nc_public_owner_store(store, options, &link);
+    if (!owner_store) {
+        dav_nextcloud_public_link_free(&link);
+        resp->status = 404;
+        return DAV_OK;
+    }
+    const char *root = nc_store_root(owner_store);
     if (!root) {
         dav_nextcloud_public_link_free(&link);
         resp->status = 501;
@@ -6925,7 +6981,7 @@ static dav_err_t nc_handle_pub_uploads(dav_store_t *store, const dav_nextcloud_o
     }
     dav_meta_t gm;
     dav_meta_init(&gm);
-    dav_err_t ge = store->ops->stat(store, link.path, &gm);
+    dav_err_t ge = owner_store->ops->stat(owner_store, link.path, &gm);
     bool grant_coll = ge == DAV_OK && gm.kind == DAV_RES_COLLECTION;
     dav_meta_free(&gm);
     if (ge != DAV_OK) {
@@ -6938,7 +6994,7 @@ static dav_err_t nc_handle_pub_uploads(dav_store_t *store, const dav_nextcloud_o
         resp->status = 409; /* chunked assembly needs a directory grant */
         return DAV_OK;
     }
-    dav_store_t *up = nc_open_upload_store(store);
+    dav_store_t *up = nc_open_upload_store(owner_store);
     if (!up) {
         dav_nextcloud_public_link_free(&link);
         resp->status = 501;
@@ -7060,17 +7116,17 @@ static dav_err_t nc_handle_pub_uploads(dav_store_t *store, const dav_nextcloud_o
                 }
                 dav_meta_t pm;
                 dav_meta_init(&pm);
-                bool pok =
-                    store->ops->stat(store, parent, &pm) == DAV_OK && pm.kind == DAV_RES_COLLECTION;
+                bool pok = owner_store->ops->stat(owner_store, parent, &pm) == DAV_OK &&
+                           pm.kind == DAV_RES_COLLECTION;
                 dav_meta_free(&pm);
                 if (!pok) {
                     resp->status = 409;
                 } else {
-                    bool existed = nc_exists(store, dest);
+                    bool existed = nc_exists(owner_store, dest);
                     if (existed)
-                        (void)nc_version_snapshot(store, dest);
+                        (void)nc_version_snapshot(owner_store, dest);
                     int st = 0;
-                    if (nc_assemble(up, store, session, dest, &st) != 0) {
+                    if (nc_assemble(up, owner_store, session, dest, &st) != 0) {
                         resp->status = st ? st : 500;
                     } else {
                         bool bad = false;
@@ -7080,7 +7136,8 @@ static dav_err_t nc_handle_pub_uploads(dav_store_t *store, const dav_nextcloud_o
                             ad_buf_init(&whole);
                             dav_meta_t wm;
                             dav_meta_init(&wm);
-                            if (store->ops->read_all(store, dest, &whole, &wm) == DAV_OK &&
+                            if (owner_store->ops->read_all(owner_store, dest, &whole, &wm) ==
+                                    DAV_OK &&
                                 !nc_checksum_matches(cs, whole.data, whole.len))
                                 bad = true;
                             dav_meta_free(&wm);
@@ -7092,19 +7149,19 @@ static dav_err_t nc_handle_pub_uploads(dav_store_t *store, const dav_nextcloud_o
                                 if (nc_parse_checksum(cs, &a, hex, sizeof(hex)) == 0) {
                                     snprintf(norm, sizeof(norm), "%s:%s", nc_alg_name(a, true),
                                              hex);
-                                    (void)nc_set_checksum(store, dest, norm);
+                                    (void)nc_set_checksum(owner_store, dest, norm);
                                 }
                             }
                         }
                         if (bad) {
-                            (void)store->ops->remove(store, dest);
+                            (void)owner_store->ops->remove(owner_store, dest);
                             resp->status = 400;
                         } else {
                             const char *mt = dav_request_header(req, "X-OC-MTime");
                             if (mt) {
                                 int64_t v = 0;
                                 if (nc_parse_i64(mt, &v) && v >= 0) {
-                                    (void)nc_set_mtime(store, dest, v);
+                                    (void)nc_set_mtime(owner_store, dest, v);
                                     dav_response_set_header(resp, "X-OC-MTime", "accepted");
                                 }
                             }
@@ -7114,7 +7171,8 @@ static dav_err_t nc_handle_pub_uploads(dav_store_t *store, const dav_nextcloud_o
                                 ad_buf_init(&whole);
                                 dav_meta_t wm;
                                 dav_meta_init(&wm);
-                                if (store->ops->read_all(store, dest, &whole, &wm) == DAV_OK) {
+                                if (owner_store->ops->read_all(owner_store, dest, &whole, &wm) ==
+                                    DAV_OK) {
                                     char hex[129];
                                     if ((ci_equal(xh, "all") || ci_equal(xh, "md5")) &&
                                         nc_digest(NC_ALG_MD5, whole.data, whole.len, hex,
@@ -7134,14 +7192,15 @@ static dav_err_t nc_handle_pub_uploads(dav_store_t *store, const dav_nextcloud_o
                             }
                             resp->status = existed ? 204 : 201;
                             {
-                                char *id = nc_ensure_id(store, dest);
+                                char *id = nc_ensure_id(owner_store, dest);
                                 if (id) {
                                     dav_response_set_header(resp, "OC-FileId", id);
                                     free(id);
                                 }
                                 dav_meta_t m;
                                 dav_meta_init(&m);
-                                if (store->ops->stat(store, dest, &m) == DAV_OK && m.etag)
+                                if (owner_store->ops->stat(owner_store, dest, &m) == DAV_OK &&
+                                    m.etag)
                                     dav_response_set_header(resp, "OC-Etag", m.etag);
                                 dav_meta_free(&m);
                             }
@@ -7215,9 +7274,15 @@ static dav_err_t nc_handle_pub_bulk(dav_store_t *store, const dav_nextcloud_opti
     dav_nc_public_link_t link;
     if (nc_public_resolve_grant(store, options, req, ri, &link, resp) != 0)
         return DAV_OK;
+    dav_store_t *owner_store = nc_public_owner_store(store, options, &link);
+    if (!owner_store) {
+        dav_nextcloud_public_link_free(&link);
+        resp->status = 404;
+        return DAV_OK;
+    }
     dav_meta_t gm;
     dav_meta_init(&gm);
-    dav_err_t ge = store->ops->stat(store, link.path, &gm);
+    dav_err_t ge = owner_store->ops->stat(owner_store, link.path, &gm);
     bool grant_coll = ge == DAV_OK && gm.kind == DAV_RES_COLLECTION;
     dav_meta_free(&gm);
     if (ge != DAV_OK) {
@@ -7234,7 +7299,7 @@ static dav_err_t nc_handle_pub_bulk(dav_store_t *store, const dav_nextcloud_opti
     ctx.options = options;
     ctx.token = ri->pub_token;
     ctx.grant_path = link.path;
-    dav_err_t rc = nc_bulk_run(store, options, req, resp, nc_bulk_resolve_public, &ctx);
+    dav_err_t rc = nc_bulk_run(owner_store, options, req, resp, nc_bulk_resolve_public, &ctx);
     dav_nextcloud_public_link_free(&link);
     return rc;
 }
@@ -8128,7 +8193,15 @@ bool dav_nextcloud_is_request(const dav_nextcloud_options_t *options, const dav_
     if (!req || !req->path)
         return false;
     nc_route_info_t ri;
-    return nc_route(options, req->path, &ri) != NC_ROUTE_NONE;
+    return nc_route_r(options, req, req->path, &ri) != NC_ROUTE_NONE;
+}
+
+bool dav_nextcloud_is_alias_request(const dav_nextcloud_options_t *options,
+                                    const dav_request_t *req) {
+    if (!req || !req->path)
+        return false;
+    nc_route_info_t ri;
+    return nc_route_r(options, req, req->path, &ri) == NC_ROUTE_ALIAS;
 }
 
 dav_err_t dav_nextcloud_dispatch(dav_store_t *store, const dav_request_t *req,
@@ -8136,7 +8209,7 @@ dav_err_t dav_nextcloud_dispatch(dav_store_t *store, const dav_request_t *req,
     if (!store || !req || !req->method || !req->path || !resp)
         return DAV_ERR_INVALID;
     nc_route_info_t ri;
-    if (nc_route(options, req->path, &ri) == NC_ROUTE_NONE)
+    if (nc_route_r(options, req, req->path, &ri) == NC_ROUTE_NONE)
         return DAV_ERR_NOSUPP;
 
     const char *method = req->method;

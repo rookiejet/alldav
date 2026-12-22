@@ -91,6 +91,13 @@ typedef struct {
                                              "/principals", "" = bare) */
     long journal_keep_entries;            /* [storage] journal_keep_entries;
                                              0 = keep all (default) */
+    bool storage_per_user_files;          /* [storage] per_user_files (default
+                                             yes): files served from
+                                             per-principal trees under
+                                             files_root; no = shared root */
+    const char *storage_files_root;       /* [storage] files_root (per-user
+                                             parent; defaults to root;
+                                             may be NULL) */
     const char *rights_type;              /* [rights] type, default "owner_only" */
     const char *rights_file;              /* [rights] file (type=file); may be NULL */
     const char *ldap_uri;                 /* [auth_ldap] uri; NULL = LDAP off */
@@ -101,6 +108,8 @@ typedef struct {
     bool ldap_use_start_tls;              /* [auth_ldap] use_start_tls (default yes) */
     bool ldap_allow_plaintext;            /* [auth_ldap] allow_plaintext (default no):
                                              permits ldap:// without StartTLS */
+    bool app_password_enabled;            /* [auth_app_password] enabled */
+    const char *app_password_store_dir;   /* [auth_app_password] store_dir */
     bool nextcloud_enabled;               /* [nextcloud] enabled */
     const char *nextcloud_user;
     const char *nextcloud_productname;      /* [nextcloud] productname */

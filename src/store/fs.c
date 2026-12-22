@@ -48,6 +48,11 @@ typedef struct {
        already a private principal home), combined-store fs
        delegates, and Nextcloud substores. */
     bool sched_virtual;
+    /* Per-user fs delegate (dav_fs_multi): whole store is one
+     * principal's private tree. Drives the single_owner quota
+     * op only; uid stays NULL so core owner_id synthesis,
+     * displaynames and scheduling delivery are untouched. */
+    bool single_owner;
     char *uid; /* vdir only */
     ad_vdir_t *vdir;
     /* vdir only: backend root (parent of collection-root/) for
@@ -2321,6 +2326,14 @@ static void fs_close(dav_store_t *s) {
     free(s);
 }
 
+/* True for per-user fs delegates: the whole store is one
+ * principal's private tree (quota roots at "/"). Never set on
+ * shared fs stores, vdir (owner_id covers it), or combined. */
+static bool fs_single_owner(dav_store_t *s) {
+    fs_impl_t *im = s ? (fs_impl_t *)s->impl : NULL;
+    return im && im->single_owner;
+}
+
 static const dav_store_ops_t fs_ops = {
     .stat = fs_stat,
     .list = fs_list,
@@ -2336,6 +2349,7 @@ static const dav_store_ops_t fs_ops = {
     .props_set = fs_props_set,
     .collection_info = fs_collection_info,
     .mkcol_ex = fs_mkcol_ex,
+    .single_owner = fs_single_owner,
     .close = fs_close,
 };
 
@@ -4055,4 +4069,161 @@ uint64_t dav_store_quota(const dav_store_t *s) {
     if (!s)
         return 0;
     return atomic_load_explicit(&s->quota_bytes, memory_order_relaxed);
+}
+
+/* ---------------- per-user fs multi-root registry ----------------
+ * Plain-files counterpart of the combined store's vdir principal
+ * cache: one lazily opened fs delegate per principal at
+ * {parent}/{uid}. This is a registry, not a dispatchable store:
+ * adapters resolve the delegate for the authenticated principal
+ * (post-authentication only) and hand it to core directly, so
+ * delegate paths are request paths unchanged and hrefs never
+ * carry a uid. A delegate's openat(O_NOFOLLOW) walk is confined
+ * beneath its own root fd, so isolation holds at the storage
+ * layer even if adapter routing misbehaves. Directories are
+ * auto-provisioned on first use (dav_store_open_fs mkdirs);
+ * the uid must pass ad_segment_valid (the same gate vdir
+ * applies) plus the 255-char bound comb_uid_segment enforces
+ * for URL segments, and is otherwise refused outright: no
+ * mapping file, no flattening. Delegates get virtual
+ * scheduling collections (a user folder named inbox/outbox can
+ * never collide) but stay owner-less: single_owner drives
+ * quota only, never owner_id address synthesis. */
+typedef struct {
+    char *uid;
+    dav_store_t *store;
+} fsm_user_t;
+
+struct dav_fs_multi {
+    char *parent; /* absolute, no trailing slash */
+    fsm_user_t *users;
+    size_t nusers;
+    uint64_t quota_bytes; /* applied to delegates at open; 0 = unlimited */
+    pthread_mutex_t mu;
+};
+
+/* The uid is usable as a single directory name iff it is a
+ * valid segment of bounded length (mirrors comb_uid_segment). */
+static bool fsm_uid_valid(const char *uid) {
+    if (!uid || !uid[0])
+        return false;
+    size_t n = strlen(uid);
+    return n < 256 && ad_segment_valid(uid, n);
+}
+
+dav_fs_multi_t *dav_fs_multi_open(const char *parent, dav_err_t *err_out) {
+    if (err_out)
+        *err_out = DAV_OK;
+    if (!parent || !parent[0]) {
+        if (err_out)
+            *err_out = DAV_ERR_INVALID;
+        return NULL;
+    }
+    if (mkdir_p_global(parent) != 0) {
+        if (err_out)
+            *err_out = DAV_ERR_IO;
+        return NULL;
+    }
+    dav_fs_multi_t *m = calloc(1, sizeof(*m));
+    if (!m) {
+        if (err_out)
+            *err_out = DAV_ERR_NOMEM;
+        return NULL;
+    }
+    size_t rl = strlen(parent);
+    while (rl > 1 && parent[rl - 1] == '/')
+        rl--;
+    m->parent = strndup(parent, rl);
+    if (!m->parent) {
+        free(m);
+        if (err_out)
+            *err_out = DAV_ERR_NOMEM;
+        return NULL;
+    }
+    pthread_mutex_init(&m->mu, NULL);
+    return m;
+}
+
+dav_store_t *dav_fs_multi_for_user(dav_fs_multi_t *m, const char *uid, dav_err_t *err_out) {
+    if (err_out)
+        *err_out = DAV_OK;
+    if (!m || !fsm_uid_valid(uid)) {
+        if (err_out)
+            *err_out = DAV_ERR_INVALID;
+        return NULL;
+    }
+    pthread_mutex_lock(&m->mu);
+    for (size_t i = 0; i < m->nusers; i++) {
+        if (strcmp(m->users[i].uid, uid) == 0) {
+            dav_store_t *st = m->users[i].store;
+            pthread_mutex_unlock(&m->mu);
+            return st;
+        }
+    }
+    char uroot[4096];
+    int wn = snprintf(uroot, sizeof(uroot), "%s/%s", m->parent, uid);
+    dav_store_t *ps = NULL;
+    dav_err_t oerr = DAV_OK;
+    if (wn >= 0 && (size_t)wn < sizeof(uroot))
+        ps = dav_store_open_fs(uroot, &oerr);
+    if (!ps) {
+        pthread_mutex_unlock(&m->mu);
+        if (err_out)
+            *err_out = oerr != DAV_OK ? oerr : DAV_ERR_IO;
+        return NULL;
+    }
+    fs_impl_t *im = (fs_impl_t *)ps->impl;
+    if (im) {
+        im->single_owner = true;
+        /* Virtual scheduling per user (see dav_store_set_sched_virtual):
+         * /inbox and /outbox resolve under this tree's
+         * .alldav.d/scheduling, never as user folders. */
+        im->sched_virtual = true;
+    }
+    if (m->quota_bytes > 0)
+        dav_store_set_quota(ps, m->quota_bytes);
+    fsm_user_t *np = realloc(m->users, (m->nusers + 1) * sizeof(*np));
+    if (!np) {
+        dav_store_close(ps);
+        pthread_mutex_unlock(&m->mu);
+        if (err_out)
+            *err_out = DAV_ERR_NOMEM;
+        return NULL;
+    }
+    m->users = np;
+    m->users[m->nusers].uid = ad_xstrdup(uid);
+    if (!m->users[m->nusers].uid) {
+        dav_store_close(ps);
+        pthread_mutex_unlock(&m->mu);
+        if (err_out)
+            *err_out = DAV_ERR_NOMEM;
+        return NULL;
+    }
+    m->users[m->nusers].store = ps;
+    m->nusers++;
+    pthread_mutex_unlock(&m->mu);
+    return ps;
+}
+
+void dav_fs_multi_set_quota(dav_fs_multi_t *m, uint64_t quota_bytes) {
+    if (!m)
+        return;
+    pthread_mutex_lock(&m->mu);
+    m->quota_bytes = quota_bytes;
+    for (size_t i = 0; i < m->nusers; i++)
+        dav_store_set_quota(m->users[i].store, quota_bytes);
+    pthread_mutex_unlock(&m->mu);
+}
+
+void dav_fs_multi_close(dav_fs_multi_t *m) {
+    if (!m)
+        return;
+    for (size_t i = 0; i < m->nusers; i++) {
+        free(m->users[i].uid);
+        dav_store_close(m->users[i].store);
+    }
+    free(m->users);
+    pthread_mutex_destroy(&m->mu);
+    free(m->parent);
+    free(m);
 }

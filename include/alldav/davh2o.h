@@ -74,6 +74,12 @@ typedef struct {
     const char *storage_uid;            /* copied; owning uid in vdir mode (all
                                            paths belong to it), NULL = fs mode
                                            (owner = first path segment) */
+    dav_fs_multi_t *fs_multi;           /* borrowed (caller-owned); per-user
+                                           files registry: when set, files
+                                           requests dispatch to the
+                                           authenticated principal's delegate
+                                           store instead of options->store.
+                                           NULL = shared-root mode */
     const ad_ldap_config_t *ldap;       /* borrowed; opened (deep-copied) by
                                            serve; NULL = LDAP off. Requires
                                            ALLDAV_HAVE_LDAP build. */

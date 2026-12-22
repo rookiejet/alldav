@@ -170,6 +170,16 @@ int main(int argc, char **argv) {
     ad_config_view_t v;
     ad_config_view(cfg, &v);
 
+    /* Per-user files default to yes at config load, which already
+     * refuses the shapes that cannot select by principal
+     * ([storage] uid, or no auth backend). The env BASIC stub is
+     * an auth backend for serve purposes only: it cannot rescue
+     * a config that load-time validation refused, because -t
+     * must report the file's own verdict. Nothing to re-derive
+     * here beyond normalising an empty files_root to unset. */
+    if (v.storage_per_user_files && v.storage_files_root && !v.storage_files_root[0])
+        v.storage_files_root = NULL;
+
     bool is_loopback = strcmp(v.host, "127.0.0.1") == 0 || strcmp(v.host, "::1") == 0 ||
                        strcmp(v.host, "localhost") == 0;
     if (!v.tls_enabled && !is_loopback && !v.proxy_protocol) {
@@ -218,12 +228,15 @@ int main(int argc, char **argv) {
                v.job_workers, v.job_queue_capacity);
         printf("  tls:     enabled=%s cert=%s http3=%s\n", v.tls_enabled ? "yes" : "no",
                v.tls_cert ? v.tls_cert : "(none)", v.tls_http3 ? "yes" : "no");
-        printf("  storage: root=%s uid=%s vdir_root=%s principal_prefix=%s\n", v.storage_root,
-               v.storage_uid ? v.storage_uid : "(fs)",
+        printf("  storage: root=%s uid=%s vdir_root=%s principal_prefix=%s per_user_files=%s "
+               "files_root=%s\n",
+               v.storage_root, v.storage_uid ? v.storage_uid : "(fs)",
                v.storage_vdir_root ? v.storage_vdir_root : "(none)",
                v.storage_principal_prefix && v.storage_principal_prefix[0]
                    ? v.storage_principal_prefix
-                   : "(bare)");
+                   : "(bare)",
+               v.storage_per_user_files ? "yes" : "no",
+               v.storage_files_root ? v.storage_files_root : "(root)");
         printf("  rights:  type=%s file=%s\n", v.rights_type ? v.rights_type : "owner_only",
                v.rights_file ? v.rights_file : "(none)");
         printf("  dav:     mount=%s\n", v.dav_mount[0] ? v.dav_mount : "/");
@@ -269,6 +282,26 @@ int main(int argc, char **argv) {
         return 1;
     }
 
+    /* Per-user files (default on, opt out with
+     * per_user_files = no): registry of identity-selected fs
+     * delegates under files_root (default: the storage root).
+     * The shared/combined store above stays the dispatch target
+     * for CalDAV/CardDAV principal paths; the adapter selects
+     * the caller's delegate for files requests after auth. */
+    dav_fs_multi_t *fs_multi = NULL;
+    if (v.storage_per_user_files) {
+        const char *parent = v.storage_files_root ? v.storage_files_root : v.storage_root;
+        fs_multi = dav_fs_multi_open(parent, &derr);
+        if (!fs_multi) {
+            fprintf(stderr, "alldavd: cannot open per-user files root %s (err %d)\n", parent,
+                    (int)derr);
+            dav_store_close(store);
+            ad_config_free(cfg);
+            return 1;
+        }
+        dav_fs_multi_set_quota(fs_multi, (uint64_t)v.quota_bytes);
+    }
+
     davh2o_options_t opts;
     memset(&opts, 0, sizeof(opts));
     opts.store = store;
@@ -292,6 +325,7 @@ int main(int argc, char **argv) {
 #else
     if (v.nextcloud_enabled) {
         fprintf(stderr, "alldavd: [nextcloud] enabled but built without libnextcloud\n");
+        dav_fs_multi_close(fs_multi);
         dav_store_close(store);
         ad_config_free(cfg);
         return 1;
@@ -303,6 +337,7 @@ int main(int argc, char **argv) {
         if (ad_config_get_bool(cfg, "auth_app_password", "enabled", false)) {
             if (!sd || !sd[0]) {
                 fprintf(stderr, "alldavd: [auth_app_password] enabled requires store_dir\n");
+                dav_fs_multi_close(fs_multi);
                 dav_store_close(store);
                 ad_config_free(cfg);
                 return 1;
@@ -359,6 +394,7 @@ int main(int argc, char **argv) {
     opts.rights_mode = parse_rights_mode(v.rights_type);
     opts.rights_file = v.rights_file;
     opts.storage_uid = v.storage_uid;
+    opts.fs_multi = fs_multi;
     reload_state_t reload_state;
     reload_state.cfgpath = cfgpath;
     opts.on_sighup = on_sighup_reload;
@@ -370,6 +406,7 @@ int main(int argc, char **argv) {
     int rc = davh2o_serve(&opts);
     if (rc != 0)
         fprintf(stderr, "alldavd: failed to listen on %s:%ld\n", v.host, v.port);
+    dav_fs_multi_close(fs_multi);
     dav_store_close(store);
     ad_config_free(cfg);
     if (rc != 0)

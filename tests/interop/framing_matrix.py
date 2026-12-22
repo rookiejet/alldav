@@ -385,7 +385,7 @@ def run_adapter(name, bindir, workdir):
         with open(cfg, "w") as f:
             f.write("[server]\n"
                     f"host = 127.0.0.1\nport = {port}\nworkers = 2\njob_workers = 2\n"
-                    f"[storage]\nroot = {store}\n"
+                    f"[storage]\nroot = {store}\nper_user_files = no\n"
                     "[dav]\nmount = /\n"
                     "[limits]\nmax_body_bytes = 67108864\n"
                     "[log]\nlevel = error\n")
@@ -493,7 +493,7 @@ def proxy_phase(bindir, workdir):
         f.write("[server]\n"
                 f"host = 127.0.0.1\nport = {port}\nworkers = 2\njob_workers = 2\n"
                 "proxy_protocol = yes\n"
-                f"[storage]\nroot = {store}\n"
+                f"[storage]\nroot = {store}\nper_user_files = no\n"
                 "[dav]\nmount = /\n"
                 "[log]\nlevel = error\n")
     proc = subprocess.Popen([os.path.join(bindir, "alldavd"), cfg],

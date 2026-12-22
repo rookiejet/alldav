@@ -167,7 +167,8 @@ int main(void) {
     /* --- minimal valid config + defaults --- */
     CHECK(try_load("minimal.ini",
                    "[storage]\n"
-                   "root = /var/lib/alldav\n",
+                   "root = /var/lib/alldav\n"
+                   "per_user_files = no\n",
                    &cfg) == AD_CFG_OK);
     ad_config_view(cfg, &v);
     CHECK(v.port == 8080);
@@ -183,6 +184,7 @@ int main(void) {
     CHECK(try_load("badsec.ini",
                    "[storage]\n"
                    "root = /x\n"
+                   "per_user_files = no\n"
                    "[servre]\n"
                    "port = 8080\n",
                    &cfg) == AD_CFG_ERR_UNKNOWN);
@@ -191,6 +193,7 @@ int main(void) {
     CHECK(try_load("badkey.ini",
                    "[storage]\n"
                    "root = /x\n"
+                   "per_user_files = no\n"
                    "[tls]\n"
                    "enabeld = no\n",
                    &cfg) == AD_CFG_ERR_UNKNOWN);
@@ -205,18 +208,21 @@ int main(void) {
     CHECK(try_load("badport.ini",
                    "[storage]\n"
                    "root = /x\n"
+                   "per_user_files = no\n"
                    "[server]\n"
                    "port = 99999\n",
                    &cfg) == AD_CFG_ERR_VALUE);
     CHECK(try_load("badbool.ini",
                    "[storage]\n"
                    "root = /x\n"
+                   "per_user_files = no\n"
                    "[tls]\n"
                    "enabled = perhaps\n",
                    &cfg) == AD_CFG_ERR_VALUE);
     CHECK(try_load("badlong.ini",
                    "[storage]\n"
                    "root = /x\n"
+                   "per_user_files = no\n"
                    "[limits]\n"
                    "max_body_bytes = huge\n",
                    &cfg) == AD_CFG_ERR_VALUE);
@@ -225,16 +231,21 @@ int main(void) {
     CHECK(try_load("dup.ini",
                    "[storage]\n"
                    "root = /x\n"
+                   "per_user_files = no\n"
                    "root = /y\n",
                    &cfg) == AD_CFG_ERR_PARSE);
 
     /* --- key outside section fatal --- */
-    CHECK(try_load("nosection.ini", "root = /x\n", &cfg) == AD_CFG_ERR_PARSE);
+    CHECK(try_load("nosection.ini",
+                   "root = /x\n"
+                   "per_user_files = no\n",
+                   &cfg) == AD_CFG_ERR_PARSE);
 
     /* --- tls enabled without cert/key fatal --- */
     CHECK(try_load("tlson.ini",
                    "[storage]\n"
                    "root = /x\n"
+                   "per_user_files = no\n"
                    "[tls]\n"
                    "enabled = yes\n",
                    &cfg) == AD_CFG_ERR_VALUE);
@@ -248,6 +259,7 @@ int main(void) {
         snprintf(body, sizeof(body),
                  "[storage]\n"
                  "root = /x\n"
+                 "per_user_files = no\n"
                  "[tls]\n"
                  "enabled = yes\n"
                  "certificate_file = /etc/alldav/cert.pem\n"
@@ -260,6 +272,7 @@ int main(void) {
     CHECK(try_load("badloglevel.ini",
                    "[storage]\n"
                    "root = /x\n"
+                   "per_user_files = no\n"
                    "[log]\n"
                    "level = chatty\n",
                    &cfg) == AD_CFG_ERR_VALUE);
@@ -267,7 +280,8 @@ int main(void) {
         ad_config_view_t lv;
         CHECK(try_load("logdef.ini",
                        "[storage]\n"
-                       "root = /x\n",
+                       "root = /x\n"
+                       "per_user_files = no\n",
                        &cfg) == AD_CFG_OK);
         ad_config_view(cfg, &lv);
         CHECK(lv.log_level && strcmp(lv.log_level, "info") == 0);
@@ -279,6 +293,7 @@ int main(void) {
         CHECK(try_load("logfull.ini",
                        "[storage]\n"
                        "root = /x\n"
+                       "per_user_files = no\n"
                        "[log]\n"
                        "level = debug\n"
                        "file = /tmp/alldav.log\n"
@@ -299,6 +314,7 @@ int main(void) {
         snprintf(body, sizeof(body),
                  "[storage]\n"
                  "root = /x\n"
+                 "per_user_files = no\n"
                  "[limits]\n"
                  "max_body_bytes = %ld\n",
                  AD_POLICY_MAX_BODY_BYTES);
@@ -313,6 +329,7 @@ int main(void) {
         snprintf(body, sizeof(body),
                  "[storage]\n"
                  "root = /x\n"
+                 "per_user_files = no\n"
                  "[limits]\n"
                  "max_body_bytes = %ld\n",
                  AD_POLICY_MAX_BODY_BYTES + 1L);
@@ -323,6 +340,7 @@ int main(void) {
         snprintf(body, sizeof(body),
                  "[storage]\n"
                  "root = /x\n"
+                 "per_user_files = no\n"
                  "[limits]\n"
                  "max_body_bytes = %ld\n",
                  LONG_MAX);
@@ -333,6 +351,7 @@ int main(void) {
         snprintf(body, sizeof(body),
                  "[storage]\n"
                  "root = /x\n"
+                 "per_user_files = no\n"
                  "[limits]\n"
                  "max_body_bytes = %ld0\n",
                  LONG_MAX);
@@ -344,7 +363,8 @@ int main(void) {
         ad_config_view_t lv;
         CHECK(try_load("quotadef.ini",
                        "[storage]\n"
-                       "root = /x\n",
+                       "root = /x\n"
+                       "per_user_files = no\n",
                        &cfg) == AD_CFG_OK);
         ad_config_view(cfg, &lv);
         CHECK(lv.quota_bytes == 0);
@@ -353,6 +373,7 @@ int main(void) {
         CHECK(try_load("quotafull.ini",
                        "[storage]\n"
                        "root = /x\n"
+                       "per_user_files = no\n"
                        "[limits]\n"
                        "quota_bytes = 1073741824\n",
                        &cfg) == AD_CFG_OK);
@@ -363,8 +384,88 @@ int main(void) {
         CHECK(try_load("quotaneg.ini",
                        "[storage]\n"
                        "root = /x\n"
+                       "per_user_files = no\n"
                        "[limits]\n"
                        "quota_bytes = -5\n",
+                       &cfg) == AD_CFG_ERR_VALUE);
+    }
+
+    /* --- per-user files (default on): schema, view, validation --- */
+    {
+        ad_config_view_t lv;
+        /* default: per_user_files resolves yes with an auth backend */
+        CHECK(try_load("puf-default.ini",
+                       "[storage]\n"
+                       "root = /x\n"
+                       "[auth_app_password]\n"
+                       "enabled = yes\n"
+                       "store_dir = /tmp/pw\n",
+                       &cfg) == AD_CFG_OK);
+        ad_config_view(cfg, &lv);
+        CHECK(lv.storage_per_user_files == true);
+        CHECK(lv.storage_files_root == NULL);
+        CHECK(lv.app_password_enabled == true);
+        CHECK(lv.app_password_store_dir && strcmp(lv.app_password_store_dir, "/tmp/pw") == 0);
+        ad_config_free(cfg);
+        cfg = NULL;
+        /* explicit files_root lands in the view */
+        CHECK(try_load("puf-root.ini",
+                       "[storage]\n"
+                       "root = /x\n"
+                       "files_root = /srv/users\n"
+                       "per_user_files = yes\n"
+                       "[auth_ldap]\n"
+                       "uri = ldaps://ldap.example.com\n"
+                       "base_dn = dc=example,dc=com\n",
+                       &cfg) == AD_CFG_OK);
+        ad_config_view(cfg, &lv);
+        CHECK(lv.storage_per_user_files == true);
+        CHECK(lv.storage_files_root && strcmp(lv.storage_files_root, "/srv/users") == 0);
+        ad_config_free(cfg);
+        cfg = NULL;
+        /* default-on with no auth backend: refused (opt out explicitly) */
+        CHECK(try_load("puf-noauth.ini",
+                       "[storage]\n"
+                       "root = /x\n",
+                       &cfg) == AD_CFG_ERR_VALUE);
+        /* explicit yes with no auth backend: refused */
+        CHECK(try_load("puf-explicit-noauth.ini",
+                       "[storage]\n"
+                       "root = /x\n"
+                       "per_user_files = yes\n",
+                       &cfg) == AD_CFG_ERR_VALUE);
+        /* explicit shared-root opt-out loads with no auth */
+        CHECK(try_load("puf-off.ini",
+                       "[storage]\n"
+                       "root = /x\n"
+                       "per_user_files = no\n",
+                       &cfg) == AD_CFG_OK);
+        ad_config_view(cfg, &lv);
+        CHECK(lv.storage_per_user_files == false);
+        ad_config_free(cfg);
+        cfg = NULL;
+        /* uid (single-user vdir) + default-on: refused */
+        CHECK(try_load("puf-uid.ini",
+                       "[storage]\n"
+                       "root = /x\n"
+                       "uid = alice\n"
+                       "[auth_app_password]\n"
+                       "enabled = yes\n"
+                       "store_dir = /tmp/pw\n",
+                       &cfg) == AD_CFG_ERR_VALUE);
+        /* files_root without per_user_files: refused */
+        CHECK(try_load("puf-loneroot.ini",
+                       "[storage]\n"
+                       "root = /x\n"
+                       "per_user_files = no\n"
+                       "files_root = /srv/users\n",
+                       &cfg) == AD_CFG_ERR_VALUE);
+        /* app-password enabled without store_dir does not count as auth */
+        CHECK(try_load("puf-nodir.ini",
+                       "[storage]\n"
+                       "root = /x\n"
+                       "[auth_app_password]\n"
+                       "enabled = yes\n",
                        &cfg) == AD_CFG_ERR_VALUE);
     }
 
@@ -373,7 +474,8 @@ int main(void) {
         ad_config_view_t lv;
         CHECK(try_load("journaldef.ini",
                        "[storage]\n"
-                       "root = /x\n",
+                       "root = /x\n"
+                       "per_user_files = no\n",
                        &cfg) == AD_CFG_OK);
         ad_config_view(cfg, &lv);
         CHECK(lv.journal_keep_entries == 0);
@@ -382,6 +484,7 @@ int main(void) {
         CHECK(try_load("journalfull.ini",
                        "[storage]\n"
                        "root = /x\n"
+                       "per_user_files = no\n"
                        "uid = alice\n"
                        "journal_keep_entries = 5000\n",
                        &cfg) == AD_CFG_OK);
@@ -399,7 +502,8 @@ int main(void) {
                        "user = alldav\n"
                        "group = alldav\n"
                        "[storage]\n"
-                       "root = /x\n",
+                       "root = /x\n"
+                       "per_user_files = no\n",
                        &cfg) == AD_CFG_OK);
         ad_config_view(cfg, &lv);
         CHECK(lv.drop_user && strcmp(lv.drop_user, "alldav") == 0);
@@ -409,7 +513,8 @@ int main(void) {
 
         CHECK(try_load("dropdef.ini",
                        "[storage]\n"
-                       "root = /x\n",
+                       "root = /x\n"
+                       "per_user_files = no\n",
                        &cfg) == AD_CFG_OK);
         ad_config_view(cfg, &lv);
         CHECK(lv.drop_user == NULL && lv.drop_group == NULL);
@@ -421,6 +526,7 @@ int main(void) {
     CHECK(try_load("rights-nofile.ini",
                    "[storage]\n"
                    "root = /x\n"
+                   "per_user_files = no\n"
                    "[rights]\n"
                    "type = file\n",
                    &cfg) == AD_CFG_ERR_VALUE);
@@ -429,6 +535,7 @@ int main(void) {
         CHECK(try_load("rights-file.ini",
                        "[storage]\n"
                        "root = /x\n"
+                       "per_user_files = no\n"
                        "[rights]\n"
                        "type = file\n"
                        "file = /etc/alldav/rights\n",
@@ -445,7 +552,8 @@ int main(void) {
         ad_config_view_t lv;
         CHECK(try_load("rldef.ini",
                        "[storage]\n"
-                       "root = /x\n",
+                       "root = /x\n"
+                       "per_user_files = no\n",
                        &cfg) == AD_CFG_OK);
         ad_config_view(cfg, &lv);
         CHECK(lv.auth_max_failures == 10 && lv.auth_refill_seconds == 6);
@@ -456,6 +564,7 @@ int main(void) {
         CHECK(try_load("rlfull.ini",
                        "[storage]\n"
                        "root = /x\n"
+                       "per_user_files = no\n"
                        "[limits]\n"
                        "auth_max_failures = 25\n"
                        "auth_refill_seconds = 2\n",
@@ -468,6 +577,7 @@ int main(void) {
         CHECK(try_load("rlzero.ini",
                        "[storage]\n"
                        "root = /x\n"
+                       "per_user_files = no\n"
                        "[limits]\n"
                        "auth_max_failures = 0\n",
                        &cfg) == AD_CFG_ERR_VALUE);
@@ -480,7 +590,8 @@ int main(void) {
                        "[server]\n"
                        "workers = 8\n"
                        "[storage]\n"
-                       "root = /x\n",
+                       "root = /x\n"
+                       "per_user_files = no\n",
                        &cfg) == AD_CFG_OK);
         ad_config_view(cfg, &lv);
         CHECK(lv.workers == 8);
@@ -490,7 +601,8 @@ int main(void) {
                        "[server]\n"
                        "workers = 257\n"
                        "[storage]\n"
-                       "root = /x\n",
+                       "root = /x\n"
+                       "per_user_files = no\n",
                        &cfg) == AD_CFG_ERR_VALUE);
     }
 
@@ -499,6 +611,7 @@ int main(void) {
     CHECK(try_load("ldap-plain.ini",
                    "[storage]\n"
                    "root = /x\n"
+                   "per_user_files = no\n"
                    "[auth_ldap]\n"
                    "uri = ldap://ldap.example.com\n"
                    "base_dn = dc=example,dc=com\n"
@@ -511,6 +624,7 @@ int main(void) {
         CHECK(try_load("ldap-plain-ok.ini",
                        "[storage]\n"
                        "root = /x\n"
+                       "per_user_files = no\n"
                        "[auth_ldap]\n"
                        "uri = ldap://127.0.0.1:389\n"
                        "base_dn = dc=example,dc=com\n"
@@ -528,6 +642,7 @@ int main(void) {
     CHECK(try_load("h3-notls.ini",
                    "[storage]\n"
                    "root = /x\n"
+                   "per_user_files = no\n"
                    "[tls]\n"
                    "http3 = yes\n",
                    &cfg) == AD_CFG_ERR_VALUE);
@@ -541,6 +656,7 @@ int main(void) {
         snprintf(body, sizeof(body),
                  "[storage]\n"
                  "root = /x\n"
+                 "per_user_files = no\n"
                  "[tls]\n"
                  "enabled = yes\n"
                  "certificate_file = /etc/alldav/cert.pem\n"
@@ -560,7 +676,8 @@ int main(void) {
         ad_config_view_t hv;
         CHECK(try_load("h3-default.ini",
                        "[storage]\n"
-                       "root = /x\n",
+                       "root = /x\n"
+                       "per_user_files = no\n",
                        &cfg) == AD_CFG_OK);
         ad_config_view(cfg, &hv);
         CHECK(hv.tls_http3 == false);
@@ -571,6 +688,7 @@ int main(void) {
     CHECK(try_load("ldap-nobase.ini",
                    "[storage]\n"
                    "root = /x\n"
+                   "per_user_files = no\n"
                    "[auth_ldap]\n"
                    "uri = ldaps://ldap.example.com\n",
                    &cfg) == AD_CFG_ERR_VALUE);
@@ -578,6 +696,7 @@ int main(void) {
     CHECK(try_load("ldap-badscheme.ini",
                    "[storage]\n"
                    "root = /x\n"
+                   "per_user_files = no\n"
                    "[auth_ldap]\n"
                    "uri = http://ldap.example.com\n"
                    "base_dn = dc=example,dc=com\n",
@@ -586,6 +705,7 @@ int main(void) {
     CHECK(try_load("ldap-nobindpw.ini",
                    "[storage]\n"
                    "root = /x\n"
+                   "per_user_files = no\n"
                    "[auth_ldap]\n"
                    "uri = ldaps://ldap.example.com\n"
                    "base_dn = dc=example,dc=com\n"
@@ -595,6 +715,7 @@ int main(void) {
     CHECK(try_load("ldap-badfilter.ini",
                    "[storage]\n"
                    "root = /x\n"
+                   "per_user_files = no\n"
                    "[auth_ldap]\n"
                    "uri = ldaps://ldap.example.com\n"
                    "base_dn = dc=example,dc=com\n"
@@ -610,6 +731,7 @@ int main(void) {
         snprintf(body, sizeof(body),
                  "[storage]\n"
                  "root = /x\n"
+                 "per_user_files = no\n"
                  "[auth_ldap]\n"
                  "uri = ldaps://ldap.example.com\n"
                  "base_dn = dc=example,dc=com\n"
@@ -638,6 +760,7 @@ int main(void) {
         snprintf(body, sizeof(body),
                  "[storage]\n"
                  "root = /x\n"
+                 "per_user_files = no\n"
                  "[auth_ldap]\n"
                  "bind_password_file = %s\n",
                  secret);
@@ -653,6 +776,7 @@ int main(void) {
         snprintf(body, sizeof(body),
                  "[storage]\n"
                  "root = /x\n"
+                 "per_user_files = no\n"
                  "[auth_ldap]\n"
                  "bind_password_file = %s/does-not-exist\n",
                  g_dir);
@@ -686,6 +810,7 @@ int main(void) {
                  "type = owner_write\n"
                  "[storage]\n"
                  "root = /var/lib/alldav\n"
+                 "per_user_files = no\n"
                  "uid = alice\n"
                  "vdir_root = /var/lib/alldav-vdir\n"
                  "principal_prefix = /cals\n"
@@ -720,17 +845,20 @@ int main(void) {
     /* unterminated section header */
     CHECK(try_load("untermsec.ini",
                    "[storage\n"
-                   "root = /x\n",
+                   "root = /x\n"
+                   "per_user_files = no\n",
                    &cfg) == AD_CFG_ERR_PARSE);
     /* trailing data after section header */
     CHECK(try_load("trailsec.ini",
                    "[storage] junk\n"
-                   "root = /x\n",
+                   "root = /x\n"
+                   "per_user_files = no\n",
                    &cfg) == AD_CFG_ERR_PARSE);
     /* empty section name */
     CHECK(try_load("emptysec.ini",
                    "[]\n"
-                   "root = /x\n",
+                   "root = /x\n"
+                   "per_user_files = no\n",
                    &cfg) == AD_CFG_ERR_PARSE);
     /* oversized section name (>= 128 bytes) */
     {
@@ -746,7 +874,8 @@ int main(void) {
         ad_config_view_t lv;
         CHECK(try_load("spacedsec.ini",
                        "[ storage ]\n"
-                       "root = /x\n",
+                       "root = /x\n"
+                       "per_user_files = no\n",
                        &cfg) == AD_CFG_OK);
         ad_config_view(cfg, &lv);
         CHECK(lv.storage_root && strcmp(lv.storage_root, "/x") == 0);
@@ -756,7 +885,8 @@ int main(void) {
     /* section header with trailing comment is fine */
     CHECK(try_load("seccomment.ini",
                    "[storage] ; the store\n"
-                   "root = /x\n",
+                   "root = /x\n"
+                   "per_user_files = no\n",
                    &cfg) == AD_CFG_OK);
     ad_config_free(cfg);
     cfg = NULL;
@@ -779,7 +909,8 @@ int main(void) {
                        "; another\r\n"
                        "[storage]\r\n"
                        "# inside\r\n"
-                       "root = /x\r\n",
+                       "root = /x\r\n"
+                       "per_user_files = no\r\n",
                        &cfg) == AD_CFG_OK);
         ad_config_view(cfg, &lv);
         CHECK(lv.storage_root && strcmp(lv.storage_root, "/x") == 0);
@@ -808,6 +939,7 @@ int main(void) {
         snprintf(body, sizeof(body),
                  "[storage]\n"
                  "root = /x\n"
+                 "per_user_files = no\n"
                  "[auth_ldap]\n"
                  "bind_password_file = %s\n",
                  g_dir); /* a directory, not a regular file */
@@ -816,6 +948,7 @@ int main(void) {
         CHECK(try_load("secret-empty.ini",
                        "[storage]\n"
                        "root = /x\n"
+                       "per_user_files = no\n"
                        "[auth_ldap]\n"
                        "bind_password_file =\n",
                        &cfg) == AD_CFG_ERR_VALUE);
@@ -825,13 +958,15 @@ int main(void) {
     CHECK(try_load("rights-bad.ini",
                    "[storage]\n"
                    "root = /x\n"
+                   "per_user_files = no\n"
                    "[rights]\n"
                    "type = everybody\n",
                    &cfg) == AD_CFG_ERR_VALUE);
     {
         CHECK(try_load("getters.ini",
                        "[storage]\n"
-                       "root = /x\n",
+                       "root = /x\n"
+                       "per_user_files = no\n",
                        &cfg) == AD_CFG_OK);
         CHECK(ad_config_get(NULL, "storage", "root") == NULL);
         CHECK(ad_config_get(cfg, NULL, "root") == NULL);
@@ -859,7 +994,8 @@ int main(void) {
         /* leading whitespace before a key line */
         CHECK(try_load("leading-ws.ini",
                        "[storage]\n"
-                       "  root = /x\n",
+                       "  root = /x\n"
+                       "per_user_files = no\n",
                        &cfg2) == AD_CFG_OK);
         ad_config_free(cfg2);
         cfg2 = NULL;
@@ -869,6 +1005,7 @@ int main(void) {
             int wn = snprintf(body, sizeof(body),
                               "[storage]\n"
                               "root = /x\n"
+                              "per_user_files = no\n"
                               "[tls]\n"
                               "enabled = yes\n"
                               "certificate_file = /etc/alldav/cert.pem\n"
@@ -886,6 +1023,7 @@ int main(void) {
             wn = snprintf(body, sizeof(body),
                           "[storage]\n"
                           "root = /x\n"
+                          "per_user_files = no\n"
                           "[auth_ldap]\n"
                           "bind_password_file = %s\n",
                           sec);
@@ -1070,6 +1208,7 @@ int main(void) {
                     wn = snprintf(body2, sizeof(body2),
                                   "[storage]\n"
                                   "root = /x\n"
+                                  "per_user_files = no\n"
                                   "[auth_ldap]\n"
                                   "bind_password_file = %s\n",
                                   sec);
@@ -1121,6 +1260,7 @@ int main(void) {
                               "file = /tmp/rights\n"
                               "[storage]\n"
                               "root = /x\n"
+                              "per_user_files = no\n"
                               "uid = alice\n"
                               "journal_keep_entries = 5\n"
                               "[dav]\n"

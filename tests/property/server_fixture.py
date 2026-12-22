@@ -69,7 +69,7 @@ class Server:
                 f.write("[server]\n"
                         f"host = 127.0.0.1\nport = {self.port}\n"
                         "workers = 2\njob_workers = 2\n"
-                        f"[storage]\nroot = {self.store}\n"
+                        f"[storage]\nroot = {self.store}\nper_user_files = no\n"
                         "[dav]\nmount = /\n"
                         "[limits]\nmax_body_bytes = 67108864\n"
                         "shutdown_timeout = 1\n"

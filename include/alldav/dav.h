@@ -162,6 +162,14 @@ typedef struct {
                           const char *extra_json_pairs);
     /* Principal owner id for address synthesis (NULL when none). */
     dav_err_t (*owner_id)(dav_store_t *s, char **out);
+    /* True when the whole store is one principal's private tree
+     * (per-user fs delegate, vdir delegate): quota accounting
+     * then roots at "/" instead of the first path segment.
+     * Unlike owner_id this carries no address/displayname
+     * synthesis, so an fs delegate may set it without becoming
+     * a single-principal CalDAV store. NULL op = multi-owner /
+     * shared store (first-segment quota roots). */
+    bool (*single_owner)(dav_store_t *s);
     /* True when path is a principal root collection (the core
      * synthesizes current-user-principal/home-sets there). NULL
      * op = classic single-principal shape: only "/" qualifies.
@@ -273,6 +281,26 @@ dav_store_t *dav_store_open_vdir(const char *root, const char *uid, dav_err_t *e
  * refused. */
 dav_store_t *dav_store_open_combined(const char *fs_root, const char *vdir_root,
                                      const char *principal_prefix, dav_err_t *err_out);
+/* Per-user fs multi-root registry: lazily opens and caches one
+ * plain fs delegate per principal at {parent}/{uid}, auto-
+ * provisioning the directory on first use (post-authentication
+ * only: adapters must never resolve unauthenticated names).
+ * The dirname is the principal verbatim and is refused
+ * (DAV_ERR_INVALID) unless it passes ad_segment_valid and the
+ * 255-char segment bound; there is no uid->dirname mapping.
+ * Delegates are single-owner stores (single_owner op; quota
+ * roots at the delegate root) with virtual scheduling
+ * collections, and stay owner-less for scheduling synthesis.
+ * This is a registry, not a dispatchable store: dav_dispatch
+ * must be given a delegate from dav_fs_multi_for_user, never
+ * the registry object itself. */
+typedef struct dav_fs_multi dav_fs_multi_t;
+dav_fs_multi_t *dav_fs_multi_open(const char *parent, dav_err_t *err_out);
+dav_store_t *dav_fs_multi_for_user(dav_fs_multi_t *m, const char *uid, dav_err_t *err_out);
+/* Set the quota applied to delegates opened from now on and to
+ * those already cached (SIGHUP reload path; 0 = unlimited). */
+void dav_fs_multi_set_quota(dav_fs_multi_t *m, uint64_t quota_bytes);
+void dav_fs_multi_close(dav_fs_multi_t *m);
 void dav_store_close(dav_store_t *s);
 
 /* Set the per-owner quota in bytes (0 = unlimited). Thread-safe;

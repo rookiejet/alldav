@@ -284,8 +284,10 @@ typedef struct {
     char *drop_group; /* copied; NULL = target user's primary group */
     /* rights (Sec. 11.2) */
     davrights_mode_t rights_mode;
-    char *rights_file; /* copied */
-    char *storage_uid; /* copied; NULL = fs mode */
+    char *rights_file;        /* copied */
+    char *storage_uid;        /* copied; NULL = fs mode */
+    dav_fs_multi_t *fs_multi; /* borrowed (caller-owned); per-user files
+                                 registry, NULL = shared-root mode */
     dav_rights_grant_t *grants;
     size_t ngrants;
     void (*on_sighup)(void *ud);
@@ -965,10 +967,36 @@ static bool first_segment(const char *path, char *buf, size_t bufsz) {
     return true;
 }
 
+/* Combined-mode canonical principal owner: for
+ * "/principals/{uid}/..." (optional "users/" infix) return the
+ * uid segment. Without this the owner of every CalDAV/CardDAV
+ * path reads as "principals" under first-segment attribution,
+ * which breaks owner_only outside authenticated mode. */
+static bool principal_owner_of(const char *path, char *buf, size_t bufsz) {
+    static const char pfx[] = "/principals/";
+    if (!path || strncmp(path, pfx, sizeof(pfx) - 1) != 0)
+        return false;
+    const char *p = path + sizeof(pfx) - 1;
+    if (strncmp(p, "users/", 6) == 0)
+        p += 6;
+    return first_segment(p, buf, bufsz) && buf[0] != '\0';
+}
+
 /* Owning principal for a store-relative (or Nextcloud) path: the
- * storage uid in vdir mode, the files/{user} segment for
- * Nextcloud routes, else the first path segment. */
+ * storage uid in vdir mode, the authenticated principal for
+ * per-user delegate routes, the files/{user} segment for
+ * Nextcloud routes, the uid segment under the combined
+ * canonical prefix, else the first path segment. */
 static bool rights_owner_of(const char *path, char *buf, size_t bufsz) {
+    /* Per-user delegate routes: the whole delegate tree belongs
+     * to the authenticated principal by construction. Extracting
+     * a first segment here would compare e.g. "Documents"
+     * against the principal and deny everything. */
+    if (g_h2o->fs_multi) {
+        if (principal_owner_of(path, buf, bufsz))
+            return true;
+        return false; /* caller resolves owner from the principal */
+    }
     if (g_h2o->storage_uid && g_h2o->storage_uid[0]) {
         snprintf(buf, bufsz, "%s", g_h2o->storage_uid);
         return true;
@@ -980,6 +1008,8 @@ static bool rights_owner_of(const char *path, char *buf, size_t bufsz) {
         p = p + strlen(pfx1) - 1; /* keep leading '/' for first_segment */
     else if (strncmp(p, pfx2, strlen(pfx2)) == 0)
         p = p + strlen(pfx2) - 1;
+    else if (principal_owner_of(p, buf, bufsz))
+        return true;
     return first_segment(p, buf, bufsz);
 }
 
@@ -1027,13 +1057,18 @@ static bool rights_allows_path(bool write_op, const char *path, const char *prin
     char owner[256];
     if (write_op) {
         if (!rights_owner_of(path, owner, sizeof(owner)))
-            return false;
+            /* Per-user delegate route: the tree is the
+             * principal's own by construction (adapter selected
+             * it post-authentication); keep the check as a
+             * defence-in-depth identity comparison. */
+            return g_h2o->fs_multi && principal && principal[0];
         return strcmp(owner, principal) == 0;
     }
     if (g_h2o->rights_mode == DAVRIGHTS_OWNER_WRITE)
         return true;
     if (!rights_owner_of(path, owner, sizeof(owner)))
-        return true; /* root already handled above; defensive */
+        /* Delegate route (or root, handled above): own tree. */
+        return true;
     return strcmp(owner, principal) == 0;
 }
 
@@ -1468,6 +1503,58 @@ static void job_detach_latch(dav_job_t *job) {
 /* Execute one handed-off request (job worker thread): auth
  * composition, rights, then dispatch. Fills job->resp. Never
  * touches h2o types. Caller owns the job afterwards. */
+/* Per-user files: true when this request must dispatch against
+ * the combined/shared store even in per-user mode, i.e. it is
+ * not a plain-files request. Canonical principal paths
+ * (/principals/{uid}/... and the users/ infix) and the
+ * well-known collections belong to the vdir tier; everything
+ * else (plain DAV mount paths, and Nextcloud files/uploads
+ * routes once the NC layer has selected the delegate by
+ * {user}==principal) is a files request. The bare /{uid} alias
+ * is deliberately NOT reserved here: in per-user mode it is an
+ * ordinary folder name in the caller's tree, and CalDAV paths
+ * remain reachable at their canonical prefixed paths. */
+static bool davh2o_is_principal_path(const char *store_path) {
+    static const char pfx[] = "/principals/";
+    if (!store_path || strncmp(store_path, pfx, sizeof(pfx) - 1) != 0)
+        return false;
+    const char *p = store_path + sizeof(pfx) - 1;
+    if (strncmp(p, "users/", 6) == 0)
+        p += 6;
+    return p[0] != '\0' && p[0] != '/';
+}
+
+static dav_store_t *davh2o_store_for_job(dav_job_t *job) {
+    if (!g_h2o->fs_multi || !job->principal[0])
+        return g_h2o->store;
+    if (davh2o_is_principal_path(job->req.path))
+        return g_h2o->store; /* CalDAV/CardDAV tier (combined/vdir) */
+    dav_err_t e = DAV_OK;
+    dav_store_t *st = dav_fs_multi_for_user(g_h2o->fs_multi, job->principal, &e);
+    if (!st) {
+        davh2o_logf(DAVLOG_DEBUG, "per-user files: no delegate for principal=%s err=%d",
+                    job->principal, (int)e);
+        return NULL;
+    }
+    return st;
+}
+
+/* Nextcloud store_for_owner callback (anonymous public links):
+ * resolve a grant owner's delegate from the per-user registry.
+ * ud is the davh2o_ctx_t (see davh2o_serve). Returns a borrowed
+ * registry-owned delegate, or NULL (handler answers 404). */
+static dav_store_t *davh2o_store_for_owner(void *ud, const char *owner) {
+    davh2o_ctx_t *ctx = (davh2o_ctx_t *)ud;
+    if (!ctx || !ctx->fs_multi || !owner || !owner[0])
+        return NULL;
+    dav_err_t e = DAV_OK;
+    dav_store_t *st = dav_fs_multi_for_user(ctx->fs_multi, owner, &e);
+    if (!st)
+        davh2o_logf(DAVLOG_DEBUG, "per-user files: no delegate for grant owner=%s err=%d", owner,
+                    (int)e);
+    return st;
+}
+
 static void job_execute(dav_job_t *job) {
     dav_response_t *resp = &job->resp;
     const char *auth_result = "none";
@@ -1547,14 +1634,31 @@ static void job_execute(dav_job_t *job) {
             job->auth_delay_ms = rl_fail(job->peer, cand);
         }
     }
+    /* Per-user files: resolve the delegate for the authenticated
+     * principal once auth succeeds (identity, never the URL,
+     * selects the tree). A principal whose name cannot be a
+     * directory segment fails closed here: no delegate, no
+     * dispatch. Unauthenticated/open requests keep the shared
+     * store (per-user mode cannot be configured without auth). */
+    dav_store_t *dispatch_store = g_h2o->store;
+    bool per_user_denied = false;
+    if (strcmp(auth_result, "ok") == 0 && g_h2o->fs_multi && job->principal[0] &&
+        !davh2o_is_principal_path(job->req.path)) {
+        dispatch_store = davh2o_store_for_job(job);
+        if (!dispatch_store)
+            per_user_denied = true;
+    }
     if (auth_unavailable) {
         resp->status = 503;
         dav_response_set_header(resp, "WWW-Authenticate", "Basic realm=\"alldav\"");
     } else if (auth_failed) {
         resp->status = 401;
         dav_response_set_header(resp, "WWW-Authenticate", "Basic realm=\"alldav\"");
-    } else if (strcmp(auth_result, "ok") == 0 && g_h2o->rights_mode != DAVRIGHTS_OFF &&
-               !rights_allows_request(&job->req, job->principal)) {
+    } else if (per_user_denied ||
+               (strcmp(auth_result, "ok") == 0 && g_h2o->rights_mode != DAVRIGHTS_OFF &&
+                !rights_allows_request(&job->req, job->principal))) {
+        /* Per-user delegate refusal (unusable principal name) and
+         * rights denial share the plain 403 answer. */
         resp->status = 403;
     } else {
         /* Stamp the authenticated principal for core quota
@@ -1566,8 +1670,17 @@ static void job_execute(dav_job_t *job) {
         }
 #ifdef ALLDAV_HAVE_LIBCRYPTO
         if (g_h2o->nextcloud_enabled && dav_nextcloud_is_request(&g_h2o->nc_options, &job->req)) {
-            dav_err_t nce =
-                dav_nextcloud_dispatch(g_h2o->store, &job->req, &g_h2o->nc_options, resp);
+            dav_store_t *nc_store = dispatch_store;
+#ifdef ALLDAV_HAVE_LIBCRYPTO
+            /* Nextcloud alias routes (calendars/addressbooks/
+             * principals) address the vdir tier, not the files
+             * delegate: keep them on the shared/combined store.
+             * The nc_options store resolver (public links)
+             * resolves owner delegates separately. */
+            if (dav_nextcloud_is_alias_request(&g_h2o->nc_options, &job->req))
+                nc_store = g_h2o->store;
+#endif
+            dav_err_t nce = dav_nextcloud_dispatch(nc_store, &job->req, &g_h2o->nc_options, resp);
             if (nce == DAV_ERR_NOSUPP) {
                 /* Route matched the Nextcloud surface at the gate
                  * but declined at dispatch: an unknown sub-route.
@@ -1589,7 +1702,7 @@ static void job_execute(dav_job_t *job) {
         } else
 #endif
         {
-            dav_err_t ce = dav_dispatch(g_h2o->store, &job->req, g_h2o->mount, resp);
+            dav_err_t ce = dav_dispatch(dispatch_store, &job->req, g_h2o->mount, resp);
             if (ce == DAV_ERR_NOSUPP) {
                 /* Core dispatch declines only on invalid input here
                  * (unknown methods answer 405 in-band); log it so a
@@ -3848,6 +3961,8 @@ int davh2o_reconfigure_quota(long quota_bytes) {
     if (!g_h2o || quota_bytes < 0)
         return -1;
     dav_store_set_quota(g_h2o->store, (uint64_t)quota_bytes);
+    if (g_h2o->fs_multi)
+        dav_fs_multi_set_quota(g_h2o->fs_multi, (uint64_t)quota_bytes);
     return 0;
 }
 
@@ -4298,6 +4413,19 @@ int davh2o_serve(const davh2o_options_t *options) {
     ctx.nc_options = options->nc_options;
     if (!ctx.nc_options.mount || !ctx.nc_options.mount[0])
         ctx.nc_options.mount = "/remote.php/dav";
+    /* Per-user files: strict {user} binding plus the owner->
+     * delegate resolver for anonymous public links. fs_multi is
+     * borrowed from the caller (main.c), so it must be linked
+     * before any dispatch can run; the resolver ud therefore
+     * points into this ctx (stable for the serve lifetime). */
+    ctx.fs_multi = options->fs_multi;
+    if (ctx.fs_multi) {
+        ctx.nc_options.per_user_files = true;
+        if (!ctx.nc_options.store_for_owner) {
+            ctx.nc_options.store_for_owner = davh2o_store_for_owner;
+            ctx.nc_options.store_for_owner_ud = &ctx;
+        }
+    }
 #ifdef ALLDAV_HAVE_LIBCRYPTO
     /* the login-flow grant verifies browser credentials through
      * this adapter's own composition (LDAP/app_password/stub) */
@@ -4398,6 +4526,7 @@ int davh2o_serve(const davh2o_options_t *options) {
     ctx.rights_mode = options->rights_mode;
     ctx.rights_file = options->rights_file ? strdup(options->rights_file) : NULL;
     ctx.storage_uid = options->storage_uid ? strdup(options->storage_uid) : NULL;
+    /* ctx.fs_multi linked above, before nc_options use. */
 #ifdef ALLDAV_HAVE_LDAP
     if (options->ldap) {
         /* Probe-open once here so a malformed LDAP configuration

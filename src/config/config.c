@@ -82,6 +82,8 @@ static const cfg_key_spec_t SCHEMA[] = {
     {S_STORAGE, "vdir_root", CT_STRING, 0, 0, NULL, false},
     {S_STORAGE, "principal_prefix", CT_STRING, 0, 0, "/principals", false},
     {S_STORAGE, "journal_keep_entries", CT_LONG, 0, (1L << 31), "0", false},
+    {S_STORAGE, "per_user_files", CT_BOOL, 0, 0, "yes", false},
+    {S_STORAGE, "files_root", CT_STRING, 0, 0, NULL, false},
     /* [dav] */
     {S_DAV, "mount", CT_STRING, 0, 0, "", false},
     /* [nextcloud] */
@@ -229,6 +231,8 @@ void ad_config_view(const ad_config_t *cfg, ad_config_view_t *view) {
     view->storage_vdir_root = ad_config_get(cfg, S_STORAGE, "vdir_root");
     view->storage_principal_prefix = ad_config_get(cfg, S_STORAGE, "principal_prefix");
     view->journal_keep_entries = ad_config_get_long(cfg, S_STORAGE, "journal_keep_entries", 0);
+    view->storage_per_user_files = ad_config_get_bool(cfg, S_STORAGE, "per_user_files", true);
+    view->storage_files_root = ad_config_get(cfg, S_STORAGE, "files_root");
     view->rights_type = ad_config_get(cfg, S_RIGHTS, "type");
     view->rights_file = ad_config_get(cfg, S_RIGHTS, "file");
     view->ldap_uri = ad_config_get(cfg, S_AUTH_LDAP, "uri");
@@ -238,6 +242,8 @@ void ad_config_view(const ad_config_t *cfg, ad_config_view_t *view) {
     view->ldap_user_filter = ad_config_get(cfg, S_AUTH_LDAP, "user_filter");
     view->ldap_use_start_tls = ad_config_get_bool(cfg, S_AUTH_LDAP, "use_start_tls", true);
     view->ldap_allow_plaintext = ad_config_get_bool(cfg, S_AUTH_LDAP, "allow_plaintext", false);
+    view->app_password_enabled = ad_config_get_bool(cfg, S_AUTH_APP, "enabled", false);
+    view->app_password_store_dir = ad_config_get(cfg, S_AUTH_APP, "store_dir");
     view->nextcloud_enabled = ad_config_get_bool(cfg, S_NEXTCLOUD, "enabled", false);
     view->nextcloud_user = ad_config_get(cfg, S_NEXTCLOUD, "user");
     view->nextcloud_productname = ad_config_get(cfg, S_NEXTCLOUD, "productname");
@@ -560,6 +566,43 @@ ad_cfg_err_t ad_config_load(const char *path, ad_config_t **out, char *errbuf, s
         if (!(strcmp(loglevel, "error") == 0 || strcmp(loglevel, "warn") == 0 ||
               strcmp(loglevel, "info") == 0 || strcmp(loglevel, "debug") == 0)) {
             set_err(errbuf, errbufsz, path, 0, "[log] level '%s' is not recognised", loglevel);
+            ad_config_free(cfg);
+            return AD_CFG_ERR_VALUE;
+        }
+        /* Per-user files are the default (shared root is the
+         * opt-out: per_user_files = no). Identity-selected trees
+         * need a principal to select by, so per-user mode
+         * requires an auth backend and is meaningless on the
+         * single-user vdir store; both are refused outright
+         * rather than silently downgrading to shared root. An
+         * explicit opt-out must not carry a files_root that
+         * would be silently ignored. (The env BASIC stub counts
+         * as an auth backend for main.c serve-time purposes;
+         * config validation here is env-free so -t reports the
+         * same verdict the file alone produces.) */
+        if (v.storage_per_user_files) {
+            if (v.storage_uid && v.storage_uid[0]) {
+                set_err(
+                    errbuf, errbufsz, path, 0,
+                    "[storage] per_user_files is incompatible with uid (single-user vdir store; "
+                    "set per_user_files = no for shared-root mode)");
+                ad_config_free(cfg);
+                return AD_CFG_ERR_VALUE;
+            }
+            bool have_auth =
+                (v.ldap_uri && v.ldap_uri[0]) ||
+                (v.app_password_enabled && v.app_password_store_dir && v.app_password_store_dir[0]);
+            if (!have_auth) {
+                set_err(errbuf, errbufsz, path, 0,
+                        "[storage] per_user_files requires an auth backend "
+                        "([auth_ldap] uri or [auth_app_password] enabled with store_dir; "
+                        "set per_user_files = no for shared-root mode)");
+                ad_config_free(cfg);
+                return AD_CFG_ERR_VALUE;
+            }
+        } else if (v.storage_files_root && v.storage_files_root[0]) {
+            set_err(errbuf, errbufsz, path, 0,
+                    "[storage] files_root requires per_user_files = yes");
             ad_config_free(cfg);
             return AD_CFG_ERR_VALUE;
         }

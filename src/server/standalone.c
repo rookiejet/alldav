@@ -23,6 +23,12 @@
  *      (401 + WWW-Authenticate otherwise) for tester compatibility.
  *      In multiuser mode any ALLDAV_UIDS user with the shared
  *      ALLDAV_BASIC_PASS authenticates (test stub).
+ *      ALLDAV_PER_USER_FILES=1 (with ALLDAV_FILES_ROOT=<parent>,
+ *      default the root dir) serves plain-files requests from
+ *      the authenticated principal's tree under the parent
+ *      ({parent}/{uid}/...), mirroring the production daemon's
+ *      default; requires Basic auth (ALLDAV_BASIC_USER or
+ *      ALLDAV_UIDS). Unset/0 keeps the shared root.
  *
  * Connection handling: persistent connections (HTTP/1.1 default),
  * pipelining-safe (leftover bytes are kept for the next request),
@@ -63,6 +69,11 @@ static struct {
     dav_store_t *store;
 } g_principals[MAX_PRINCIPALS];
 static size_t g_nprincipals = 0;
+/* Per-user files (ALLDAV_PER_USER_FILES=1): plain-files requests
+ * dispatch to the authenticated principal's delegate under
+ * g_files_root (default: the root dir); principal paths and
+ * Nextcloud alias routes stay on g_store. NULL = shared root. */
+static dav_fs_multi_t *g_fs_multi = NULL;
 #ifdef ALLDAV_HAVE_LIBCRYPTO
 /* Nextcloud mount (DESIGN s10), enabled with ALLDAV_NEXTCLOUD=1. The
  * public prefix is /remote.php/dav; the nc options user restricts the
@@ -70,7 +81,7 @@ static size_t g_nprincipals = 0;
  * inherit these (fork snapshot). */
 static int g_nextcloud = 0;
 static dav_nextcloud_options_t g_nc_options = {
-    "/remote.php/dav", NULL, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
+    "/remote.php/dav", NULL, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, false, NULL, NULL};
 
 static int g_debug;
 /* Debug logging (ALLDAV_DEBUG=1): mirror of the h2o adapter's
@@ -316,6 +327,27 @@ static dav_store_t *store_for_user(const char *user) {
         if (strcmp(user, g_principals[i].uid) == 0)
             return g_principals[i].store;
     return NULL;
+}
+
+/* Per-user files routing (mirror of the h2o adapter): canonical
+ * principal paths belong to the vdir/combined tier; everything
+ * else is a files request for the caller's delegate. */
+static bool standalone_is_principal_path(const char *store_path) {
+    static const char pfx[] = "/principals/";
+    if (!store_path || strncmp(store_path, pfx, sizeof(pfx) - 1) != 0)
+        return false;
+    const char *p = store_path + sizeof(pfx) - 1;
+    if (strncmp(p, "users/", 6) == 0)
+        p += 6;
+    return p[0] != '\0' && p[0] != '/';
+}
+
+static dav_store_t *standalone_store_for_owner(void *ud, const char *owner) {
+    (void)ud;
+    if (!g_fs_multi || !owner || !owner[0])
+        return NULL;
+    dav_err_t e = DAV_OK;
+    return dav_fs_multi_for_user(g_fs_multi, owner, &e);
 }
 
 static bool basic_enabled(void) {
@@ -733,8 +765,31 @@ static int handle_conn(int fd) {
             }
             if (!rstore)
                 rstore = g_store;
+            /* Per-user files: files requests go to the caller's
+             * delegate (principal paths and Nextcloud aliases stay
+             * on the shared/combined store). An unusable principal
+             * name fails closed with 403. */
+            bool per_user_denied = false;
+            if (g_fs_multi && auth_user[0] && !standalone_is_principal_path(req.path)) {
 #ifdef ALLDAV_HAVE_LIBCRYPTO
-            (void)dav_dispatch_or_nextcloud(rstore, &req, g_mount, &resp);
+                bool is_alias = g_nextcloud && dav_nextcloud_is_alias_request(&g_nc_options, &req);
+#else
+                bool is_alias = false;
+#endif
+                if (!is_alias) {
+                    dav_err_t pe = DAV_OK;
+                    dav_store_t *del = dav_fs_multi_for_user(g_fs_multi, auth_user, &pe);
+                    if (del)
+                        rstore = del;
+                    else
+                        per_user_denied = true;
+                }
+            }
+            if (per_user_denied)
+                resp.status = 403;
+            else
+#ifdef ALLDAV_HAVE_LIBCRYPTO
+                (void)dav_dispatch_or_nextcloud(rstore, &req, g_mount, &resp);
 #else
             {
                 dav_err_t e = dav_dispatch(rstore, &req, g_mount, &resp);
@@ -938,6 +993,42 @@ int main(int argc, char **argv) {
                 dav_store_open_combined(root, vdir_root, pprefix ? pprefix : "/principals", &err);
         }
     }
+    /* Per-user files registry (ALLDAV_PER_USER_FILES=1): opened
+     * independently of the dispatch store above so it composes
+     * with the combined store exactly like the production
+     * daemon. Requires Basic auth to select by. */
+    {
+        const char *puf = getenv("ALLDAV_PER_USER_FILES");
+        if (puf && strcmp(puf, "1") == 0) {
+            const char *froot = getenv("ALLDAV_FILES_ROOT");
+            const char *parent = (froot && froot[0]) ? froot : root;
+            if (g_nprincipals == 0 &&
+                !(getenv("ALLDAV_BASIC_USER") && getenv("ALLDAV_BASIC_USER")[0])) {
+                fprintf(stderr,
+                        "ALLDAV_PER_USER_FILES requires ALLDAV_BASIC_USER or ALLDAV_UIDS\n");
+                return 1;
+            }
+            g_fs_multi = dav_fs_multi_open(parent, &err);
+            if (!g_fs_multi) {
+                fprintf(stderr, "cannot open per-user files root %s (err %d)\n", parent, (int)err);
+                return 1;
+            }
+#ifdef ALLDAV_HAVE_LIBCRYPTO
+            g_nc_options.per_user_files = true;
+            if (!g_nc_options.store_for_owner) {
+                g_nc_options.store_for_owner = standalone_store_for_owner;
+                g_nc_options.store_for_owner_ud = NULL;
+            }
+#endif
+            fprintf(stderr, "alldavd-standalone per-user files on parent=%s\n", parent);
+        } else {
+            const char *froot = getenv("ALLDAV_FILES_ROOT");
+            if (froot && froot[0]) {
+                fprintf(stderr, "ALLDAV_FILES_ROOT requires ALLDAV_PER_USER_FILES=1\n");
+                return 1;
+            }
+        }
+    }
     if (g_store) {
         /* combined store opened above */
     } else if (g_nprincipals > 0)
@@ -1034,6 +1125,7 @@ int main(int argc, char **argv) {
         }
     }
     close(ls);
+    dav_fs_multi_close(g_fs_multi);
     if (g_nprincipals > 0) {
         for (size_t i = 0; i < g_nprincipals; i++) {
             dav_store_close(g_principals[i].store);

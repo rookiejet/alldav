@@ -80,6 +80,27 @@ typedef struct {
     bool (*auth_verify)(void *ud, const char *user, const char *password, char *principal_out,
                         size_t principal_outsz);
     void *auth_verify_ud;
+    /* Per-user files mode (strict identity binding). When set,
+     * files/{user}, uploads/{user} and the trash/versions user
+     * segments must equal the authenticated principal
+     * (req->principal) exactly, not merely the optional pin in
+     * options->user: a mismatch routes NC_ROUTE_NONE (404).
+     * Alias routes keep the pin-only rule. Adapters dispatching
+     * to a per-user fs delegate set this; shared-root adapters
+     * leave it clear. */
+    bool per_user_files;
+    /* Resolve the owner principal of a public-link grant to the
+     * store holding that owner's files (per-user mode). The
+     * public mount is anonymous, so the adapter-selected
+     * delegate cannot be used: grant paths are
+     * delegate-relative, and the handler stats/joins them under
+     * the resolved store. Returns a borrowed reference owned by
+     * the adapter/registry (valid until it closes), or NULL
+     * when the owner has no delegate (handler answers 404).
+     * NULL callback = resolve against the dispatch store, as
+     * before. */
+    dav_store_t *(*store_for_owner)(void *ud, const char *owner);
+    void *store_for_owner_ud;
 } dav_nextcloud_options_t;
 
 bool dav_nextcloud_chunk_name(const char *name, long *out);
@@ -89,6 +110,14 @@ bool dav_nextcloud_chunk_name(const char *name, long *out);
  * /status.php, /ocs/v{1,2}.php/cloud/capabilities below the public
  * root derived from the mount). */
 bool dav_nextcloud_is_request(const dav_nextcloud_options_t *options, const dav_request_t *req);
+
+/* True when req routes to a Nextcloud alias surface
+ * (calendars/{user}, addressbooks/{user},
+ * principals/users/{user}): adapters must dispatch those to
+ * the shared/combined (vdir) store even in per-user files mode,
+ * never to the caller's files delegate. */
+bool dav_nextcloud_is_alias_request(const dav_nextcloud_options_t *options,
+                                    const dav_request_t *req);
 
 /* True when path names exactly one client-discovery endpoint
  * (root-relative, no trailing slash). Exported for the adapters'

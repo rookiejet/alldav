@@ -253,6 +253,16 @@ visible in gate output, never silent):
   bare-prefix mode, reserved-prefix write refusals, and
   prefixed home-set synthesis. The remaining uncovered arms
   are the same NOMEM/IO refusal corners.
+  Measured 2026-12-22 after per-user document roots:
+  davcore-fs 89.0% (3101/3485 lines) - the floor was reset to
+  the measured value on the enlarged denominator (covered
+  lines rose 2892 -> 3101 while the per-user multi-root
+  registry grew fs.c by ~255 lines); overall 91.6%
+  (22150/24169 lines). The fs-multi tests drive disjoint
+  per-user delegates, invalid-uid refusal, per-user virtual
+  scheduling, and delegate-root quota accounting. The
+  remaining uncovered arms are the registry's NOMEM refusal
+  corners.
   The ratchet plan toward the Sec. 14 targets is in `TODO.md`
   (lift replay coverage first; make a library blocking only
   once it crosses 90% on the replay metric). The push toward

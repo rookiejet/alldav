@@ -3746,6 +3746,174 @@ static void test_basic_cycle(void) {
     printf("basic cycle ok\n");
 }
 
+static void test_fs_multi(void) {
+    /* Per-user fs multi-root registry: one delegate per principal
+     * at {parent}/{uid}, auto-provisioned, disjoint trees,
+     * single_owner quota semantics, invalid uids refused. */
+    char ptmpl[] = "/tmp/alldav-fsmulti-XXXXXX";
+    char *parent = mkdtemp(ptmpl);
+    CHECK(parent != NULL);
+    dav_err_t err = DAV_OK;
+    dav_fs_multi_t *m = dav_fs_multi_open(parent, &err);
+    CHECK(m != NULL && err == DAV_OK);
+    /* invalid uids: empty, dot-leading, slash, control, long */
+    CHECK(dav_fs_multi_for_user(m, "", &err) == NULL && err == DAV_ERR_INVALID);
+    err = DAV_OK;
+    CHECK(dav_fs_multi_for_user(m, ".hidden", &err) == NULL && err == DAV_ERR_INVALID);
+    err = DAV_OK;
+    CHECK(dav_fs_multi_for_user(m, "a/b", &err) == NULL && err == DAV_ERR_INVALID);
+    err = DAV_OK;
+    CHECK(dav_fs_multi_for_user(m, NULL, &err) == NULL && err == DAV_ERR_INVALID);
+    {
+        char longuid[300];
+        memset(longuid, 'a', sizeof(longuid) - 1);
+        longuid[sizeof(longuid) - 1] = '\0';
+        err = DAV_OK;
+        CHECK(dav_fs_multi_for_user(m, longuid, &err) == NULL && err == DAV_ERR_INVALID);
+    }
+    /* two delegates: disjoint, cached (same object), auto-created */
+    dav_store_t *alice = dav_fs_multi_for_user(m, "alice", &err);
+    CHECK(alice != NULL && err == DAV_OK);
+    dav_store_t *again = dav_fs_multi_for_user(m, "alice", &err);
+    CHECK(again == alice);
+    dav_store_t *bob = dav_fs_multi_for_user(m, "bob", &err);
+    CHECK(bob != NULL && bob != alice);
+    {
+        char pbuf[1024];
+        struct stat st;
+        snprintf(pbuf, sizeof(pbuf), "%s/alice", parent);
+        CHECK(stat(pbuf, &st) == 0 && S_ISDIR(st.st_mode));
+        snprintf(pbuf, sizeof(pbuf), "%s/bob", parent);
+        CHECK(stat(pbuf, &st) == 0 && S_ISDIR(st.st_mode));
+    }
+    /* single_owner set on delegates; owner_id stays unset so no
+     * scheduling/displayname synthesis leaks onto fs trees */
+    CHECK(alice->ops->single_owner && alice->ops->single_owner(alice));
+    CHECK(bob->ops->single_owner && bob->ops->single_owner(bob));
+    CHECK(alice->ops->owner_id == NULL);
+    CHECK(alice->ops->sibling_for_address == NULL);
+    /* shared fs store is not single-owner */
+    CHECK(g_store->ops->single_owner == NULL || !g_store->ops->single_owner(g_store));
+    /* write through alice's delegate: lands under alice/, bob
+     * sees nothing at the same delegate path */
+    dav_meta_t meta;
+    dav_meta_init(&meta);
+    CHECK(alice->ops->write_new(alice, "/notes.txt", "alice-data", 10, &meta) == DAV_OK);
+    dav_meta_free(&meta);
+    {
+        char pbuf[1024];
+        FILE *f;
+        snprintf(pbuf, sizeof(pbuf), "%s/alice/notes.txt", parent);
+        f = fopen(pbuf, "r");
+        CHECK(f != NULL);
+        char buf[32] = {0};
+        CHECK(fread(buf, 1, sizeof(buf) - 1, f) == 10);
+        fclose(f);
+        CHECK(strcmp(buf, "alice-data") == 0);
+        snprintf(pbuf, sizeof(pbuf), "%s/bob/notes.txt", parent);
+        CHECK(access(pbuf, F_OK) != 0);
+    }
+    dav_meta_init(&meta);
+    CHECK(bob->ops->stat(bob, "/notes.txt", &meta) == DAV_ERR_NOTFOUND);
+    dav_meta_free(&meta);
+    /* virtual scheduling per delegate: /inbox resolves under the
+     * delegate's .alldav.d/scheduling, never as a user folder */
+    CHECK(alice->ops->mkcol(alice, "/inbox") == DAV_OK);
+    {
+        char pbuf[1024];
+        struct stat st;
+        snprintf(pbuf, sizeof(pbuf), "%s/alice/.alldav.d/scheduling/inbox", parent);
+        CHECK(stat(pbuf, &st) == 0 && S_ISDIR(st.st_mode));
+        snprintf(pbuf, sizeof(pbuf), "%s/alice/inbox", parent);
+        CHECK(stat(pbuf, &st) != 0);
+        snprintf(pbuf, sizeof(pbuf), "%s/bob/.alldav.d/scheduling/inbox", parent);
+        CHECK(stat(pbuf, &st) != 0);
+    }
+    /* quota: single-owner root is the whole delegate (no uid
+     * segment in delegate paths, so first-segment accounting
+     * would charge "notes.txt" as its own owner) */
+    dav_fs_multi_set_quota(m, 16);
+    CHECK(dav_store_quota(alice) == 16);
+    {
+        dav_request_t req;
+        dav_request_init(&req);
+        req.method = "PUT";
+        req.path = strdup("/second.txt");
+        req.body = "0123456789";
+        req.body_len = 10;
+        req.has_body = true;
+        dav_response_t resp;
+        dav_response_init(&resp);
+        CHECK(dav_dispatch(alice, &req, "", &resp) == DAV_OK);
+        /* 10 already used + 10 more exceeds the 16-byte budget */
+        CHECK(resp.status == 507);
+        dav_response_free(&resp);
+        dav_request_free(&req);
+        /* overwrite credit still applies at the delegate root */
+        dav_request_init(&req);
+        req.method = "PUT";
+        req.path = strdup("/notes.txt");
+        req.body = "0123456789abcdef";
+        req.body_len = 16;
+        req.has_body = true;
+        dav_response_init(&resp);
+        CHECK(dav_dispatch(alice, &req, "", &resp) == DAV_OK);
+        CHECK(resp.status == 204);
+        dav_response_free(&resp);
+        dav_request_free(&req);
+        /* bob has his own budget */
+        dav_request_init(&req);
+        req.method = "PUT";
+        req.path = strdup("/notes.txt");
+        req.body = "0123456789";
+        req.body_len = 10;
+        req.has_body = true;
+        dav_response_init(&resp);
+        CHECK(dav_dispatch(bob, &req, "", &resp) == DAV_OK);
+        CHECK(resp.status == 201);
+        dav_response_free(&resp);
+        dav_request_free(&req);
+    }
+    dav_fs_multi_set_quota(m, 0);
+    /* SIGHUP path updates cached delegates */
+    dav_fs_multi_set_quota(m, 64);
+    CHECK(dav_store_quota(alice) == 64 && dav_store_quota(bob) == 64);
+    /* quota set before first delegate open applies at open */
+    dav_fs_multi_set_quota(m, 32);
+    {
+        dav_store_t *carol = dav_fs_multi_for_user(m, "carol", &err);
+        CHECK(carol != NULL);
+        CHECK(dav_store_quota(carol) == 32);
+        /* a uid containing a dot past the first char is a valid
+         * segment (interior dots pass ad_segment_valid) */
+        dav_store_t *dot = dav_fs_multi_for_user(m, "first.last", &err);
+        CHECK(dot != NULL);
+    }
+    /* NULL-tolerance arms */
+    CHECK(dav_fs_multi_open(NULL, &err) == NULL && err == DAV_ERR_INVALID);
+    err = DAV_OK;
+    CHECK(dav_fs_multi_open("", &err) == NULL && err == DAV_ERR_INVALID);
+    CHECK(dav_fs_multi_for_user(NULL, "alice", &err) == NULL && err == DAV_ERR_INVALID);
+    dav_fs_multi_set_quota(NULL, 5);
+    dav_fs_multi_close(NULL);
+    /* trailing slash on the parent normalises away */
+    {
+        char tbuf[1200];
+        snprintf(tbuf, sizeof(tbuf), "%s/", parent);
+        dav_fs_multi_t *m2 = dav_fs_multi_open(tbuf, &err);
+        CHECK(m2 != NULL);
+        dav_store_t *dave = dav_fs_multi_for_user(m2, "dave", &err);
+        CHECK(dave != NULL);
+        char pbuf[1024];
+        snprintf(pbuf, sizeof(pbuf), "%s/dave", parent);
+        struct stat st;
+        CHECK(stat(pbuf, &st) == 0 && S_ISDIR(st.st_mode));
+        dav_fs_multi_close(m2);
+    }
+    dav_fs_multi_close(m);
+    printf("fs-multi ok\n");
+}
+
 static void test_quota(void) {
     /* fs store: owner root = first segment. Quota 16 bytes under
      * /alice; /bob is a separate owner root with its own budget. */
@@ -9398,6 +9566,7 @@ int main(void) {
     test_report_surface4();
     test_report_surface5();
     test_filter_files();
+    test_fs_multi();
     test_quota();
     test_basic_cycle();
     test_put_errors();

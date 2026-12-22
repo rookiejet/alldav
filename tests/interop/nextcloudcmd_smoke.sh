@@ -34,7 +34,7 @@ case "$LABEL" in
     CFG="$WORK/alldav.ini"
     {
       echo '[server]'; echo 'host = 127.0.0.1'; echo "port = $PORT"; echo 'workers = 1'
-      echo '[storage]'; echo "root = $ROOT"
+      echo '[storage]'; echo "root = $ROOT"; echo 'per_user_files = no'
       echo '[dav]'; echo 'mount = /'
       echo '[auth_app_password]'; echo 'enabled = no'
       echo '[nextcloud]'; echo 'enabled = yes'; echo "user = $USER"

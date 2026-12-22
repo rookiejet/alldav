@@ -47,7 +47,7 @@ int dav_clone_file_fd(int sfd, int dfd);
 int dav_copy_bytes_fd(int sfd, int dfd);
 
 static const dav_nextcloud_options_t g_nc = {
-    "/remote.php/dav", "alice", 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
+    "/remote.php/dav", "alice", 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, false, NULL, NULL};
 
 #if defined(__GLIBC__) && !defined(SFX_SANITIZED)
 /* Fault injection under an RLIMIT_AS cap: trim the arena, read the
@@ -229,6 +229,62 @@ static bool extract(const dav_response_t *r, const char *tag, char *out, size_t 
     return true;
 }
 
+/* Per-user test resolver: owner "puowner" maps to g_pu_store. */
+static dav_store_t *g_pu_store;
+static dav_store_t *pu_store_for_owner(void *ud, const char *owner) {
+    (void)ud;
+    return (owner && strcmp(owner, "puowner") == 0) ? g_pu_store : NULL;
+}
+
+static dav_err_t nc_req_pu(const char *method, const char *path, const char *body,
+                           const char *principal, const char *const *hdrs, size_t nhdrs,
+                           dav_response_t *resp) {
+    dav_request_t req;
+    dav_request_init(&req);
+    req.method = method;
+    char norm[DAV_MAX_PATH];
+    norm[0] = '\0';
+    CHECK(dav_normalize_path(path, norm, sizeof(norm)) == 0);
+    req.path = strdup(norm);
+    CHECK(req.path != NULL);
+    if (principal)
+        req.principal = strdup(principal);
+    for (size_t i = 0; i < nhdrs; i++) {
+        const char *colon = strchr(hdrs[i], ':');
+        CHECK(colon != NULL);
+        char *name = strndup(hdrs[i], (size_t)(colon - hdrs[i]));
+        const char *v = colon + 1;
+        while (*v == ' ')
+            v++;
+        CHECK(name && dav_request_set_header(&req, name, v) == 0);
+        free(name);
+    }
+    if (body) {
+        req.body = body;
+        req.body_len = strlen(body);
+        req.has_body = true;
+    }
+    dav_nextcloud_options_t pu = {
+        "/remote.php/dav",  NULL, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, true,
+        pu_store_for_owner, NULL};
+    dav_response_init(resp);
+    dav_err_t e = dav_nextcloud_dispatch(g_store, &req, &pu, resp);
+    if (resp->file_fd >= 0 && resp->file_len > 0) {
+        CHECK(lseek(resp->file_fd, (off_t)resp->file_off, SEEK_SET) >= 0);
+        uint64_t left = resp->file_len;
+        char buf[8192];
+        while (left > 0) {
+            size_t want = left < sizeof(buf) ? (size_t)left : sizeof(buf);
+            ssize_t r = read(resp->file_fd, buf, want);
+            CHECK(r > 0);
+            CHECK(ad_buf_append(&resp->body, buf, (size_t)r) == 0);
+            left -= (uint64_t)r;
+        }
+    }
+    dav_request_free(&req);
+    return e;
+}
+
 int main(void) {
     strcpy(g_dir, "/tmp/alldav-nc-test-XXXXXX");
     CHECK(mkdtemp(g_dir) != NULL);
@@ -253,6 +309,103 @@ int main(void) {
     /* --- wrong user is not ours --- */
     CHECK(nc_req("PROPFIND", "/remote.php/dav/files/bob/", NULL, NULL, 0, &resp) == DAV_ERR_NOSUPP);
     dav_response_free(&resp);
+
+    /* --- per-user identity binding (strict {user} == principal) --- */
+    {
+        char ptmpl[] = "/tmp/alldav-nc-pu-XXXXXX";
+        char *pdir2 = mkdtemp(ptmpl);
+        CHECK(pdir2 != NULL);
+        dav_err_t perr = DAV_OK;
+        g_pu_store = dav_store_open_fs(pdir2, &perr);
+        CHECK(g_pu_store != NULL && perr == DAV_OK);
+        /* matching principal serves (files route on dispatch store) */
+        CHECK(nc_req_pu("PUT", "/remote.php/dav/files/puowner/own.txt", "mine", "puowner", NULL, 0,
+                        &resp) == DAV_OK);
+        CHECK(resp.status == 201);
+        dav_response_free(&resp);
+        /* mismatched principal: route declines entirely */
+        CHECK(nc_req_pu("PROPFIND", "/remote.php/dav/files/puowner/own.txt", NULL, "mallory", NULL,
+                        0, &resp) == DAV_ERR_NOSUPP);
+        dav_response_free(&resp);
+        /* no principal stamp: fails closed */
+        CHECK(nc_req_pu("PROPFIND", "/remote.php/dav/files/puowner/own.txt", NULL, NULL, NULL, 0,
+                        &resp) == DAV_ERR_NOSUPP);
+        dav_response_free(&resp);
+        /* cross-user MOVE destination declines at routing */
+        {
+            const char *hdrs[] = {"Destination: /remote.php/dav/files/puowner/stolen.txt"};
+            CHECK(nc_req_pu("MOVE", "/remote.php/dav/files/puowner/own.txt", NULL, "mallory", hdrs,
+                            1, &resp) == DAV_ERR_NOSUPP);
+            dav_response_free(&resp);
+        }
+        /* alias route keeps pin-only rule under per-user mode:
+         * is_alias probe recognises it for adapter dispatch */
+        {
+            dav_request_t req;
+            dav_request_init(&req);
+            req.method = "PROPFIND";
+            req.path = strdup("/remote.php/dav/calendars/puowner/cal/");
+            req.principal = strdup("puowner");
+            dav_nextcloud_options_t puopts = {
+                "/remote.php/dav",  NULL, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, true,
+                pu_store_for_owner, NULL};
+            CHECK(dav_nextcloud_is_alias_request(&puopts, &req) == true);
+            CHECK(dav_nextcloud_is_request(&puopts, &req) == true);
+            dav_request_free(&req);
+        }
+        /* anonymous public link resolves via store_for_owner:
+         * grant path is delegate-relative (puowner's tree) */
+        {
+            char lt[64] = "/tmp/alldav-pu-links-XXXXXX";
+            char *ldir = mkdtemp(lt);
+            CHECK(ldir != NULL);
+            /* seedpuowner's delegate store (dispatch store here is
+             * g_pu_store for this sub-test via a fresh dispatch) */
+            dav_meta_t wm;
+            dav_meta_init(&wm);
+            CHECK(g_pu_store->ops->write_new(g_pu_store, "/shared.txt", "the-body", 8, &wm) ==
+                  DAV_OK);
+            dav_meta_free(&wm);
+            dav_nc_public_link_t pl;
+            CHECK(dav_nextcloud_public_add(ldir, "puowner", "/shared.txt", "r", 0, NULL, NULL,
+                                           &pl) == DAV_NC_PUB_OK);
+            char tokbuf[128];
+            snprintf(tokbuf, sizeof(tokbuf), "%s", pl.token);
+            dav_nextcloud_public_link_free(&pl);
+            dav_request_t req;
+            dav_request_init(&req);
+            req.method = "GET";
+            char pbuf[256];
+            snprintf(pbuf, sizeof(pbuf), "/public.php/dav/files/%s", tokbuf);
+            req.path = strdup(pbuf);
+            dav_response_init(&resp);
+            dav_nextcloud_options_t puopts = {
+                "/remote.php/dav",  NULL, 0, NULL, NULL, ldir, NULL, NULL, NULL, NULL, true,
+                pu_store_for_owner, NULL};
+            CHECK(dav_nextcloud_dispatch(g_store, &req, &puopts, &resp) == DAV_OK);
+            CHECK(resp.status == 200);
+            dav_response_free(&resp);
+            dav_request_free(&req);
+            /* unknown owner: resolver declines, handler answers 404 */
+            dav_nc_public_link_t pl2;
+            CHECK(dav_nextcloud_public_add(ldir, "ghost", "/shared.txt", "r", 0, NULL, NULL,
+                                           &pl2) == DAV_NC_PUB_OK);
+            char tok2[128];
+            snprintf(tok2, sizeof(tok2), "%s", pl2.token);
+            dav_nextcloud_public_link_free(&pl2);
+            dav_request_init(&req);
+            req.method = "GET";
+            snprintf(pbuf, sizeof(pbuf), "/public.php/dav/files/%s", tok2);
+            req.path = strdup(pbuf);
+            dav_response_init(&resp);
+            CHECK(dav_nextcloud_dispatch(g_store, &req, &puopts, &resp) == DAV_OK);
+            CHECK(resp.status == 404);
+            dav_response_free(&resp);
+            dav_request_free(&req);
+        }
+        dav_store_close(g_pu_store);
+        g_pu_store = NULL;
+    }
 
     /* --- oc:id mint with the fd table exhausted: the /dev/urandom
        seed read fails and the time+pid fallback seeds the sequence --- */
@@ -676,8 +829,19 @@ int main(void) {
         snprintf(pathbuf, sizeof(pathbuf), "%s/.alldav.d/uploads/alice/old1", g_dir);
         CHECK(utime(pathbuf, &oldt) == 0);
 
-        dav_nextcloud_options_t ncdefault = {
-            "/remote.php/dav", "alice", 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
+        dav_nextcloud_options_t ncdefault = {"/remote.php/dav",
+                                             "alice",
+                                             0,
+                                             NULL,
+                                             NULL,
+                                             NULL,
+                                             NULL,
+                                             NULL,
+                                             NULL,
+                                             NULL,
+                                             false,
+                                             NULL,
+                                             NULL};
         CHECK(dav_nextcloud_sweep_uploads(g_store, &ncdefault) == 1);
         /* aged session gone (PROPFIND on the uploads area), fresh kept */
         const char *h0[] = {"Depth: 0"};
@@ -691,8 +855,19 @@ int main(void) {
         dav_response_free(&resp);
         /* nothing left to sweep; negative expiry disables the sweep */
         CHECK(dav_nextcloud_sweep_uploads(g_store, &ncdefault) == 0);
-        dav_nextcloud_options_t ncdisabled = {
-            "/remote.php/dav", "alice", -1, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
+        dav_nextcloud_options_t ncdisabled = {"/remote.php/dav",
+                                              "alice",
+                                              -1,
+                                              NULL,
+                                              NULL,
+                                              NULL,
+                                              NULL,
+                                              NULL,
+                                              NULL,
+                                              NULL,
+                                              false,
+                                              NULL,
+                                              NULL};
         snprintf(pathbuf, sizeof(pathbuf), "%s/.alldav.d/uploads/alice/fresh1", g_dir);
         CHECK(utime(pathbuf, &oldt) == 0);
         CHECK(dav_nextcloud_sweep_uploads(g_store, &ncdisabled) == 0);
@@ -771,8 +946,19 @@ int main(void) {
         }
         /* any-user options: bare /files and other users route */
         {
-            dav_nextcloud_options_t anyu = {
-                "/remote.php/dav", NULL, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
+            dav_nextcloud_options_t anyu = {"/remote.php/dav",
+                                            NULL,
+                                            0,
+                                            NULL,
+                                            NULL,
+                                            NULL,
+                                            NULL,
+                                            NULL,
+                                            NULL,
+                                            NULL,
+                                            false,
+                                            NULL,
+                                            NULL};
             dav_request_t req;
             dav_request_init(&req);
             req.method = "GET";
@@ -1057,8 +1243,8 @@ int main(void) {
         /* options with NULL mount falls back to the default mount;
            a trailing-slash mount is trimmed */
         {
-            const dav_nextcloud_options_t defopt = {NULL, NULL, 0,    NULL, NULL,
-                                                    NULL, NULL, NULL, NULL, NULL};
+            const dav_nextcloud_options_t defopt = {NULL, NULL, 0,    NULL,  NULL, NULL, NULL,
+                                                    NULL, NULL, NULL, false, NULL, NULL};
             dav_request_t rq;
             dav_request_init(&rq);
             rq.method = "GET";
@@ -1067,8 +1253,19 @@ int main(void) {
             dav_request_free(&rq); /* owns rq.path */
         }
         {
-            const dav_nextcloud_options_t slopt = {
-                "/remote.php/dav/", "alice", 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
+            const dav_nextcloud_options_t slopt = {"/remote.php/dav/",
+                                                   "alice",
+                                                   0,
+                                                   NULL,
+                                                   NULL,
+                                                   NULL,
+                                                   NULL,
+                                                   NULL,
+                                                   NULL,
+                                                   NULL,
+                                                   false,
+                                                   NULL,
+                                                   NULL};
             dav_request_t rq;
             dav_request_init(&rq);
             rq.method = "GET";
@@ -1083,8 +1280,8 @@ int main(void) {
             memset(bigmount, 'm', sizeof(bigmount) - 1);
             bigmount[0] = '/';
             bigmount[sizeof(bigmount) - 1] = '\0';
-            const dav_nextcloud_options_t bigopt = {bigmount, NULL, 0,    NULL, NULL,
-                                                    NULL,     NULL, NULL, NULL, NULL};
+            const dav_nextcloud_options_t bigopt = {bigmount, NULL, 0,    NULL,  NULL, NULL, NULL,
+                                                    NULL,     NULL, NULL, false, NULL, NULL};
             snprintf(bigpath, sizeof(bigpath), "%s/principals/users/alice/x", bigmount);
             dav_request_t rq;
             dav_request_init(&rq);
@@ -1306,8 +1503,19 @@ int main(void) {
         ub.actime = ub.modtime = time(NULL) - 7200;
         CHECK(utime(sess, &ub) == 0);
         CHECK(utime(c1, &ub) == 0);
-        const dav_nextcloud_options_t shopt = {
-            "/remote.php/dav", "alice", 3600, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
+        const dav_nextcloud_options_t shopt = {"/remote.php/dav",
+                                               "alice",
+                                               3600,
+                                               NULL,
+                                               NULL,
+                                               NULL,
+                                               NULL,
+                                               NULL,
+                                               NULL,
+                                               NULL,
+                                               false,
+                                               NULL,
+                                               NULL};
         CHECK(dav_nextcloud_sweep_uploads(g_store, &shopt) == 0);
         CHECK(access(sess, F_OK) == 0);
         /* age the nested chunk too: now the session is swept */
@@ -1558,8 +1766,19 @@ int main(void) {
         dav_err_t e2 = DAV_OK;
         dav_store_t *store2 = dav_store_open_fs(dir2, &e2);
         CHECK(store2 != NULL);
-        const dav_nextcloud_options_t sopt = {
-            "/remote.php/dav", "alice", 60, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
+        const dav_nextcloud_options_t sopt = {"/remote.php/dav",
+                                              "alice",
+                                              60,
+                                              NULL,
+                                              NULL,
+                                              NULL,
+                                              NULL,
+                                              NULL,
+                                              NULL,
+                                              NULL,
+                                              false,
+                                              NULL,
+                                              NULL};
         /* layout <root>/.alldav.d/uploads/{user}/{session} */
         char cmd[1024];
         snprintf(cmd, sizeof(cmd), "mkdir -p %s/.alldav.d/uploads/alice/goodsess", dir2);
@@ -2562,8 +2781,8 @@ int main(void) {
                 moff += 511;
                 longmount[moff] = '\0';
             }
-            const dav_nextcloud_options_t longopts = {longmount, "alice", 0,    NULL, NULL,
-                                                      NULL,      NULL,    NULL, NULL, NULL};
+            const dav_nextcloud_options_t longopts = {
+                longmount, "alice", 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, false, NULL, NULL};
             static char bigdest[3 * DAV_MAX_PATH];
             char seg[256];
             memset(seg, 'a', sizeof(seg) - 2);
@@ -2600,8 +2819,19 @@ int main(void) {
     /* comments (Tier 2: {mount}/comments/files/{fileId}[/{id}])           */
     /* ------------------------------------------------------------------ */
     {
-        static const dav_nextcloud_options_t bob_nc = {
-            "/remote.php/dav", "bob", 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
+        static const dav_nextcloud_options_t bob_nc = {"/remote.php/dav",
+                                                       "bob",
+                                                       0,
+                                                       NULL,
+                                                       NULL,
+                                                       NULL,
+                                                       NULL,
+                                                       NULL,
+                                                       NULL,
+                                                       NULL,
+                                                       false,
+                                                       NULL,
+                                                       NULL};
         const char *cmnt = "/remote.php/dav/comments/files/42";
         const char *json_ct[] = {"Content-Type: application/json"};
         const char *post1 = "{\"actorType\":\"users\",\"verb\":\"comment\","
@@ -3424,8 +3654,19 @@ int main(void) {
             }
             /* no actor configured (user NULL, no principal) -> 400 */
             {
-                static const dav_nextcloud_options_t any_nc = {
-                    "/remote.php/dav", NULL, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
+                static const dav_nextcloud_options_t any_nc = {"/remote.php/dav",
+                                                               NULL,
+                                                               0,
+                                                               NULL,
+                                                               NULL,
+                                                               NULL,
+                                                               NULL,
+                                                               NULL,
+                                                               NULL,
+                                                               NULL,
+                                                               false,
+                                                               NULL,
+                                                               NULL};
                 dav_request_t areq;
                 dav_request_init(&areq);
                 areq.method = "POST";
@@ -3685,12 +3926,34 @@ int main(void) {
         /* dis[ensedir] options: explicit root honored, trailing
          * slash trimmed */
         {
-            const dav_nextcloud_options_t sub = {
-                "/nextcloud/remote.php/dav", "alice", 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
+            const dav_nextcloud_options_t sub = {"/nextcloud/remote.php/dav",
+                                                 "alice",
+                                                 0,
+                                                 NULL,
+                                                 NULL,
+                                                 NULL,
+                                                 NULL,
+                                                 NULL,
+                                                 NULL,
+                                                 NULL,
+                                                 false,
+                                                 NULL,
+                                                 NULL};
             CHECK(dav_nextcloud_is_discovery_request("/nextcloud/status.php", &sub));
             CHECK(!dav_nextcloud_is_discovery_request("/status.php", &sub));
-            const dav_nextcloud_options_t exp = {
-                "/remote.php/dav", "alice", 0, "/nc/", NULL, NULL, NULL, NULL, NULL, NULL};
+            const dav_nextcloud_options_t exp = {"/remote.php/dav",
+                                                 "alice",
+                                                 0,
+                                                 "/nc/",
+                                                 NULL,
+                                                 NULL,
+                                                 NULL,
+                                                 NULL,
+                                                 NULL,
+                                                 NULL,
+                                                 false,
+                                                 NULL,
+                                                 NULL};
             CHECK(dav_nextcloud_is_discovery_request("/nc/status.php", &exp));
             CHECK(!dav_nextcloud_is_discovery_request("/status.php", &exp));
         }
@@ -3849,8 +4112,19 @@ int main(void) {
             dav_response_free(&resp);
             /* no caller (user unset, no principal) -> 404 */
             {
-                const dav_nextcloud_options_t nouser = {
-                    "/remote.php/dav", NULL, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
+                const dav_nextcloud_options_t nouser = {"/remote.php/dav",
+                                                        NULL,
+                                                        0,
+                                                        NULL,
+                                                        NULL,
+                                                        NULL,
+                                                        NULL,
+                                                        NULL,
+                                                        NULL,
+                                                        NULL,
+                                                        false,
+                                                        NULL,
+                                                        NULL};
                 dav_request_t q;
                 dav_request_init(&q);
                 q.method = "GET";
@@ -3993,8 +4267,19 @@ int main(void) {
         }
         /* XML escaping of the product name (angle brackets, amp) */
         {
-            const dav_nextcloud_options_t named = {
-                "/remote.php/dav", "alice", 0, NULL, "A<B>&C>D", NULL, NULL, NULL, NULL, NULL};
+            const dav_nextcloud_options_t named = {"/remote.php/dav",
+                                                   "alice",
+                                                   0,
+                                                   NULL,
+                                                   "A<B>&C>D",
+                                                   NULL,
+                                                   NULL,
+                                                   NULL,
+                                                   NULL,
+                                                   NULL,
+                                                   false,
+                                                   NULL,
+                                                   NULL};
             dav_request_t q;
             dav_request_init(&q);
             q.method = "GET";
@@ -4010,17 +4295,39 @@ int main(void) {
         /* "/dav"-suffixed mount root derivation + trailing-slash
          * mount trimming */
         {
-            const dav_nextcloud_options_t davm = {"/dav", "alice", 0,    NULL, NULL,
-                                                  NULL,   NULL,    NULL, NULL, NULL};
+            const dav_nextcloud_options_t davm = {"/dav", "alice", 0,    NULL,  NULL, NULL, NULL,
+                                                  NULL,   NULL,    NULL, false, NULL, NULL};
             CHECK(dav_nextcloud_is_discovery_request("/status.php", &davm));
-            const dav_nextcloud_options_t slashm = {
-                "/remote.php/dav/", "alice", 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
+            const dav_nextcloud_options_t slashm = {"/remote.php/dav/",
+                                                    "alice",
+                                                    0,
+                                                    NULL,
+                                                    NULL,
+                                                    NULL,
+                                                    NULL,
+                                                    NULL,
+                                                    NULL,
+                                                    NULL,
+                                                    false,
+                                                    NULL,
+                                                    NULL};
             CHECK(dav_nextcloud_is_discovery_request("/status.php", &slashm));
         }
         /* productname from options (escaping) */
         {
-            const dav_nextcloud_options_t named = {
-                "/remote.php/dav", "alice", 0, NULL, "My\"Cloud", NULL, NULL, NULL, NULL, NULL};
+            const dav_nextcloud_options_t named = {"/remote.php/dav",
+                                                   "alice",
+                                                   0,
+                                                   NULL,
+                                                   "My\"Cloud",
+                                                   NULL,
+                                                   NULL,
+                                                   NULL,
+                                                   NULL,
+                                                   NULL,
+                                                   false,
+                                                   NULL,
+                                                   NULL};
             dav_request_t q;
             dav_request_init(&q);
             q.method = "GET";
@@ -4045,8 +4352,19 @@ int main(void) {
         /* subdir mount: discovery under /nextcloud, DAV mount below
          * it; redirect target carries the prefix */
         {
-            const dav_nextcloud_options_t sub = {
-                "/nextcloud/remote.php/dav", "alice", 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
+            const dav_nextcloud_options_t sub = {"/nextcloud/remote.php/dav",
+                                                 "alice",
+                                                 0,
+                                                 NULL,
+                                                 NULL,
+                                                 NULL,
+                                                 NULL,
+                                                 NULL,
+                                                 NULL,
+                                                 NULL,
+                                                 false,
+                                                 NULL,
+                                                 NULL};
             dav_request_t q;
             dav_request_init(&q);
             q.method = "GET";
@@ -6530,8 +6848,19 @@ int main(void) {
         char pdir[512];
         snprintf(pdir, sizeof(pdir), "%s/publinks", g_dir);
         CHECK(mkdir(pdir, 0700) == 0);
-        const dav_nextcloud_options_t popt = {
-            "/remote.php/dav", "alice", 0, NULL, NULL, pdir, NULL, NULL, NULL, NULL};
+        const dav_nextcloud_options_t popt = {"/remote.php/dav",
+                                              "alice",
+                                              0,
+                                              NULL,
+                                              NULL,
+                                              pdir,
+                                              NULL,
+                                              NULL,
+                                              NULL,
+                                              NULL,
+                                              false,
+                                              NULL,
+                                              NULL};
         const char *M = "GET";
         dav_request_t q;
         dav_response_t pr;
@@ -6921,8 +7250,19 @@ int main(void) {
             CHECK(dav_nextcloud_is_public_request(u, &popt));
             CHECK(!dav_nextcloud_is_public_request("/public.php/dav/files/deadbeef/", &popt));
             CHECK(!dav_nextcloud_is_public_request("/remote.php/dav/files/alice/", &popt));
-            const dav_nextcloud_options_t nopt = {
-                "/remote.php/dav", "alice", 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
+            const dav_nextcloud_options_t nopt = {"/remote.php/dav",
+                                                  "alice",
+                                                  0,
+                                                  NULL,
+                                                  NULL,
+                                                  NULL,
+                                                  NULL,
+                                                  NULL,
+                                                  NULL,
+                                                  NULL,
+                                                  false,
+                                                  NULL,
+                                                  NULL};
             CHECK(!dav_nextcloud_is_public_request(u, &nopt));
         }
 
@@ -7533,8 +7873,19 @@ int main(void) {
             dav_response_free(&pr);
             dav_request_free(&q);
             /* principal-scoped caller (options user unset) */
-            const dav_nextcloud_options_t princ_opt = {
-                "/remote.php/dav", NULL, 0, NULL, NULL, pdir, NULL, NULL, NULL, NULL};
+            const dav_nextcloud_options_t princ_opt = {"/remote.php/dav",
+                                                       NULL,
+                                                       0,
+                                                       NULL,
+                                                       NULL,
+                                                       pdir,
+                                                       NULL,
+                                                       NULL,
+                                                       NULL,
+                                                       NULL,
+                                                       false,
+                                                       NULL,
+                                                       NULL};
             dav_nc_public_link_t bob_l;
             CHECK(dav_nextcloud_public_add(pdir, "bob", "/pubfile.txt", "r", 0, NULL, NULL,
                                            &bob_l) == DAV_NC_PUB_OK);

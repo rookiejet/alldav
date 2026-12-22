@@ -152,6 +152,21 @@ configuration. Discovery (RFC 6764/5397): well-known → `PROPFIND
 current-user-principal` → principal `PROPFIND calendar-home-set` /
 `addressbook-home-set` → `PROPFIND Depth:1` on the home set.
 
+Per-user document roots (`[storage] per_user_files`, default
+yes; `no` = shared root): plain-files requests dispatch to a
+per-principal fs delegate at `{files_root}/{uid}/...` selected
+by the authenticated identity after authentication, never by
+the URL (no uid in file URLs; `{files_root}` defaults to
+`[storage] root`). Delegates are lazily opened and cached,
+auto-provisioned on first use, and confined by their own root
+fd; the store vtable stays principal-blind and the adapter
+hands core the delegate directly. Canonical principal paths
+and Nextcloud alias routes stay on the combined/vdir store.
+Delegates are single-owner for quota (whole-tree root) but
+owner-less for scheduling synthesis; their scheduling
+collections are virtual per user. The design record is
+`docs/per-user-root-design.md`.
+
 Combined serving (`[storage] vdir_root`, production-daemon
 multi-principal): one store fronts the plain fs tree and
 per-principal vdir stores under a Radicale-layout root. The
@@ -288,7 +303,12 @@ by either implementation are readable by the other:
 
 ### 5.2 Filesystem backend (`libdavfs`, WebDAV files)
 
-Per-user tree under the files mount. Dead properties in `.alldav.props`
+Per-user tree under the files mount. In per-user mode (the
+default) each principal's tree is its own delegate store at
+`{files_root}/{uid}/`, opened lazily by the multi-root registry
+and confined by its root fd; shared-root mode
+(`per_user_files = no`) serves one tree with first-segment
+ownership. Dead properties in `.alldav.props`
 sidecar JSON per directory. Range GET/PUT via conditional headers,
 `If-Match`/`If-None-Match`/`If`, recursive COPY/MOVE with
 `Overwrite`/`Depth` semantics, same-filesystem `rename()` fast path and

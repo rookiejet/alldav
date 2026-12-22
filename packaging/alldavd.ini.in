@@ -34,6 +34,12 @@ journal_keep_entries = 100000
 # empty selects the bare legacy /{uid} shape.
 # vdir_root = /var/lib/alldav-vdir
 # principal_prefix = /principals
+# Per-user files (default yes): plain files serve from the
+# authenticated principal's own tree at {files_root}/{uid}/...
+# (files_root defaults to root). Requires an auth backend;
+# set per_user_files = no for the shared-root opt-out.
+# per_user_files = yes
+# files_root = @ALLDAV_STATE_DIR@/users
 
 [dav]
 mount = /dav

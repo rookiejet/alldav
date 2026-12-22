@@ -78,11 +78,10 @@ list (gate exclusions included, since they are also targets).
   that coincides with a store directory name is exposed
   verbatim under that prefix, with the canonical principal
   prefix keeping vdir paths collision-free beneath it).
-  Known limitation left
-  as-is: per-owner rights/quota attribution in the h2o
-  adapter keys on the first path segment, so under a prefixed
-  canonical path the owner reads as the prefix segment; the
-  production `authenticated` rights mode is unaffected.
+  Per-owner rights/quota attribution under prefixed canonical
+  paths was fixed with per-user roots (2026-12-22): the h2o
+  adapter parses the uid segment under `/principals/...`, and
+  per-user files delegates are single-owner by construction.
   Filesystem-backed scheduling
   collections shipped 2026-12-16: the plain fs store gained
   collection_info/mkcol_ex via a .collinfo sidecar and the CalDAV
@@ -96,6 +95,18 @@ list (gate exclusions included, since they are also targets).
   collided with same-named user folders). The names are reserved
   at the fs root; the collections themselves refuse
   write/move/copy, members flow freely.
+- ~~**Per-user document root.**~~ **done 2026-12-22**:
+  `[storage] per_user_files` (default yes; `no` = shared-root
+  opt-out) and `[storage] files_root` serve plain files from
+  identity-selected per-principal trees
+  (`{files_root}/{uid}/...`, adapter-side delegate selection
+  via `dav_fs_multi_*`, no uid in file URLs), replacing
+  first-segment ownership as the default. Delegates are
+  auto-provisioned, single-owner for quota, owner-less for
+  scheduling; Nextcloud `files/{user}` binds strictly to the
+  authenticated principal and public links resolve the grant
+  owner's delegate. Design record: `docs/per-user-root-design.md`.
+  Remaining: cross-user shares/shared folders (v1 non-goal).
 
 ## Upkeep promised by the design but not yet written
 

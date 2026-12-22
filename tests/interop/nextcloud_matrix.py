@@ -152,7 +152,7 @@ def run_adapter(label, binary, port, workdir):
             f.write(
                 "[server]\n"
                 f"host = 127.0.0.1\nport = {port}\nworkers = 1\n"
-                f"[storage]\nroot = {root}\n"
+                f"[storage]\nroot = {root}\nper_user_files = no\n"
                 "[dav]\nmount = /\n"
                 "[nextcloud]\nenabled = yes\nuser = alice\n"
                 f"public_links_dir = {links_dir}\n"

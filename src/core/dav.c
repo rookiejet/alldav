@@ -804,7 +804,9 @@ static uint64_t subtree_bytes(dav_store_t *store, const char *path, size_t *budg
  * "/". */
 static void quota_root_for(dav_store_t *store, const char *path, char *out, size_t outcap) {
     bool single_owner = false;
-    if (store->ops->owner_id) {
+    if (store->ops->single_owner && store->ops->single_owner(store)) {
+        single_owner = true;
+    } else if (store->ops->owner_id) {
         char *oid = NULL;
         if (store->ops->owner_id(store, &oid) == DAV_OK && oid) {
             single_owner = true;

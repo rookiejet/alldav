@@ -27,6 +27,28 @@ A worked example ships in `examples/alldavd.ini`.
   can be planted in the reserved namespace to be shadowed
   when a principal is provisioned there. `uid` and `vdir_root`
   are mutually exclusive.
+- `[storage] per_user_files` (default `yes`) serves plain files
+  from a per-principal tree: the authenticated principal selects
+  `{files_root}/{uid}/...` (identity, never the URL; no uid
+  appears in file URLs), auto-provisioned on first use. The
+  parent is `[storage] files_root` when set, else `[storage]
+  root`. Each delegate is opened as its own store, so its
+  `openat` walk is confined beneath that user's root, and its
+  sidecar state (`.alldav.d` spool/locks/trashbin/versions/
+  uploads) is per-user. A principal whose name is not a valid
+  directory segment gets 403. Per-user mode requires an auth
+  backend and is incompatible with `[storage] uid`; both are
+  refused at load. Set `per_user_files = no` for the shared
+  root (single fs tree, first-segment ownership). `files_root`
+  without `per_user_files = yes` is refused. CalDAV/CardDAV
+  principal paths and Nextcloud alias routes stay on the
+  combined/vdir store either way; cross-user file sharing
+  (including recipient access to another user's tree via
+  Nextcloud shares) is not supported in per-user mode.
+  Migration from shared root: move `/{uid}/...` subtrees under
+  the parent and restart; clients see their tree at unchanged
+  URLs, except a deployment whose files sat at shared-root
+  `/...` (no uid folder) sees an empty tree until moved.
 - Booleans are `yes`/`no` (also `true`/`false`, `1`/`0`).
   Integers are range-checked (`[server] port` 1-65535,
   `[limits] max_body_bytes` 1024 to 16 TiB).
@@ -132,8 +154,9 @@ sends `READY=1` once accepting and `STOPPING=1` when the drain
 begins.
 
 `[limits] quota_bytes` (default 0 = unlimited) caps storage per
-owner: the top-level segment under the store root for fs
-stores, the whole store for single-owner vdir stores. PUT,
+owner: the top-level segment under the store root for shared
+fs stores, the whole store for single-owner stores (vdir
+delegates and per-user files delegates). PUT,
 COPY, cross-owner MOVE and Nextcloud chunked assembly that
 would exceed the quota fail with 507 before any bytes are
 written (overwrites credit the replaced bytes; same-owner MOVE
@@ -183,14 +206,22 @@ authentication (DESIGN Sec. 11.2, Radicale-compatible):
 
 - `owner_only` (default): a principal can read and write only
   their own tree. The owning principal is the `[storage] uid`
-  in vdir mode, else the first path segment (`/{uid}/...` in fs
-  mode; Nextcloud `files/{user}` routes likewise). Root `/` and
-  the `principals`/`.well-known` collections stay readable by
-  any authenticated principal for discovery.
+  in vdir mode; in per-user files mode the whole delegate tree
+  belongs to the authenticated principal by construction; under
+  the combined canonical prefix it is the uid segment
+  (`/principals/{uid}/...`); else the first path segment
+  (`/{uid}/...` in shared fs mode; Nextcloud `files/{user}`
+  routes likewise). Root `/` and the
+  `principals`/`.well-known` collections stay readable by any
+  authenticated principal for discovery.
 - `owner_write`: any authenticated principal may read anything;
-  writes stay owner-only.
+  writes stay owner-only. (In per-user mode reads are still
+  confined to the caller's delegate: there is no route to
+  another user's tree.)
 - `authenticated`: any authenticated principal may read and
-  write everything.
+  write everything in the shared store. (In per-user mode this
+  no longer implies cross-user file access: delegates remain
+  disjoint.)
 - `file`: explicit grants from `[rights] file`, one per line as
   `user:collection:perms` (`#` comments allowed). `collection`
   is a store-path prefix; `perms` carries `r` and/or `w`; user
