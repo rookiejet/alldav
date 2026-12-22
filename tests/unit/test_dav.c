@@ -523,6 +523,38 @@ static void test_combined_store(void) {
     dav_store_t *save = g_store;
     g_store = cs;
     dav_response_t r;
+    /* SEARCH over the combined root prunes the principals
+     * container and the virtual scheduling collections: rows
+     * stay in the files tree, /principals/... and /inbox never
+     * surface as candidates */
+    {
+        const char *root_q = "<?xml version=\"1.0\"?>"
+                             "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+                             "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+                             "<D:from><D:scope><D:href>/</D:href></D:scope></D:from>"
+                             "</D:basicsearch></D:searchrequest>";
+        CHECK(do_req("SEARCH", "/", root_q, &r) == DAV_OK);
+        CHECK(r.status == 207);
+        CHECK(body_contains(&r, "/hello.txt"));
+        CHECK(!body_contains(&r, "/principals/"));
+        CHECK(!body_contains(&r, "/inbox"));
+        CHECK(!body_contains(&r, "personal"));
+        dav_response_free(&r);
+    }
+    /* and SEARCH scoped into the canonical principal works over
+     * the vdir delegate (rows carry the canonical hrefs) */
+    {
+        const char *prin_q =
+            "<?xml version=\"1.0\"?>"
+            "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+            "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+            "<D:from><D:scope><D:href>/principals/alice</D:href></D:scope></D:from>"
+            "</D:basicsearch></D:searchrequest>";
+        CHECK(do_req("SEARCH", "/principals/alice", prin_q, &r) == DAV_OK);
+        CHECK(r.status == 207);
+        CHECK(body_contains(&r, "personal"));
+        dav_response_free(&r);
+    }
     CHECK(do_req("PROPFIND", "/principals/alice", NULL, &r) == DAV_OK);
     CHECK(r.status == 207);
     CHECK(body_contains(&r, "calendar-home-set"));
@@ -3673,6 +3705,14 @@ static void test_search(void) {
     CHECK(do_req("PROPPATCH", "/srch/a.jpg", pp, &r) == DAV_OK);
     CHECK(r.status == 207);
     dav_response_free(&r);
+    /* explicit false favorite on b.png: present-but-false must
+     * match eq false/no, unlike an absent prop (undefined). */
+    const char *ppf = "<?xml version=\"1.0\"?><D:propertyupdate xmlns:D=\"DAV:\" "
+                      "xmlns:oc=\"http://nextcloud.org/ns\"><D:set><D:prop>"
+                      "<oc:favorite>false</oc:favorite></D:prop></D:set></D:propertyupdate>";
+    CHECK(do_req("PROPPATCH", "/srch/b.png", ppf, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    dav_response_free(&r);
 
     /* media-shaped query: (image/% OR video/%) AND epoch range,
      * orderby getlastmodified desc + displayname desc (iOS shape). */
@@ -3923,6 +3963,498 @@ static void test_search(void) {
     CHECK(!search_contains_href(&r, "/srch/a.jpg"));
     dav_response_free(&r);
 
+    /* comparison operators on typed props: ne/lt/gt on
+     * getcontentlength, lt/gt on getlastmodified (epoch), and
+     * LIKE over a datetime prop (epoch rendering) */
+    const char *cmp_qs[] = {
+        /* ne size: b.png (3) excluded, a.jpg (2) in */
+        "<?xml version=\"1.0\"?>"
+        "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+        "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+        "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+        "<D:where><D:ne><D:prop><D:getcontentlength/></D:prop>"
+        "<D:literal>3</D:literal></D:ne></D:where>"
+        "</D:basicsearch></D:searchrequest>",
+        /* lt size: only a.jpg (2) */
+        "<?xml version=\"1.0\"?>"
+        "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+        "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+        "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+        "<D:where><D:lt><D:prop><D:getcontentlength/></D:prop>"
+        "<D:literal>3</D:literal></D:lt></D:where>"
+        "</D:basicsearch></D:searchrequest>",
+        /* gt datetime: nothing is newer than the far future */
+        "<?xml version=\"1.0\"?>"
+        "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+        "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+        "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+        "<D:where><D:gt><D:prop><D:getlastmodified/></D:prop>"
+        "<D:literal>9999999999</D:literal></D:gt></D:where>"
+        "</D:basicsearch></D:searchrequest>",
+        /* like on a datetime prop matches the epoch rendering */
+        "<?xml version=\"1.0\"?>"
+        "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+        "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+        "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+        "<D:where><D:like><D:prop><D:getlastmodified/></D:prop>"
+        "<D:literal>1%</D:literal></D:like></D:where>"
+        "</D:basicsearch></D:searchrequest>",
+    };
+    CHECK(do_req("SEARCH", "/srch", cmp_qs[0], &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(search_contains_href(&r, "/srch/a.jpg"));
+    CHECK(!search_contains_href(&r, "/srch/b.png"));
+    dav_response_free(&r);
+    CHECK(do_req("SEARCH", "/srch", cmp_qs[1], &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(search_contains_href(&r, "/srch/a.jpg"));
+    CHECK(!search_contains_href(&r, "/srch/b.png"));
+    CHECK(!search_contains_href(&r, "/srch/note.txt"));
+    dav_response_free(&r);
+    CHECK(do_req("SEARCH", "/srch", cmp_qs[2], &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(!search_contains_href(&r, "/srch/a.jpg"));
+    dav_response_free(&r);
+    CHECK(do_req("SEARCH", "/srch", cmp_qs[3], &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(search_contains_href(&r, "/srch/a.jpg"));
+    dav_response_free(&r);
+    /* bool spellings no/false/yes on favorite (a.jpg only is true) */
+    const char *bool_qs[] = {
+        "<?xml version=\"1.0\"?>"
+        "<D:searchrequest xmlns:D=\"DAV:\" xmlns:oc=\"http://nextcloud.org/ns\">"
+        "<D:basicsearch>"
+        "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+        "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+        "<D:where><D:eq><D:prop><oc:favorite/></D:prop><D:literal>yes</D:literal></D:eq></D:where>"
+        "</D:basicsearch></D:searchrequest>",
+        "<?xml version=\"1.0\"?>"
+        "<D:searchrequest xmlns:D=\"DAV:\" xmlns:oc=\"http://nextcloud.org/ns\">"
+        "<D:basicsearch>"
+        "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+        "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+        "<D:where><D:eq><D:prop><oc:favorite/></D:prop><D:literal>no</D:literal></D:eq></D:where>"
+        "</D:basicsearch></D:searchrequest>",
+        "<?xml version=\"1.0\"?>"
+        "<D:searchrequest xmlns:D=\"DAV:\" xmlns:oc=\"http://nextcloud.org/ns\">"
+        "<D:basicsearch>"
+        "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+        "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+        "<D:where><D:eq><D:prop><oc:favorite/></D:prop><D:literal>false</D:literal></D:eq></"
+        "D:where>"
+        "</D:basicsearch></D:searchrequest>",
+    };
+    CHECK(do_req("SEARCH", "/srch", bool_qs[0], &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(search_contains_href(&r, "/srch/a.jpg"));
+    CHECK(!search_contains_href(&r, "/srch/b.png"));
+    dav_response_free(&r);
+    CHECK(do_req("SEARCH", "/srch", bool_qs[1], &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(!search_contains_href(&r, "/srch/a.jpg"));
+    CHECK(search_contains_href(&r, "/srch/b.png"));
+    dav_response_free(&r);
+    CHECK(do_req("SEARCH", "/srch", bool_qs[2], &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(!search_contains_href(&r, "/srch/a.jpg"));
+    dav_response_free(&r);
+    /* is-collection / is-defined: the sub collection row matches
+     * is-collection; getlastmodified is always defined */
+    const char *iscoll_q = "<?xml version=\"1.0\"?>"
+                           "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+                           "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+                           "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+                           "<D:where><D:is-collection/></D:where>"
+                           "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", iscoll_q, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(search_contains_href(&r, "/srch/sub"));
+    CHECK(!search_contains_href(&r, "/srch/a.jpg"));
+    dav_response_free(&r);
+    const char *isdef_q =
+        "<?xml version=\"1.0\"?>"
+        "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+        "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+        "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+        "<D:where><D:is-defined><D:prop><D:getlastmodified/></D:prop></D:is-defined></D:where>"
+        "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", isdef_q, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(search_contains_href(&r, "/srch/a.jpg"));
+    dav_response_free(&r);
+    /* LIKE anchoring: a pattern with no wildcards must match the
+     * whole value (no substring semantics); a trailing % admits
+     * any suffix; _ matches exactly one char */
+    const char *anch_q = "<?xml version=\"1.0\"?>"
+                         "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+                         "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+                         "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+                         "<D:where><D:like><D:prop><D:displayname/></D:prop>"
+                         "<D:literal>jpg</D:literal></D:like></D:where>"
+                         "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", anch_q, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(!search_contains_href(&r, "/srch/a.jpg"));
+    dav_response_free(&r);
+    const char *anch2_q = "<?xml version=\"1.0\"?>"
+                          "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+                          "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+                          "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+                          "<D:where><D:like><D:prop><D:displayname/></D:prop>"
+                          "<D:literal>a%</D:literal></D:like></D:where>"
+                          "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", anch2_q, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(search_contains_href(&r, "/srch/a.jpg"));
+    CHECK(!search_contains_href(&r, "/srch/b.png"));
+    dav_response_free(&r);
+    /* ORDER BY: ascending displayname, descending getcontentlength,
+     * int key with undefined rows (favorite absent everywhere but
+     * a.jpg is true), and a datetime key (epoch order) */
+    const char *ord_q =
+        "<?xml version=\"1.0\"?>"
+        "<D:searchrequest xmlns:D=\"DAV:\">"
+        "<D:basicsearch>"
+        "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+        "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+        "<D:orderby><D:order><D:prop><D:displayname/></D:prop></D:order></D:orderby>"
+        "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", ord_q, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    {
+        const char *ia = r.body.data ? strstr(r.body.data, "/srch/a.jpg") : NULL;
+        const char *ib = r.body.data ? strstr(r.body.data, "/srch/b.png") : NULL;
+        const char *in_ = r.body.data ? strstr(r.body.data, "/srch/note.txt") : NULL;
+        CHECK(ia != NULL && ib != NULL && in_ != NULL);
+        CHECK(ia < ib && ib < in_);
+    }
+    dav_response_free(&r);
+    const char *ord2_q = "<?xml version=\"1.0\"?>"
+                         "<D:searchrequest xmlns:D=\"DAV:\">"
+                         "<D:basicsearch>"
+                         "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+                         "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+                         "<D:orderby><D:order><D:prop><D:getcontentlength/></D:prop>"
+                         "<D:descending/></D:order></D:orderby>"
+                         "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", ord2_q, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    {
+        const char *d5 = r.body.data ? strstr(r.body.data, "/srch/sub/d.jpg") : NULL;
+        const char *c4 = r.body.data ? strstr(r.body.data, "/srch/c.mp4") : NULL;
+        const char *a2 = r.body.data ? strstr(r.body.data, "/srch/a.jpg") : NULL;
+        CHECK(d5 != NULL && c4 != NULL && a2 != NULL);
+        CHECK(d5 < c4 && c4 < a2);
+    }
+    dav_response_free(&r);
+    /* sort-key definedness: favorite is true on a.jpg, present-
+     * false on b.png, absent elsewhere. Ascending orders by the
+     * bool value with defined rows before undefined ones. */
+    const char *ord3_q = "<?xml version=\"1.0\"?>"
+                         "<D:searchrequest xmlns:D=\"DAV:\" xmlns:oc=\"http://nextcloud.org/ns\">"
+                         "<D:basicsearch>"
+                         "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+                         "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+                         "<D:orderby><D:order><D:prop><oc:favorite/></D:prop></D:order></D:orderby>"
+                         "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", ord3_q, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    {
+        const char *ia = r.body.data ? strstr(r.body.data, "/srch/a.jpg") : NULL;
+        const char *ib = r.body.data ? strstr(r.body.data, "/srch/b.png") : NULL;
+        CHECK(ia != NULL && ib != NULL);
+        /* ascending: false (b.png) before true (a.jpg), both
+         * defined rows before the undefined remainder */
+        CHECK(ib < ia);
+    }
+    dav_response_free(&r);
+    const char *ord4_q = "<?xml version=\"1.0\"?>"
+                         "<D:searchrequest xmlns:D=\"DAV:\" xmlns:oc=\"http://nextcloud.org/ns\">"
+                         "<D:basicsearch>"
+                         "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+                         "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+                         "<D:orderby><D:order><D:prop><oc:favorite/></D:prop>"
+                         "<D:descending/></D:order></D:orderby>"
+                         "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", ord4_q, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    {
+        const char *ia = r.body.data ? strstr(r.body.data, "/srch/a.jpg") : NULL;
+        const char *ib = r.body.data ? strstr(r.body.data, "/srch/b.png") : NULL;
+        CHECK(ia != NULL && ib != NULL);
+        /* descending: still-defined rows order true-first, and
+         * defined rows follow the undefined ones */
+        CHECK(ia < ib);
+    }
+    dav_response_free(&r);
+    /* datetime orderby (epoch from meta) */
+    const char *ord5_q =
+        "<?xml version=\"1.0\"?>"
+        "<D:searchrequest xmlns:D=\"DAV:\">"
+        "<D:basicsearch>"
+        "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+        "<D:from><D:scope><D:href>/srch/sub</D:href></D:scope></D:from>"
+        "<D:orderby><D:order><D:prop><D:getlastmodified/></D:prop></D:order></D:orderby>"
+        "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", ord5_q, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(search_contains_href(&r, "/srch/sub/d.jpg"));
+    dav_response_free(&r);
+    /* datetime ATOM literals: zone offsets in +HH:MM and +HHMM
+     * forms, a pre-epoch date, and invalid field ranges */
+    const char *atom2_q = "<?xml version=\"1.0\"?>"
+                          "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+                          "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+                          "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+                          "<D:where><D:gte><D:prop><D:getlastmodified/></D:prop>"
+                          "<D:literal>1969-12-31T19:00:00-05:00</D:literal></D:gte></D:where>"
+                          "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", atom2_q, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(search_contains_href(&r, "/srch/a.jpg"));
+    dav_response_free(&r);
+    const char *atom3_q = "<?xml version=\"1.0\"?>"
+                          "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+                          "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+                          "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+                          "<D:where><D:gte><D:prop><D:getlastmodified/></D:prop>"
+                          "<D:literal>1970-01-01T05:30:00+0530</D:literal></D:gte></D:where>"
+                          "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", atom3_q, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(search_contains_href(&r, "/srch/a.jpg"));
+    dav_response_free(&r);
+    /* invalid month: the literal never parses, comparison is
+     * false for every row (empty 207, not a 400) */
+    const char *atom4_q = "<?xml version=\"1.0\"?>"
+                          "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+                          "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+                          "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+                          "<D:where><D:lte><D:prop><D:getlastmodified/></D:prop>"
+                          "<D:literal>1970-13-01T00:00:00Z</D:literal></D:lte></D:where>"
+                          "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", atom4_q, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(!search_contains_href(&r, "/srch/a.jpg"));
+    dav_response_free(&r);
+    /* string comparisons on displayname: lt/gt are bytewise */
+    const char *strlt_q = "<?xml version=\"1.0\"?>"
+                          "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+                          "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+                          "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+                          "<D:where><D:lt><D:prop><D:displayname/></D:prop>"
+                          "<D:literal>c</D:literal></D:lt></D:where>"
+                          "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", strlt_q, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(search_contains_href(&r, "/srch/a.jpg"));
+    CHECK(search_contains_href(&r, "/srch/b.png"));
+    CHECK(!search_contains_href(&r, "/srch/note.txt"));
+    dav_response_free(&r);
+    /* remaining comparison arms: gt on a string prop, gte on an
+     * int prop, eq false via the bare "0" spelling, and a nested
+     * (depth >= 3) and/or/not tree */
+    const char *strgt_q = "<?xml version=\"1.0\"?>"
+                          "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+                          "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+                          "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+                          "<D:where><D:gt><D:prop><D:displayname/></D:prop>"
+                          "<D:literal>c</D:literal></D:gt></D:where>"
+                          "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", strgt_q, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(search_contains_href(&r, "/srch/note.txt"));
+    CHECK(!search_contains_href(&r, "/srch/a.jpg"));
+    dav_response_free(&r);
+    const char *intgte_q = "<?xml version=\"1.0\"?>"
+                           "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+                           "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+                           "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+                           "<D:where><D:gte><D:prop><D:getcontentlength/></D:prop>"
+                           "<D:literal>4</D:literal></D:gte></D:where>"
+                           "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", intgte_q, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(search_contains_href(&r, "/srch/note.txt"));
+    CHECK(!search_contains_href(&r, "/srch/a.jpg"));
+    dav_response_free(&r);
+    const char *fav0 =
+        "<?xml version=\"1.0\"?>"
+        "<D:searchrequest xmlns:D=\"DAV:\" xmlns:oc=\"http://nextcloud.org/ns\">"
+        "<D:basicsearch>"
+        "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+        "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+        "<D:where><D:eq><D:prop><oc:favorite/></D:prop><D:literal>0</D:literal></D:eq></D:where>"
+        "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", fav0, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(search_contains_href(&r, "/srch/b.png"));
+    CHECK(!search_contains_href(&r, "/srch/a.jpg"));
+    dav_response_free(&r);
+    /* string ne/lte and datetime lte arms */
+    const char *strne_q = "<?xml version=\"1.0\"?>"
+                          "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+                          "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+                          "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+                          "<D:where><D:ne><D:prop><D:displayname/></D:prop>"
+                          "<D:literal>a.jpg</D:literal></D:ne></D:where>"
+                          "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", strne_q, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(!search_contains_href(&r, "/srch/a.jpg"));
+    CHECK(search_contains_href(&r, "/srch/b.png"));
+    dav_response_free(&r);
+    const char *strlte_q = "<?xml version=\"1.0\"?>"
+                           "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+                           "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+                           "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+                           "<D:where><D:lte><D:prop><D:displayname/></D:prop>"
+                           "<D:literal>b.png</D:literal></D:lte></D:where>"
+                           "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", strlte_q, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(search_contains_href(&r, "/srch/a.jpg"));
+    CHECK(search_contains_href(&r, "/srch/b.png"));
+    CHECK(!search_contains_href(&r, "/srch/note.txt"));
+    dav_response_free(&r);
+    const char *dtlte_q = "<?xml version=\"1.0\"?>"
+                          "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+                          "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+                          "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+                          "<D:where><D:lte><D:prop><D:getlastmodified/></D:prop>"
+                          "<D:literal>9999999999</D:literal></D:lte></D:where>"
+                          "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", dtlte_q, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(search_contains_href(&r, "/srch/a.jpg"));
+    dav_response_free(&r);
+    /* compact +HHMM zone form: 1969-12-31T19:00:00-0500 is the
+     * epoch instant, so gte 0 excludes nothing and lte 0 admits
+     * only rows at the epoch itself (none here) */
+    const char *atom5_q = "<?xml version=\"1.0\"?>"
+                          "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+                          "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+                          "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+                          "<D:where><D:gte><D:prop><D:getlastmodified/></D:prop>"
+                          "<D:literal>1969-12-31T19:00:00-0500</D:literal></D:gte></D:where>"
+                          "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", atom5_q, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(search_contains_href(&r, "/srch/a.jpg"));
+    dav_response_free(&r);
+    const char *atom5b_q = "<?xml version=\"1.0\"?>"
+                           "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+                           "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+                           "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+                           "<D:where><D:lte><D:prop><D:getlastmodified/></D:prop>"
+                           "<D:literal>1969-12-31T19:00:00-0500</D:literal></D:lte></D:where>"
+                           "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", atom5b_q, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(!search_contains_href(&r, "/srch/a.jpg"));
+    dav_response_free(&r);
+    /* +HHMM with a two-digit hour past 23 is invalid */
+    const char *atom5c_q = "<?xml version=\"1.0\"?>"
+                           "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+                           "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+                           "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+                           "<D:where><D:lte><D:prop><D:getlastmodified/></D:prop>"
+                           "<D:literal>1970-01-01T00:00:00+2400</D:literal></D:lte></D:where>"
+                           "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", atom5c_q, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(!search_contains_href(&r, "/srch/a.jpg"));
+    dav_response_free(&r);
+    /* bad zone forms never parse (empty 207, not 400) */
+    const char *atom6_q = "<?xml version=\"1.0\"?>"
+                          "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+                          "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+                          "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+                          "<D:where><D:lte><D:prop><D:getlastmodified/></D:prop>"
+                          "<D:literal>1970-01-01T00:00:00+99:99</D:literal></D:lte></D:where>"
+                          "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", atom6_q, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(!search_contains_href(&r, "/srch/a.jpg"));
+    dav_response_free(&r);
+    /* bad grammar inside a nested child (build recurses past the
+     * root operator) */
+    const char *deep_bad =
+        "<?xml version=\"1.0\"?>"
+        "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+        "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+        "<D:where><D:and>"
+        "<D:eq><D:prop><D:displayname/></D:prop><D:literal>a.jpg</D:literal></D:eq>"
+        "<D:regexp><D:prop><D:displayname/></D:prop><D:literal>x</D:literal></D:regexp>"
+        "</D:and></D:where>"
+        "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", deep_bad, &r) == DAV_OK);
+    CHECK(r.status == 400);
+    dav_response_free(&r);
+    /* LIKE over int/bool props matches the raw text value */
+    const char *intlike_q = "<?xml version=\"1.0\"?>"
+                            "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+                            "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+                            "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+                            "<D:where><D:like><D:prop><D:getcontentlength/></D:prop>"
+                            "<D:literal>2</D:literal></D:like></D:where>"
+                            "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", intlike_q, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(search_contains_href(&r, "/srch/a.jpg"));
+    CHECK(!search_contains_href(&r, "/srch/b.png"));
+    dav_response_free(&r);
+    const char *boollike_q =
+        "<?xml version=\"1.0\"?>"
+        "<D:searchrequest xmlns:D=\"DAV:\" xmlns:oc=\"http://nextcloud.org/ns\">"
+        "<D:basicsearch>"
+        "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+        "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+        "<D:where><D:like><D:prop><oc:favorite/></D:prop>"
+        "<D:literal>tru%</D:literal></D:like></D:where>"
+        "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", boollike_q, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(search_contains_href(&r, "/srch/a.jpg"));
+    CHECK(!search_contains_href(&r, "/srch/b.png"));
+    dav_response_free(&r);
+    /* int prop with a non-numeric collected value never matches a
+     * numeric compare (the value side does not parse) */
+    const char *etagint_q = "<?xml version=\"1.0\"?>"
+                            "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+                            "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+                            "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+                            "<D:where><D:gte><D:prop><D:getetag/></D:prop>"
+                            "<D:literal>0</D:literal></D:gte></D:where>"
+                            "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", etagint_q, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(!search_contains_href(&r, "/srch/a.jpg"));
+    dav_response_free(&r);
+    /* nested tree: and( or(lt size 4, is-defined favorite),
+     * not( eq displayname note.txt ) ) */
+    const char *nested_q =
+        "<?xml version=\"1.0\"?>"
+        "<D:searchrequest xmlns:D=\"DAV:\" xmlns:oc=\"http://nextcloud.org/ns\">"
+        "<D:basicsearch>"
+        "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+        "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+        "<D:where><D:and>"
+        "<D:or>"
+        "<D:lt><D:prop><D:getcontentlength/></D:prop><D:literal>4</D:literal></D:lt>"
+        "<D:is-defined><D:prop><oc:favorite/></D:prop></D:is-defined>"
+        "</D:or>"
+        "<D:not><D:eq><D:prop><D:displayname/></D:prop>"
+        "<D:literal>note.txt</D:literal></D:eq></D:not>"
+        "</D:and></D:where>"
+        "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", nested_q, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(search_contains_href(&r, "/srch/a.jpg"));
+    CHECK(search_contains_href(&r, "/srch/b.png"));
+    CHECK(!search_contains_href(&r, "/srch/note.txt"));
+    dav_response_free(&r);
+
     /* select subset: a selected-but-absent prop lands in the 404
      * propstat only (writer behavior, regression-pin) */
     const char *sel_q =
@@ -3935,6 +4467,399 @@ static void test_search(void) {
     CHECK(do_req("SEARCH", "/srch", sel_q, &r) == DAV_OK);
     CHECK(r.status == 207);
     CHECK(body_contains(&r, "404"));
+    dav_response_free(&r);
+
+    /* error grammar edges: root/basicsearch shape, where/orderby/
+     * limit/scope validation -> 400 */
+    const char *bad_root = "<?xml version=\"1.0\"?>"
+                           "<D:notsearch xmlns:D=\"DAV:\"><D:basicsearch/>"
+                           "</D:notsearch>";
+    CHECK(do_req("SEARCH", "/srch", bad_root, &r) == DAV_OK);
+    CHECK(r.status == 400);
+    dav_response_free(&r);
+    /* no body at all */
+    CHECK(do_req("SEARCH", "/srch", NULL, &r) == DAV_OK);
+    CHECK(r.status == 400);
+    dav_response_free(&r);
+    CHECK(do_req("SEARCH", "/srch", "", &r) == DAV_OK);
+    CHECK(r.status == 400);
+    dav_response_free(&r);
+    /* two basicsearch children */
+    const char *two_basic =
+        "<?xml version=\"1.0\"?>"
+        "<D:searchrequest xmlns:D=\"DAV:\">"
+        "<D:basicsearch><D:from><D:scope><D:href>/srch</D:href></D:scope></D:from></D:basicsearch>"
+        "<D:basicsearch><D:from><D:scope><D:href>/srch</D:href></D:scope></D:from></D:basicsearch>"
+        "</D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", two_basic, &r) == DAV_OK);
+    CHECK(r.status == 400);
+    dav_response_free(&r);
+    /* no <from> */
+    const char *no_from = "<?xml version=\"1.0\"?>"
+                          "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+                          "<D:where><D:is-collection/></D:where>"
+                          "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", no_from, &r) == DAV_OK);
+    CHECK(r.status == 400);
+    dav_response_free(&r);
+    /* scope without href */
+    const char *no_href = "<?xml version=\"1.0\"?>"
+                          "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+                          "<D:from><D:scope><D:depth>infinity</D:depth></D:scope></D:from>"
+                          "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", no_href, &r) == DAV_OK);
+    CHECK(r.status == 400);
+    dav_response_free(&r);
+    /* where with no operator child: treated as absent (match
+     * all), same as a missing <where> */
+    const char *empty_where = "<?xml version=\"1.0\"?>"
+                              "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+                              "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+                              "<D:where></D:where>"
+                              "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", empty_where, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(search_contains_href(&r, "/srch/a.jpg"));
+    dav_response_free(&r);
+    /* not with two children; and/or with zero children */
+    const char *bad_not = "<?xml version=\"1.0\"?>"
+                          "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+                          "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+                          "<D:where><D:not><D:is-collection/><D:is-collection/></D:not></D:where>"
+                          "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", bad_not, &r) == DAV_OK);
+    CHECK(r.status == 400);
+    dav_response_free(&r);
+    const char *empty_and = "<?xml version=\"1.0\"?>"
+                            "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+                            "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+                            "<D:where><D:and></D:and></D:where>"
+                            "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", empty_and, &r) == DAV_OK);
+    CHECK(r.status == 400);
+    dav_response_free(&r);
+    /* comparison without literal / without prop */
+    const char *no_lit = "<?xml version=\"1.0\"?>"
+                         "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+                         "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+                         "<D:where><D:eq><D:prop><D:displayname/></D:prop></D:eq></D:where>"
+                         "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", no_lit, &r) == DAV_OK);
+    CHECK(r.status == 400);
+    dav_response_free(&r);
+    const char *no_prop = "<?xml version=\"1.0\"?>"
+                          "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+                          "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+                          "<D:where><D:eq><D:literal>x</D:literal></D:eq></D:where>"
+                          "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", no_prop, &r) == DAV_OK);
+    CHECK(r.status == 400);
+    dav_response_free(&r);
+    /* is-defined without a prop */
+    const char *isdef_noprop = "<?xml version=\"1.0\"?>"
+                               "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+                               "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+                               "<D:where><D:is-defined/></D:where>"
+                               "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", isdef_noprop, &r) == DAV_OK);
+    CHECK(r.status == 400);
+    dav_response_free(&r);
+    /* orderby with unknown prop / without prop */
+    const char *bad_order =
+        "<?xml version=\"1.0\"?>"
+        "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+        "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+        "<D:orderby><D:order><D:prop><D:nosuchprop/></D:prop></D:order></D:orderby>"
+        "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", bad_order, &r) == DAV_OK);
+    CHECK(r.status == 400);
+    dav_response_free(&r);
+    const char *noprop_order = "<?xml version=\"1.0\"?>"
+                               "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+                               "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+                               "<D:orderby><D:order><D:descending/></D:order></D:orderby>"
+                               "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", noprop_order, &r) == DAV_OK);
+    CHECK(r.status == 400);
+    dav_response_free(&r);
+    /* limit grammar: non-numeric nresults / negative offset */
+    const char *bad_limit1 = "<?xml version=\"1.0\"?>"
+                             "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+                             "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+                             "<D:limit><D:nresults>abc</D:nresults></D:limit>"
+                             "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", bad_limit1, &r) == DAV_OK);
+    CHECK(r.status == 400);
+    dav_response_free(&r);
+    const char *bad_limit2 = "<?xml version=\"1.0\"?>"
+                             "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+                             "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+                             "<D:limit><D:offset>-1</D:offset></D:limit>"
+                             "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", bad_limit2, &r) == DAV_OK);
+    CHECK(r.status == 400);
+    dav_response_free(&r);
+    /* DASL limit slicing: offset+limit bound the window */
+    const char *dasl_lim =
+        "<?xml version=\"1.0\"?>"
+        "<D:searchrequest xmlns:D=\"DAV:\">"
+        "<D:basicsearch>"
+        "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+        "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+        "<D:orderby><D:order><D:prop><D:displayname/></D:prop></D:order></D:orderby>"
+        "<D:limit><D:nresults>2</D:nresults></D:limit>"
+        "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", dasl_lim, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    {
+        const char *ia = r.body.data ? strstr(r.body.data, "/srch/a.jpg") : NULL;
+        const char *ib = r.body.data ? strstr(r.body.data, "/srch/b.png") : NULL;
+        const char *in_ = r.body.data ? strstr(r.body.data, "/srch/note.txt") : NULL;
+        CHECK(ia != NULL && ib != NULL);
+        CHECK(in_ == NULL);
+    }
+    dav_response_free(&r);
+    /* scope href forms: absolute URL, mount-relative, dot segments
+     * that must not escape, and an out-of-mount href. do_req
+     * dispatches with a NULL mount, so hrefs carry no prefix here
+     * (contrast all_q above, which goes through do_req_h /dav). */
+    const char *url_scope =
+        "<?xml version=\"1.0\"?>"
+        "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+        "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+        "<D:from><D:scope><D:href>http://example.com/srch?x=1</D:href></D:scope></D:from>"
+        "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", url_scope, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(search_contains_href(&r, "/srch/a.jpg"));
+    dav_response_free(&r);
+    /* a scope href naming a nonexistent collection fails
+     * validation (400); with a NULL mount there is no mount
+     * prefix to mismatch */
+    const char *out_scope = "<?xml version=\"1.0\"?>"
+                            "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+                            "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+                            "<D:from><D:scope><D:href>/other/srch</D:href></D:scope></D:from>"
+                            "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", out_scope, &r) == DAV_OK);
+    CHECK(r.status == 400);
+    dav_response_free(&r);
+    /* normalization contains the scope: an interior .. resolves
+     * inside the mount (207 over /srch); a .. that climbs past
+     * the root is clamped by normalize (207 over the root tree,
+     * never an escape outside the store) */
+    const char *esc_scope = "<?xml version=\"1.0\"?>"
+                            "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+                            "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+                            "<D:from><D:scope><D:href>/x/../srch</D:href></D:scope></D:from>"
+                            "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", esc_scope, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(search_contains_href(&r, "/srch/a.jpg"));
+    dav_response_free(&r);
+    const char *esc2_scope = "<?xml version=\"1.0\"?>"
+                             "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+                             "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+                             "<D:from><D:scope><D:href>/../../etc</D:href></D:scope></D:from>"
+                             "</D:basicsearch></D:searchrequest>";
+    /* normalization clamps at the root: /../../etc resolves to
+     * the in-store /etc, which is not a collection here -> 400.
+     * (A scope of "/" itself is a valid collection.) */
+    CHECK(do_req("SEARCH", "/srch", esc2_scope, &r) == DAV_OK);
+    CHECK(r.status == 400);
+    dav_response_free(&r);
+    /* multi-scope union dedupes overlapping descendants */
+    const char *multi_scope = "<?xml version=\"1.0\"?>"
+                              "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+                              "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+                              "<D:from>"
+                              "<D:scope><D:href>/srch</D:href></D:scope>"
+                              "<D:scope><D:href>/srch/sub</D:href></D:scope>"
+                              "</D:from></D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", multi_scope, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(search_rows_for(&r, "/srch/sub/d.jpg") == 1);
+    dav_response_free(&r);
+    /* depth grammar: numeric too deep, negative, non-numeric */
+    const char *dep_neg =
+        "<?xml version=\"1.0\"?>"
+        "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+        "<D:from><D:scope><D:href>/srch</D:href><D:depth>-1</D:depth></D:scope></D:from>"
+        "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", dep_neg, &r) == DAV_OK);
+    CHECK(r.status == 400);
+    dav_response_free(&r);
+    const char *dep_bad =
+        "<?xml version=\"1.0\"?>"
+        "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+        "<D:from><D:scope><D:href>/srch</D:href><D:depth>deep</D:depth></D:scope></D:from>"
+        "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", dep_bad, &r) == DAV_OK);
+    CHECK(r.status == 400);
+    dav_response_free(&r);
+    /* grammar caps: 65 scopes (SEARCH_MAX_SCOPES 64), 17 orders
+     * (SEARCH_MAX_ORDERS 16), an over-long depth token, and a
+     * 101st WHERE operator past the root count */
+    {
+        ad_buf_t b;
+        ad_buf_init(&b);
+        ad_buf_append_str(&b, "<?xml version=\"1.0\"?>"
+                              "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+                              "<D:from>");
+        for (int i = 0; i < 65; i++)
+            ad_buf_append_str(&b, "<D:scope><D:href>/srch</D:href></D:scope>");
+        ad_buf_append_str(&b, "</D:from></D:basicsearch></D:searchrequest>");
+        CHECK(do_req("SEARCH", "/srch", b.data, &r) == DAV_OK);
+        CHECK(r.status == 400);
+        dav_response_free(&r);
+        ad_buf_free(&b);
+    }
+    {
+        ad_buf_t b;
+        ad_buf_init(&b);
+        ad_buf_append_str(&b, "<?xml version=\"1.0\"?>"
+                              "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+                              "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+                              "<D:orderby>");
+        for (int i = 0; i < 17; i++)
+            ad_buf_append_str(&b, "<D:order><D:prop><D:displayname/></D:prop></D:order>");
+        ad_buf_append_str(&b, "</D:orderby></D:basicsearch></D:searchrequest>");
+        CHECK(do_req("SEARCH", "/srch", b.data, &r) == DAV_OK);
+        CHECK(r.status == 400);
+        dav_response_free(&r);
+        ad_buf_free(&b);
+    }
+    const char *long_depth =
+        "<?xml version=\"1.0\"?>"
+        "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+        "<D:from><D:scope><D:href>/srch</D:href>"
+        "<D:depth>123456789012345678901234567890123456</D:depth></D:scope></D:from>"
+        "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", long_depth, &r) == DAV_OK);
+    CHECK(r.status == 400);
+    dav_response_free(&r);
+    /* 101st operator: 50 nested nots + is-collection = 51, then a
+     * second root child is ignored (first-child rule), so build
+     * a deep and-chain that crosses the cap inside recursion */
+    {
+        ad_buf_t b;
+        ad_buf_init(&b);
+        ad_buf_append_str(&b, "<?xml version=\"1.0\"?>"
+                              "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+                              "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+                              "<D:where>");
+        for (int i = 0; i < 120; i++)
+            ad_buf_append_str(&b, "<D:not>");
+        ad_buf_append_str(&b, "<D:is-collection/>");
+        for (int i = 0; i < 120; i++)
+            ad_buf_append_str(&b, "</D:not>");
+        ad_buf_append_str(&b, "</D:where></D:basicsearch></D:searchrequest>");
+        CHECK(do_req("SEARCH", "/srch", b.data, &r) == DAV_OK);
+        CHECK(r.status == 400);
+        dav_response_free(&r);
+        ad_buf_free(&b);
+    }
+    /* whitespace-padded literals and depth tokens parse via the
+     * trim path; a scope href with a fragment strips it */
+    const char *ws_q = "<?xml version=\"1.0\"?>"
+                       "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+                       "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+                       "<D:from><D:scope><D:href>/srch</D:href>"
+                       "<D:depth> infinity </D:depth></D:scope></D:from>"
+                       "<D:where><D:eq><D:prop><D:displayname/></D:prop>"
+                       "<D:literal>  a.jpg  </D:literal></D:eq></D:where>"
+                       "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", ws_q, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(search_contains_href(&r, "/srch/a.jpg"));
+    dav_response_free(&r);
+    /* nresults is parsed untrimmed: surrounding whitespace is a
+     * grammar error (400) */
+    const char *bad_ws_limit = "<?xml version=\"1.0\"?>"
+                               "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+                               "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+                               "<D:limit><D:nresults> 5 </D:nresults></D:limit>"
+                               "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", bad_ws_limit, &r) == DAV_OK);
+    CHECK(r.status == 400);
+    dav_response_free(&r);
+    /* URL scope with no path component -> 400 */
+    const char *nopath_q = "<?xml version=\"1.0\"?>"
+                           "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+                           "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+                           "<D:from><D:scope><D:href>http://example.com</D:href></D:scope></D:from>"
+                           "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", nopath_q, &r) == DAV_OK);
+    CHECK(r.status == 400);
+    dav_response_free(&r);
+    /* datetime prop VALUES in the RFC 7231 HTTP-date form the
+     * core live prop carries: ordering by nc:upload_time is not
+     * present on the core store, so order by creationdate (absent
+     * -> href tiebreak) and compare a datetime-typed dead prop
+     * whose collected text is an HTTP date. The dead prop is set
+     * via PROPPATCH under the oc:creationtime name (datetime
+     * typed in the def table). */
+    const char *ct_pp = "<?xml version=\"1.0\"?><D:propertyupdate xmlns:D=\"DAV:\" "
+                        "xmlns:oc=\"http://owncloud.org/ns\"><D:set><D:prop>"
+                        "<oc:creationtime>Wed, 21 Oct 2015 07:28:00 GMT</oc:creationtime>"
+                        "</D:prop></D:set></D:propertyupdate>";
+    CHECK(do_req("PROPPATCH", "/srch/a.jpg", ct_pp, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    dav_response_free(&r);
+    const char *httpdate_q =
+        "<?xml version=\"1.0\"?>"
+        "<D:searchrequest xmlns:D=\"DAV:\" xmlns:oc=\"http://owncloud.org/ns\">"
+        "<D:basicsearch>"
+        "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+        "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+        "<D:where><D:gte><D:prop><oc:creationtime/></D:prop>"
+        "<D:literal>2015-01-01T00:00:00Z</D:literal></D:gte></D:where>"
+        "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", httpdate_q, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(search_contains_href(&r, "/srch/a.jpg"));
+    CHECK(!search_contains_href(&r, "/srch/b.png"));
+    dav_response_free(&r);
+    /* an unparseable stored datetime value (bad month name in the
+     * HTTP-date form) never matches */
+    const char *ct_bad = "<?xml version=\"1.0\"?><D:propertyupdate xmlns:D=\"DAV:\" "
+                         "xmlns:oc=\"http://owncloud.org/ns\"><D:set><D:prop>"
+                         "<oc:creationtime>Wed, 21 Xxx 2015 07:28:00 GMT</oc:creationtime>"
+                         "</D:prop></D:set></D:propertyupdate>";
+    CHECK(do_req("PROPPATCH", "/srch/b.png", ct_bad, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    dav_response_free(&r);
+    const char *httpdate2_q =
+        "<?xml version=\"1.0\"?>"
+        "<D:searchrequest xmlns:D=\"DAV:\" xmlns:oc=\"http://owncloud.org/ns\">"
+        "<D:basicsearch>"
+        "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+        "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+        "<D:where><D:is-defined><D:prop><oc:creationtime/></D:prop></D:is-defined></D:where>"
+        "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", httpdate2_q, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(search_contains_href(&r, "/srch/a.jpg"));
+    dav_response_free(&r);
+    /* header pagination that starts past the window end clamps
+     * to an empty page */
+    static const char *const pagepast[] = {"X-NC-Paginate: true", "X-NC-Paginate-Count: 2",
+                                           "X-NC-Paginate-Offset: 1000"};
+    CHECK(do_req_h("SEARCH", "/srch", all_q, pagepast, 3, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    ph = dav_response_header(&r, "X-NC-Paginate");
+    CHECK(ph != NULL && strcmp(ph, "false") == 0);
+    dav_response_free(&r);
+    /* dot-segment member never surfaces (the fs store hides them,
+     * and the walk prunes defensively) */
+    const char *dot_q = "<?xml version=\"1.0\"?>"
+                        "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+                        "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+                        "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+                        "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", dot_q, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(!body_contains(&r, ".alldav"));
     dav_response_free(&r);
 
     printf("search ok\n");

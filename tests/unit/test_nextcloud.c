@@ -390,6 +390,79 @@ int main(void) {
             dav_response_free(&resp);
             dav_request_free(&rq);
         }
+        /* NC-entry SEARCH scope grammar (pin mode, g_nc user alice):
+         * the body scope must be {mount}/files/{user}[/...] with
+         * the pin user; anything else is a 400 with no rows. The
+         * absolute-URL form and the files-addressed route work. */
+        {
+            const char *ncq_tmpl =
+                "<?xml version=\"1.0\"?>"
+                "<D:searchrequest xmlns:D=\"DAV:\" xmlns:nc=\"http://nextcloud.org/ns\">"
+                "<D:basicsearch>"
+                "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+                "<D:from><D:scope><D:href>%s</D:href></D:scope></D:from>"
+                "</D:basicsearch></D:searchrequest>";
+            char ncq[2048];
+            /* wrong-user scope under the pin */
+            snprintf(ncq, sizeof(ncq), ncq_tmpl, "/remote.php/dav/files/bob");
+            CHECK(nc_req("SEARCH", "/remote.php/dav", ncq, NULL, 0, &resp) == DAV_OK);
+            CHECK(resp.status == 400);
+            dav_response_free(&resp);
+            /* scope without the /files/ segment */
+            snprintf(ncq, sizeof(ncq), ncq_tmpl, "/remote.php/dav/alice");
+            CHECK(nc_req("SEARCH", "/remote.php/dav", ncq, NULL, 0, &resp) == DAV_OK);
+            CHECK(resp.status == 400);
+            dav_response_free(&resp);
+            /* scheme URL with no path component */
+            snprintf(ncq, sizeof(ncq), ncq_tmpl, "https://dav.example.com");
+            CHECK(nc_req("SEARCH", "/remote.php/dav", ncq, NULL, 0, &resp) == DAV_OK);
+            CHECK(resp.status == 400);
+            dav_response_free(&resp);
+            /* over-long href (query strip overflow) */
+            {
+                static char longhref_nc[DAV_MAX_PATH + 128];
+                strcpy(longhref_nc, "/remote.php/dav/files/alice/");
+                memset(longhref_nc + strlen(longhref_nc), 'x', DAV_MAX_PATH);
+                longhref_nc[strlen(longhref_nc)] = '\0';
+                snprintf(ncq, sizeof(ncq), ncq_tmpl, longhref_nc);
+                CHECK(nc_req("SEARCH", "/remote.php/dav", ncq, NULL, 0, &resp) == DAV_OK);
+                CHECK(resp.status == 400);
+                dav_response_free(&resp);
+            }
+            /* scope outside the NC mount entirely */
+            snprintf(ncq, sizeof(ncq), ncq_tmpl, "/other/files/alice");
+            CHECK(nc_req("SEARCH", "/remote.php/dav", ncq, NULL, 0, &resp) == DAV_OK);
+            CHECK(resp.status == 400);
+            dav_response_free(&resp);
+            /* empty user segment */
+            snprintf(ncq, sizeof(ncq), ncq_tmpl, "/remote.php/dav/files/");
+            CHECK(nc_req("SEARCH", "/remote.php/dav", ncq, NULL, 0, &resp) == DAV_OK);
+            CHECK(resp.status == 400);
+            dav_response_free(&resp);
+            /* over-long user segment (>=128 chars) */
+            {
+                char longhref[256];
+                char longuser[160];
+                memset(longuser, 'u', sizeof(longuser) - 1);
+                longuser[sizeof(longuser) - 1] = '\0';
+                snprintf(longhref, sizeof(longhref), "%s%s", "/remote.php/dav/files/", longuser);
+                snprintf(ncq, sizeof(ncq), ncq_tmpl, longhref);
+                CHECK(nc_req("SEARCH", "/remote.php/dav", ncq, NULL, 0, &resp) == DAV_OK);
+                CHECK(resp.status == 400);
+                dav_response_free(&resp);
+            }
+            /* absolute-URL scope form (pin user) */
+            snprintf(ncq, sizeof(ncq), ncq_tmpl,
+                     "https://dav.example.com/remote.php/dav/files/alice");
+            CHECK(nc_req("SEARCH", "/remote.php/dav", ncq, NULL, 0, &resp) == DAV_OK);
+            CHECK(resp.status == 207);
+            dav_response_free(&resp);
+            /* files-addressed form: SEARCH on the files route */
+            snprintf(ncq, sizeof(ncq), ncq_tmpl, "/remote.php/dav/files/alice");
+            CHECK(nc_req("SEARCH", "/remote.php/dav/files/alice", ncq, NULL, 0, &resp) == DAV_OK);
+            CHECK(resp.status == 207);
+            dav_response_free(&resp);
+        }
         /* cross-user MOVE destination declines at routing */
         {
             const char *hdrs[] = {"Destination: /remote.php/dav/files/puowner/stolen.txt"};
@@ -599,6 +672,37 @@ int main(void) {
         CHECK(resp.status == 207);
         CHECK(contains(&resp, "pic.jpg"));
         CHECK(contains(&resp, "1700000001")); /* pic.jpg's injected value */
+        dav_response_free(&resp);
+        /* ORDER BY the injected upload_time: pic.jpg (CTime set)
+         * orders ahead of note.txt (mtime fallback, newer) under
+         * descending upload_time */
+        const char *upo_q =
+            "<?xml version=\"1.0\"?>"
+            "<D:searchrequest xmlns:D=\"DAV:\" xmlns:nc=\"http://nextcloud.org/ns\">"
+            "<D:basicsearch>"
+            "<D:select><D:prop><nc:upload_time/><D:displayname/></D:prop></D:select>"
+            "<D:from><D:scope><D:href>/remote.php/dav/files/alice/media</D:href></D:scope></D:from>"
+            "<D:orderby><D:order><D:prop><nc:upload_time/></D:prop>"
+            "<D:descending/></D:order></D:orderby>"
+            "</D:basicsearch></D:searchrequest>";
+        CHECK(nc_req("SEARCH", "/remote.php/dav", upo_q, NULL, 0, &resp) == DAV_OK);
+        CHECK(resp.status == 207);
+        CHECK(contains(&resp, "pic.jpg"));
+        dav_response_free(&resp);
+        /* typed compares on injected props: oc:size lt/gt and
+         * oc:fileid eq (rows carry the injected values) */
+        const char *size_lt =
+            "<?xml version=\"1.0\"?>"
+            "<D:searchrequest xmlns:D=\"DAV:\" xmlns:oc=\"http://owncloud.org/ns\">"
+            "<D:basicsearch>"
+            "<D:select><D:prop><oc:size/><D:displayname/></D:prop></D:select>"
+            "<D:from><D:scope><D:href>/remote.php/dav/files/alice/media</D:href></D:scope></D:from>"
+            "<D:where><D:lt><D:prop><oc:size/></D:prop><D:literal>5</D:literal></D:lt></D:where>"
+            "</D:basicsearch></D:searchrequest>";
+        CHECK(nc_req("SEARCH", "/remote.php/dav", size_lt, NULL, 0, &resp) == DAV_OK);
+        CHECK(resp.status == 207);
+        CHECK(contains(&resp, "pic.jpg"));   /* 3 bytes */
+        CHECK(!contains(&resp, "note.txt")); /* 5 bytes */
         dav_response_free(&resp);
         /* cross-user scope (pin mode: bob) refused */
         const char *bob_q =
