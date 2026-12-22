@@ -24,8 +24,9 @@ desktop/Android clients use:
      /status.php JSON (anon), /ocs/v{1,2}.php/cloud/capabilities
      JSON (Accept) and XML (default) with the dav capability block,
      /ocs/v1.php/cloud/user identity document (the real client's
-     post-login fetch); missing OCS-APIRequest -> 412; discovery
-     POST -> 405.
+     post-login fetch) and the plural cloud/users/{id} form
+     (iOS per-session fetch, self-scoped); missing
+     OCS-APIRequest -> 412; discovery POST -> 405.
   9. Trashbin: files DELETE -> trash (gone from files area),
      trashbin PROPFIND props (filename / original-location /
      deletion-time), MOVE restore with oc:id preserved,
@@ -517,6 +518,25 @@ def run_adapter(label, binary, port, workdir):
               f"{p} cloud/user XML -> id (got {st})")
         st, hd2, _ = req(port, "GET", "/ocs/v1.php/cloud/user")
         check(st == 412, f"{p} cloud/user without OCS header -> 412 (got {st})")
+        # plural form (the iOS client's per-session fetch): same
+        # identity document, self-scoped only
+        st, hd2, body = req(port, "GET", f"/ocs/v2.php/cloud/users/{USER}",
+                            headers={"OCS-APIRequest": "true",
+                                     "Accept": "application/json"})
+        check(st == 200, f"{p} cloud/users/{{id}} v2 JSON -> 200 (got {st})")
+        try:
+            userdoc3 = json.loads(body.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            userdoc3 = {}
+        check(userdoc3.get("ocs", {}).get("data", {}).get("id") == USER,
+              f"{p} cloud/users/{{id}} v2 id == {USER}")
+        st, hd2, _ = req(port, "GET", "/ocs/v2.php/cloud/users/someone-else",
+                         headers={"OCS-APIRequest": "true",
+                                  "Accept": "application/json"})
+        check(st == 404, f"{p} cloud/users/other -> 404 (got {st})")
+        st, hd2, _ = req(port, "GET", "/ocs/v2.php/cloud/users",
+                         headers={"OCS-APIRequest": "true"})
+        check(st == 404, f"{p} cloud/users bare -> 404 (got {st})")
         # capabilities XML is the default without Accept/format
         st, hd2, body = req(port, "GET", "/ocs/v1.php/cloud/capabilities",
                             headers={"OCS-APIRequest": "true"})

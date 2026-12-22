@@ -257,6 +257,18 @@ a fail2ban-friendly line to the log sink at any log level:
 
 Attempts for unknown usernames consume their own bucket (keyed
 by the attempted name), so enumeration is throttled too.
+Requests that present no credentials at all are not throttled
+and spend no token: they run no verification, so the worker
+answers the plain `401` challenge (no hold). Their audit
+lines are allowance-capped per peer - the first 3 per
+10 minutes are written, further probes are counted and the
+next written line carries a `suppressed=N` suffix - so
+fail2ban-style tooling cannot act on probe fan-out alone;
+credentialed failures still audit individually. Stock
+clients fan out parallel unauthenticated probes - one per
+new URL, then the retry with credentials - and charging
+those probes to a shared bucket turned the credentialed
+retries into `429`s.
 Buckets live in memory (1024 entries, LRU eviction) and die
 with the process. Both knobs are SIGHUP-reloadable; existing
 buckets keep their token counts. On top of the bucket, every

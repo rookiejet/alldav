@@ -1118,6 +1118,36 @@ static nc_route_t nc_discovery_match(const char *root, const char *path, nc_rout
         ri->ocs_v2 = ep[i].ocs_v2;
         return ep[i].route;
     }
+    /* Plural user form, /ocs/v{1,2}.php/cloud/users/{id}: the
+     * form the iOS (NextcloudKit) client fetches when it opens
+     * an account. It is the same identity document as the
+     * singular cloud/user form, answered for the authenticated
+     * caller: the handler treats any other id exactly like a
+     * miss, so no cross-user information leaks through it. */
+    {
+        static const char u1[] = "/ocs/v1.php/cloud/users/";
+        static const char u2[] = "/ocs/v2.php/cloud/users/";
+        const char *upfx = NULL;
+        bool v2 = false;
+        if (strncmp(rest, u2, sizeof(u2) - 1) == 0) {
+            upfx = u2;
+            v2 = true;
+        } else if (strncmp(rest, u1, sizeof(u1) - 1) == 0) {
+            upfx = u1;
+        }
+        if (upfx) {
+            char uid[128];
+            nc_first_segment(rest + (sizeof(u2) - 1), uid, sizeof(uid));
+            const char *after = rest + (sizeof(u2) - 1) + strlen(uid);
+            if (uid[0] && after[0] == '\0') {
+                snprintf(ri->mount, sizeof(ri->mount), "%s", path);
+                snprintf(ri->user, sizeof(ri->user), "%s", uid);
+                ri->route = NC_ROUTE_DISC_USER;
+                ri->ocs_v2 = v2;
+                return NC_ROUTE_DISC_USER;
+            }
+        }
+    }
     return NC_ROUTE_NONE;
 }
 
@@ -4190,6 +4220,14 @@ static dav_err_t nc_handle_discovery(const dav_request_t *req, nc_route_info_t *
             caller = options->user;
         else if (req->principal && req->principal[0])
             caller = req->principal;
+        /* Plural form (cloud/users/{id}): self-scoped only - an
+         * id other than the caller's own, or no caller at all,
+         * is the same access-denied 404 the shares surface
+         * answers, so the route leaks nothing about other
+         * users. A pinned options user is the caller here too,
+         * so the anonymous single-user shape keeps working. */
+        if (caller && ri->user[0] && strcmp(ri->user, caller) != 0)
+            caller = NULL;
         if (!ocs || strcasecmp(ocs, "true") != 0) {
             char code[32];
             snprintf(code, sizeof(code), "%d", nc_ocs_csrf_code(ri));

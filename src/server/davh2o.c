@@ -1088,12 +1088,29 @@ static bool rights_allows_request(const dav_request_t *req, const char *principa
  * rl_fail): the delay is paid on the owning loop thread's
  * timer with the response already computed, so job workers
  * are never occupied by it and a disconnecting client cancels
- * it via the job latch. */
+ * it via the job latch. Only requests that actually present
+ * credentials are throttled: a credential-less probe triggers
+ * no verification work, so it always passes the gate and the
+ * worker answers the plain 401 challenge. Throttling probes
+ * instead broke stock clients that fan out parallel
+ * unauthenticated requests (each new URL is probed first,
+ * then retried with credentials): the empty-username bucket
+ * drained in seconds and the credentialed retries then met
+ * 429 rather than the challenge. Probes also get an audit
+ * allowance (rl_probe_audit_take): the first few per peer per
+ * window write the fail2ban-facing audit line, the rest are
+ * counted silently, so normal client fan-out cannot pile up
+ * enough identical lines to trip a fail2ban ban on a good
+ * client's address - the credentialed failures that follow
+ * each probe still audit individually. */
 
 #define RL_TABLE_SIZE 1024
 
-/* Attempted username from the Authorization header, "" when the
- * header is absent/invalid. No verification happens here. */
+/* Attempted username from a parseable Basic Authorization
+ * header, "" when the header is absent/invalid or names an
+ * empty user. No verification happens here. The empty result
+ * doubles as the "presents no credentials" signal for the
+ * throttle gates below. */
 static void basic_user_of(const dav_request_t *req, char *out, size_t outsz) {
     char user[256];
     char pass[256];
@@ -1156,8 +1173,13 @@ static int rl_bucket(const char *peer, const char *user) {
 }
 
 /* True when the bucket has no token to spend on a verification
- * attempt; *retry_after gets seconds until the next token. */
+ * attempt; *retry_after gets seconds until the next token.
+ * An empty username presents no credentials to verify, so it
+ * is never limited: the request proceeds to the worker, which
+ * answers the 401 challenge without spending any token. */
 static bool rl_limited(const char *peer, const char *user, long *retry_after) {
+    if (!user || user[0] == '\0')
+        return false;
     pthread_mutex_lock(&g_h2o->rl_mu);
     int idx = rl_bucket(peer, user);
     double tokens = g_h2o->rl_buckets[idx].tokens;
@@ -1172,24 +1194,104 @@ static bool rl_limited(const char *peer, const char *user, long *retry_after) {
     return true;
 }
 
+/* Credential-less probe audit allowance: the first
+ * RL_PROBE_AUDIT_MAX lines per peer per RL_PROBE_AUDIT_WINDOW
+ * window are written; further probes inside the window are
+ * counted and skipped, and the next written line carries the
+ * suppressed count. Keyed by peer
+ * only (probes carry no username) in a small LRU table under
+ * rl_mu, reusing the bucket table's allocation pattern. A
+ * good client's parallel fan-out therefore produces at most a
+ * handful of identical auth-failure lines - below any sane
+ * fail2ban maxretry - while a sustained probe flood still
+ * surfaces periodically with its suppressed count. */
+#define RL_PROBE_AUDIT_MAX 3u
+#define RL_PROBE_AUDIT_WINDOW 600
+#define RL_PROBE_TABLE_SIZE 256
+
+typedef struct {
+    char peer[64];
+    time_t window_start;
+    unsigned written;    /* audit lines emitted this window */
+    unsigned suppressed; /* probes skipped this window */
+    time_t last_seen;
+    bool used;
+} rl_probe_audit_t;
+
+static rl_probe_audit_t rl_probes[RL_PROBE_TABLE_SIZE];
+
+/* True when this probe may write its audit line (and consume
+ * one allowance slot); false when it must be skipped. The
+ * caller folds *suppressed_out (probes skipped since the last
+ * written line) into the written line and clears it. Runs
+ * under rl_mu. */
+static bool rl_probe_audit_take(const char *peer, unsigned *suppressed_out) {
+    time_t now = time(NULL);
+    int idx = -1;
+    for (size_t i = 0; i < RL_PROBE_TABLE_SIZE; i++) {
+        if (rl_probes[i].used && strcmp(rl_probes[i].peer, peer) == 0) {
+            idx = (int)i;
+            break;
+        }
+    }
+    if (idx < 0) {
+        for (size_t i = 0; i < RL_PROBE_TABLE_SIZE; i++) {
+            if (!rl_probes[i].used) {
+                idx = (int)i;
+                break;
+            }
+        }
+        if (idx < 0) { /* full: evict LRU */
+            idx = 0;
+            for (size_t i = 1; i < RL_PROBE_TABLE_SIZE; i++)
+                if (rl_probes[i].last_seen < rl_probes[idx].last_seen)
+                    idx = (int)i;
+        }
+        memset(&rl_probes[idx], 0, sizeof(rl_probes[idx]));
+        rl_probes[idx].used = true;
+        snprintf(rl_probes[idx].peer, sizeof(rl_probes[idx].peer), "%s", peer);
+        rl_probes[idx].window_start = now;
+    }
+    rl_probe_audit_t *pa = &rl_probes[idx];
+    pa->last_seen = now;
+    if (now - pa->window_start >= RL_PROBE_AUDIT_WINDOW) {
+        pa->window_start = now;
+        pa->written = 0;
+        /* suppressed carries over the boundary so the count
+         * is reported, not discarded */
+    }
+    if (pa->written >= RL_PROBE_AUDIT_MAX) {
+        pa->suppressed++;
+        return false;
+    }
+    pa->written++;
+    *suppressed_out = pa->suppressed;
+    pa->suppressed = 0;
+    return true;
+}
+
 /* Spend one token and return the response-hold delay in
  * milliseconds (auth_backoff.h): credential failures bump the
  * streak and hold 250ms * 2^(streak-1), jittered +-25% and
- * capped at 5s so the 401 stays visible to clients; failures
- * with no username (unauthenticated probes) spend their token
- * and audit but never hold and never advance the streak. The
- * caller (loop thread at delivery time) holds the 401 that
- * long; a zero delay delivers it immediately. */
+ * capped at 5s so the 401 stays visible to clients. Failures
+ * with no username (unauthenticated probes) spend no token,
+ * advance no streak, and never hold - throttling them is what
+ * turned parallel client fan-out into 429s (see the section
+ * header) - and their audit line is subject to the probe
+ * allowance above. The caller (loop thread at delivery time)
+ * holds the 401 that long; a zero delay delivers it
+ * immediately. */
 static uint32_t rl_fail(const char *peer, const char *user) {
     bool has_user = user && user[0] != '\0';
     unsigned streak = 0;
-    pthread_mutex_lock(&g_h2o->rl_mu);
-    int idx = rl_bucket(peer, user);
-    if (g_h2o->rl_buckets[idx].tokens > 0)
-        g_h2o->rl_buckets[idx].tokens -= 1.0;
-    if (has_user)
+    if (has_user) {
+        pthread_mutex_lock(&g_h2o->rl_mu);
+        int idx = rl_bucket(peer, user);
+        if (g_h2o->rl_buckets[idx].tokens > 0)
+            g_h2o->rl_buckets[idx].tokens -= 1.0;
         streak = ++g_h2o->rl_buckets[idx].streak;
-    pthread_mutex_unlock(&g_h2o->rl_mu);
+        pthread_mutex_unlock(&g_h2o->rl_mu);
+    }
     /* jitter: scale by (75..125)% using a cheap counter mix;
      * timing precision does not matter here. */
     static _Atomic uint64_t jit;
@@ -1197,28 +1299,47 @@ static uint32_t rl_fail(const char *peer, const char *user) {
     uint32_t pct = 75 + (uint32_t)((j >> 16) % 51);
     uint32_t delay = ad_auth_fail_delay_ms(has_user, streak, pct);
     /* fail2ban-friendly audit line, emitted at every log level.
-     * Sanitised like the access log; never carries the password. */
-    pthread_mutex_lock(&g_h2o->log_mu);
-    if (g_h2o->log_fp) {
-        char ts[32];
-        struct tm tmv;
-        time_t now = time(NULL);
-        gmtime_r(&now, &tmv);
-        strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%SZ", &tmv);
-        char ubuf[160];
-        snprintf(ubuf, sizeof(ubuf), "%s", user[0] ? user : "-");
-        log_sanitise(ubuf);
-        char pbuf[80];
-        snprintf(pbuf, sizeof(pbuf), "%s", peer[0] ? peer : "-");
-        log_sanitise(pbuf);
-        fprintf(g_h2o->log_fp, "auth-failure %s peer=%s user=%s\n", ts, pbuf, ubuf);
-        fflush(g_h2o->log_fp);
+     * Sanitised like the access log; never carries the password.
+     * Credential failures always audit; credential-less probes
+     * audit under the probe allowance (see above) so a good
+     * client's parallel fan-out cannot accumulate enough
+     * identical lines to trip a fail2ban ban on its address. */
+    unsigned suppressed = 0;
+    bool audit = true;
+    if (!has_user) {
+        pthread_mutex_lock(&g_h2o->rl_mu);
+        audit = rl_probe_audit_take(peer, &suppressed);
+        pthread_mutex_unlock(&g_h2o->rl_mu);
     }
-    pthread_mutex_unlock(&g_h2o->log_mu);
+    if (audit) {
+        pthread_mutex_lock(&g_h2o->log_mu);
+        if (g_h2o->log_fp) {
+            char ts[32];
+            struct tm tmv;
+            time_t now = time(NULL);
+            gmtime_r(&now, &tmv);
+            strftime(ts, sizeof(ts), "%Y-%m-%dT%H:%M:%SZ", &tmv);
+            char ubuf[160];
+            snprintf(ubuf, sizeof(ubuf), "%s", user[0] ? user : "-");
+            log_sanitise(ubuf);
+            char pbuf[80];
+            snprintf(pbuf, sizeof(pbuf), "%s", peer[0] ? peer : "-");
+            log_sanitise(pbuf);
+            if (suppressed > 0)
+                fprintf(g_h2o->log_fp, "auth-failure %s peer=%s user=%s suppressed=%u\n", ts, pbuf,
+                        ubuf, suppressed);
+            else
+                fprintf(g_h2o->log_fp, "auth-failure %s peer=%s user=%s\n", ts, pbuf, ubuf);
+            fflush(g_h2o->log_fp);
+        }
+        pthread_mutex_unlock(&g_h2o->log_mu);
+    }
     return delay;
 }
 
 static void rl_reset(const char *peer, const char *user) {
+    if (!user || user[0] == '\0')
+        return;
     pthread_mutex_lock(&g_h2o->rl_mu);
     int idx = rl_bucket(peer, user);
     g_h2o->rl_buckets[idx].tokens = (double)g_h2o->rl_max_failures;

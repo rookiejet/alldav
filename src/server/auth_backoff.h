@@ -9,10 +9,10 @@
  * user. No delay at all is applied to requests that carried
  * no username: standard clients send an unauthenticated probe
  * before their stored credentials, and that probe cannot be a
- * password guess. Credential-less failures still spend a
- * token from the empty-username bucket and still produce the
- * audit line; they just never hold the response or advance
- * the credential-failure streak.
+ * password guess. Credential-less failures are audit-only at
+ * the caller too: they spend no rate-limit token, so parallel
+ * probe fan-out cannot drain a shared bucket and turn the
+ * credentialed retries into 429s.
  */
 #ifndef ALLDAV_SERVER_AUTH_BACKOFF_H
 #define ALLDAV_SERVER_AUTH_BACKOFF_H

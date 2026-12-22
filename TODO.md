@@ -400,6 +400,10 @@ list (gate exclusions included, since they are also targets).
   `Accept: application/json`, XML by default) are answered
   anonymously on both adapters when `[nextcloud] enabled` is set,
   so stock desktop/Android/iOS installs can connect and sync.
+  The plural `/ocs/v{1,2}.php/cloud/users/{id}` form the iOS
+  client fetches per session is answered by the same handler,
+  self-scoped only (another user's id gets the same 404 as no
+  caller).
   The `dav` block advertises `chunking` and `bulkupload` (both
   shipped) and nothing else is promised. **Real-client
   verification done 2026-12-20**: `nextcloudcmd` (stock desktop
@@ -458,18 +462,32 @@ list (gate exclusions included, since they are also targets).
   redstar 2026-12-20) instead of the 401, and the token-bucket
   429 (`rl_limited`, 10 failures, 6 s refill) was likewise
   never seen. The hold now lives in `auth_backoff.h`: capped
-  at 5 s, and requests with no username are never held (they
-  still spend a token from the empty-username bucket and
-  still audit, so the 429 gate engages promptly), while
+  at 5 s, and requests with no username are never held, while
   credential failures keep the exponential streak. Verified
-  live against the stub-auth adapter: repeated
-  no-credential probes answer 401 instantly and then 429
-  with Retry-After; repeated bad passwords plateau at the
-  5 s cap and keep answering 401 serviceably (the bucket
-  refills during each hold). Pinned by
+  live against the stub-auth adapter at the time: repeated
+  bad passwords plateau at the 5 s cap and keep answering 401
+  serviceably (the bucket refills during each hold). Pinned by
   `test-auth-backoff`. The standalone adapter never held
   responses and is unchanged. No config knob: the cap is a
-  diagnosability bound, not a tuning surface.
+  diagnosability bound, not a tuning surface. **Probe
+  throttling removed 2026-12-21**: credential-less probes no
+  longer spend rate-limit tokens (`rl_limited`/`rl_fail` in
+  `davh2o.c` skip the empty username entirely), and their
+  `auth-failure` audit lines are allowance-capped per peer
+  (first 3 per 10 minutes, the rest counted into a
+  `suppressed=N` suffix on the next written line) so fail2ban
+  cannot false-ban a good client's address on probe fan-out
+  alone; credentialed failures still audit individually.
+  Stock iOS clients fan out parallel
+  unauthenticated requests - one per new URL, then the
+  credentialed retry - so the shared empty-username bucket
+  (10 tokens, 6 s refill) drained within seconds and every
+  following request, credentialed or not, met `429` instead
+  of the `401` challenge (1Writer folder sync and Nextcloud
+  iOS on redstar, 189x 429 in three minutes). A probe runs no
+  verification work, so skipping the bucket costs no
+  brute-force protection; per-username buckets still gate
+  actual credential guesses.
 - **Nextcloud Tier 2** (DESIGN Sec. 10): shipped
   (`oc:favorite` + `filter-files`, bulk upload
   (`POST /remote.php/dav/bulk`, buffered bodies only), comments

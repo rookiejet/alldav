@@ -161,10 +161,20 @@ alldavd_precmd()
 	install -d -o "${alldavd_service_user}" -g "${alldavd_group}" /var/db/alldav/public-links
 	install -d -o "${alldavd_service_user}" -g "${alldavd_group}" /var/db/alldav/login-flow
 	chmod 0751 /var/db/alldav
-	# Fresh log files owned by the service user (the daemon
-	# opens its own log by config path after dropping).
-	install -o "${alldavd_service_user}" -g "${alldavd_group}" -m 0640 /dev/null /var/log/alldavd.log
-	install -o "${alldavd_service_user}" -g "${alldavd_group}" -m 0640 /dev/null /var/log/alldavd-daemon.log
+	# Logs: rotate the previous run aside (keeping the last
+	# two) instead of truncating in place, then start fresh
+	# files owned by the service user (the daemon opens its
+	# own log by config path after dropping). Truncating
+	# destroyed the evidence needed to diagnose client
+	# failures across the very restarts deploys perform.
+	for _log in /var/log/alldavd.log /var/log/alldavd-daemon.log; do
+		if [ -s "${_log}" ]; then
+			rm -f "${_log}.2"
+			[ -f "${_log}.1" ] && mv "${_log}.1" "${_log}.2"
+			mv "${_log}" "${_log}.1"
+		fi
+		install -o "${alldavd_service_user}" -g "${alldavd_group}" -m 0640 /dev/null "${_log}"
+	done
 	"${command_path}" -t "${alldavd_config}"
 }
 

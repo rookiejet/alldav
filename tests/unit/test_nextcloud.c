@@ -3653,6 +3653,14 @@ int main(void) {
         CHECK(dav_nextcloud_is_discovery_request("/ocs/v2.php/cloud/capabilities", &g_nc));
         CHECK(dav_nextcloud_is_discovery_request("/ocs/v1.php/cloud/user", &g_nc));
         CHECK(dav_nextcloud_is_discovery_request("/ocs/v2.php/cloud/user", &g_nc));
+        /* plural form (iOS per-session fetch): matched, pinned
+         * user keeps the anonymous shape; malformed tails are not */
+        CHECK(dav_nextcloud_is_discovery_request("/ocs/v1.php/cloud/users/alice", &g_nc));
+        CHECK(dav_nextcloud_is_discovery_request("/ocs/v2.php/cloud/users/alice", &g_nc));
+        CHECK(!dav_nextcloud_is_discovery_request("/ocs/v2.php/cloud/users/", &g_nc));
+        CHECK(!dav_nextcloud_is_discovery_request("/ocs/v2.php/cloud/users/alice/", &g_nc));
+        CHECK(!dav_nextcloud_is_discovery_request("/ocs/v2.php/cloud/users", &g_nc));
+        CHECK(!dav_nextcloud_is_discovery_request("/ocs/v2.php/cloud/users/alice/x", &g_nc));
         CHECK(!dav_nextcloud_is_discovery_request("/.well-known/nextcloud/", &g_nc));
         CHECK(!dav_nextcloud_is_discovery_request("/status.php/x", &g_nc));
         CHECK(!dav_nextcloud_is_discovery_request("/remote.php/dav/files/alice/", &g_nc));
@@ -3669,6 +3677,7 @@ int main(void) {
             unpinned.user = NULL;
             CHECK(!dav_nextcloud_is_discovery_request("/ocs/v1.php/cloud/user", &unpinned));
             CHECK(!dav_nextcloud_is_discovery_request("/ocs/v2.php/cloud/user", &unpinned));
+            CHECK(!dav_nextcloud_is_discovery_request("/ocs/v2.php/cloud/users/alice", &unpinned));
             CHECK(dav_nextcloud_is_discovery_request("/status.php", &unpinned));
             CHECK(dav_nextcloud_is_discovery_request("/.well-known/nextcloud", &unpinned));
             CHECK(dav_nextcloud_is_discovery_request("/ocs/v2.php/cloud/capabilities", &unpinned));
@@ -3866,6 +3875,50 @@ int main(void) {
                 CHECK(contains(&resp, "\"id\":\"carol\""));
                 dav_response_free(&resp);
                 dav_request_free(&q);
+                /* plural form: self answers, another id 404s */
+                dav_request_init(&q);
+                q.method = "GET";
+                q.path = strdup("/ocs/v2.php/cloud/users/carol");
+                q.principal = strdup("carol");
+                CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+                CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+                dav_response_init(&resp);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &nouser, &resp) == DAV_OK);
+                CHECK(resp.status == 200);
+                CHECK(contains(&resp, "\"id\":\"carol\""));
+                dav_response_free(&resp);
+                dav_request_free(&q);
+                dav_request_init(&q);
+                q.method = "GET";
+                q.path = strdup("/ocs/v2.php/cloud/users/mallory");
+                q.principal = strdup("carol");
+                CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+                dav_response_init(&resp);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &nouser, &resp) == DAV_OK);
+                CHECK(resp.status == 404);
+                dav_response_free(&resp);
+                dav_request_free(&q);
+                /* plural via the harness (pinned user alice):
+                 * own id 200, other id 404, bare users 404 */
+                static const char *const up[] = {"OCS-APIRequest: true",
+                                                 "Accept: application/json"};
+                CHECK(nc_req("GET", "/ocs/v2.php/cloud/users/alice", NULL, up, 2, &resp) == DAV_OK);
+                CHECK(resp.status == 200);
+                CHECK(contains(&resp, "\"id\":\"alice\""));
+                dav_response_free(&resp);
+                CHECK(nc_req("GET", "/ocs/v2.php/cloud/users/bob", NULL, up, 2, &resp) == DAV_OK);
+                CHECK(resp.status == 404);
+                dav_response_free(&resp);
+                /* bare plural: no route, dispatch declines (the
+                 * adapters map NOSUPP to a plain 404 on the wire) */
+                CHECK(nc_req("GET", "/ocs/v2.php/cloud/users", NULL, up, 2, &resp) ==
+                      DAV_ERR_NOSUPP);
+                dav_response_free(&resp);
+                /* v1 plural keeps the v1 meta code */
+                CHECK(nc_req("GET", "/ocs/v1.php/cloud/users/alice", NULL, up, 2, &resp) == DAV_OK);
+                CHECK(resp.status == 200);
+                CHECK(contains(&resp, "\"statuscode\":100"));
+                dav_response_free(&resp);
             }
         }
         /* format selection arms: query string fallback (the unit

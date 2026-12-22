@@ -63,7 +63,11 @@ with 413 before dispatch; writes past `[limits] quota_bytes`
 principals with 403 (owner_only default; see
 **CONFIGURATION**). Repeated auth failures from one peer and
 username are throttled with 429 and logged as `auth-failure`
-lines for fail2ban-style tooling.
+lines for fail2ban-style tooling. Credential-less probes are
+never throttled, and their audit lines are capped at 3 per
+peer per 10 minutes (further probes fold into a
+`suppressed=N` suffix on the next written line), so normal
+client probe fan-out cannot trip a fail2ban ban.
 
 The structured access log (see `[log]` in **CONFIGURATION**)
 emits one line per request: timestamp, effective peer (the

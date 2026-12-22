@@ -474,7 +474,10 @@ answers the identity document the desktop client fetches right
 after login to adopt its DAV user id: `data.id`/`displayname`
 are the authenticated caller (the pinned `[nextcloud] user` or
 the adapter-stamped principal), `404` when no caller can be
-determined. Verified against the stock desktop client
+determined. The plural `/ocs/v1.php|v2.php/cloud/users/{id}`
+form (the iOS client's per-session fetch) is the same
+document, self-scoped only: an id other than the caller's
+gets the same `404`. Verified against the stock desktop client
 (`nextcloudcmd`) over real HTTP on both adapters (upload +
 download sync round trips) in
 `tests/interop/nextcloudcmd_smoke.sh`; that run is also what
@@ -640,9 +643,15 @@ request Basic creds
   memory; structured auth-failure log lines for fail2ban. The
   failed-verification hold (`auth_backoff.h`) is capped at 5 s so the
   `401` (and the eventual `429`) stays visible to Basic-auth clients
-  instead of reading as a timeout, and requests with no username
-  (unauthenticated probes) are never held: they still spend a token
-  and audit, but deliver their `401` immediately.
+  instead of reading as a timeout. Requests with no username
+  (unauthenticated probes) are never throttled: they run no
+  verification, spend no token, and deliver their `401` challenge
+  immediately - stock clients probe in parallel fan-out before
+  presenting credentials, and bucketing the probes turned the
+  credentialed retries into `429`s. Probe audit lines are
+  allowance-capped per peer (first 3 per 10 minutes, the rest
+  folded into a `suppressed=N` suffix) so fail2ban cannot
+  false-ban a good client's address on fan-out alone.
 - Backends (`ad_authn_ops_t`): `ldap` (default), `app_password` (always
   composed after ldap), `htpasswd` (Radicale-config interop, test/admin),
   `none`/`denyall` (tests; `none` refused off-loopback). `X-Remote-User`
