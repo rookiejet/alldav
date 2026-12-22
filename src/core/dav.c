@@ -3169,7 +3169,14 @@ static dav_err_t handle_copy_move(dav_store_t *store, const dav_request_t *req, 
        would destroy the source mid-operation (the copy then
        fails 404 with the tree already mutated). */
     {
+        /* A trailing slash on Destination was observed in the
+           wild (curl clients append it); it matches no store
+           path, so normalize before comparing - otherwise the
+           refusal below misses and the delete-then-copy path
+           destroys the source before 404ing. */
         size_t dl = strlen(dst);
+        while (dl > 1 && dst[dl - 1] == '/')
+            dst[--dl] = '\0';
         if (dl > 1 && strncmp(req->path, dst, dl) == 0 && req->path[dl] == '/') {
             resp->status = 403;
             return DAV_OK;

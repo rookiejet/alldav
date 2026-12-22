@@ -5362,6 +5362,26 @@ static void test_dav_shapes(void) {
         CHECK(do_req_h("COPY", "/shapesdir", NULL, h6, 1, &r) == DAV_OK);
         CHECK(r.status == 403);
         dav_response_free(&r);
+        /* COPY onto an ancestor destination -> 403, source intact.
+           The trailing-slash form must refuse identically: the
+           overwrite path deletes the destination subtree first,
+           which would destroy the source before the copy 404s. */
+        put("/shapesdir/anc.txt", "anc", 201);
+        const char *h6b[] = {"Destination: /dav/shapesdir"};
+        CHECK(do_req_h("COPY", "/shapesdir/anc.txt", NULL, h6b, 1, &r) == DAV_OK);
+        CHECK(r.status == 403);
+        dav_response_free(&r);
+        const char *h6c[] = {"Destination: /dav/shapesdir/"};
+        CHECK(do_req_h("COPY", "/shapesdir/anc.txt", NULL, h6c, 1, &r) == DAV_OK);
+        CHECK(r.status == 403);
+        dav_response_free(&r);
+        const char *h6d[] = {"Destination: /dav/shapesdir/"};
+        CHECK(do_req_h("MOVE", "/shapesdir/anc.txt", NULL, h6d, 1, &r) == DAV_OK);
+        CHECK(r.status == 403);
+        dav_response_free(&r);
+        CHECK(do_req("GET", "/shapesdir/anc.txt", NULL, &r) == DAV_OK);
+        CHECK(r.status == 200);
+        dav_response_free(&r);
         /* COPY with Depth: infinity still copies the tree */
         put("/shapesdir/inner.txt", "in", 201);
         const char *h7[] = {"Destination: /dav/shapesdir-copy", "Depth: infinity"};
