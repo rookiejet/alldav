@@ -3163,6 +3163,18 @@ static dav_err_t handle_copy_move(dav_store_t *store, const dav_request_t *req, 
         resp->status = 403;
         return DAV_OK;
     }
+    /* Destination is a proper ancestor of the source: refusing
+       is required, not just tidy - the overwrite path below
+       deletes the destination subtree before copying, which
+       would destroy the source mid-operation (the copy then
+       fails 404 with the tree already mutated). */
+    {
+        size_t dl = strlen(dst);
+        if (dl > 1 && strncmp(req->path, dst, dl) == 0 && req->path[dl] == '/') {
+            resp->status = 403;
+            return DAV_OK;
+        }
+    }
     const char *ov = dav_request_header(req, "Overwrite");
     bool overwrite = !(ov && (ov[0] == 'F' || ov[0] == 'f'));
     dav_meta_t smeta;
