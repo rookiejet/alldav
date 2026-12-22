@@ -238,19 +238,23 @@ static void test_combined_store(void) {
     dav_meta_init(&m);
     CHECK(cs->ops->stat(cs, "/nosuchuser/thing", &m) == DAV_ERR_NOTFOUND);
     dav_meta_free(&m);
-    /* depth-1 root listing merges both backends: the fs entries
-     * at their own paths, the principal at its canonical path
-     * (no bare duplicate for the colliding name) */
+    /* depth-1 root listing carries the fs entries at their own
+     * paths only: the canonical /principals namespace (synthetic
+     * container + merged principal homes) is hidden from files
+     * listings, and no bare duplicate appears for the colliding
+     * name. Direct stat/list below still routes to vdir. */
     {
         dav_meta_t *kids = NULL;
         size_t nk = 0;
         CHECK(cs->ops->list(cs, "/", &kids, &nk) == DAV_OK);
-        bool saw_file = false, saw_principal = false, saw_bare = false;
+        bool saw_file = false, saw_principal = false, saw_bare = false, saw_container = false;
         for (size_t i = 0; i < nk; i++) {
             if (kids[i].path && strcmp(kids[i].path, "/hello.txt") == 0)
                 saw_file = true;
             if (kids[i].path && strcmp(kids[i].path, "/principals/alice") == 0)
                 saw_principal = true;
+            if (kids[i].path && strcmp(kids[i].path, "/principals") == 0)
+                saw_container = true;
             if (kids[i].path && strcmp(kids[i].path, "/alice") == 0 &&
                 kids[i].kind == DAV_RES_COLLECTION && kids[i].size > 0 && kids[i].etag &&
                 strcmp(kids[i].etag, "\"\"") == 0)
@@ -258,8 +262,63 @@ static void test_combined_store(void) {
             dav_meta_free(&kids[i]);
         }
         free(kids);
-        CHECK(saw_file && saw_principal);
-        CHECK(!saw_bare);
+        CHECK(saw_file);
+        CHECK(!saw_principal && !saw_container && !saw_bare);
+    }
+    /* combined fs delegate carries virtual scheduling: /inbox
+     * and /outbox resolve to the hidden backing tree (created
+     * lazily here), never to user folders of the same name in
+     * the files tree. */
+    {
+        dav_meta_init(&m);
+        CHECK(cs->ops->stat(cs, "/inbox", &m) == DAV_ERR_NOTFOUND);
+        dav_meta_free(&m);
+        dav_meta_init(&m);
+        CHECK(cs->ops->stat(cs, "/outbox", &m) == DAV_ERR_NOTFOUND);
+        dav_meta_free(&m);
+        CHECK(cs->ops->mkcol(cs, "/inbox") == DAV_OK);
+        CHECK(cs->ops->mkcol(cs, "/outbox") == DAV_OK);
+        dav_meta_init(&m);
+        CHECK(cs->ops->stat(cs, "/inbox", &m) == DAV_OK && m.kind == DAV_RES_COLLECTION);
+        dav_meta_free(&m);
+        /* the backing tree lives under .alldav.d/scheduling and
+         * no user-visible inbox folder was created */
+        {
+            char pbuf[1024];
+            snprintf(pbuf, sizeof(pbuf), "%s/.alldav.d/scheduling/inbox", fdir);
+            struct stat st;
+            CHECK(stat(pbuf, &st) == 0 && S_ISDIR(st.st_mode));
+            snprintf(pbuf, sizeof(pbuf), "%s/inbox", fdir);
+            CHECK(stat(pbuf, &st) != 0);
+        }
+        /* root listing now carries the virtual collections
+         * (backing exists), still no principals container */
+        {
+            dav_meta_t *kids = NULL;
+            size_t nk = 0;
+            CHECK(cs->ops->list(cs, "/", &kids, &nk) == DAV_OK);
+            bool saw_in = false, saw_out = false, saw_pr = false;
+            for (size_t i = 0; i < nk; i++) {
+                if (kids[i].path && strcmp(kids[i].path, "/inbox") == 0)
+                    saw_in = true;
+                if (kids[i].path && strcmp(kids[i].path, "/outbox") == 0)
+                    saw_out = true;
+                if (kids[i].path && strncmp(kids[i].path, "/principals", 11) == 0)
+                    saw_pr = true;
+                dav_meta_free(&kids[i]);
+            }
+            free(kids);
+            CHECK(saw_in && saw_out && !saw_pr);
+        }
+        /* collection itself refuses writes/moves; members flow */
+        dav_meta_t wm;
+        dav_meta_init(&wm);
+        CHECK(cs->ops->write_new(cs, "/inbox", "x", 1, &wm) != DAV_OK);
+        dav_meta_free(&wm);
+        CHECK(cs->ops->write_new(cs, "/inbox/msg.ics", "x", 1, &wm) == DAV_OK);
+        dav_meta_free(&wm);
+        CHECK(cs->ops->remove(cs, "/inbox/msg.ics") == DAV_OK);
+        CHECK(cs->ops->move(cs, "/inbox", "/inbox2", false) != DAV_OK);
     }
     /* canonical principal listing re-roots member paths; the
      * fs-owned bare path lists the fs tree instead */

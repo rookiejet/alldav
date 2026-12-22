@@ -3487,10 +3487,36 @@ static dav_err_t comb_list(dav_store_t *s, const char *path, dav_meta_t **out, s
         return r;
     if (strcmp(path, "/") != 0)
         return r;
-    /* Depth-1 at the combined root: merge principal collections
-     * at their canonical paths (prefix/{uid}, or bare /{uid}
-     * when no prefix is configured and the fs tree carries no
-     * same-named entry to shadow them). */
+    /* Depth-1 at the combined root. With a configured canonical
+     * prefix, principal homes live in a reserved namespace, not
+     * in the files tree: hide the {prefix} container (real fs
+     * entry or synthetic merge below) from listings so files
+     * clients never offer CalDAV homes as file folders. Direct
+     * stat/list on /{prefix}/{uid}/... still routes to the vdir
+     * delegate. Bare-prefix mode has no container to hide and
+     * keeps the merge below. */
+    if (im->principal_prefix_len > 0) {
+        dav_meta_t *kids = *out;
+        size_t nk = *nout, w = 0;
+        size_t pl = im->principal_prefix_len;
+        for (size_t i = 0; i < nk; i++) {
+            const char *mp = kids[i].path ? kids[i].path : "";
+            bool hide =
+                strncmp(mp, im->principal_prefix, pl) == 0 && (mp[pl] == '\0' || mp[pl] == '/');
+            if (hide) {
+                dav_meta_free(&kids[i]);
+                continue;
+            }
+            if (w != i)
+                kids[w] = kids[i];
+            w++;
+        }
+        *nout = w;
+        return r;
+    }
+    /* Bare-prefix mode: merge principal collections at their
+     * canonical bare paths unless the fs tree carries a
+     * same-named entry to shadow them. */
     char croot[4096];
     int wn = snprintf(croot, sizeof(croot), "%s/collection-root", im->vdir_root);
     if (wn < 0 || (size_t)wn >= sizeof(croot))
@@ -3913,6 +3939,16 @@ dav_store_t *dav_store_open_combined(const char *fs_root, const char *vdir_root,
         free(norm_prefix);
         return NULL;
     }
+    /* The fs delegate serves the user's files tree at the store
+     * root, so its scheduling collections are virtual too
+     * (backed under .alldav.d/scheduling; see
+     * dav_store_set_sched_virtual): principal discovery on the
+     * fs principal root must never create real inbox/outbox
+     * folders in the user's files tree, and the Nextcloud
+     * files surface must not present scheduling collections as
+     * ordinary folders. Vdir delegates are unaffected (their
+     * root is already a private principal home). */
+    dav_store_set_sched_virtual(fs, true);
     comb_impl_t *im = calloc(1, sizeof(*im));
     dav_store_t *s = calloc(1, sizeof(*s));
     if (!im || !s) {
