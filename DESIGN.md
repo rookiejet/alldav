@@ -744,7 +744,7 @@ docs-sync (TODO/docs/README agreement, `scripts/check_docs.py`) →
 nc-matrix (Nextcloud Tier-1 contract) → framing (PUT/GET byte
 integrity across body sizes and framings plus descriptor
 stability, both adapters) → property (Hypothesis framing pilot
-over drawn cases) → fuzz
+plus filesystem state model over drawn cases) → fuzz
 seed replay + short bursts → coverage. `.github/workflows/gate.yml`
 runs it on every push/pull request. Measured locally the full gate
 is about 12 min (fuzz bursts dominate). Two suites are special:

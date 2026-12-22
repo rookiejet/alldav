@@ -1,9 +1,9 @@
 # Property-based testing: fit review and proposal
 
-Status: phases 1-2 landed 2026-12-21 (descriptor-stability in the
-`framing` stage; Hypothesis pilot as the `property` stage). Written
-2026-12-21 after the framing truncation incident (see the
-`framing` gate stage).
+Status: phases 1-3 landed 2026-12-21 (descriptor-stability in
+the `framing` stage; Hypothesis framing pilot and filesystem
+state model in the `property` stage). Written 2026-12-21 after
+the framing truncation incident (see the `framing` gate stage).
 
 ## Why this review exists
 
@@ -150,13 +150,23 @@ Phased, cheapest value first:
    the fixed seed keeps any future failure reproducible.
    The FreeBSD job skips the stage (no tester venv there; see
    `.github/workflows/gate.yml`).
-3. **Later, if the pilot pays off:** the filesystem state-model
-   property (Hypothesis stateful or Hegel, decided by then) and
-   the C-level round-trip properties. Re-evaluate Hegel at that
-   point: if its C++ frontend or C ABI has stabilized and the
-   stateful API is as good as advertised, prefer it for the
-   cross-language engine; otherwise Hypothesis end to end and
-   revisit Hegel yearly.
+3. **Later (state model done 2026-12-21):** the filesystem
+   state-model property landed as a Hypothesis `stateful`
+   machine (`tests/property/state_model_property.py`, same
+   `property` stage): drawn MKCOL/PUT/GET/DELETE/COPY/MOVE/
+   LOCK/UNLOCK sequences against a model filesystem, status
+   class asserted per step, final tree (GET per file, PROPFIND
+   Depth:1 per collection) checked after every sequence -
+   25 sequences x <=40 steps per adapter from the fixed seed,
+   generation phase only in the gate (shrink via
+   `PROP_PHASES=generate,shrink,explicit` locally; shrink
+   replays are many server restarts and were the flaky part
+   during development). First green runs found and fixed a
+   real defect: COPY/MOVE onto an ancestor destination deleted
+   the destination subtree before copying, destroying the
+   source mid-operation (`dav.c` refuses ancestor destinations
+   with 403 up front). The C-level round-trip properties
+   remain open. Re-evaluate Hegel then as planned.
 
 What not to do: adopt Hegel (or anything) as gate infrastructure
 before step 2 prices the simpler option. The framing incident

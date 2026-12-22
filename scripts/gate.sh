@@ -18,7 +18,7 @@
 #   docs-sync     TODO/docs/README agreement (scripts/check_docs.py)
 #   nc-matrix     Nextcloud Tier-1 client contract over HTTP (both adapters)
 #   framing       PUT/GET byte integrity across sizes and framings (both adapters)
-#   property      Hypothesis framing pilot over drawn cases (tester venv)
+#   property      Hypothesis framing pilot + filesystem state-model (tester venv)
 #   fuzz-seed     replay the seed corpus on every harness
 #   fuzz-short    60s fuzz per harness (7 harnesses, about 7 min)
 #   coverage      clang source-based coverage (llvm-cov); blocking floors
@@ -430,7 +430,8 @@ stage_property() {
         echo "property: SKIP (hypothesis not installed in $TESTER_VENV; see docs/deps.md)"
         return 0
     fi
-    "$TESTER_VENV/bin/python" tests/property/framing_property.py
+    "$TESTER_VENV/bin/python" tests/property/framing_property.py || return 1
+    "$TESTER_VENV/bin/python" tests/property/state_model_property.py
 }
 
 setup_fuzz_build() {

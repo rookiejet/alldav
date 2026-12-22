@@ -37,6 +37,7 @@ class Server:
     def __init__(self, name="standalone", bindir=None, workdir=None,
                  path="/prop.bin"):
         self.name = name
+        self._starts = 0
         self.bindir = bindir or ("build-clang" if os.path.exists(
             os.path.join(ROOT, "build-clang", "alldavd-standalone"))
             else "build")
@@ -50,7 +51,15 @@ class Server:
         self._conn = None
         self.ok = False
 
+    def _ready_token(self):
+        # Per-process nonce written through the server: a reused
+        # port answering from a dying predecessor cannot produce
+        # it, so readiness proves THIS process bound the port.
+        import secrets
+        return secrets.token_hex(8)
+
     def __enter__(self):
+        self._starts += 1
         if self.name == "standalone":
             argv = [os.path.join(ROOT, self.bindir, "alldavd-standalone"),
                     self.store, str(self.port)]
@@ -63,38 +72,101 @@ class Server:
                         f"[storage]\nroot = {self.store}\n"
                         "[dav]\nmount = /\n"
                         "[limits]\nmax_body_bytes = 67108864\n"
+                        "shutdown_timeout = 1\n"
                         "[log]\nlevel = error\n")
             argv = [os.path.join(ROOT, self.bindir, "alldavd"), cfg]
         self.proc = subprocess.Popen(argv, stdout=subprocess.DEVNULL,
                                      stderr=subprocess.DEVNULL)
-        for _ in range(300):
-            try:
-                st, _ = self.request("PROPFIND", "/", b"", {"Depth": "0"})
-            except Exception:
-                st = -1
-            if st in (207, 401):
-                self.ok = True
+        # ~60 s budget with identity-verified readiness: under
+        # load (the state-model harness resets per generated
+        # case, shrinking replays each case several times) a
+        # cold start can take seconds, and on a reused port a
+        # dying predecessor can answer PROPFIND first - which
+        # poisoned resets (the new server then never binds and
+        # later requests hit the zombie backlog). So readiness
+        # is a nonce round-trip through THIS store: PUT a token
+        # file, GET it back. The process must also still be
+        # alive. Connection failures are not-ready, with a
+        # small backoff so a resetting backlog drains.
+        token = self._ready_token()
+        probe = f"/ready-{token}"
+        deadline = time.time() + 60
+        delay = 0.05
+        while time.time() < deadline:
+            if self.proc.poll() is not None:
                 break
-            time.sleep(0.05)
+            self.close_conn()
+            try:
+                st, _ = self.request("PUT", probe, token.encode(),
+                                     idempotent_put=True)
+                if st in (201, 204):
+                    st2, got = self.request("GET", probe)
+                    if st2 == 200 and got == token.encode() \
+                            and self.proc.poll() is None:
+                        self.request("DELETE", probe)
+                        self.ok = True
+                        break
+            except Exception:
+                pass
+            time.sleep(delay)
+            delay = min(delay * 1.5, 0.5)
         self.close_conn()
         return self
 
     def __exit__(self, exc_type, exc, tb):
-        self.close_conn()
-        if self.proc is not None:
-            self.proc.send_signal(signal.SIGTERM)
-            try:
-                self.proc.wait(timeout=15)
-            except subprocess.TimeoutExpired:
-                self.proc.kill()
-                self.proc.wait(timeout=5)
-            self.proc = None
+        self._stop_proc()
         if exc_type is None and not getattr(self, "keep", False):
             shutil.rmtree(self.workdir, ignore_errors=True)
         elif exc_type is not None:
             print(f"workdir kept for inspection: {self.workdir}",
                   file=sys.stderr)
         return False
+
+    def wipe_store(self):
+        """Reset to a fresh server with an empty store.
+
+        Restarting (rather than deleting files under a running
+        server) is required for purity: lock records live in
+        store sidecars/journal state that file deletion alone
+        does not clear (a LOCK after a file wipe answers 500 on
+        both adapters), and a dirty lock table makes replayed
+        sequences diverge. Restart cost is the readiness wait
+        only; the port is re-drawn per restart.
+        """
+        self._stop_proc()
+        shutil.rmtree(self.store, ignore_errors=True)
+        os.makedirs(self.store, exist_ok=True)
+        # Fresh port per restart: reusing a just-closed port can
+        # land the new listener behind the predecessor's dying
+        # backlog, whose queued connections answer resets for
+        # the whole run (observed as mass -1s). A fresh draw
+        # sidesteps it.
+        self.port = free_port()
+        self.proc = None
+        self._conn = None
+        self.ok = False
+        self.__enter__()
+        if not self.ok:
+            # Retry on another port before declaring failure: a
+            # start failure here aborts a whole Hypothesis
+            # generation, which is far costlier than a restart.
+            self._stop_proc()
+            self.port = free_port()
+            self.__enter__()
+
+    def _stop_proc(self):
+        self.close_conn()
+        if self.proc is not None:
+            # SIGTERM, then SIGKILL after a short grace: the
+            # adapters bound their shutdown drain but a wedged
+            # drain used to stall resets for the full timeout.
+            self.proc.send_signal(signal.SIGTERM)
+            try:
+                self.proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait(timeout=5)
+            self.proc = None
 
     # One persistent connection per server, like framing_matrix:
     # fresh connections at churn rates collide server-side
@@ -114,27 +186,35 @@ class Server:
                 pass
             self._conn = None
 
-    def request(self, method, path, body=None, headers=None, framing="cl"):
+    def request(self, method, path, body=None, headers=None, framing="cl",
+                idempotent_put=False):
         """(status, data); status -1 when the connection died.
-        GET/HEAD retry once on a fresh connection (stale pooled
-        connection resets are spurious); PUTs are never retried,
-        a retry could mask the corruption under test."""
-        try:
-            return self._once(method, path, body, headers, framing)
-        except (ConnectionResetError, BrokenPipeError,
-                http.client.RemoteDisconnected,
-                http.client.BadStatusLine):
-            self.close_conn()
-            if method in ("GET", "HEAD"):
-                try:
-                    return self._once(method, path, body, headers, framing)
-                except OSError:
-                    self.close_conn()
+
+        GET/HEAD always retry once on a fresh connection (stale
+        pooled connection resets are spurious). Other methods
+        retry only when the caller marks idempotent_put: a
+        stale pooled connection resets on loopback before the
+        server reads headers, so re-sending the identical
+        request converges to the same state and cannot mask
+        truncation (the framing harness, whose whole point is
+        PUT integrity, never sets the flag and keeps its own
+        no-retry copy). The flag means "this exact request is
+        safe to re-send once after a pre-response death"."""
+        attempts = 3 if (method in ("GET", "HEAD", "PROPFIND")
+                         or idempotent_put) else 1
+        for attempt in range(attempts):
+            try:
+                return self._once(method, path, body, headers, framing)
+            except (ConnectionResetError, BrokenPipeError,
+                    http.client.RemoteDisconnected,
+                    http.client.BadStatusLine, ConnectionRefusedError):
+                self.close_conn()
+                if attempt + 1 >= attempts:
                     return -1, b""
-            return -1, b""
-        except OSError:
-            self.close_conn()
-            return -1, b""
+            except OSError:
+                self.close_conn()
+                return -1, b""
+        return -1, b""
 
     def _once(self, method, path, body, headers, framing):
         c = self._get_conn()

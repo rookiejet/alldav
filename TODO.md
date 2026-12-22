@@ -318,17 +318,24 @@ list (gate exclusions included, since they are also targets).
   the tester venv; first run green on both adapters (~12 s),
   deterministic across runs, no new defect beyond the seeded
   phase. Details in `docs/property-testing.md`.
-- **Filesystem state-model property (phase 3).** Next property
-  candidate per `docs/property-testing.md`: a state machine
-  over MKCOL/PUT/GET/DELETE/MOVE/COPY/LOCK/UNLOCK against a
-  model filesystem (Hypothesis `stateful` or Hegel, decided
-  when scheduled). Also pending from the same review: path
-  normalization round-trips, XML write/read round-trips, and
-  combined-store routing agreement at the C unit level. Hegel
-  (the Hypothesis authors' universal engine, C ABI plus
-  Python/C++ frontends, beta at 0.x) stays the candidate
-  cross-language engine if the pilot pays off; revisit yearly.
-  Not scheduled.
+- ~~**Filesystem state-model property (phase 3).**~~ **done
+  2026-12-21**: Hypothesis `stateful` machine over
+  MKCOL/PUT/GET/DELETE/COPY/MOVE/LOCK/UNLOCK against a model
+  filesystem (`tests/property/state_model_property.py`, in the
+  `property` gate stage; seeded generation-only - shrink phase
+  available via `PROP_PHASES` for local debugging). First green
+  runs found and fixed a real defect: COPY/MOVE onto an
+  ancestor destination deleted the destination subtree before
+  copying, destroying the source mid-operation (`dav.c` now
+  refuses ancestor destinations with 403 up front). Details in
+  `docs/property-testing.md`.
+- **C-level property candidates.** Path normalization
+  round-trips, XML write/read round-trips, and combined-store
+  routing agreement at the C unit level, per
+  `docs/property-testing.md`. Hegel (the Hypothesis authors'
+  universal engine, C ABI plus Python/C++ frontends, beta at
+  0.x) stays the candidate cross-language engine if the pilot
+  pays off; revisit yearly. Not scheduled.
 
 ## Deployment and Phase 6 (individually gated)
 

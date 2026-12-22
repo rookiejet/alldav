@@ -17,10 +17,13 @@ Content-Length, Expect: 100-continue, chunked, slow-drip sockets -
 on both adapters; the framing stage also pins descriptor
 stability - the server process tree's open-fd count must not
 grow across churn cycles (Linux `/proc` probe, skipped where
-/proc is absent)), the Hypothesis framing pilot (`property`:
-drawn sizes/framings/fragmentations under the same byte-equality
-oracle, seeded and database-free for determinism; skips loudly
-without the tester venv, see `docs/deps.md`), fuzz
+/proc is absent)), the Hypothesis properties (`property`:
+the framing pilot - drawn sizes/framings/fragmentations under
+the same byte-equality oracle - plus the filesystem state
+model, drawn MKCOL/PUT/GET/DELETE/COPY/MOVE/LOCK/UNLOCK
+sequences checked against a model filesystem including the
+final tree; seeded and database-free for determinism; skips
+loudly without the tester venv, see `docs/deps.md`), fuzz
 seed-corpus replay,
 a 60 s fuzz burst per harness, and a clang source-based
 coverage report (`llvm-cov`), blocking below per-library floors.
