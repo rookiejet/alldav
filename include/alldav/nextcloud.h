@@ -108,7 +108,10 @@ bool dav_nextcloud_chunk_name(const char *name, long *out);
 /* Returns true when req falls under options->mount (the DAV routes)
  * or under the client-discovery surface (/.well-known/nextcloud,
  * /status.php, /ocs/v{1,2}.php/cloud/capabilities below the public
- * root derived from the mount). */
+ * root derived from the mount). A SEARCH addressed at the bare
+ * mount (the arbiter form the iOS media search sends) also matches,
+ * method-aware: other methods on the bare mount keep their historic
+ * routing. Arbiter SEARCH is never anonymous discovery. */
 bool dav_nextcloud_is_request(const dav_nextcloud_options_t *options, const dav_request_t *req);
 
 /* True when req routes to a Nextcloud alias surface

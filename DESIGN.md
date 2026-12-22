@@ -508,7 +508,10 @@ checksum type and the download is blacklisted.
 
 **Tier 2 - later, individually gated:** bulk upload (`POST
 /remote.php/dav/bulk`), `REPORT` search/favorites (`oc:favorite`,
-filter-files), comments endpoints, public-link mount
+filter-files), DASL `SEARCH` (basicsearch: scope + WHERE + ORDER BY,
+header-paginated; `nc:upload_time` from `oc:creationtime`, the
+EXIF `metadata-photos-*` props deferred), comments endpoints,
+public-link mount
 (`/public.php/dav/files/{token}`), fake-locker emulation for the Microsoft
 mini-redirector when locks are disabled by config (with real LOCK on, it is
 unnecessary), trashbin, versions.
@@ -592,7 +595,21 @@ the `X-NC-Permissions` and `X-NC-OwnerId` response headers on
 downloads.
 
 Shipped so far from Tier 2: `oc:favorite` (dead prop) +
-`filter-files` REPORT (favorite rule, Depth-aware walk); bulk
+`filter-files` REPORT (favorite rule, Depth-aware walk); DASL
+`SEARCH` basicsearch (core handler plus the Nextcloud arbiter/files
+intercept with the body scope bound to the caller: WHERE operators
+`and`/`or`/`not`/`eq`/`ne`/`lt`/`gt`/`lte`/`gte`/`like`/
+`is-defined`/`is-collection` with the 100-operator cap, typed
+ATOM-or-epoch datetime / int / bool literals, ORDER BY with the
+upstream null rules and an href tiebreak, `X-NC-Paginate*` header
+pagination with the body limit as the total cap, empty result 207,
+bad grammar/scope 400; the shared walk prunes the principals
+container and virtual scheduling collections, and `.alldav.d`
+never surfaces; `nc:upload_time` emitted from the
+`oc:creationtime` dead prop else mtime, with
+`search_supports_upload_time` honest and
+`search_supports_creation_time` now `false` until a `ctime_ns`
+backing lands); bulk
 upload (`POST /remote.php/dav/bulk`, `multipart/related`):
 per-part `X-File-Path` writes with parent auto-creation, quota
 precheck, `X-File-MD5`/`OC-Checksum` verification (server-parser

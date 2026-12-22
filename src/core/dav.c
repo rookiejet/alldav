@@ -1678,7 +1678,7 @@ static dav_err_t handle_options(dav_store_t *store, const dav_request_t *req,
     ad_buf_t allow;
     ad_buf_init(&allow);
     ad_buf_append_str(&allow, "OPTIONS, GET, HEAD, PUT, DELETE, MKCOL, COPY, MOVE, "
-                              "PROPFIND, PROPPATCH");
+                              "PROPFIND, PROPPATCH, SEARCH");
     if (store->caps & DAV_CAP_CALDAV)
         ad_buf_append_str(&allow, ", MKCALENDAR");
     if (store->caps & (DAV_CAP_CALDAV | DAV_CAP_CARDDAV | DAV_CAP_SYNC_TOKENS))
@@ -4717,6 +4717,8 @@ dav_err_t dav_dispatch(dav_store_t *store, const dav_request_t *req, const char 
         }
         return re;
     }
+    if (strcmp(m, "SEARCH") == 0)
+        return dav_search_handle(store, req, resp, mount_prefix);
     if (strcmp(m, "LOCK") == 0)
         return dav_handle_lock(store, req, resp, mount_prefix);
     if (strcmp(m, "UNLOCK") == 0)

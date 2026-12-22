@@ -331,6 +331,65 @@ int main(void) {
         CHECK(nc_req_pu("PROPFIND", "/remote.php/dav/files/puowner/own.txt", NULL, NULL, NULL, 0,
                         &resp) == DAV_ERR_NOSUPP);
         dav_response_free(&resp);
+        /* per-user SEARCH: the arbiter form binds the body scope
+         * user to the principal; cross-user and principal-less
+         * scopes are refused, and rows come from the caller's
+         * dispatch store with NC-mount hrefs */
+        {
+            const char *pu_q =
+                "<?xml version=\"1.0\"?>"
+                "<D:searchrequest xmlns:D=\"DAV:\" xmlns:nc=\"http://nextcloud.org/ns\">"
+                "<D:basicsearch>"
+                "<D:select><D:prop><D:displayname/><nc:upload_time/></D:prop></D:select>"
+                "<D:from><D:scope><D:href>/remote.php/dav/files/puowner</D:href>"
+                "<D:depth>infinity</D:depth></D:scope></D:from>"
+                "</D:basicsearch></D:searchrequest>";
+            /* Seed the delegate tree directly: the PUT above ran
+             * on the shared g_store through nc_req_pu, so this
+             * block drives dispatch on g_pu_store itself. */
+            {
+                dav_meta_t wm;
+                dav_meta_init(&wm);
+                CHECK(g_pu_store->ops->write_new(g_pu_store, "/own.txt", "mine", 4, &wm) == DAV_OK);
+                dav_meta_free(&wm);
+            }
+            dav_request_t rq;
+            dav_request_init(&rq);
+            rq.method = "SEARCH";
+            rq.path = strdup("/remote.php/dav");
+            rq.body = pu_q;
+            rq.body_len = strlen(pu_q);
+            rq.has_body = true;
+            rq.principal = strdup("puowner");
+            dav_nextcloud_options_t puopts = {
+                "/remote.php/dav",  NULL, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, true,
+                pu_store_for_owner, NULL};
+            dav_response_init(&resp);
+            CHECK(dav_nextcloud_dispatch(g_pu_store, &rq, &puopts, &resp) == DAV_OK);
+            CHECK(resp.status == 207);
+            if (!contains(&resp, "/remote.php/dav/files/puowner/own.txt"))
+                fprintf(stderr, "per-user SEARCH body: %s\n",
+                        resp.body.data ? resp.body.data : "(null)");
+            CHECK(contains(&resp, "/remote.php/dav/files/puowner/own.txt"));
+            CHECK(contains(&resp, "upload_time"));
+            dav_response_free(&resp);
+            /* cross-user scope: declined (400, no rows leak) */
+            free(rq.principal);
+            rq.principal = strdup("mallory");
+            dav_response_init(&resp);
+            CHECK(dav_nextcloud_dispatch(g_pu_store, &rq, &puopts, &resp) == DAV_OK);
+            CHECK(resp.status == 400);
+            CHECK(!contains(&resp, "own.txt"));
+            dav_response_free(&resp);
+            /* absent principal: fails closed */
+            free(rq.principal);
+            rq.principal = NULL;
+            dav_response_init(&resp);
+            CHECK(dav_nextcloud_dispatch(g_pu_store, &rq, &puopts, &resp) == DAV_OK);
+            CHECK(resp.status == 400);
+            dav_response_free(&resp);
+            dav_request_free(&rq);
+        }
         /* cross-user MOVE destination declines at routing */
         {
             const char *hdrs[] = {"Destination: /remote.php/dav/files/puowner/stolen.txt"};
@@ -450,6 +509,146 @@ int main(void) {
         CHECK(contains(&resp, "quota"));
         CHECK(contains(&resp, "<free>-3</free>"));
         dav_response_free(&resp);
+    }
+
+    /* --- DASL SEARCH (arbiter + files forms, shared-tree pin mode):
+       media-shaped query over the NC mount with oc:/nc: props in
+       the 200 propstat, nc:upload_time from oc:creationtime, and
+       cross-user / non-files scopes refused --- */
+    {
+        /* seed a media tree under alice (pin mode store is g_store) */
+        CHECK(nc_req("MKCOL", "/remote.php/dav/files/alice/media", NULL, NULL, 0, &resp) == DAV_OK);
+        CHECK(resp.status == 201);
+        dav_response_free(&resp);
+        CHECK(nc_req("MKCOL", "/remote.php/dav/files/alice/media/sub", NULL, NULL, 0, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 201);
+        dav_response_free(&resp);
+        const char *ct[] = {"X-OC-CTime: 1700000001"};
+        CHECK(nc_req("PUT", "/remote.php/dav/files/alice/media/pic.jpg", "img", ct, 1, &resp) ==
+              DAV_OK);
+        CHECK(resp.status == 201);
+        dav_response_free(&resp);
+        CHECK(nc_req("PUT", "/remote.php/dav/files/alice/media/sub/pic2.png", "img2", NULL, 0,
+                     &resp) == DAV_OK);
+        CHECK(resp.status == 201);
+        dav_response_free(&resp);
+        CHECK(nc_req("PUT", "/remote.php/dav/files/alice/media/note.txt", "words", NULL, 0,
+                     &resp) == DAV_OK);
+        CHECK(resp.status == 201);
+        dav_response_free(&resp);
+
+        const char *media_q =
+            "<?xml version=\"1.0\"?>"
+            "<D:searchrequest xmlns:D=\"DAV:\" xmlns:oc=\"http://owncloud.org/ns\" "
+            "xmlns:nc=\"http://nextcloud.org/ns\">"
+            "<D:basicsearch>"
+            "<D:select><D:prop><oc:id/><oc:fileid/><oc:permissions/><oc:favorite/>"
+            "<D:getetag/><D:getlastmodified/><nc:upload_time/><oc:size/>"
+            "<nc:has-preview/><nc:metadata-files-live-photo/>"
+            "<nc:metadata-photos-gps/></D:prop></D:select>"
+            "<D:from><D:scope><D:href>/remote.php/dav/files/alice</D:href>"
+            "<D:depth>infinity</D:depth></D:scope></D:from>"
+            "<D:where><D:and>"
+            "<D:or>"
+            "<D:like><D:prop><D:getcontenttype/></D:prop><D:literal>image/%</D:literal></D:like>"
+            "<D:like><D:prop><D:getcontenttype/></D:prop><D:literal>video/%</D:literal></D:like>"
+            "</D:or>"
+            "<D:gte><D:prop><D:getlastmodified/></D:prop><D:literal>0</D:literal></D:gte>"
+            "</D:and></D:where>"
+            "<D:orderby>"
+            "<D:order><D:prop><D:getlastmodified/></D:prop><D:descending/></D:order>"
+            "<D:order><D:prop><D:displayname/></D:prop><D:descending/></D:order>"
+            "</D:orderby>"
+            "<D:limit><D:nresults>100</D:nresults></D:limit>"
+            "</D:basicsearch></D:searchrequest>";
+        /* arbiter form: SEARCH at the bare mount */
+        CHECK(nc_req("SEARCH", "/remote.php/dav", media_q, NULL, 0, &resp) == DAV_OK);
+        CHECK(resp.status == 207);
+        CHECK(contains(&resp, "/remote.php/dav/files/alice/media/pic.jpg"));
+        CHECK(contains(&resp, "/remote.php/dav/files/alice/media/sub/pic2.png"));
+        CHECK(!contains(&resp, "note.txt"));
+        /* injected props land in the 200 propstat (first propstat) */
+        CHECK(contains(&resp, "upload_time"));
+        CHECK(contains(&resp, "1700000001")); /* from X-OC-CTime */
+        CHECK(contains(&resp, ":size>"));
+        CHECK(contains(&resp, "RGDNVW"));
+        /* the scope node itself is never a row */
+        CHECK(!contains(&resp, "/remote.php/dav/files/alice</D:href>"));
+        dav_response_free(&resp);
+        /* files-addressed form */
+        CHECK(nc_req("SEARCH", "/remote.php/dav/files/alice", media_q, NULL, 0, &resp) == DAV_OK);
+        CHECK(resp.status == 207);
+        CHECK(contains(&resp, "/remote.php/dav/files/alice/media/pic.jpg"));
+        dav_response_free(&resp);
+        /* upload_time WHERE actually filters on the injected value
+         * (pic.jpg carries X-OC-CTime 1700000001; pic2.png falls back
+         * to its mtime, which is >= that instant on a test clock,
+         * so assert membership loosely and the exact value via the
+         * selected prop instead) */
+        const char *up_q =
+            "<?xml version=\"1.0\"?>"
+            "<D:searchrequest xmlns:D=\"DAV:\" xmlns:nc=\"http://nextcloud.org/ns\">"
+            "<D:basicsearch>"
+            "<D:select><D:prop><nc:upload_time/></D:prop></D:select>"
+            "<D:from><D:scope><D:href>/remote.php/dav/files/alice/media</D:href></D:scope></D:from>"
+            "<D:where><D:gte><D:prop><nc:upload_time/></D:prop>"
+            "<D:literal>1700000001</D:literal></D:gte></D:where>"
+            "</D:basicsearch></D:searchrequest>";
+        CHECK(nc_req("SEARCH", "/remote.php/dav", up_q, NULL, 0, &resp) == DAV_OK);
+        CHECK(resp.status == 207);
+        CHECK(contains(&resp, "pic.jpg"));
+        CHECK(contains(&resp, "1700000001")); /* pic.jpg's injected value */
+        dav_response_free(&resp);
+        /* cross-user scope (pin mode: bob) refused */
+        const char *bob_q =
+            "<?xml version=\"1.0\"?>"
+            "<D:searchrequest xmlns:D=\"DAV:\">"
+            "<D:basicsearch>"
+            "<D:from><D:scope><D:href>/remote.php/dav/files/bob</D:href></D:scope></D:from>"
+            "</D:basicsearch></D:searchrequest>";
+        CHECK(nc_req("SEARCH", "/remote.php/dav", bob_q, NULL, 0, &resp) == DAV_OK);
+        CHECK(resp.status == 400);
+        dav_response_free(&resp);
+        /* non-files scope refused */
+        const char *cal_q =
+            "<?xml version=\"1.0\"?>"
+            "<D:searchrequest xmlns:D=\"DAV:\">"
+            "<D:basicsearch>"
+            "<D:from><D:scope><D:href>/remote.php/dav/calendars/alice</D:href></D:scope></D:from>"
+            "</D:basicsearch></D:searchrequest>";
+        CHECK(nc_req("SEARCH", "/remote.php/dav", cal_q, NULL, 0, &resp) == DAV_OK);
+        CHECK(resp.status == 400);
+        dav_response_free(&resp);
+        /* pagination headers slice within the body limit */
+        const char *ph[] = {"X-NC-Paginate: true", "X-NC-Paginate-Count: 1",
+                            "X-NC-Paginate-Offset: 0"};
+        CHECK(nc_req("SEARCH", "/remote.php/dav", media_q, ph, 3, &resp) == DAV_OK);
+        CHECK(resp.status == 207);
+        CHECK(hdr(&resp, "X-NC-Paginate") && strcmp(hdr(&resp, "X-NC-Paginate"), "true") == 0);
+        dav_response_free(&resp);
+        const char *ph2[] = {"X-NC-Paginate: true", "X-NC-Paginate-Count: 1",
+                             "X-NC-Paginate-Offset: 100"};
+        CHECK(nc_req("SEARCH", "/remote.php/dav", media_q, ph2, 3, &resp) == DAV_OK);
+        CHECK(resp.status == 207);
+        CHECK(hdr(&resp, "X-NC-Paginate") && strcmp(hdr(&resp, "X-NC-Paginate"), "false") == 0);
+        dav_response_free(&resp);
+        /* arbiter recognition is method-aware and never anonymous */
+        {
+            dav_request_t rq;
+            dav_request_init(&rq);
+            rq.method = "SEARCH";
+            rq.path = strdup("/remote.php/dav");
+            CHECK(dav_nextcloud_is_request(&g_nc, &rq) == true);
+            CHECK(dav_nextcloud_is_discovery_request("/remote.php/dav", &g_nc) == false);
+            CHECK(dav_nextcloud_is_discovery_request("/status.php", &g_nc) == true);
+            dav_request_free(&rq);
+            dav_request_init(&rq);
+            rq.method = "PROPFIND";
+            rq.path = strdup("/remote.php/dav");
+            CHECK(dav_nextcloud_is_request(&g_nc, &rq) == false);
+            dav_request_free(&rq);
+        }
     }
 
     /* --- PUT with X-OC-MTime + OC-Checksum (md5 of "hello") + X-Hash --- */
@@ -4026,7 +4225,7 @@ int main(void) {
             CHECK(contains(&resp, "\"chunking\":\"1.0\""));
             CHECK(contains(&resp, "\"bulkupload\":\"1.0\""));
             CHECK(contains(&resp, "\"public_shares_chunking\":true"));
-            CHECK(contains(&resp, "\"search_supports_creation_time\":true"));
+            CHECK(contains(&resp, "\"search_supports_creation_time\":false"));
             CHECK(contains(&resp, "\"search_supports_upload_time\":true"));
             CHECK(contains(&resp, "\"installed\":true"));
             CHECK(hdr(&resp, "Content-Type") != NULL &&

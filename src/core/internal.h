@@ -75,6 +75,25 @@ int dav_if_header_wellformed(const char *v);
 dav_err_t dav_report_handle(dav_store_t *store, const dav_request_t *req, dav_response_t *resp,
                             const char *mount);
 
+/* DASL basicsearch (search.c). The plain entry serves core callers;
+ * the _ex form is the Nextcloud files entry point: nc_scope_mount
+ * (the public NC mount) switches scope resolution to
+ * {mount}/files/{user}[/...] with the scope user validated by
+ * user_ok (nc_per_user: segment must equal req->principal; in
+ * shared-root mode user_ok is consulted instead), and inject, when
+ * non-NULL, runs after every core collect (nc_inject_props on the
+ * Nextcloud layer). The store is always the caller-selected one;
+ * the scope user never selects a store. resp is filled on every
+ * path (207 on success, empty result included; 400 on bad grammar,
+ * unknown property/operator, or unresolvable scope). */
+typedef int (*dav_search_inject_fn)(void *ud, const dav_meta_t *meta, dav_prop_list_t *all);
+dav_err_t dav_search_handle(dav_store_t *store, const dav_request_t *req, dav_response_t *resp,
+                            const char *mount);
+dav_err_t dav_search_handle_ex(dav_store_t *store, const dav_request_t *req, dav_response_t *resp,
+                               const char *mount, dav_search_inject_fn inject, void *inject_ud,
+                               const char *nc_scope_mount, bool nc_per_user,
+                               bool (*user_ok)(void *ud, const char *usr), void *user_ok_ud);
+
 /* Filesystem clone fast path (fs.c): try to clone sfd's contents
  * into dfd (already created/truncated, positioned at 0) via a
  * filesystem reflink. Returns 1 cloned, 0 unsupported here

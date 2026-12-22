@@ -1,8 +1,15 @@
 # DASL SEARCH (RFC 5323) -- implementation draft
 
-Status: draft for review. Not yet implemented. Target: unblock the
-Nextcloud iOS media tab ("search in progress" forever), which issues
-`SEARCH /remote.php/dav` and currently gets `405`.
+Status: implemented (core `src/core/search.c`, Nextcloud arbiter/files
+intercept, `nc:upload_time` emission, `search_supports_creation_time`
+now `false` until a creationdate backing lands). This document is the
+design record; decisions taken during implementation are noted inline
+where they diverge from the draft text (scope-depth honoring, the
+pagination window arithmetic, and the EXIF deferral).
+
+Target: unblock the Nextcloud iOS media tab ("search in progress"
+forever), which issues `SEARCH /remote.php/dav` and previously got
+`405`.
 
 Revised after `9379755` (per-user document roots as the default
 files mode): dispatch placement, scope mapping, and prop injection

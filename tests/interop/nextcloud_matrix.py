@@ -45,6 +45,10 @@ desktop/Android clients use:
      poll 404, browser grant page, form grant mints an app
      password, consuming poll (form token and ?token= query)
      returns credentials exactly once.
+ 13. DASL SEARCH: arbiter media query (image/video LIKE + date
+     range + orderby + limit) with oc:/nc: props in the 200
+     propstat, nc:upload_time rendering, header pagination
+     true->false, empty-result 207, cross-user scope refused.
 
 Run: python3 tests/interop/nextcloud_matrix.py
 Requires: build/alldavd-standalone and build/alldavd-h2o.
@@ -1031,6 +1035,104 @@ def run_adapter(label, binary, port, workdir):
                                      "Accept": "application/json"})
         check(st == 200 and b'"public_shares_chunking":true' in body,
               f"{p} caps public_shares_chunking true (got {st})")
+
+        # 13. DASL SEARCH: the iOS media-tab shape over HTTP
+        p = f"{label}: nc-search"
+        st, hd2, _ = req(port, "MKCOL", f"{NC}/files/{USER}/media")
+        check(st in (201, 204), f"{p} MKCOL media -> 201/204 (got {st})")
+        st, hd2, _ = req(port, "MKCOL", f"{NC}/files/{USER}/media/sub")
+        check(st in (201, 204), f"{p} MKCOL media/sub -> 201/204 (got {st})")
+        st, hd2, _ = req(port, "PUT", f"{NC}/files/{USER}/media/pic.jpg", b"imgbytes",
+                         {"X-OC-CTime": "1700000001"})
+        check(st in (201, 204), f"{p} PUT pic.jpg -> 201/204 (got {st})")
+        st, hd2, _ = req(port, "PUT", f"{NC}/files/{USER}/media/sub/pic2.png", b"img2bytes")
+        check(st in (201, 204), f"{p} PUT pic2.png -> 201/204 (got {st})")
+        st, hd2, _ = req(port, "PUT", f"{NC}/files/{USER}/media/note.txt", b"words")
+        check(st in (201, 204), f"{p} PUT note.txt -> 201/204 (got {st})")
+
+        def _media_q(scope_href, limit=100):
+            return (
+                '<?xml version="1.0" encoding="utf-8" ?>'
+                '<D:searchrequest xmlns:D="DAV:" xmlns:oc="http://owncloud.org/ns" '
+                'xmlns:nc="http://nextcloud.org/ns">'
+                '<D:basicsearch>'
+                '<D:select><D:prop><oc:id/><oc:fileid/><oc:permissions/><oc:favorite/>'
+                '<D:getetag/><D:getlastmodified/><nc:upload_time/><oc:size/>'
+                '<nc:has-preview/><nc:metadata-files-live-photo/>'
+                '<nc:metadata-photos-gps/></D:prop></D:select>'
+                f'<D:from><D:scope><D:href>{scope_href}</D:href>'
+                '<D:depth>infinity</D:depth></D:scope></D:from>'
+                '<D:where><D:and>'
+                '<D:or>'
+                '<D:like><D:prop><D:getcontenttype/></D:prop>'
+                '<D:literal>image/%</D:literal></D:like>'
+                '<D:like><D:prop><D:getcontenttype/></D:prop>'
+                '<D:literal>video/%</D:literal></D:like>'
+                '</D:or>'
+                '<D:gte><D:prop><D:getlastmodified/></D:prop><D:literal>0</D:literal></D:gte>'
+                '</D:and></D:where>'
+                '<D:orderby>'
+                '<D:order><D:prop><D:getlastmodified/></D:prop><D:descending/></D:order>'
+                '<D:order><D:prop><D:displayname/></D:prop><D:descending/></D:order>'
+                '</D:orderby>'
+                f'<D:limit><D:nresults>{limit}</D:nresults></D:limit>'
+                '</D:basicsearch></D:searchrequest>'
+            ).encode()
+
+        scope = f"{NC}/files/{USER}"
+        st, hd2, body = req(port, "SEARCH", NC, _media_q(scope),
+                            {"Content-Type": "application/xml"})
+        text = body.decode("utf-8", "replace")
+        check(st == 207, f"{p} arbiter SEARCH -> 207 (got {st})")
+        hrefs = _hrefs(text)
+        check(f"{NC}/files/{USER}/media/pic.jpg" in hrefs,
+              f"{p} pic.jpg row (hrefs {hrefs!r})")
+        check(f"{NC}/files/{USER}/media/sub/pic2.png" in hrefs,
+              f"{p} nested pic2.png row (hrefs {hrefs!r})")
+        check(not any("note.txt" in h for h in hrefs),
+              f"{p} note.txt excluded by contenttype LIKE")
+        check(not any(h == f"{NC}/files/{USER}" for h in hrefs),
+              f"{p} scope node itself never a row")
+        # injected props land in the 200 propstat (first propstat,
+        # the one NextcloudKit reads)
+        check("upload_time" in text, f"{p} nc:upload_time selected")
+        check(">1700000001<" in text, f"{p} upload_time from X-OC-CTime")
+        check(prop_text(text, "size") is not None, f"{p} oc:size in 200 propstat")
+        check("RGDNVW" in text, f"{p} oc:permissions in 200 propstat")
+        check("getetag" in text, f"{p} D:getetag in 200 propstat")
+        # files-addressed form answers identically
+        st, hd2, body = req(port, "SEARCH", f"{NC}/files/{USER}", _media_q(scope),
+                            {"Content-Type": "application/xml"})
+        check(st == 207 and b"pic.jpg" in body,
+              f"{p} files-addressed SEARCH -> 207 with rows (got {st})")
+        # header pagination: page 1 of 1-row pages advertises more,
+        # the last page stops advertising
+        pg = {"Content-Type": "application/xml", "X-NC-Paginate": "true",
+              "X-NC-Paginate-Count": "1", "X-NC-Paginate-Offset": "0"}
+        st, hd2, body = req(port, "SEARCH", NC, _media_q(scope), pg)
+        check(st == 207, f"{p} paginated SEARCH -> 207 (got {st})")
+        check(hd2.get("x-nc-paginate") == "true",
+              f"{p} first page advertises more (got {hd2.get('x-nc-paginate')!r})")
+        check("x-nc-paginate-token" in hd2, f"{p} token header present on more-pages")
+        pg["X-NC-Paginate-Offset"] = "100"
+        st, hd2, body = req(port, "SEARCH", NC, _media_q(scope), pg)
+        check(st == 207, f"{p} last page SEARCH -> 207 (got {st})")
+        check(hd2.get("x-nc-paginate") == "false",
+              f"{p} last page stops advertising (got {hd2.get('x-nc-paginate')!r})")
+        # empty result is a successful empty multistatus, not an error
+        empty_q = _media_q(scope).replace(b"image/%", b"audio/%").replace(b"video/%", b"audio/%")
+        st, hd2, body = req(port, "SEARCH", NC, empty_q, {"Content-Type": "application/xml"})
+        check(st == 207 and b"<D:response>" not in body,
+              f"{p} empty result -> 207 empty (got {st})")
+        # cross-user scope gets no rows (400 on the pin store,
+        # route decline on per-user deployments)
+        bob = (f'<?xml version="1.0"?>'
+               f'<D:searchrequest xmlns:D="DAV:"><D:basicsearch>'
+               f'<D:from><D:scope><D:href>{NC}/files/bob</D:href></D:scope></D:from>'
+               f'</D:basicsearch></D:searchrequest>').encode()
+        st, hd2, body = req(port, "SEARCH", NC, bob, {"Content-Type": "application/xml"})
+        check(st in (400, 404) and b"pic.jpg" not in body,
+              f"{p} cross-user scope refused without rows (got {st})")
 
     finally:
         proc.terminate()

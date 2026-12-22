@@ -487,6 +487,34 @@ static int nc_inject_props(dav_store_t *store, dav_store_t *upload_store, const 
             free(cs);
         }
     }
+    /* nc:upload_time - epoch seconds (NextcloudKit reads it as a
+     * double). The client-supplied X-OC-CTime persists as the
+     * oc:creationtime dead prop and is merged by core collect; when
+     * absent the resource mtime stands in (the server-side upload
+     * stamp upstream keeps in filecache.upload_time). */
+    {
+        dav_prop_t *ct = nc_find_prop(all, DAV_NS_OWNCLOUD, "creationtime");
+        int64_t v = -1;
+        /* dead-prop values are plain stored text; accept a strict
+         * non-negative leading-integer form (the PUT header path
+         * only ever persists that shape) */
+        bool have_ct = false;
+        if (ct && ct->value && ct->value[0]) {
+            char *e = NULL;
+            errno = 0;
+            long long parsed = strtoll(ct->value, &e, 10);
+            if (errno == 0 && e != ct->value && parsed >= 0) {
+                v = (int64_t)parsed;
+                have_ct = true;
+            }
+        }
+        if (have_ct) {
+            snprintf(numbuf, sizeof(numbuf), "%lld", (long long)v);
+        } else {
+            snprintf(numbuf, sizeof(numbuf), "%lld", (long long)(meta->mtime_ns / 1000000000LL));
+        }
+        NC_ADD("nc:upload_time", DAV_NS_NEXTCLOUD, "upload_time", numbuf);
+    }
     /* quota: core already reports D:quota-*-bytes (-1 = unknown here,
      * unlimited is -3 server-wide). oc:quota for the user root;
      * with a store quota configured, free/total carry real remaining
@@ -1015,7 +1043,13 @@ typedef enum {
     NC_ROUTE_LOGIN_INIT,
     NC_ROUTE_LOGIN_POLL,
     NC_ROUTE_LOGIN_FLOW,
-    NC_ROUTE_LOGIN_GRANT
+    NC_ROUTE_LOGIN_GRANT,
+    /* DASL basicsearch on the bare arbiter: the iOS media search
+     * addresses SEARCH at {mount} exactly and carries the scope in
+     * the body. Method-aware: only SEARCH routes here, so every
+     * other method on the bare arbiter keeps its historic
+     * behaviour. Never part of the anonymous discovery surface. */
+    NC_ROUTE_SEARCH
 } nc_route_t;
 
 typedef struct {
@@ -1355,6 +1389,17 @@ static nc_route_t nc_route_r(const dav_nextcloud_options_t *opt, const dav_reque
     const char *rest = path + ml; /* "" or "/..." */
     if (rest[0] == '\0')
         rest = "/";
+
+    /* DASL basicsearch addressed at the bare arbiter: the body
+     * carries the scope, so nothing here depends on store_path.
+     * Checked before every other mount-relative route (none of
+     * them match "/" anyway) and keyed on the SEARCH method only. */
+    if (strcmp(rest, "/") == 0 && req && req->method && strcmp(req->method, "SEARCH") == 0) {
+        snprintf(ri->mount, sizeof(ri->mount), "%.*s", (int)ml, mount);
+        snprintf(ri->store_path, sizeof(ri->store_path), "%s", "/");
+        ri->route = NC_ROUTE_SEARCH;
+        return NC_ROUTE_SEARCH;
+    }
 
     /* Public mount and shares-with-id at the discovery root,
      * before the mount-relative discovery check below. */
@@ -4080,7 +4125,7 @@ static void nc_discovery_caps_body(ad_buf_t *b, const dav_nextcloud_options_t *o
     nc_json_field(b, "chunking", "\"1.0\"", true);
     nc_json_field(b, "bulkupload", "\"1.0\"", false);
     nc_json_field(b, "public_shares_chunking", "true", false);
-    nc_json_field(b, "search_supports_creation_time", "true", false);
+    nc_json_field(b, "search_supports_creation_time", "false", false);
     nc_json_field(b, "search_supports_upload_time", "true", false);
     (void)ad_buf_append_str(b, "}");  /* dav */
     (void)ad_buf_append_str(b, "}}"); /* capabilities, data */
@@ -4171,7 +4216,7 @@ static void nc_discovery_caps_xml(ad_buf_t *b, const dav_nextcloud_options_t *op
     nc_xml_elem(b, "chunking", "1.0");
     nc_xml_elem(b, "bulkupload", "1.0");
     nc_xml_elem(b, "public_shares_chunking", "true");
-    nc_xml_elem(b, "search_supports_creation_time", "true");
+    nc_xml_elem(b, "search_supports_creation_time", "false");
     nc_xml_elem(b, "search_supports_upload_time", "true");
     (void)ad_buf_append_str(b, "</dav></capabilities></data></ocs>");
 }
@@ -8196,6 +8241,31 @@ bool dav_nextcloud_is_request(const dav_nextcloud_options_t *options, const dav_
     return nc_route_r(options, req, req->path, &ri) != NC_ROUTE_NONE;
 }
 
+/* SEARCH injection context for the core engine: the dispatch store
+ * plus its upload store (NULL on the files area, where the upload
+ * area flag is false). dav_search_inject_fn signature adapter. */
+typedef struct {
+    dav_store_t *store;
+    dav_store_t *upload_store;
+} nc_search_ctx_t;
+
+static int nc_search_inject(void *ud, const dav_meta_t *meta, dav_prop_list_t *all) {
+    nc_search_ctx_t *ctx = ud;
+    return nc_inject_props(ctx->store, ctx->upload_store, meta, meta->path, false, all);
+}
+
+/* Shared-root scope binding: the historic pin rule (same helper the
+ * files route uses). */
+struct nc_search_user_ctx {
+    const dav_nextcloud_options_t *opt;
+    const dav_request_t *req;
+};
+
+static bool nc_search_user_ok(void *ud, const char *usr) {
+    struct nc_search_user_ctx *c = ud;
+    return nc_user_ok(c->opt, c->req, usr);
+}
+
 bool dav_nextcloud_is_alias_request(const dav_nextcloud_options_t *options,
                                     const dav_request_t *req) {
     if (!req || !req->path)
@@ -8249,6 +8319,52 @@ dav_err_t dav_nextcloud_dispatch(dav_store_t *store, const dav_request_t *req,
     if (ri.route == NC_ROUTE_LOGIN_INIT || ri.route == NC_ROUTE_LOGIN_POLL ||
         ri.route == NC_ROUTE_LOGIN_FLOW || ri.route == NC_ROUTE_LOGIN_GRANT) {
         return nc_handle_login_flow(options, req, &ri, resp);
+    }
+    /* DASL basicsearch: the arbiter form (NC_ROUTE_SEARCH) and the
+     * files-addressed form (any SEARCH routed NC_ROUTE_FILES).
+     * The body scope selects the subtree; the store is the
+     * caller's already-selected dispatch store (per-user delegate
+     * in per-user mode) and is never re-derived from the scope
+     * user. Public hrefs use the full NC mount, and every
+     * candidate carries nc_inject_props output so oc:/nc: props
+     * answer in the 200 propstat. A SEARCH here is
+     * authenticated-only: the adapters never route it through the
+     * anonymous discovery bypass, and scope-user validation fails
+     * closed without a principal. */
+    if (strcmp(method, "SEARCH") == 0 &&
+        (ri.route == NC_ROUTE_SEARCH || ri.route == NC_ROUTE_FILES)) {
+        nc_search_ctx_t sctx = {store, NULL};
+        struct nc_search_user_ctx uctx = {options, req};
+        const char *scope_mount =
+            options && options->mount && options->mount[0] ? options->mount : "/remote.php/dav";
+        /* Emit mount: the arbiter route carries only the bare NC
+         * mount, but rows are files-area resources and must render
+         * under {mount}/files/{scope-user}. The validated scope
+         * user is re-derived here for rendering only (the handler
+         * binds the authority check itself): the files route's
+         * user when files-addressed, else the principal in
+         * per-user mode, else the pin user. */
+        char emit_mount[DAV_MAX_PATH];
+        emit_mount[0] = '\0';
+        const char *base_mount = ri.mount;
+        if (ri.route == NC_ROUTE_SEARCH) {
+            const char *emit_user = NULL;
+            if (options && options->per_user_files && req->principal)
+                emit_user = req->principal;
+            else if (options && options->user)
+                emit_user = options->user;
+            if (emit_user) {
+                size_t ml = strlen(scope_mount);
+                while (ml > 0 && scope_mount[ml - 1] == '/')
+                    ml--;
+                if (snprintf(emit_mount, sizeof(emit_mount), "%.*s/files/%s", (int)ml, scope_mount,
+                             emit_user) < (int)sizeof(emit_mount))
+                    base_mount = emit_mount;
+            }
+        }
+        return dav_search_handle_ex(store, req, resp, base_mount, nc_search_inject, &sctx,
+                                    scope_mount, options && options->per_user_files,
+                                    nc_search_user_ok, &uctx);
     }
     bool is_propfind = strcmp(method, "PROPFIND") == 0;
     bool is_put = strcmp(method, "PUT") == 0;
@@ -8450,6 +8566,16 @@ dav_err_t dav_nextcloud_dispatch(dav_store_t *store, const dav_request_t *req,
                                 }
                                 const char *ct = dav_request_header(req, "X-OC-CTime");
                                 if (ct) {
+                                    int64_t v = 0;
+                                    if (nc_parse_i64(ct, &v) && v >= 0) {
+                                        char vb[32];
+                                        snprintf(vb, sizeof(vb), "%lld", (long long)v);
+                                        if ((store->caps & DAV_CAP_DEAD_PROPS) &&
+                                            store->ops->props_set)
+                                            (void)store->ops->props_set(
+                                                store, dri.store_path, "oc:creationtime",
+                                                DAV_NS_OWNCLOUD, "creationtime", vb);
+                                    }
                                     dav_response_set_header(resp, "X-OC-CTime", "accepted");
                                 }
                                 /* X-Hash answers over the assembled body */
@@ -8767,8 +8893,10 @@ dav_err_t dav_nextcloud_dispatch(dav_store_t *store, const dav_request_t *req,
     }
 
     /* everything else (GET/HEAD/DELETE/OPTIONS/LOCK/UNLOCK/REPORT/
-     * PROPPATCH/MKCALENDAR): ordinary dispatch with the public mount
-     * so hrefs carry the Nextcloud prefix. */
+     * PROPPATCH/MKCALENDAR/SEARCH on non-files areas): ordinary
+     * dispatch with the public mount so hrefs carry the Nextcloud
+     * prefix. (Files-area SEARCH never reaches here; it is handled
+     * above with injection.) */
     {
         bool was_delete = strcmp(method, "DELETE") == 0;
         (void)dav_dispatch(store, &r, ri.mount, resp);
