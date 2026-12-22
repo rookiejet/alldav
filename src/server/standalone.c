@@ -72,12 +72,45 @@ static int g_nextcloud = 0;
 static dav_nextcloud_options_t g_nc_options = {
     "/remote.php/dav", NULL, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
 
+static int g_debug;
+/* Debug logging (ALLDAV_DEBUG=1): mirror of the h2o adapter's
+ * unknown-route debug line, to stderr (this adapter has no log
+ * file or level config). Fires on DAV_ERR_NOSUPP declines and
+ * on dispatch that left no status (which the caller answers
+ * as 500); the access behaviour itself is unchanged. */
+static void debug_unknown_route(const char *method, const char *path, const char *layer, int err) {
+    if (!g_debug)
+        return;
+    fprintf(stderr, "debug unknown route method=%s path=%.128s layer=%s err=%d\n",
+            method ? method : "-", path ? path : "-", layer, err);
+}
+
+static void debug_no_status(const char *method, const char *path, const char *layer) {
+    if (!g_debug)
+        return;
+    fprintf(stderr, "debug no status from dispatch method=%s path=%.128s layer=%s\n",
+            method ? method : "-", path ? path : "-", layer);
+}
+
 static int dav_dispatch_or_nextcloud(dav_store_t *store, const dav_request_t *req,
                                      const char *mount, dav_response_t *resp) {
-    if (g_nextcloud && dav_nextcloud_is_request(&g_nc_options, req))
-        (void)dav_nextcloud_dispatch(store, req, &g_nc_options, resp);
-    else
-        (void)dav_dispatch(store, req, mount, resp);
+    if (g_nextcloud && dav_nextcloud_is_request(&g_nc_options, req)) {
+        dav_err_t e = dav_nextcloud_dispatch(store, req, &g_nc_options, resp);
+        if (e == DAV_ERR_NOSUPP)
+            debug_unknown_route(req->method, req->path, "nextcloud", (int)e);
+        else if (e != DAV_OK)
+            debug_unknown_route(req->method, req->path, "nextcloud-error", (int)e);
+        if (resp->status == 0)
+            debug_no_status(req->method, req->path, "nextcloud");
+    } else {
+        dav_err_t e = dav_dispatch(store, req, mount, resp);
+        if (e == DAV_ERR_NOSUPP)
+            debug_unknown_route(req->method, req->path, "dav", (int)e);
+        else if (e != DAV_OK)
+            debug_unknown_route(req->method, req->path, "dav-error", (int)e);
+        if (resp->status == 0)
+            debug_no_status(req->method, req->path, "dav");
+    }
     return 0;
 }
 #endif
@@ -703,7 +736,15 @@ static int handle_conn(int fd) {
 #ifdef ALLDAV_HAVE_LIBCRYPTO
             (void)dav_dispatch_or_nextcloud(rstore, &req, g_mount, &resp);
 #else
-            (void)dav_dispatch(rstore, &req, g_mount, &resp);
+            {
+                dav_err_t e = dav_dispatch(rstore, &req, g_mount, &resp);
+                if (e == DAV_ERR_NOSUPP)
+                    debug_unknown_route(req.method, req.path, "dav", (int)e);
+                else if (e != DAV_OK)
+                    debug_unknown_route(req.method, req.path, "dav-error", (int)e);
+                if (resp.status == 0)
+                    debug_no_status(req.method, req.path, "dav");
+            }
 #endif
         }
         int status = resp.status ? resp.status : 500;
@@ -795,6 +836,10 @@ int main(int argc, char **argv) {
         return 2;
     }
     const char *root = argv[1];
+    {
+        const char *dbg = getenv("ALLDAV_DEBUG");
+        g_debug = (dbg && strcmp(dbg, "1") == 0);
+    }
     long port = strtol(argv[2], NULL, 10);
     if (port <= 0 || port > 65535) {
         fprintf(stderr, "bad port\n");

@@ -738,7 +738,8 @@ static void note_request(const char *peer, const char *method, char *path, int s
  * warn and above). The access log above is the info-level
  * record; these lines carry the why behind interesting outcomes
  * (auth backend unavailable, queue saturation, login-flow
- * lookup misses) that the access log alone cannot explain.
+ * lookup misses, unknown routes) that the access log alone
+ * cannot explain.
  * Thread-safe (same mutex as the access log); never logs
  * credentials, tokens, or bodies. */
 static void davh2o_logf(davlog_level_t level, const char *fmt, ...)
@@ -1488,10 +1489,32 @@ static void job_execute(dav_job_t *job) {
                                          &g_h2o->nc_options) ||
          dav_nextcloud_is_login_flow_request(job->public_path ? job->public_path : "",
                                              &g_h2o->nc_options))) {
-        (void)dav_nextcloud_dispatch(g_h2o->store, &job->req, &g_h2o->nc_options, resp);
+        {
+            dav_err_t nce =
+                dav_nextcloud_dispatch(g_h2o->store, &job->req, &g_h2o->nc_options, resp);
+            if (nce == DAV_ERR_NOSUPP)
+                davh2o_logf(DAVLOG_DEBUG,
+                            "unknown route peer=%s method=%s path=%.128s layer=nextcloud-anon",
+                            job->peer, job->req.method ? job->req.method : "-",
+                            job->public_path ? job->public_path
+                                             : (job->req.path ? job->req.path : "-"));
+            else if (nce != DAV_OK)
+                davh2o_logf(
+                    DAVLOG_DEBUG,
+                    "dispatch error peer=%s method=%s path=%.128s layer=nextcloud-anon err=%d",
+                    job->peer, job->req.method ? job->req.method : "-",
+                    job->public_path ? job->public_path : (job->req.path ? job->req.path : "-"),
+                    (int)nce);
+        }
         if (resp->status == 404 && job->public_path &&
             strstr(job->public_path, "/index.php/login/v2/flow/") != NULL)
             davh2o_logf(DAVLOG_DEBUG, "login flow lookup miss path=%.64s...", job->public_path);
+        if (resp->status == 0)
+            davh2o_logf(
+                DAVLOG_DEBUG,
+                "no status from dispatch peer=%s method=%s path=%.128s layer=nextcloud-anon",
+                job->peer, job->req.method ? job->req.method : "-",
+                job->public_path ? job->public_path : (job->req.path ? job->req.path : "-"));
         job->executed = true;
         for (size_t i = 0; i < resp->nheaders; i++) {
             if (strcasecmp(resp->headers[i].name, "Content-Length") == 0) {
@@ -1542,11 +1565,62 @@ static void job_execute(dav_job_t *job) {
             job->req.principal = strdup(job->principal);
         }
 #ifdef ALLDAV_HAVE_LIBCRYPTO
-        if (g_h2o->nextcloud_enabled && dav_nextcloud_is_request(&g_h2o->nc_options, &job->req))
-            (void)dav_nextcloud_dispatch(g_h2o->store, &job->req, &g_h2o->nc_options, resp);
-        else
+        if (g_h2o->nextcloud_enabled && dav_nextcloud_is_request(&g_h2o->nc_options, &job->req)) {
+            dav_err_t nce =
+                dav_nextcloud_dispatch(g_h2o->store, &job->req, &g_h2o->nc_options, resp);
+            if (nce == DAV_ERR_NOSUPP) {
+                /* Route matched the Nextcloud surface at the gate
+                 * but declined at dispatch: an unknown sub-route.
+                 * resp->status is untouched (0), so the wire/log
+                 * status defaults to 500 - flag it here so debug
+                 * logs can tell it from a real server error. */
+                davh2o_logf(
+                    DAVLOG_DEBUG, "unknown route peer=%s method=%s path=%.128s layer=nextcloud",
+                    job->peer, job->req.method ? job->req.method : "-",
+                    job->public_path ? job->public_path : (job->req.path ? job->req.path : "-"));
+            } else if (nce != DAV_OK) {
+                davh2o_logf(DAVLOG_DEBUG,
+                            "dispatch error peer=%s method=%s path=%.128s layer=nextcloud err=%d",
+                            job->peer, job->req.method ? job->req.method : "-",
+                            job->public_path ? job->public_path
+                                             : (job->req.path ? job->req.path : "-"),
+                            (int)nce);
+            }
+        } else
 #endif
-            (void)dav_dispatch(g_h2o->store, &job->req, g_h2o->mount, resp);
+        {
+            dav_err_t ce = dav_dispatch(g_h2o->store, &job->req, g_h2o->mount, resp);
+            if (ce == DAV_ERR_NOSUPP) {
+                /* Core dispatch declines only on invalid input here
+                 * (unknown methods answer 405 in-band); log it so a
+                 * future decline path is visible at debug level. */
+                davh2o_logf(DAVLOG_DEBUG, "unknown route peer=%s method=%s path=%.128s layer=dav",
+                            job->peer, job->req.method ? job->req.method : "-",
+                            job->public_path ? job->public_path
+                                             : (job->req.path ? job->req.path : "-"));
+            } else if (ce != DAV_OK) {
+                davh2o_logf(
+                    DAVLOG_DEBUG, "dispatch error peer=%s method=%s path=%.128s layer=dav err=%d",
+                    job->peer, job->req.method ? job->req.method : "-",
+                    job->public_path ? job->public_path : (job->req.path ? job->req.path : "-"),
+                    (int)ce);
+            }
+        }
+    }
+    /* Dispatch left no status: install_response would default
+     * the wire/log status to 500, reading as a server error.
+     * Flag the real cause at debug level (declined route, or a
+     * handler that returned without answering). */
+    if (!auth_unavailable && !auth_failed && resp->status == 0) {
+        bool rights_denied = strcmp(auth_result, "ok") == 0 &&
+                             g_h2o->rights_mode != DAVRIGHTS_OFF &&
+                             !rights_allows_request(&job->req, job->principal);
+        if (!rights_denied)
+            davh2o_logf(DAVLOG_DEBUG,
+                        "no status from dispatch peer=%s method=%s path=%.128s layer=dispatch",
+                        job->peer, job->req.method ? job->req.method : "-",
+                        job->public_path ? job->public_path
+                                         : (job->req.path ? job->req.path : "-"));
     }
     job->executed = true;
     /* Capture the core Content-Length for HEAD responses (see the
