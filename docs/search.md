@@ -4,6 +4,10 @@ Status: draft for review. Not yet implemented. Target: unblock the
 Nextcloud iOS media tab ("search in progress" forever), which issues
 `SEARCH /remote.php/dav` and currently gets `405`.
 
+Revised after `9379755` (per-user document roots as the default
+files mode): dispatch placement, scope mapping, and prop injection
+all change under per-user files -- see Sec. 3 and Sec. 5.
+
 ## 1. Why
 
 The iOS media tab does not walk folders. It sends one DASL
@@ -68,18 +72,40 @@ trap that broke trashbin (404 propstat = blank rows).
 ## 3. Current state in AllDAV
 
 - `SEARCH` has no handler: `dav_dispatch` falls through to `405`
-  (`src/core/dav.c`). Both adapters funnel through `dav_dispatch`,
-  so one core handler serves standalone + h2o + Nextcloud mounts.
+  (`src/core/dav.c`). Both adapters funnel through `dav_dispatch`
+  for plain DAV, **but** Nextcloud files requests do not reach it
+  directly -- see the next bullet.
+- Per-user files (`9379755`, now the default; `[storage]
+  per_user_files`, opt out with `no`): plain-files requests are
+  dispatched to the authenticated principal's fs delegate
+  (`dav_fs_multi_for_user`, `{files_root}/{uid}/...`, selected by
+  identity post-auth, never by URL). Adapters choose the delegate
+  **before** dispatch: h2o (`davh2o_store_for_job`) and standalone
+  both resolve it for every non-principal path, and the Nextcloud
+  layer then binds `files/{user}` strictly to that principal
+  (`nc_user_ok`). Principal paths (`/principals/{uid}/...`),
+  Nextcloud alias routes (`calendars/`, `addressbooks/`,
+  `principals/users/`), trashbin, versions, uploads, and bulk all
+  stay on the shared/combined store. Consequence for SEARCH: the
+  handler must live where the delegate is already selected (Sec.
+  5), not only in core `dav_dispatch`.
 - `REPORT filter-files` (`src/core/report.c`) already walks a
   subtree with `dav_collect_props_memo` + `dav_write_prop_response`
   and caps output at `REPORT_MAX_LIMIT` (100000). The SEARCH walk
   reuses exactly this machinery; only the predicate differs
-  (evaluated WHERE tree vs. favorite flag).
+  (evaluated WHERE tree vs. favorite flag). Note `filter-files`
+  is a core REPORT and today collects core props only -- it does
+  **not** run `nc_inject_props`, so `oc:size`/`oc:id` are absent
+  there unless queried as dead props. SEARCH must do better
+  (Sec. 4.2) because the iOS select is mostly `oc:`/`nc:` props.
 - Props available per resource via `dav_collect_props`: DAV live
   props (displayname, getcontenttype from `meta->content_type`,
-  getlastmodified from `mtime_ns`, getetag, resourcetype, size via
-  `oc:size` on the Nextcloud layer) plus dead props (`oc:favorite`
-  etc.). `nc:upload_time` / `creationdate` /
+  getlastmodified from `mtime_ns`, getetag, resourcetype) plus
+  dead props (`oc:favorite`, `oc:id` once minted, etc.). The
+  Nextcloud layer adds `oc:size`, `oc:permissions`, `oc:etag`,
+  `oc:checksums`, `oc:quota` via `nc_inject_props`
+  (`src/nextcloud/nextcloud.c`), called only from
+  `nc_handle_propfind`. `nc:upload_time` / `creationdate` /
   `nc:metadata-photos-*` are **not** collected today -- see Sec. 6
   for what each needs.
 - Capabilities already advertise `dav.search_supports_creation_time`
@@ -98,12 +124,27 @@ dav_err_t dav_search_handle(dav_store_t *store, const dav_request_t *req,
                             dav_response_t *resp, const char *mount);
 ```
 
-`dav_dispatch` gains, next to `REPORT`:
+Placement is **two-level** (changed by per-user files, Sec. 5):
+
+1. Core: `dav_dispatch` gains, next to `REPORT`:
 
 ```c
 if (strcmp(m, "SEARCH") == 0)
     return dav_search_handle(store, req, resp, mount_prefix);
 ```
+
+   This serves plain-DAV SEARCH and every direct core caller.
+
+2. Nextcloud: `dav_nextcloud_dispatch` intercepts `SEARCH` on the
+   files area (any request routed `NC_ROUTE_FILES`, plus the bare
+   arbiter `/remote.php/dav` itself -- Sec. 5) **before** the
+   generic `dav_dispatch` fall-through, validates the scope user
+   with `nc_user_ok`, and calls the same `dav_search_handle` with
+   the already-selected delegate store, the Nextcloud public
+   mount, and `nc_inject_props` enabled (Sec. 4.2). A core-only
+   handler would miss `nc:` injection and would receive the
+   combined store whenever adapters keep alias/principal
+   requests off the delegate.
 
 `OPTIONS`: add `SEARCH` to `Allow` (and `DAV` header stays as-is;
 upstream does not advertise a search token there either).
@@ -134,27 +175,46 @@ Extract, tolerating absent optional blocks:
 - `limit/nresults`, `limit/offset` (DASL offset; normally absent,
   pagination is header-driven).
 
-Scope hrefs map with the existing `href_to_store(mount, ...)`
-helper (`report.c`): strip scheme/authority and mount prefix,
-normalize. `/files/{user}/...` under the Nextcloud mount resolves to
-the files subtree exactly like PROPFIND hrefs; `/remote.php/dav`
-itself (arbiter) maps to the store root of the *files* delegate on
-combined stores -- the combined store's list/stat already merge
-principals, but search scope `/` must not descend into
-`/principals/...` or the virtual inbox/outbox. Rule: when the store
-is combined/prefixed, recursive walks skip (a) the principals
-prefix container subtree and (b) virtual scheduling collections,
-mirroring the root-listing suppression in `comb_list`. Simplest
-correct implementation: prune those two names in the walk when
-the walk root is the store root (same predicates as the listing
-fix). File-store-only deployments (plain fs) search everything,
-like upstream.
+Scope hrefs map per entry point (Sec. 4, Sec. 5):
+
+- **Nextcloud entry** (`/remote.php/dav` arbiter, or a SEARCH
+  addressed at `.../files/{nuser}/...`): strip `{mount}/files/`,
+  take the first segment as scope user, require `nc_user_ok`
+  (per-user mode: segment == authenticated principal, exactly as
+  files routing does; absent principal never matches). The store
+  is then the caller's delegate and the remainder is the scope
+  path inside it (`/` for the bare `/files/{user}` href iOS
+  sends, `/sub/...` below it). Arbiter-form hrefs (`/files/...`
+  with no subpath) map to the delegate root. Any other
+  `{mount}`-relative href (calendars/, principals/, trashbin/,
+  uploads/, ...) is outside the files area: `400`.
+- **Core entry** (plain DAV SEARCH): reuse `href_to_store(mount,
+  ...)` (`report.c`): strip scheme/authority and mount prefix,
+  normalize. On combined stores the walk must still skip (a) the
+  principals prefix container subtree and (b) virtual
+  scheduling collections (mirroring root-listing suppression in
+  `comb_list`); the fs delegate hiding `.alldav.d` covers the
+  backing trees. On per-user delegates this pruning is mostly
+  moot (the delegate root has neither), but virtual
+  `/inbox`/`/outbox` pruning still applies at the delegate root
+  because delegates enable virtual scheduling per user.
+- Output hrefs are rendered from the *public* mount
+  (`dav_write_prop_response` with the NC mount on the Nextcloud
+  entry, the request mount on the core entry), never from store
+  paths -- the same rule trashbin/versions follow.
 
 ### 4.2 Predicate evaluation
 
 Evaluate the WHERE tree per candidate against its collected
 `dav_prop_list_t` (collected once per candidate, reused for output
--- no double collect):
+-- no double collect). On the **Nextcloud entry** the collect is
+`dav_collect_props_memo` **followed by `nc_inject_props`** -- the
+same pair `nc_handle_propfind` runs -- because the iOS select and
+WHERE reference `oc:id`, `oc:size`, `oc:favorite`,
+`nc:upload_time`, etc., which core collect alone does not supply
+(dead-prop `oc:id` is minted by injection on first sight). On the
+core entry, collect only. (`filter-files` precedent collects
+core-only today; SEARCH must not copy that omission.)
 
 Operators (DAV ns): `and`, `or`, `not` (n-ary), comparison ops
 `eq`, `ne`, `lt`, `gt`, `lte`, `gte`, `like` (binary:
@@ -258,21 +318,76 @@ Response, when the request paginates:
 When the request does not paginate, no such headers (upstream
 behavior; iOS checks header `== "true"` before looping).
 
-## 5. Interaction with Nextcloud routing
+## 5. Interaction with Nextcloud routing and per-user files
 
-SEARCH on `/remote.php/dav` (arbiter) is **not** a Nextcloud
-route -- it must fall through `dav_nextcloud_is_request` to core
-dispatch with the files store path as scope source. Verify the
-h2o gate: `dav_nextcloud_is_request` returns false for non-OCS,
-non-files paths, then `dav_dispatch` handles SEARCH -- the scope
-href `/files/{user}/...` is body data, mapped by `href_to_store`
-against the mount. Standalone adapter mirrors this. No changes
-needed in `src/nextcloud/` except possibly capabilities honesty
-(Sec. 6).
+This section supersedes the original "fall through to core"
+sketch; per-user files (`9379755`) changed where SEARCH must be
+handled.
+
+Today, without SEARCH code:
+
+- Adapters select the dispatch store **before** routing: h2o
+  (`davh2o_store_for_job` / `davh2o_is_principal_path`) and
+  standalone (`standalone_is_principal_path` + delegate lookup)
+  hand every non-principal request the caller's per-user
+  delegate; principal paths and NC alias requests
+  (`dav_nextcloud_is_alias_request`) stay on the shared/combined
+  store. `SEARCH /remote.php/dav` is neither a principal path
+  nor an alias, so it already reaches dispatch **with the
+  delegate selected** -- good -- but `dav_nextcloud_is_request`
+  today answers false for the bare arbiter (no route matches
+  `/remote.php/dav` itself), so the request falls to core
+  `dav_dispatch` on that delegate. A core-only SEARCH handler
+  would therefore *work* for the iOS media request in per-user
+  mode, except for prop injection (Sec. 4.2) and public-mount
+  hrefs (core mount `""` vs NC mount `/remote.php/dav`).
+- In shared-root mode (`per_user_files = no`, or non-NC
+  deployments) the same request reaches core dispatch on the
+  shared/combined store; scope mapping per Sec. 4.1 core entry
+  applies, including principals/virtual pruning.
+
+Required routing work:
+
+1. **New NC route for the arbiter.** `nc_route_r` must recognize
+   `SEARCH` (method-aware: other methods on the bare arbiter
+   keep today's behavior) at `{mount}` exactly, and any-method
+   `SEARCH` under `{mount}/files/...` already routes
+   `NC_ROUTE_FILES` but the files fall-through in
+   `dav_nextcloud_dispatch` currently forwards unknown methods
+   to `dav_dispatch` without injection. Add an explicit
+   `NC_ROUTE_SEARCH`-style intercept (or a method check at the
+   top of dispatch for `SEARCH` on `NC_ROUTE_FILES` + arbiter):
+   validate scope user via `nc_user_ok`, then call
+   `dav_search_handle` with the delegate store, NC mount, and
+   injection enabled. `dav_nextcloud_is_request` then returns
+   true for the arbiter SEARCH, so adapters dispatch it through
+   the NC layer with `dispatch_store` (delegate) already
+   selected -- no adapter changes needed. Alias check stays
+   first: `NC_ROUTE_ALIAS` requests never enter SEARCH.
+2. **Scope user binding.** The body scope `/files/{user}/...`
+   must satisfy `nc_user_ok` against `req->principal` (stamped
+   by adapters before dispatch). Cross-user scope -> decline the
+   route (falls through to core, which 400s on the unknown
+   mount-relative scope) or answer 403/404 -- pick decline-to-
+   core for parity with files routing misses; never search
+   another principal's delegate (there is no such store handle
+   on this request path anyway: the delegate *is* the caller's).
+3. **Unauthenticated SEARCH** in per-user mode: adapters keep
+   the shared store and `nc_user_ok` never matches an absent
+   principal, so the request declines to core and 400s on scope
+   mapping. Acceptable (upstream requires auth for files
+   search); do not add an anonymous path.
+4. **Public-link mounts**: SEARCH under `/public.php/...` is not
+   routed today and stays unrouted (405 via core). Out of scope.
 
 One trap: the request path `/remote.php/dav` stats as the
-combined-store root; tests must not assume `req->path` is the
+delegate/shared root; tests must not assume `req->path` is the
 scope. Body scope wins; request path is only the mount anchor.
+Second trap: `dav_nextcloud_is_request` is also the adapters'
+anon-bypass gate input via discovery checks -- ensure the new
+arbiter route does **not** become anonymous (it must not be
+added to `dav_nextcloud_is_discovery_request` or the public/
+login-flow bypass predicates).
 
 ## 6. Missing props: what each needs
 
@@ -287,17 +402,24 @@ Emitted nowhere today, but the storage already exists:
 prop (`src/nextcloud/nextcloud.c`, in the post-PUT header
 handling), and dead props merge into every collect.
 
-Work: in the Nextcloud prop-injection layer (the `NC_ADD` helpers
-building `oc:id`/`oc:size`/... in `src/nextcloud/nextcloud.c`),
-emit `nc:upload_time` (epoch seconds; NextcloudKit reads it as a
-double) from the `oc:creationtime` dead prop when present, else
-from `meta->mtime_ns` seconds. No store changes, no
-`dav_meta_t` changes. This also makes the already-advertised
+Work: in the Nextcloud prop-injection layer (`nc_inject_props`,
+the `NC_ADD` helpers building `oc:id`/`oc:size`/... in
+`src/nextcloud/nextcloud.c`), emit `nc:upload_time` (epoch
+seconds; NextcloudKit reads it as a double) from the
+`oc:creationtime` dead prop when present, else from
+`meta->mtime_ns` seconds. No store changes, no `dav_meta_t`
+changes. This also makes the already-advertised
 `search_supports_upload_time: true` capability honest. Note it
 must land in the 200 propstat for the SEARCH select to decode --
 injection into the collected list (as `oc:id` etc. already do)
 achieves that; emitting it only on the files mount (not core
 dav) matches upstream, whose upload_time is a files-app prop.
+Per-user note: injection runs against the caller's delegate
+(dead props live in the delegate's own `.alldav.d`), so no
+cross-tree concern arises; the `X-OC-CTime` chunk-upload path
+(uploads MOVE) accepts-but-does-not-persist today -- persist it
+there too while touching this, or accept mtime fallback for
+chunked uploads (document the choice in the change).
 
 Do not conflate with `oc:creationtime`: upstream's filecache has
 no separate client-CTime column -- `upload_time` *is* the
@@ -403,16 +525,32 @@ undefined semantics already satisfy.
   beyond that, truncate after sort (note in code comment).
 - Walk prunes `.alldav.d` hidden segments implicitly via
   `store->ops->list` (fs store hides dot-segments from DAV
-  listings) -- verify trashbin/versions/scheduling backing trees
-  under `.alldav.d` never surface; combined-store pruning per
-  Sec. 4.1 for principals + virtual collections.
+  listings) -- trashbin/versions/scheduling backing trees under
+  `.alldav.d` never surface (each delegate has its own). Combined
+  (shared-root) walks additionally prune principals + virtual
+  collections per Sec. 4.1; per-user delegate walks prune only
+  virtual `/inbox`/`/outbox` at the delegate root.
+- **Authorization is store selection, not a walk check.** In
+  per-user mode the dispatch store already *is* the caller's
+  tree (adapters resolved it post-auth); the SEARCH handler must
+  never re-derive a store from the body scope user. Scope user
+  is validated (`nc_user_ok`), then ignored for store purposes.
+  On the core entry (shared-root deployments) rights checks
+  already ran at the adapter (`rights_allows_request`); SEARCH
+  adds no new cross-principal surface because scopes outside the
+  mount 400 and combined-store scopes stay inside the one store
+  the caller was authorized for.
 - No writes, no locking interaction; pure read. Concurrent
   mutation during walk -> stat races yield skipped rows, same
   posture as `filter-files`.
 
 ## 8. Testing
 
-Unit (`tests/unit/test_dav.c`, alongside `test_filter_files`):
+Unit (`tests/unit/test_dav.c`, alongside `test_filter_files`;
+Nextcloud-entry cases in `tests/unit/test_nextcloud.c` alongside
+the trashbin/filter-files suites, with `per_user_files = no`
+fixtures where the shared tree is exercised, matching the
+`9379755` fixture convention):
 
 - media-shaped query: tree with jpg/png/mp4/txt across nested
   dirs; `like image/% or video/%` + getlastmodified range +
@@ -431,10 +569,16 @@ Unit (`tests/unit/test_dav.c`, alongside `test_filter_files`):
   from results when scope is root.
 - select subset: only requested props in 200 propstat; missing
   prop in 404 propstat (existing writer behavior, regression-pin).
+- Nextcloud entry: arbiter SEARCH with `/files/{user}` scope
+  returns delegate rows with `oc:id`/`oc:size`/`nc:upload_time`
+  in the 200 propstat and NC-mount hrefs; cross-user scope
+  declined (no rows leak); `per_user_files` on/off both covered;
+  non-files scopes (calendars/principals/trashbin) -> 400.
 
 Interop (`tests/interop/nextcloud_matrix.py`): SEARCH media query
-over real HTTP on both adapters; assert rows + pagination headers;
-assert empty-result 207.
+over real HTTP on both adapters (per-user mode on, the production
+default); assert rows + pagination headers; assert empty-result
+207; assert cross-user scope gets no rows.
 
 Gate: `scripts/gate.sh` subset (format, cppcheck, builds, ctest,
 docs-sync). Update DESIGN.md Sec. 10 Tier-2 list (move SEARCH from
@@ -470,18 +614,27 @@ server log for `SEARCH /remote.php/dav`.
 5. **DAV header / OPTIONS `Allow`**: add `SEARCH` unconditionally
    or only when the store is an fs/files store (vdir-only
    deployments would 400 on scope anyway). Simplest: always.
+6. **Arbiter route shape** (Sec. 5): dedicated `NC_ROUTE_SEARCH`
+   enum vs. method check on `NC_ROUTE_FILES` + bare-mount match.
+   The enum is cleaner for `dav_nextcloud_is_alias_request`
+   exclusion docs; either must keep SEARCH out of the anonymous
+   discovery bypass. Decide in implementation; test both the
+   arbiter and `files/{user}`-addressed forms either way.
 
 ## 10. Effort sketch
 
 - `search.c` (~600-800 lines incl. evaluator + walk + sort):
   1 focused session.
-- Wiring (`dav.c` dispatch + OPTIONS, `internal.h` decl): trivial.
+- Wiring: core dispatch trivial; Nextcloud arbiter route +
+  files intercept + scope binding (Sec. 5) is the larger half --
+  budget it as part of the session, not an afterthought.
 - `nc:upload_time` emission (Sec. 6.1): ~30 lines in the Nextcloud
   prop-injection layer + tests.
-- Tests unit + interop: comparable to `filter-files` tranche.
+- Tests unit + interop: comparable to `filter-files` tranche,
+  plus the per-user cases in Sec. 8.
 - Docs/capabilities fixups: small.
 
 No new config, no on-disk format changes, no schema. Reversible:
-removing the dispatch branch restores today's 405. (`creationdate`
-6.2 and EXIF 6.3 are separate follow-up tranches, not part of this
-effort sketch.)
+removing the dispatch branches restores today's 405.
+(`creationdate` 6.2 and EXIF 6.3 are separate follow-up tranches,
+not part of this effort sketch.)
