@@ -628,6 +628,29 @@ server log for `SEARCH /remote.php/dav`.
    discovery bypass. Decide in implementation; test both the
    arbiter and `files/{user}`-addressed forms either way.
 
+## 9a. Follow-up tranches (post-implementation, 2026-12-22)
+
+Recorded during the 2026-12-22 test review; tracked in
+`TODO.md` under "Property/HTTP follow-ups". SEARCH v1 shipped
+with the deferred surfaces below still open:
+
+1. **Model-based SEARCH property** (next testing increment):
+   drawn WHERE (operators, literals incl. epoch/bool spellings,
+   LIKE patterns)/ORDER BY/LIMIT queries over a drawn tree,
+   asserting the row set, ordering (incl. null-position rules
+   and the href tiebreak), and `X-NC-Paginate*` window arithmetic
+   against a Python model. Highest-risk untested-by-model
+   surface: typed-literal coercion and pagination slicing.
+2. **Sec. 6.2 `creationdate` backing**: `dav_meta_t.ctime_ns`
+   end to end (fs `st_birthtim` / Linux `statx` btime; omit when
+   unavailable), then flip `search_supports_creation_time` to
+   `true`. Independent of SEARCH; small store change.
+3. **Sec. 6.3 EXIF metadata-photos**: hand-rolled JPEG APP1
+   parser first, HEIF second; extract on PUT, persist as dead
+   props, invalidate on size+mtime change. Defer until
+   capture-date ordering is actually wanted (current iOS
+   fall-back to modification date is correct behavior).
+
 ## 10. Effort sketch
 
 - `search.c` (~600-800 lines incl. evaluator + walk + sort):

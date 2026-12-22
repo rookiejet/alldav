@@ -106,6 +106,11 @@ list (gate exclusions included, since they are also targets).
   scheduling; Nextcloud `files/{user}` binds strictly to the
   authenticated principal and public links resolve the grant
   owner's delegate. Design record: `docs/per-user-root-design.md`.
+  HTTP coverage: nc-matrix section 14 (2026-12-22) runs both
+  adapters in per-user mode with two users (standalone basic
+  stub; production daemon via minted app passwords), asserting
+  delegate isolation, strict files/{user} binding, and arbiter
+  SEARCH scoping.
   Remaining: cross-user shares/shared folders (v1 non-goal).
 
 ## Upkeep promised by the design but not yet written
@@ -347,6 +352,22 @@ list (gate exclusions included, since they are also targets).
   universal engine, C ABI plus Python/C++ frontends, beta at
   0.x) stays the candidate cross-language engine if the pilot
   pays off; revisit yearly. Not scheduled.
+- **Property/HTTP follow-ups after the 2026-12-22 review**
+  (SEARCH `ab815ce`, per-user roots `ab8ef47`): the state model
+  still runs shared-root only (`per_user_files = no` in the
+  fixture) and does not model SEARCH, REPORT, or per-user
+  delegate selection. Next increments, in order: (1) a SEARCH
+  property against the model tree (drawn WHERE/ORDER BY/LIMIT
+  over a drawn tree, row set + ordering + pagination headers
+  asserted) - the evaluator's null/type rules and pagination
+  arithmetic are the highest-risk untested-by-model surface;
+  (2) a per-user state-model variant (two principals, delegate
+  isolation + strict files/{user} binding as gcross checks);
+  (3) C-level path-normalization round-trips (above). Known
+  gate flake: nc-matrix occasionally dies with
+  ConnectionResetError under load (3 green reruns after the
+  2026-12-22 failure); consider a one-retry on connection reset
+  in the matrix harness if it recurs.
 
 ## Deployment and Phase 6 (individually gated)
 

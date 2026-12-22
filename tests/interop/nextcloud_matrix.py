@@ -49,6 +49,10 @@ desktop/Android clients use:
      range + orderby + limit) with oc:/nc: props in the 200
      propstat, nc:upload_time rendering, header pagination
      true->false, empty-result 207, cross-user scope refused.
+ 14. Per-user files mode (the production default): a second
+     adapter run per binary with per_user_files on, two basic-auth
+     users, asserting delegate isolation over HTTP, strict
+     files/{user} binding, and arbiter SEARCH scoping.
 
 Run: python3 tests/interop/nextcloud_matrix.py
 Requires: build/alldavd-standalone and build/alldavd-h2o.
@@ -79,10 +83,15 @@ def check(cond, msg):
         FAILS.append(msg)
 
 
-def req(port, method, path, body=None, headers=None, timeout=15):
+def req(port, method, path, body=None, headers=None, timeout=15, auth=None):
     conn = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+    hdrs = dict(headers or {})
+    if auth:
+        import base64 as _b64
+        hdrs["Authorization"] = "Basic " + _b64.b64encode(
+            auth.encode()).decode()
     try:
-        conn.request(method, path, body=body, headers=headers or {})
+        conn.request(method, path, body=body, headers=hdrs)
         resp = conn.getresponse()
         data = resp.read()
         hdrs = {k.lower(): v for k, v in resp.getheaders()}
@@ -1142,6 +1151,132 @@ def run_adapter(label, binary, port, workdir):
             proc.kill()
 
 
+def run_per_user_adapter(label, binary, port, workdir, bindir="build"):
+    """Section 14: per-user files mode (the production default)
+    over real HTTP on each adapter. Two basic-auth users; plain
+    files requests land in identity-selected delegates, the
+    Nextcloud files/{user} route binds strictly to the principal,
+    and arbiter SEARCH scopes to the caller's tree only."""
+    root = os.path.join(workdir, label + "-pu-root")
+    files_root = os.path.join(workdir, label + "-pu-files")
+    links_dir = os.path.join(workdir, label + "-pu-links")
+    ap_dir = os.path.join(workdir, label + "-pu-app_password")
+    os.makedirs(root)
+    os.makedirs(files_root)
+    os.makedirs(links_dir)
+    p = f"{label}: nc-peruser"
+    # Credentials for the h2o (config-driven daemon) run: real
+    # app-password rows minted with alldav-admin, since the daemon
+    # has no basic-auth backend. The standalone run uses its
+    # ALLDAV_BASIC_AUTH_PASSWORD stub instead (see env below).
+    admin_bin = os.path.join(ROOT, bindir, "alldav-admin") \
+        if os.path.exists(os.path.join(ROOT, bindir, "alldav-admin")) else None
+    creds = {}
+    if label != "standalone":
+        for u in ("alice", "bob"):
+            out = subprocess.run(
+                [admin_bin, "--store-dir", ap_dir,
+                 "app-password", "add", u, "matrix-peruser"],
+                capture_output=True, text=True)
+            pw = None
+            for line in out.stdout.splitlines():
+                if line.startswith("app-password: "):
+                    pw = line.split(": ", 1)[1].strip()
+            check(pw is not None,
+                  f"{p} minted app password for {u} (rc={out.returncode})")
+            creds[u] = f"{u}:{pw}"
+    if label == "standalone":
+        argv = [binary, root, str(port)]
+        env = dict(os.environ, ALLDAV_NEXTCLOUD="1", ALLDAV_UIDS="alice,bob",
+                   ALLDAV_BASIC_PASS="pw-shared",
+                   ALLDAV_PER_USER_FILES="1",
+                   ALLDAV_FILES_ROOT=files_root,
+                   ALLDAV_NC_PUBLIC_LINKS_DIR=links_dir,
+                   ALLDAV_NC_APP_PASSWORDS_DIR=ap_dir,
+                   ALLDAV_NC_USER="alice")
+    else:
+        cfg = os.path.join(workdir, label + "-pu.ini")
+        with open(cfg, "w") as f:
+            f.write(
+                "[server]\n"
+                f"host = 127.0.0.1\nport = {port}\nworkers = 1\n"
+                f"[storage]\nroot = {root}\nfiles_root = {files_root}\n"
+                "[dav]\nmount = /\n"
+                "[nextcloud]\nenabled = yes\nuser = alice\n"
+                f"public_links_dir = {links_dir}\n"
+                "[auth_app_password]\n"
+                "enabled = yes\n"
+                f"store_dir = {ap_dir}\n"
+                "[log]\nlevel = error\n"
+            )
+        argv = [binary, cfg]
+        env = dict(os.environ)
+    logpath = os.path.join(workdir, label + "-pu.log")
+    with open(logpath, "wb") as log:
+        proc = subprocess.Popen(
+            argv, stdout=log, stderr=subprocess.STDOUT,
+            stdin=subprocess.DEVNULL, start_new_session=True, env=env,
+        )
+    try:
+        wait_port(port, proc)
+        A = "alice:pw-shared" if label == "standalone" else creds["alice"]
+        B = "bob:pw-shared" if label == "standalone" else creds["bob"]
+        # plain-files delegate isolation: alice's PUT lands under
+        # files_root/alice, bob sees nothing at the same path
+        st, _, _ = req(port, "PUT", "/notes.txt", b"alice-bytes", auth=A)
+        check(st in (201, 204), f"{p} alice PUT plain -> 201/204 (got {st})")
+        check(os.path.isfile(os.path.join(files_root, "alice", "notes.txt")),
+              f"{p} alice delegate holds notes.txt")
+        st, _, body = req(port, "GET", "/notes.txt", auth=B)
+        check(st == 404, f"{p} bob GET same path -> 404 (got {st})")
+        st, _, _ = req(port, "PUT", "/notes.txt", b"bob-bytes", auth=B)
+        check(st in (201, 204), f"{p} bob PUT plain -> 201/204 (got {st})")
+        st, _, body = req(port, "GET", "/notes.txt", auth=A)
+        check(body == b"alice-bytes", f"{p} alice bytes intact after bob PUT")
+        # unauthenticated plain request refused (delegate needs identity)
+        st, _, _ = req(port, "GET", "/notes.txt")
+        check(st in (401, 403), f"{p} anon plain GET refused (got {st})")
+        # Nextcloud files/{user} strict binding
+        st, _, _ = req(port, "PUT", f"{NC}/files/alice/nc.txt", b"nc-alice",
+                       auth=A)
+        check(st in (201, 204), f"{p} NC alice PUT -> 201/204 (got {st})")
+        st, _, body = req(port, "GET", f"{NC}/files/alice/nc.txt", auth=A)
+        check(body == b"nc-alice", f"{p} NC alice GET round-trips")
+        st, _, body = req(port, "GET", f"{NC}/files/alice/nc.txt", auth=B)
+        check(st in (400, 403, 404) and b"nc-alice" not in body,
+              f"{p} NC cross-user GET refused without bytes (got {st})")
+        st, _, _ = req(port, "PUT", f"{NC}/files/alice/evil.txt", b"x", auth=B)
+        check(st in (400, 403, 404, 409),
+              f"{p} NC cross-user PUT refused (got {st})")
+        check(not os.path.exists(os.path.join(files_root, "alice", "evil.txt")),
+              f"{p} NC cross-user PUT wrote nothing")
+        # arbiter SEARCH: alice scope finds her delegate rows under
+        # file URLs; bob scope as alice finds nothing
+        q = (f'<?xml version="1.0"?>'
+             f'<D:searchrequest xmlns:D="DAV:" xmlns:nc="http://nextcloud.org/ns">'
+             f'<D:basicsearch>'
+             f'<D:select><D:prop><D:displayname/><nc:upload_time/></D:prop></D:select>'
+             f'<D:from><D:scope><D:href>{NC}/files/alice</D:href>'
+             f'<D:depth>infinity</D:depth></D:scope></D:from>'
+             f'</D:basicsearch></D:searchrequest>').encode()
+        st, _, body = req(port, "SEARCH", NC, q,
+                          {"Content-Type": "application/xml"}, auth=A)
+        text = body.decode("utf-8", "replace")
+        check(st == 207 and f"{NC}/files/alice/nc.txt" in text,
+              f"{p} arbiter SEARCH alice rows (got {st})")
+        bob_q = q.replace(b"/files/alice", b"/files/bob")
+        st, _, body = req(port, "SEARCH", NC, bob_q,
+                          {"Content-Type": "application/xml"}, auth=A)
+        check(st in (400, 404) and b"notes.txt" not in body,
+              f"{p} arbiter SEARCH cross-user scope refused (got {st})")
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
 def main():
     # Gate runs use the build-clang tree (see gate.sh); manual dev
     # setups keep the plain build/ tree.
@@ -1163,6 +1298,9 @@ def main():
     try:
         run_adapter("standalone", standalone, PORTS["standalone"], workdir)
         run_adapter("h2o", h2o_bin, PORTS["h2o"], workdir)
+        run_per_user_adapter("standalone", standalone, PORTS["standalone"] + 10,
+                             workdir, bindir)
+        run_per_user_adapter("h2o", h2o_bin, PORTS["h2o"] + 10, workdir, bindir)
     finally:
         if FAILS:
             print(f"workdir kept for inspection: {workdir}", file=sys.stderr)
