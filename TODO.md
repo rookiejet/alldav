@@ -129,6 +129,29 @@ list (gate exclusions included, since they are also targets).
 
 ## Gate and CI debt (docs/gates.md exclusions, as targets)
 
+- **Nextcloud client-compatibility oracle and captures.** The
+  handwritten `nc-matrix` requests repeatedly missed real client
+  grammar and response expectations: XML comments in iOS SEARCH
+  bodies (`1c8e43c`), mount-relative SEARCH scope hrefs
+  (`79b43c9`), and missing `nc:has-preview` in the 200 propstat
+  (`a6416dc`). Design draft: `docs/client-compat.md`. Sequencing:
+  (1) boot a pinned stock Nextcloud 33.x oracle with a
+  deterministic seed and capture discovery/capabilities plus one
+  SEARCH scenario; (2) build the normalized differential runner
+  (status/headers, parsed bodies, propstat placement, OCS key/type
+  sets, final state) with classified expected diffs --
+  `implement`, `omit-with-fallback`, `normalize`, `stock-drift`,
+  or `harness-error`; (3) generate the capabilities inventory and
+  eliminate or track every `absent-fallback-unknown` branch used
+  by pinned clients; (4) freeze sanitized real-client fixtures
+  (desktop sync first, then iOS files/media/manual search) with
+  replay bindings for server-generated values; only then
+  (5) promote stable scenarios into `nc-matrix`, seed the fuzz
+  corpus with permissiveness-exposing bodies, and decide the
+  gate/dependency policy for promoting
+  `tests/interop/nextcloudcmd_smoke.sh` from manual smoke to a
+  gate stage. Do not add a gate stage until its runner and
+  expected-diff rules are stable.
 - ~~**Run `--extended` on a schedule.**~~ **done 2026-12-15**:
   `.github/workflows/gate-nightly.yml` runs `gate.sh --extended
   --only litmus,tester` nightly (lockbomb + largefile regression

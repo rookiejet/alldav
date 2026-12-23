@@ -1,0 +1,448 @@
+# Client compatibility: stock oracle, captures, and capabilities contract
+
+Status: draft (2026-12-23). Not implemented. Target: replace
+feature-by-feature discovery from production client reports with
+a repeatable compatibility pipeline.
+
+The immediate evidence is the December 2026 iOS SEARCH sequence:
+
+- `1c8e43c`: the real iOS request body contained XML comments; our
+  strict parser rejected otherwise valid client input.
+- `79b43c9`: iOS used a mount-relative SEARCH scope href; our
+  parser required the full mounted form.
+- `a6416dc`: `nc:has-preview` was absent from the 200 propstat,
+  leaving the media search loop without its termination signal.
+
+The existing `nc-matrix` SEARCH fixture now covers the third
+contract, but it is still a hand-written approximation of a client
+request. For example, its body omits the comments and uses the
+full `/remote.php/dav/files/{user}` scope form. This draft turns
+those one-off discoveries into a corpus driven by the server
+contract clients actually target and by requests real clients
+actually send.
+
+## 1. Principles
+
+1. **Stock Nextcloud is the protocol oracle.** Clients are written
+   against stock-server behavior, including its permissive parser
+   choices and response shapes. A pinned stock server provides
+   ground truth without inferring intent from client source alone.
+2. **Real-client captures are the request oracle.** A capture
+   records the method, URL, headers, body, sequencing, and client
+   state transitions that a handwritten fixture may miss.
+3. **Compatibility is not byte equality.** AllDAV deliberately
+   omits capabilities and endpoints it does not implement. The
+   goal is that every omitted feature follows a tested client
+   fallback, and every implemented feature matches the observable
+   contract that clients consume.
+4. **Unknown diffs are classified, not silently normalized away.**
+   A diff becomes one of: implement, intentional omission with a
+   tested fallback, test-harness normalization, or stock-version
+   drift. Unclassified diffs block promotion of a corpus section
+   into the blocking gate.
+5. **Promotion is earned by stability.** New oracle coverage starts
+   non-blocking, produces a reviewed worklist, and moves into
+   `nc-matrix`, the fuzz corpus, or a new gate stage only after
+   its normalization and expected-diff rules are stable.
+
+## 2. Current coverage and gaps
+
+Existing assets:
+
+- `tests/interop/nextcloud_matrix.py` covers the hand-modeled
+  Nextcloud contract on both adapters, including discovery,
+  capabilities, file operations, chunking, comments, trashbin,
+  versions, public links, login flow, DASL SEARCH, and per-user
+  mode.
+- `tests/interop/nextcloudcmd_smoke.sh` runs the stock desktop
+  client against both adapters, but only as a manual smoke script:
+  upload, download, and idempotent resync. It is not currently a
+  gate stage.
+- Header/pagination behavior for SEARCH is asserted in
+  `nc-matrix`, including `nc:has-preview` in the first propstat.
+- DESIGN Sec. 14 already calls for recorded client flows on pinned
+  client versions; this draft supplies the capture and replay
+  mechanism that the current hand-written matrix does not.
+
+Gaps this design addresses:
+
+- Request bodies and header sets are authored from our current
+  understanding, so unknown client grammar is discovered only in
+  production.
+- Response assertions are point checks. They do not systematically
+  compare propstat placement, emitted header sets, OCS envelope
+  keys, status/error shapes, or capability trees against stock.
+- The minimal capabilities document is intentional, but its
+  fallback consequences are not represented as an enumerable
+  contract. A missing capability is safe only if the client's
+  fallback has been exercised.
+- The desktop smoke test proves sync outcomes, not the wire shapes
+  that led to them.
+- Parser permissiveness bugs are fixed case by case instead of
+  becoming seeded fuzz corpus entries.
+
+## 3. Pipeline overview
+
+```text
+pinned clients + seeded accounts/files
+              |
+              v
+     stock Nextcloud server
+        |              |
+        |              +--> sanitized request captures
+        v
+ normalized oracle responses
+        |
+        +--> differential runner ----> classified diff report
+                     ^                         |
+                     |                         v
+              alldav adapters       implement / omit-with-fallback
+                     |                         |
+                     +--------- replay fixtures +
+                               nc-matrix promotions
+```
+
+The live desktop client should also run directly against alldav
+through the existing smoke script. That remains an end-to-end
+client test; it does not replace capture/replay, because live
+clients introduce version, timing, and local-state variability
+that the gate should not have to absorb.
+
+## 4. Stock-server oracle
+
+### 4.1 Version and installation pin
+
+- Pin one stock Nextcloud release line and server image/package
+  digest. AllDAV advertises protocol version `33.0.0`
+  (`DAV_NC_PROTOCOL_VERSION`), so the first oracle pin should be
+  the corresponding stock 33.x release unless a deliberate
+  target-version change is recorded.
+- Seed the oracle deterministically: fixed users, app passwords or
+  test credentials, directory tree, file bytes, timestamps where
+  the client contract permits setting them, favorites/shares/
+  comments where relevant, and capability configuration.
+- Record server configuration that affects wire behavior: enabled
+  apps, sharing/public-links settings, preview settings, overwrite
+  behavior, and relevant `config.php` values. Oracle results are
+  meaningful only beside that fixture manifest.
+- Treat a stock upgrade as a test-data change: regenerate the
+  expected corpus, review the diff, and update the pin in the same
+  change that records it. Do not float on `latest`.
+
+### 4.2 Corpus ownership
+
+The oracle corpus is not one monolithic recorded session. Split it
+by contract area so failures and expected diffs stay reviewable:
+
+- discovery and capabilities (`/status.php`, OCS capabilities,
+  user documents, well-known routes);
+- authentication and session-adjacent endpoints actually used by
+  pinned clients;
+- files PROPFIND/GET/PUT/DELETE/MOVE/COPY and conditional headers;
+- chunking and bulk upload;
+- trashbin, versions, favorites/filter-files, comments;
+- sharing/public links at the level alldav intends to support;
+- DASL SEARCH, including pagination and propstat placement;
+- unified search providers and search results;
+- previews/avatars and other `/index.php/core/*` requests issued
+  by pinned clients;
+- error shapes for missing objects, forbidden writes, bad ranges,
+  malformed XML, unsupported methods, and disabled features.
+
+Each corpus entry names its client, client version, prerequisites,
+seed state, request sequence, and normalization profile.
+
+## 5. Real-client captures
+
+### 5.1 Capture method
+
+Capture on loopback against the seeded stock server through a
+logging reverse proxy or equivalent test harness. Prefer direct
+HTTP capture fixtures over TLS interception: the seeds and
+credentials are synthetic, so credentials can be used over a
+loopback-only test listener and then removed from stored fixtures.
+
+Capture sessions should include the stateful sequences clients
+actually perform, not isolated representative requests where
+sequencing matters:
+
+- first connection, discovery, capabilities fetch, identity fetch,
+  initial PROPFIND, and login/app-password adoption;
+- desktop sync up/down, conflict handling, chunked upload/download,
+  and resume behavior supported by the pinned client;
+- iOS/Android login, files listing, media search and pagination,
+  manual/unified search, preview/avatar requests, upload, and
+  background retry shapes that can be reproduced deterministically;
+- browser/Web UI flows for endpoints that differ from API clients,
+  especially preview URL spelling and sharing flows.
+
+Device and emulator automation is not the gate mechanism. Capture
+manually or semi-manually once per pinned client version, review
+and sanitize the result, freeze it as a fixture, and replay it in
+CI/local gates. Recapture on client major-version changes or when
+the differential runner shows the fixture no longer represents
+the pinned client.
+
+### 5.2 Fixture format
+
+Store captures as data, not executable client code. A fixture
+should contain:
+
+- fixture metadata: client name/version, stock version, seed
+  identifier, capture date, scenario name;
+- ordered requests: method, path/query, selected headers, body
+  bytes or body-store reference;
+- prerequisite mutations performed through the harness rather
+  than by the captured client, when needed to establish state;
+- expected normalized response or a reference to the oracle-run
+  expectation;
+- variable bindings for values learned during replay, such as
+  ETags, file IDs, upload-session IDs, and pagination tokens.
+
+Secrets, bearer/app credentials, cookies, CSRF tokens, real paths,
+and personal data must be redacted or replaced with deterministic
+test values before commit. Binary bodies should be referenced as
+fixture files rather than embedded in a Python source file where
+that improves reviewability.
+
+### 5.3 Replay model
+
+Replay in two modes:
+
+1. **AllDAV replay:** send captured requests to each alldav adapter
+   and compare normalized responses and final store state with the
+   oracle expectation.
+2. **Live-client smoke:** run `nextcloudcmd` directly against
+   alldav for sync outcome coverage. Promote this script to a gate
+   stage only under an explicit availability policy (Sec. 10).
+
+Some requests cannot be replayed literally because they depend on
+previous response values. The harness should support declared
+bindings and substitutions instead of ad-hoc string edits in
+individual tests. Where a client branches on an omitted capability
+or endpoint, replay must continue through the fallback exactly as
+the client would; a captured 404 followed by a successful fallback
+is a valid compatibility scenario and should be asserted as such.
+
+## 6. Differential runner and normalization
+
+### 6.1 Comparison layers
+
+Compare, in order:
+
+1. HTTP status and status class.
+2. Presence and values of contract headers (ETag, file ID and
+   checksum headers, pagination headers, `Allow`, `WWW-Authenticate`,
+   content type/range metadata, WebDAV capability headers where
+   applicable).
+3. Parsed body structure, not raw bytes where formatting is not a
+   contract.
+4. XML propstat placement: for each response resource, which
+   requested properties are in the 200 propstat, which are in 404,
+   and whether the first propstat contains the properties the
+   client parser reads.
+5. OCS JSON/XML key sets, value types, and envelope status fields.
+6. Final observable state: file bytes, tree membership, relevant
+   headers/metadata, trash/version/comment/share state, and
+   idempotence on repeated operations.
+
+### 6.2 Normalization profile
+
+Normalization is explicit per scenario and should be as narrow as
+possible:
+
+- replace server-generated IDs, ETags, timestamps, upload-session
+  IDs, tokens, and capability-document instance values with stable
+  placeholders;
+- canonicalize XML prefixes, attribute order, and insignificant
+  whitespace while preserving element/propstat structure;
+- parse JSON and compare typed values; optionallly canonicalize
+  object ordering without hiding missing-key differences;
+- sort collections only where the protocol provides no ordering
+  guarantee; preserve order for SEARCH, comments, trash, versions,
+  and other ordered contracts because clients observe it;
+- normalize host/port/base-URL differences and URL encoding where
+  equivalent;
+- suppress volatile headers only by name and scenario, never by a
+  global wildcard;
+- compare binary download bodies byte-for-byte unless the scenario
+  explicitly covers generation (for example previews), in which
+  case compare format, dimensions, status, and bounded perceptual
+  or fixture-specific properties rather than encoder bytes.
+
+Every normalization rule should name why the value is volatile.
+A normalization that hides a missing prop, header, key, or status
+difference is a bug in the harness, not a compatibility decision.
+
+### 6.3 Differential report
+
+The runner emits a classified report grouped by scenario and diff
+kind:
+
+- status mismatch;
+- missing or extra header;
+- missing or extra body key/prop;
+- propstat placement mismatch;
+- value/type mismatch;
+- ordering mismatch;
+- final-state mismatch;
+- harness/oracle instability.
+
+Each diff receives a disposition before the scenario can be
+promoted:
+
+| Disposition | Meaning |
+|---|---|
+| `implement` | AllDAV should match stock for this contract. |
+| `omit-with-fallback` | AllDAV intentionally omits the stock feature; the report links the exercised client fallback and the gating TODO/design. |
+| `normalize` | Volatile value or representation, covered by a narrow normalization rule. |
+| `stock-drift` | Expected difference caused by a stock/client version change; update the pin/corpus deliberately. |
+| `harness-error` | Capture/replay does not establish equivalent state. |
+
+Expected diffs are stored as reviewed data with a reason. They are
+not a growing blanket allowlist: an expected-diff entry must be
+scenario-scoped and must shrink when the corresponding feature is
+implemented.
+
+## 7. Capabilities contract
+
+AllDAV's minimal capabilities strategy remains sound: advertise
+only what is implemented so clients use documented fallbacks.
+The differential corpus turns that strategy into an explicit
+contract inventory.
+
+For every stock capability key or block that pinned clients read,
+record one of:
+
+- `supported`: alldav emits the same key/type/value semantics and
+  the endpoint behavior is covered;
+- `absent-fallback-tested`: alldav omits the key and a captured
+  client flow proves the fallback works;
+- `absent-fallback-unknown`: alldav omits the key but no pinned
+  client flow has proven the result -- this is a compatibility
+  risk and a TODO item;
+- `present-but-different`: alldav emits a key with different
+  semantics; this requires the same scrutiny as a missing
+  endpoint because clients may branch into code paths we have not
+  implemented behind the flag.
+
+Known inventory starting points:
+
+- `dav.chunking` and `dav.bulkupload`: supported.
+- `dav.search_supports_upload_time`: true and backed by
+  `nc:upload_time`.
+- `dav.search_supports_creation_time`: false until creation-date
+  backing lands; client fallback must remain covered.
+- `files.versioning`: advertised true with the versions surface;
+  verify stock/client responses beyond the current matrix checks.
+- `files_sharing.public`: emitted only when public links are
+  configured; verify anonymous and authenticated shapes.
+- Absent stock blocks (for example app/provider-specific
+  capabilities) are not automatically defects. They enter the
+  inventory only when a pinned client reads them or the
+  capabilities diff shows a branch-relevant omission.
+
+The capabilities diff is generated from the oracle, but the
+inventory is curated: a key being absent from stock's document is
+not a task, and a key being present in stock's document is not
+automatically an implementation task. Client branch behavior is
+the deciding evidence.
+
+## 8. Promoting coverage into the gate
+
+Promotion proceeds in three steps:
+
+1. **Capture/replay corpus:** real-client requests run against
+   alldav in a non-blocking or reporting mode. Failures produce
+   classified diffs and TODO/design links.
+2. **Matrix promotion:** stable, deterministic scenarios move into
+   `tests/interop/nextcloud_matrix.py` as explicit assertions,
+   using captured bodies and the observed response contract. The
+   hand-written SEARCH body should be replaced or supplemented by
+   the verbatim iOS media and fallback bodies once captured.
+3. **Parser hardening:** request bodies that exposed permissiveness
+   requirements (comments, alternate href forms, header spellings,
+   pagination variants) enter the tracked fuzz corpus for the XML
+   and SEARCH-adjacent harnesses, with mutations in the existing
+   fuzz stages. Differential fixtures find contract gaps; fuzz
+   seeds guard the parser class that produced two of the three
+   SEARCH fixes.
+
+The desktop smoke script should become a gate stage when its
+external-client dependency is priced and pinned like the tester
+venv: record the required `nextcloudcmd` version/source, decide
+whether absence is a loud SKIP or a failure, and include upload,
+download, conflict, and idempotence checks in the stage contract.
+Until then, keep it as a manual release/compatibility check and
+use its captured wire flows in replay coverage.
+
+No new gate stage is created by this draft alone. A stage name,
+dependency policy, and `docs/gates.md` entry are added only when
+the corresponding runner is implemented.
+
+## 9. Versioning and maintenance
+
+- Pin the stock server release/digest, desktop client version,
+  mobile client versions, and capture fixture generation together.
+  A fixture without versions is not reproducible evidence.
+- Review the corpus on client major-version bumps. If recapture is
+  not immediately possible, mark affected fixtures stale in the
+  compatibility inventory rather than letting them imply current
+  coverage.
+- Oracle upgrades produce a diff review, not silent expectation
+  rewrites. Expected-diff entries introduced by an upgrade need a
+  disposition under Sec. 6.3.
+- Client-specific quirks belong in scenario metadata, not in
+  production code comments that outlive the evidence. Production
+  fixes should cite the protocol/client behavior in code as they
+  do today; the corpus retains the full proof.
+- Keep captures synthetic. Never commit credentials or real user
+  data from a production incident; reproduce the incident shape
+  with seeded fixtures first.
+
+## 10. Open decisions
+
+1. **Oracle hosting in automation:** local container/podman,
+   FreeBSD jail/package install, or CI service? Decide from the
+   first harness prototype; the corpus format must not depend on
+   the answer.
+2. **Live desktop-client gate policy:** required, loud-SKIP, or
+   manual-only? This is a dependency and runtime decision for
+   `nextcloudcmd_smoke.sh` promotion.
+3. **Capture tooling:** logging reverse proxy, client debug logs,
+   or a small purpose-built capture runner? Prefer the option
+   that records bodies and headers losslessly without requiring
+   TLS interception on synthetic loopback fixtures.
+4. **Mobile capture cadence:** manual recapture on major client
+   releases is the draft assumption. Revisit only if a shallow
+   automated mobile-client harness proves reliable.
+5. **First promotion target:** discovery/capabilities and DASL
+   SEARCH are the recommended first sections because they contain
+   the demonstrated failures and enumerate the fallback contract.
+
+## 11. Sequencing
+
+1. **Oracle prototype:** boot pinned stock 33.x with the seeded
+   fixture manifest; capture discovery/capabilities and one
+   SEARCH scenario from the relevant client bodies.
+2. **Differential runner:** normalization profiles, propstat-
+   placement comparison, and classified diff reports.
+3. **Capabilities inventory:** generate the stock-vs-alldav diff;
+   mark each branch-relevant key supported, absent-fallback-tested,
+   or absent-fallback-unknown.
+4. **Client captures:** desktop sync flow first (scriptable),
+   then iOS files/media/manual-search flows; freeze sanitized
+   fixtures and replay bindings.
+5. **Promotions:** replace hand-written SEARCH bodies with captured
+   ones; add discovered parser-permissiveness bodies to fuzz seeds;
+   decide and implement the `nextcloudcmd` gate-stage policy.
+6. **Expand by contract area:** unified search providers,
+   previews/avatars, sharing/public-link variants, error shapes,
+   and client-version bumps enter through the same diff workflow
+   instead of production bug reports.
+
+Exit criteria for the tranche: every known production-discovered
+Nextcloud contract gap is either covered by a replay fixture or
+listed as an intentional omission with a tested fallback, and no
+capability branch used by a pinned client remains
+`absent-fallback-unknown` without a tracked follow-up.
