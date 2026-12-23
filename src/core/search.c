@@ -1056,10 +1056,15 @@ dav_err_t dav_search_handle_ex(dav_store_t *store, const dav_request_t *req, dav
                     size_t ml = strlen(nc_scope_mount);
                     while (ml > 0 && nc_scope_mount[ml - 1] == '/')
                         ml--;
+                    /* Accept the mount-relative form too: iOS
+                     * (NextcloudKit searchAsync) scopes with
+                     * "/files/{user}" and no mount prefix - its
+                     * request URL already carries the mount. The
+                     * user binding below is identical either way. */
                     const char *restp = NULL;
                     if (ml > 0 && strncmp(tmp, nc_scope_mount, ml) == 0 && tmp[ml] == '/')
                         restp = tmp + ml;
-                    else if (ml == 0 && tmp[0] == '/')
+                    else if ((ml == 0 && tmp[0] == '/') || strncmp(tmp, "/files/", 7) == 0)
                         restp = tmp;
                     if (!restp || strncmp(restp, "/files/", 7) != 0) {
                         bad = true;

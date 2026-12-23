@@ -429,6 +429,42 @@ int main(void) {
                 CHECK(resp.status == 400);
                 dav_response_free(&resp);
             }
+            /* mount-relative scope form (the iOS shape:
+             * NextcloudKit scopes with /files/{user} and no mount
+             * prefix because the request URL carries it), with
+             * XML comments in the body as iOS emits them */
+            snprintf(ncq, sizeof(ncq),
+                     "<?xml version=\"1.0\"?>\n"
+                     "<d:searchrequest xmlns:d=\"DAV:\" xmlns:nc=\"http://nextcloud.org/ns\">\n"
+                     "<d:basicsearch>\n"
+                     "<!-- ============ SELECT ============ -->\n"
+                     "<d:select><d:prop><d:displayname/><nc:upload_time/></d:prop></d:select>\n"
+                     "<d:from><d:scope><d:href>/files/alice</d:href>"
+                     "<d:depth>infinity</d:depth></d:scope></d:from>\n"
+                     "<!-- ============ WHERE ============ -->\n"
+                     "<d:where><d:like><d:prop><d:getcontenttype/></d:prop>"
+                     "<d:literal>image/%%</d:literal></d:like></d:where>\n"
+                     "</d:basicsearch></d:searchrequest>");
+            /* seed a probe image for the assertions below (the
+             * later media block seeds its own under /alice/media) */
+            CHECK(nc_req("PUT", "/remote.php/dav/files/alice/probe.jpg", "img", NULL, 0, &resp) ==
+                  DAV_OK);
+            CHECK(resp.status == 201);
+            dav_response_free(&resp);
+            CHECK(nc_req("SEARCH", "/remote.php/dav", ncq, NULL, 0, &resp) == DAV_OK);
+            CHECK(resp.status == 207);
+            CHECK(contains(&resp, "probe.jpg"));
+            dav_response_free(&resp);
+            /* mount-relative cross-user scope still refused */
+            snprintf(ncq, sizeof(ncq), ncq_tmpl, "/files/bob");
+            CHECK(nc_req("SEARCH", "/remote.php/dav", ncq, NULL, 0, &resp) == DAV_OK);
+            CHECK(resp.status == 400);
+            CHECK(!contains(&resp, "probe.jpg"));
+            dav_response_free(&resp);
+            CHECK(nc_req("DELETE", "/remote.php/dav/files/alice/probe.jpg", NULL, NULL, 0, &resp) ==
+                  DAV_OK);
+            CHECK(resp.status == 204);
+            dav_response_free(&resp);
             /* scope outside the NC mount entirely */
             snprintf(ncq, sizeof(ncq), ncq_tmpl, "/other/files/alice");
             CHECK(nc_req("SEARCH", "/remote.php/dav", ncq, NULL, 0, &resp) == DAV_OK);
