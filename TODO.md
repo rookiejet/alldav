@@ -526,6 +526,37 @@ list (gate exclusions included, since they are also targets).
   endpoints, client discovery, trashbin, versions, public
   links (incl. password-protected links and public
   chunking/bulk uploads), and webcal subscriptions.
+- **Nextcloud unified-search providers.** The iOS global/manual
+  search fetches `GET /ocs/v2.php/search/providers` first
+  (NextcloudKit `unifiedSearchProviders`); we 404 it, and the app
+  shows a generic "The file or folder could not be found" banner
+  over otherwise-working DASL results (observed in the iOS
+  client log on redstar 2026-12-23, twice per manual search).
+  Tasks: (1) answer the providers list with the one provider we
+  can honestly back: `files` (`id`, `appId: files`, `name`,
+  `order`, `triggers: [files]`, filters builtin-term; OCS v2
+  envelope, authenticated, same gate as capabilities);
+  (2) implement `GET .../search/providers/files/search?term=&limit=&cursor=`
+  backed by a filename search over the caller's tree (substring
+  match, reuse the SEARCH walk with a `displayname like` WHERE),
+  returning unified-search entries (`{title, subline, icon,
+  link, resourceUrl...}` shape per NKSearchResult) with cursor
+  pagination. Until (2) lands, advertising the provider with an
+  empty-but-well-formed result set still removes the banner;
+  do not advertise providers we cannot answer for.
+- **Nextcloud previews/thumbnails.** `nc:has-preview` is
+  advertised true for image/video/audio files (2026-12-23,
+  `a6416dc`) so the iOS media search terminates, but the
+  preview endpoint itself is unimplemented: clients request
+  `GET /index.php/core/preview?fileId=...&x=...&y=...` and get
+  404, so media/Files grids show placeholder tiles (no
+  spinner, no data loss). Design draft in
+  `docs/thumbnails-design.md`: emit `oc:fileid` (same minted
+  value as `oc:id`), new authenticated `NC_ROUTE_PREVIEW`,
+  probe-gated JPEG/PNG/WebP/HEIF decode (libjpeg-turbo, libpng,
+  libwebp, libheif all present on both build hosts), cache
+  under `.alldav.d/previews/` keyed by content identity, video
+  posters deferred.
 - **Nextcloud public links** (DESIGN Sec. 10, shape revised
   2026-12-19): **shipped** - mutable per-user grant store
   (`[nextcloud] public_links_dir`, `0700` dir with per-user
