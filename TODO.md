@@ -547,30 +547,51 @@ list (gate exclusions included, since they are also targets).
 - **Full-text (content) search.** Today SEARCH matches store
   metadata and dead props only; there is no content index, so
   "find the document that mentions X" is unanswerable (filename/
-  type/date search works). Engine survey 2026-12-23: Recoll
-  (Xapian + extraction layer for 100+ formats) is in the FreeBSD
-  ports tree (`deskutils/recolld` 1.33.1, `databases/xapian-core`
-  2.1.0 dependency-light), as are ripgrep-all and individual
-  extractors; sqlite3 3.55 (FTS5 capable) is already in the dav
-  jail. Shapes considered: (a) operator-run Recoll sidecar
-  (`recollindex` scheduled per user tree into
-  `.alldav.d/search/`), daemon queries the Xapian DB read-only
-  (probe-gated libxapian link) or via `recollq` subprocess;
-  (b) own indexer over extracted text into SQLite FTS5
-  (public-domain, most DIY); (c) walk-and-grep per query --
-  rejected at production tree sizes. The gating decision is
-  license posture: Xapian/Recoll are GPL, so in-process linking
-  (a) makes the daemon GPL-covered on distribution, while the
-  subprocess form keeps a process boundary at some per-query
-  cost; FTS5 avoids the question. Text extractors are untrusted-
-  input parsers and get the thumbnails doc's helper-process
-  treatment (docs/thumbnails-design.md Sec. 5.1) whichever shape
-  is chosen. Query surface when it lands: DASL contains-style
-  match confined to the caller's tree + ranked excerpts on the
-  unified-search `files` provider. Recoll's port is heavy
-  (Qt5 + ~15 extractor tools: antiword, catdoc, poppler-utils,
-  pstotext, unrtf, ExifTool) -- acceptable for an operator
-  sidecar, not something to vendor.
+  type/date search works). The project is MIT (LICENSE), so the
+  engine must be permissive-licensed; GPL engines (Xapian,
+  Recoll, Sphinx/Manticore) are out for in-process linking and
+  only usable as separate operator-run processes. License-
+  compatible survey 2026-12-23 (licenses verified upstream;
+  package/toolchain availability is not a criterion -- needed
+  packages and toolchains can be installed or built):
+  - **SQLite FTS5 -- SELECTED 2026-12-23** (public domain;
+    amalgamation, no deps; sqlite3 3.55 already in the dav
+    jail and FTS5 verified live there). Embedded, BM25
+    ranking built in, per-user DB under `.alldav.d/search/`.
+    We own extraction + indexing; extractors are single-
+    purpose tools (poppler-utils for PDF text, antiword for
+    .doc, ffmpeg for media metadata) run under the
+    thumbnails doc's helper hardening
+    (docs/thumbnails-design.md Sec. 5.1). Once integrated,
+    revisit using SQLite for dead-props storage too (today:
+    `.alldav.props` sidecar JSON per directory, DESIGN Sec.
+    7): one embedded engine, transactional prop updates, and
+    free metadata queries -- but that is a storage-format
+    decision of its own, sequenced after the search DB proves
+    out in production.
+  - **Meilisearch** (MIT core + OpenLDAP-licensed LMDB
+    connector; enterprise features under BSL-1.1, not in the
+    OSS build) and **Quickwit** (Apache-2.0): separate server
+    processes queried over HTTP. Viable as operator sidecars,
+    but each is a second daemon + index store to
+    run/backup/secure -- heavy for a 10k-file tree. Process
+    boundary means even their licenses would not taint alldav.
+  - **Tantivy** (MIT, Rust library; the engine under Quickwit):
+    clean license, strong ranked search; embedding means a
+    Rust staticlib in the build (C FFI crate or prebuilt
+    artifact) -- real build complexity, weighed against FTS5's
+    zero-dependency amalgamation. Revisit only if FTS5 ranking
+    or tokenization limits bite in production.
+  - **Bleve** (Apache-2.0, Go library): clean license; Go
+    static linking drags a runtime and a second toolchain
+    into the build for no clear win over FTS5 at this scale.
+  - **Whoosh** (BSD, Python):
+    license-clean but a Python sidecar process for indexing/
+    query is the worst fit operationally of the list.
+  Query surface when it lands: DASL contains-style match
+  confined to the caller's tree + ranked excerpts on the
+  unified-search `files` provider. Walk-and-grep per query is
+  rejected at production tree sizes.
 - **Nextcloud previews/thumbnails.** `nc:has-preview` is
   advertised true for image/video/audio files (2026-12-23,
   `a6416dc`) so the iOS media search terminates, but the
@@ -584,9 +605,10 @@ list (gate exclusions included, since they are also targets).
   (`alldavd-preview`: rlimits, fd hygiene, no store/config/
   network access, parent-validated output; codecs never link
   into the daemon), probe-gated JPEG/PNG/WebP/HEIF (libjpeg-
-  turbo, libpng, libwebp, libheif all present on both build
-  hosts), cache under `.alldav.d/previews/` keyed by content
-  identity, video posters (ffmpeg inside the helper) deferred.
+  turbo, libpng, libwebp, libheif -- permissive/LGPL-licensed;
+  packages installed or built as needed), cache under
+  `.alldav.d/previews/` keyed by content identity, video
+  posters (ffmpeg inside the helper) deferred.
 - **Nextcloud public links** (DESIGN Sec. 10, shape revised
   2026-12-19): **shipped** - mutable per-user grant store
   (`[nextcloud] public_links_dir`, `0700` dir with per-user

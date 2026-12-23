@@ -134,24 +134,28 @@ tiles, same as today, no regression. (Alternative: narrow
 `has-preview` to decodable types once probes land; revisit when
 video lands, Sec. 7.)
 
-Available now, verified on the build hosts 2026-12-23:
+Candidate libraries (license is the criterion; packages and
+toolchains can be installed or built as needed -- presence on
+a given host at draft time is not a gate):
 
-| format | library | WSL host | redstar jail |
-|---|---|---|---|
-| JPEG | libjpeg-turbo (`turbojpeg.h`) | libturbojpeg.so | jpeg-turbo-3.2.1 pkg |
-| PNG | libpng | libpng16 | png-1.6.59 pkg |
-| WebP | libwebp/libwebpmux | present | webp-1.6.0 pkg |
-| HEIF/HEIC | libheif | libheif.so.1 | libheif-1.23.7 pkg |
-| GIF | hand-rolled first frame, or libgif | -- | -- |
+| format | library | license |
+|---|---|---|
+| JPEG | libjpeg-turbo (`turbojpeg.h`) | permissive (IJG/Zlib-style) |
+| PNG | libpng | permissive (zlib-style) |
+| WebP | libwebp/libwebpmux | BSD-3-Clause |
+| HEIF/HEIC | libheif | LGPL-2.1-or-later |
+| GIF | hand-rolled first frame, or libgif | -- |
 
-FreeBSD caveat (same as libical): the jail's ports headers/libs
-live under `/usr/local` with pkg-config outside the default
-search path; configure needs the include-suffix / absolute
-library path treatment libical got. Base-system OpenSSL rules
-do not apply to image libs. `ALLDAV_OPENSSL_BASE_ONLY` stays
-orthogonal.
+Note on HEIF: libheif is LGPL, fine to link (dynamic or
+static-with-relink-provisions); the codebase already links
+LGPL libical probe-gated. FreeBSD caveat (same as libical):
+ports headers/libs live under `/usr/local` with pkg-config
+outside the default search path; configure needs the
+include-suffix / absolute library path treatment libical got.
+Base-system OpenSSL rules do not apply to image libs.
+`ALLDAV_OPENSSL_BASE_ONLY` stays orthogonal.
 
-GIF: no lib on either host. Options: (a) hand-roll a minimal
+GIF: no permissive lib chosen yet. Options: (a) hand-roll a minimal
 GIF decoder (LZW; first frame only; ~300 lines, fuzzable),
 (b) skip GIF in v1 (animated GIFs are rare in photo libraries;
 they still open full-size from the Files tab). Recommend (b)
@@ -220,8 +224,7 @@ in the daemon's address space:
   spawns ffmpeg *inside* the helper (same rlimits applied to
   the grandchild), so the library-vs-subprocess question from
   Sec. 9 collapses: the decoder is always a child process,
-  just with one more level of nesting. ffmpeg presence in the
-  redstar jail still needs verifying (Sec. 9 Q4).
+  just with one more level of nesting.
 
 ## 6. Configuration
 
@@ -267,9 +270,9 @@ requests: ignore (full image), clients do not range previews.
 3. **WebP + HEIF** (probe-gated additions inside the helper;
    HEIF is what iOS photos commonly are).
 4. **Video posters**: ffmpeg first-frame extraction inside the
-   helper (Sec. 5.1) once images ship; ffmpeg presence in the
-   redstar jail still to verify. Until then video rows answer
-   404 (placeholder).
+   helper (Sec. 5.1) once images ship (ffmpeg is installable
+   from ports; presence at draft time is not a gate). Until
+   then video rows answer 404 (placeholder).
 5. **EXIF orientation** rides the Sec. 6.3 parser work in
    docs/search.md when it lands; until then sideways photos
    stay sideways (upstream-parity gap, cosmetic).
@@ -312,8 +315,8 @@ requests: ignore (full image), clients do not range previews.
    fileId-only? NK (the deployed client) uses fileId; `file=`
    is a one-line addition if desktop verification asks.
 4. Video: ffmpeg-inside-helper is the drafted shape (Sec. 5.1);
-   the open part is only whether ffmpeg exists/is installable
-   in the redstar jail. Images do not depend on it.
+   no open dependency question (ffmpeg can be installed or
+   built). Images do not depend on it.
 
 ## 10. Effort sketch
 
@@ -321,8 +324,8 @@ requests: ignore (full image), clients do not range previews.
   tests.
 - Phase 2 (helper + JPEG/PNG + cache + config): one focused session.
 - Phase 3 (WebP/HEIF): an hour each including probes.
-- Phase 4 (video): likely a session once ffmpeg presence in
-  the jail is confirmed (subprocess inside the helper, Sec. 5.1).
+- Phase 4 (video): likely a session (ffmpeg subprocess inside
+  the helper, Sec. 5.1).
 - Tests: unit fixtures generated in-test (tiny JPEGs via
   libjpeg encode or canned bytes), nc-matrix end-to-end on
   both adapters, one fuzz harness for the decode entry.
