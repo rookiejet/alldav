@@ -553,10 +553,13 @@ list (gate exclusions included, since they are also targets).
   spinner, no data loss). Design draft in
   `docs/thumbnails-design.md`: emit `oc:fileid` (same minted
   value as `oc:id`), new authenticated `NC_ROUTE_PREVIEW`,
-  probe-gated JPEG/PNG/WebP/HEIF decode (libjpeg-turbo, libpng,
-  libwebp, libheif all present on both build hosts), cache
-  under `.alldav.d/previews/` keyed by content identity, video
-  posters deferred.
+  decode isolated in a hardened helper process
+  (`alldavd-preview`: rlimits, fd hygiene, no store/config/
+  network access, parent-validated output; codecs never link
+  into the daemon), probe-gated JPEG/PNG/WebP/HEIF (libjpeg-
+  turbo, libpng, libwebp, libheif all present on both build
+  hosts), cache under `.alldav.d/previews/` keyed by content
+  identity, video posters (ffmpeg inside the helper) deferred.
 - **Nextcloud public links** (DESIGN Sec. 10, shape revised
   2026-12-19): **shipped** - mutable per-user grant store
   (`[nextcloud] public_links_dir`, `0700` dir with per-user

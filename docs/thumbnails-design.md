@@ -86,18 +86,21 @@ Pipeline per request (cache miss):
 1. Resolve `fileId` to a store path (Sec. 3); stat it.
 2. Open via `ops->open_read`; read up to a size cap
    (default 64 MiB -- phones shoot larger; cap is a config knob,
-   Sec. 6) into memory. Decoders in Sec. 5 work on memory
-   buffers; streaming decode is a later optimization.
-3. Sniff the real format from magic bytes, not the extension
-   or stored content type (clients lie; upstream does the same).
-4. Decode, apply EXIF orientation if cheap (JPEG APP1 parse is
-   already on the table for capture-date metadata, docs/search.md
-   Sec. 6.3; orientation-only parsing is the cheap subset),
-   scale to fit `x`/`y` preserving aspect (cover-crop when
-   `a=1`, upstream `mode` semantics), encode JPEG (quality ~85)
-   or PNG/WebP passthrough when the request asks / the source
-   is already small.
-5. Store in cache, answer 200 with `Content-Type: image/jpeg`,
+   Sec. 6) into memory. The parent does all filesystem and
+   authorization work; the bytes then go to the decode helper
+   (Sec. 5.1), which owns no store access at all.
+3. The helper sniffs the real format from magic bytes (not the
+   extension or stored content type -- clients lie; upstream
+   does the same), decodes, applies EXIF orientation if cheap
+   (JPEG APP1 parse is already on the table for capture-date
+   metadata, docs/search.md Sec. 6.3; orientation-only parsing
+   is the cheap subset), scales to fit `x`/`y` preserving
+   aspect (cover-crop when `a=1`, upstream `mode` semantics),
+   and encodes JPEG (quality ~85). It replies with the encoded
+   bytes plus a one-line status; the parent validates the
+   magic/dimensions before caching or serving (a compromised
+   helper must not be able to poison the cache).
+4. Store in cache, answer 200 with `Content-Type: image/jpeg`,
    `ETag` = source etag, `Cache-Control: private, max-age=...`
    (etag revalidation is what NK relies on; send both).
 
@@ -111,12 +114,13 @@ to a small set, e.g. 64/256/512/1024/2048) keeps the cache from
 fragmenting per-request-size; clients ask for cell-size-derived
 dimensions that vary with zoom/layout.
 
-Concurrency: generation happens inline on the request thread in
-v1 (preview requests are small and bursty; a bounded worker
-pool is phase 3 if the media tab stalls). Single-flight by
-cache path (open temp + rename) so concurrent misses converge.
-Zip-bomb guard: decoded pixel cap (e.g. 100 MP) and the input
-size cap above, both config knobs.
+Concurrency: on a cache miss the request thread spawns the
+helper (Sec. 5.1), writes the bytes, and reads the result with
+a timeout; the cache makes this the rare path (grid scrolls hit
+cache after first paint). Single-flight by cache path (open
+temp + rename) so concurrent misses converge. Zip-bomb guard:
+decoded pixel cap (e.g. 100 MP) and the input size cap above,
+both config knobs, enforced in the helper as well as the parent.
 
 ## 5. Decoders: build-time probes, no new hard deps
 
@@ -158,13 +162,81 @@ attack surface we do not want). `forceIcon=1` requests: upstream
 returns a generic icon for non-previewable types; we answer
 404, which clients tolerate the same way.
 
+### 5.1 Decode sandbox: a helper process owns the codecs
+
+Image/video decoders are the one place the daemon parses
+fully attacker-controlled bytes with complex native code. A
+decoder CVE must not become daemon compromise (the daemon
+holds every user's files and the LDAP bind credential in
+memory), so decoding runs in a separate helper process, never
+in the daemon's address space:
+
+- **Shape.** A second executable from the same build (working
+  name `alldavd-preview`, installed next to `alldavd`) links
+  the codec libraries from Sec. 5; the daemon itself does not.
+  The daemon speaks a tiny request/response protocol over a
+  `socketpair` created per cache miss: parent sends a fixed
+  header (target box, pixel cap, input length) plus the file
+  bytes; helper replies with a status byte plus the encoded
+  JPEG (or an error code), then exits. One-shot per miss in
+  v1 -- spawn cost is low single-digit ms and the cache
+  amortizes it; a persistent helper with a watchdog restart
+  is a phase-3 optimization only if profiling demands it.
+- **Spawn safety.** The parent uses `posix_spawn` (safe from
+  h2o worker threads; no fork-from-thread hazards, no locked
+  malloc arenas inherited). The standalone adapter's
+  fork-per-connection children are single-threaded contexts,
+  so the same call works there unchanged. The parent treats
+  EOF/crash/timeout uniformly as "no preview": 404, debug log,
+  request proceeds. (Standalone sets `SIGCHLD=SIG_IGN`, which
+  auto-reaps helpers; the protocol therefore keys on EOF, not
+  `waitpid` status.)
+- **Child hardening**, applied in the helper before any decode,
+  portable core first: close every inherited fd except
+  stdio and the socketpair; `setrlimit` on CPU time, address
+  space, file size (no writes -- output returns over the pipe)
+  and fds; drop to a configured unprivileged uid (a dedicated
+  `alldav-preview` user when the operator creates one,
+  otherwise the daemon's own dropped uid); `alarm()` as a
+  backstop under the parent's timeout. Opportunistic OS
+  layers where available, never required: FreeBSD Capsicum
+  (`cap_enter()` after setup -- production already runs in a
+  jail, so this is defense in depth, not the boundary);
+  Linux seccomp allowlist (read/write/exit/mmap only).
+  Network: the helper opens no sockets ever; in the jail and
+  under Capsicum/seccomp that is enforceable, and by
+  construction (no store access, no config read) there is
+  nothing useful for it to reach even without kernel help.
+- **Trust boundary.** The parent validates everything the
+  helper returns (JPEG magic, coded dimensions within the
+  requested box, size cap) before caching or serving, and
+  enforces the input/pixel caps itself before spawn; helper
+  limits are a second, independent enforcement. A fully
+  compromised helper can at worst return wrong pixels for its
+  own owner's files or burn its rlimits -- it cannot read the
+  store, the config, other users' data, or persist anything
+  (no writable path; cache writes happen parent-side).
+- **Video follows the same shape.** Phase 4 frame extraction
+  spawns ffmpeg *inside* the helper (same rlimits applied to
+  the grandchild), so the library-vs-subprocess question from
+  Sec. 9 collapses: the decoder is always a child process,
+  just with one more level of nesting. ffmpeg presence in the
+  redstar jail still needs verifying (Sec. 9 Q4).
+
 ## 6. Configuration
 
 New keys under `[nextcloud]`, all optional with shipped
 defaults:
 
-- `previews = yes|no` (default yes when at least one codec was
-  compiled in; the route 404s cleanly when off).
+- `previews = yes|no` (default yes when the helper binary was
+  built; the route 404s cleanly when off or the helper is
+  missing at its configured path).
+- `preview_helper` (path to the helper executable; default
+  resolved next to the running daemon binary).
+- `preview_helper_user` (optional uid name for the helper to
+  drop to; default: keep the daemon's dropped uid).
+- `preview_timeout_seconds` (default 10; parent kills and
+  404s past it).
 - `preview_max_input_bytes` (default 67108864).
 - `preview_max_pixels` (default 100000000).
 - `preview_cache_max_bytes` (default 0 = unbounded; eviction
@@ -184,19 +256,20 @@ requests: ignore (full image), clients do not range previews.
    auth, and lookup before any codec work. Test in nc-matrix:
    PROPFIND shows numeric fileid; preview URL for it 404s (no
    codec yet) rather than 401/400.
-2. **JPEG + PNG decode/scale/encode + cache** (the bulk):
-   probes in CMake, decoder module under `src/nextcloud/`
-   (codec-specific backend behind one interface), cache under
-   `.alldav.d/previews/`, config keys. Unit tests with tiny
-   generated fixtures; nc-matrix asserts a real JPEG scales to
-   the requested box and `If-None-Match` yields 304.
-3. **WebP + HEIF** (probe-gated additions to the same backend
-   interface; HEIF is what iOS photos commonly are).
-4. **Video posters** (separate decision): first-frame extraction
-   needs ffmpeg/libav. ffmpeg exists on the WSL host; presence
-   in the redstar jail unverified. Subprocess vs library is a
-   security/robustness call (SEC. 8) -- defer until images ship,
-   then decide. Until then video rows answer 404 (placeholder).
+2. **Helper skeleton + JPEG decode/scale/encode + cache**
+   (the bulk): `alldavd-preview` binary with the Sec. 5.1
+   protocol and hardening, parent-side spawn/cache/config,
+   JPEG probe in CMake (PNG follows in the same tranche if the
+   probe pattern proves out). Unit tests with tiny generated
+   fixtures (including a helper-crash case); nc-matrix asserts
+   a real JPEG scales to the requested box and `If-None-Match`
+   yields 304.
+3. **WebP + HEIF** (probe-gated additions inside the helper;
+   HEIF is what iOS photos commonly are).
+4. **Video posters**: ffmpeg first-frame extraction inside the
+   helper (Sec. 5.1) once images ship; ffmpeg presence in the
+   redstar jail still to verify. Until then video rows answer
+   404 (placeholder).
 5. **EXIF orientation** rides the Sec. 6.3 parser work in
    docs/search.md when it lands; until then sideways photos
    stay sideways (upstream-parity gap, cosmetic).
@@ -211,15 +284,19 @@ requests: ignore (full image), clients do not range previews.
   `[rights] type = authenticated`, previews follow the same
   rights as GET on the path (check before serving, Sec. 5 of
   docs/search.md applies mutatis mutandis).
-- Decoders are the attack surface: size/pixel caps (Sec. 6),
-  fuzz harness per codec in the existing fuzz stage, decode
-  from memory buffers only (no path traversal into temp files).
+- Decoders are the attack surface, isolated per Sec. 5.1:
+  helper process, rlimits, no store/config/network access,
+  parent-validated output. Size/pixel caps enforced on both
+  sides of the boundary (Sec. 6); fuzz harness per codec in
+  the existing fuzz stage against the helper's stdin protocol
+  (the exact bytes an attacker controls).
 - Cache poisoning: keyed by content identity inside the
-  caller's own store root; a poisoned entry serves only its
-  owner.
-- CPU exhaustion: inline generation is bounded by the caps;
-  the h2o adapter's worker pool is the backpressure. Phase 3
-  (worker pool with queue bound) only if profiling demands.
+  caller's own store root, written only by the parent after
+  validation; a poisoned entry serves only its owner.
+- CPU exhaustion: per-miss helper CPU rlimit plus parent
+  timeout bound the work; the cache amortizes repeats. A
+  persistent helper with queue bounds (phase 3) only if
+  profiling shows spawn/timeout churn matters.
 
 ## 9. Open questions
 
@@ -234,17 +311,18 @@ requests: ignore (full image), clients do not range previews.
 3. Desktop client's `file=` path form: support in v1 or
    fileId-only? NK (the deployed client) uses fileId; `file=`
    is a one-line addition if desktop verification asks.
-4. Video: library (libav) vs ffmpeg subprocess vs never.
-   Decided at phase 4; images do not depend on it.
+4. Video: ffmpeg-inside-helper is the drafted shape (Sec. 5.1);
+   the open part is only whether ffmpeg exists/is installable
+   in the redstar jail. Images do not depend on it.
 
 ## 10. Effort sketch
 
 - Phase 1 (fileid + route skeleton): half a session, mostly
   tests.
-- Phase 2 (JPEG/PNG + cache + config): one focused session.
+- Phase 2 (helper + JPEG/PNG + cache + config): one focused session.
 - Phase 3 (WebP/HEIF): an hour each including probes.
-- Phase 4 (video): unknown until the ffmpeg-presence check;
-  likely a session if subprocess, more if libav.
+- Phase 4 (video): likely a session once ffmpeg presence in
+  the jail is confirmed (subprocess inside the helper, Sec. 5.1).
 - Tests: unit fixtures generated in-test (tiny JPEGs via
   libjpeg encode or canned bytes), nc-matrix end-to-end on
   both adapters, one fuzz harness for the decode entry.
