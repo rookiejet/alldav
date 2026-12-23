@@ -544,6 +544,33 @@ list (gate exclusions included, since they are also targets).
   pagination. Until (2) lands, advertising the provider with an
   empty-but-well-formed result set still removes the banner;
   do not advertise providers we cannot answer for.
+- **Full-text (content) search.** Today SEARCH matches store
+  metadata and dead props only; there is no content index, so
+  "find the document that mentions X" is unanswerable (filename/
+  type/date search works). Engine survey 2026-12-23: Recoll
+  (Xapian + extraction layer for 100+ formats) is in the FreeBSD
+  ports tree (`deskutils/recolld` 1.33.1, `databases/xapian-core`
+  2.1.0 dependency-light), as are ripgrep-all and individual
+  extractors; sqlite3 3.55 (FTS5 capable) is already in the dav
+  jail. Shapes considered: (a) operator-run Recoll sidecar
+  (`recollindex` scheduled per user tree into
+  `.alldav.d/search/`), daemon queries the Xapian DB read-only
+  (probe-gated libxapian link) or via `recollq` subprocess;
+  (b) own indexer over extracted text into SQLite FTS5
+  (public-domain, most DIY); (c) walk-and-grep per query --
+  rejected at production tree sizes. The gating decision is
+  license posture: Xapian/Recoll are GPL, so in-process linking
+  (a) makes the daemon GPL-covered on distribution, while the
+  subprocess form keeps a process boundary at some per-query
+  cost; FTS5 avoids the question. Text extractors are untrusted-
+  input parsers and get the thumbnails doc's helper-process
+  treatment (docs/thumbnails-design.md Sec. 5.1) whichever shape
+  is chosen. Query surface when it lands: DASL contains-style
+  match confined to the caller's tree + ranked excerpts on the
+  unified-search `files` provider. Recoll's port is heavy
+  (Qt5 + ~15 extractor tools: antiword, catdoc, poppler-utils,
+  pstotext, unrtf, ExifTool) -- acceptable for an operator
+  sidecar, not something to vendor.
 - **Nextcloud previews/thumbnails.** `nc:has-preview` is
   advertised true for image/video/audio files (2026-12-23,
   `a6416dc`) so the iOS media search terminates, but the
