@@ -682,6 +682,11 @@ int main(void) {
         CHECK(contains(&resp, "1700000001")); /* from X-OC-CTime */
         CHECK(contains(&resp, ":size>"));
         CHECK(contains(&resp, "RGDNVW"));
+        /* nc:has-preview is defined (true) for image rows: the iOS
+         * media loop's early-exit keys on it, and an empty 404
+         * element reads as false on every row */
+        CHECK(contains(&resp, "has-preview>true<"));
+        CHECK(!contains(&resp, "has-preview/>"));
         /* the scope node itself is never a row */
         CHECK(!contains(&resp, "/remote.php/dav/files/alice</D:href>"));
         dav_response_free(&resp);
@@ -739,6 +744,39 @@ int main(void) {
         CHECK(resp.status == 207);
         CHECK(contains(&resp, "pic.jpg"));   /* 3 bytes */
         CHECK(!contains(&resp, "note.txt")); /* 5 bytes */
+        dav_response_free(&resp);
+        /* has-preview WHERE compares the injected bool: images
+         * match "true"; the text file and the sub collection match
+         * "false" */
+        const char *hp_true =
+            "<?xml version=\"1.0\"?>"
+            "<D:searchrequest xmlns:D=\"DAV:\" xmlns:nc=\"http://nextcloud.org/ns\">"
+            "<D:basicsearch>"
+            "<D:select><D:prop><nc:has-preview/><D:displayname/></D:prop></D:select>"
+            "<D:from><D:scope><D:href>/remote.php/dav/files/alice/media</D:href></D:scope></D:from>"
+            "<D:where><D:eq><D:prop><nc:has-preview/></D:prop>"
+            "<D:literal>true</D:literal></D:eq></D:where>"
+            "</D:basicsearch></D:searchrequest>";
+        CHECK(nc_req("SEARCH", "/remote.php/dav", hp_true, NULL, 0, &resp) == DAV_OK);
+        CHECK(resp.status == 207);
+        CHECK(contains(&resp, "pic.jpg"));
+        CHECK(contains(&resp, "pic2.png"));
+        CHECK(!contains(&resp, "note.txt"));
+        dav_response_free(&resp);
+        const char *hp_false =
+            "<?xml version=\"1.0\"?>"
+            "<D:searchrequest xmlns:D=\"DAV:\" xmlns:nc=\"http://nextcloud.org/ns\">"
+            "<D:basicsearch>"
+            "<D:select><D:prop><nc:has-preview/><D:displayname/></D:prop></D:select>"
+            "<D:from><D:scope><D:href>/remote.php/dav/files/alice/media</D:href></D:scope></D:from>"
+            "<D:where><D:eq><D:prop><nc:has-preview/></D:prop>"
+            "<D:literal>false</D:literal></D:eq></D:where>"
+            "</D:basicsearch></D:searchrequest>";
+        CHECK(nc_req("SEARCH", "/remote.php/dav", hp_false, NULL, 0, &resp) == DAV_OK);
+        CHECK(resp.status == 207);
+        CHECK(contains(&resp, "note.txt"));
+        CHECK(contains(&resp, ">sub<"));
+        CHECK(!contains(&resp, "pic.jpg</D:href>"));
         dav_response_free(&resp);
         /* cross-user scope (pin mode: bob) refused */
         const char *bob_q =

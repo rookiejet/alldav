@@ -243,6 +243,7 @@ Type-aware compare, keyed by property definition table (Sec. 2):
 | `D:displayname` | string | `like`/`eq` |
 | `D:getlastmodified`, `D:creationdate`, `nc:upload_time` | datetime | literal ATOM or epoch int; prop side is epoch seconds |
 | `nc:metadata-photos-original_date_time` | datetime (epoch int) | iOS sends bare epoch; prop absent today -> undefined |
+| `nc:has-preview` | bool | injected (Nextcloud layer): `true` for image/video/audio files, `false` otherwise; preview generation itself not implemented |
 | `oc:size` | non-negative int | numeric compare |
 | `oc:favorite` | bool | literal `1`/`true`/`yes` all true (iOS sends `1`) |
 | `oc:id`, `oc:fileid`, `oc:internal-fileid`, `oc:owner-id` | string/int, select-mostly | `eq` supported; owner-id eq-self stripped |

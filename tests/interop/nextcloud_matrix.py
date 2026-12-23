@@ -1109,6 +1109,10 @@ def run_adapter(label, binary, port, workdir):
         check(prop_text(text, "size") is not None, f"{p} oc:size in 200 propstat")
         check("RGDNVW" in text, f"{p} oc:permissions in 200 propstat")
         check("getetag" in text, f"{p} D:getetag in 200 propstat")
+        # nc:has-preview must be defined (true) for image rows: the
+        # iOS media loop's early-exit keys on it
+        check(prop_text(text, "has-preview") == "true",
+              f"{p} nc:has-preview true for image rows")
         # files-addressed form answers identically
         st, hd2, body = req(port, "SEARCH", f"{NC}/files/{USER}", _media_q(scope),
                             {"Content-Type": "application/xml"})

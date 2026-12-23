@@ -515,6 +515,21 @@ static int nc_inject_props(dav_store_t *store, dav_store_t *upload_store, const 
         }
         NC_ADD("nc:upload_time", DAV_NS_NEXTCLOUD, "upload_time", numbuf);
     }
+    /* nc:has-preview - "true" for files whose content type the
+     * upstream preview manager handles (image, video, audio),
+     * "false" otherwise (collections and other types). The iOS
+     * media search treats a missing/false has-preview on every row
+     * as "no matching media found yet" and keeps paging through the
+     * whole library; the prop must be defined for the loop to stop.
+     * Preview generation/serving itself is not implemented yet, so
+     * clients requesting previews get 404s (placeholder tiles). */
+    {
+        const char *ct = meta->content_type ? meta->content_type : "";
+        bool previewable = meta->kind == DAV_RES_FILE &&
+                           (strncmp(ct, "image/", 6) == 0 || strncmp(ct, "video/", 6) == 0 ||
+                            strncmp(ct, "audio/", 6) == 0);
+        NC_ADD("nc:has-preview", DAV_NS_NEXTCLOUD, "has-preview", previewable ? "true" : "false");
+    }
     /* quota: core already reports D:quota-*-bytes (-1 = unknown here,
      * unlimited is -3 server-wide). oc:quota for the user root;
      * with a store quota configured, free/total carry real remaining
