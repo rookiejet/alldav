@@ -346,9 +346,34 @@ int ad_xml_parse(const char *data, size_t len, const ad_xml_limits_t *lim, ad_xm
             return -1;
         }
         if (c == '!') {
-            /* DOCTYPE / comment / CDATA: all rejected outside root content
-               (comments/CDATA inside would need handling; DAV bodies never
-               legitimately need them, and rejecting is the safe default). */
+            /* Comments are accepted and discarded (well-formed
+               "<!-- ... -->" with no "--" inside the body, per
+               the XML spec): real clients emit them (the iOS
+               media SEARCH body carries section banners), and a
+               comment carries no data. DOCTYPE and CDATA stay
+               rejected - no DTD machinery exists, so XXE and
+               entity expansion remain impossible. */
+            if (sc.pos + 2 < sc.len && data[sc.pos + 1] == '-' && data[sc.pos + 2] == '-') {
+                size_t p = sc.pos + 3;
+                bool closed = false;
+                while (p + 1 < sc.len) {
+                    if (data[p] == '-' && data[p + 1] == '-') {
+                        /* the first "--" must be the terminator */
+                        if (p + 2 < sc.len && data[p + 2] == '>')
+                            closed = true;
+                        break;
+                    }
+                    p++;
+                }
+                if (!closed) {
+                    if (err_pos)
+                        *err_pos = tag_start;
+                    ad_xml_free(out);
+                    return -1;
+                }
+                sc.pos = p + 3;
+                continue;
+            }
             if (err_pos)
                 *err_pos = tag_start;
             ad_xml_free(out);

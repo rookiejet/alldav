@@ -12,8 +12,9 @@
  * Security posture (DESIGN Sec. 13): the accepted grammar is a strict subset -
  * elements, attributes, text, predefined entities (&amp; &lt; &gt; &quot;
  * &apos;) and numeric character references. DOCTYPE, processing
- * instructions (except the XML declaration), CDATA, comments, and any
- * other entity reference are parse errors. There is no DTD machinery at
+ * instructions (except the XML declaration), CDATA, and any other
+ * entity reference are parse errors; comments ("<!-- ... -->")
+ * are accepted and discarded. There is no DTD machinery at
  * all, so XXE / billion-laughs are impossible by construction.
  *
  * Limits are enforced during the scan (not after): max depth, max nodes,

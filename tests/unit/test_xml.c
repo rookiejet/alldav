@@ -246,7 +246,29 @@ static void test_rejects(void) {
     expect_bad("<a><b>");
     expect_bad("<a/><b/>");
     expect_bad("<a><?pi data?></a>");
-    expect_bad("<a><!-- comment --></a>");
+    /* comments are accepted and discarded (real clients emit
+     * them - the iOS SEARCH body carries section banners), but
+     * malformed ones still reject: "--" inside the body, an
+     * unterminated comment, and a terminator that is not "-->" */
+    {
+        ad_xml_tree_t t;
+        const char *doc = "<a><!-- banner --><b>x</b><!-- tail --></a>";
+        CHECK(ad_xml_parse(doc, strlen(doc), NULL, &t, NULL) == 0);
+        CHECK(strcmp(ad_xml_text(t.root->first_child), "x") == 0);
+        ad_xml_free(&t);
+        /* comment as the only content */
+        const char *doc2 = "<a><!-- only --></a>";
+        CHECK(ad_xml_parse(doc2, strlen(doc2), NULL, &t, NULL) == 0);
+        CHECK(t.root->first_child == NULL);
+        ad_xml_free(&t);
+        /* comment before the root element */
+        const char *doc3 = "<!-- pre --><a/>";
+        CHECK(ad_xml_parse(doc3, strlen(doc3), NULL, &t, NULL) == 0);
+        ad_xml_free(&t);
+    }
+    expect_bad("<a><!-- bad -- body --></a>");
+    expect_bad("<a><!-- unterminated</a>");
+    expect_bad("<a><!-- x -- ></a>");
     expect_bad("<a><![CDATA[raw]]></a>");
     expect_bad("<a>&#xD800;</a>");
     expect_bad("<a>&#0;</a>");
