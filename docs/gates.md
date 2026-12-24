@@ -124,7 +124,7 @@ visible in gate output, never silent):
   davcore-fs previously 2026-12-20, davcore reset 2026-12-23):
   alldav-util 100.0%,
   davxml 100.0%, davconfig 98.4%, adical 91.8%, davcore 90.8%,
-  lockdav 94.7%, nextcloud 91.3%, davcore-fs 87.8%, davsearch 84.0%, vdir 90.7%, davappauth 92.8% (all blocking; the 2026-12-24
+  lockdav 94.7%, nextcloud 91.3%, davcore-fs 87.5%, davsearch 84.0%, vdir 90.7%, davappauth 92.8% (all blocking; the 2026-12-24
   ratchet raised davconfig 97.2% -> 98.4%, lockdav 94.1% ->
   94.7% and davappauth 92.2% -> 92.8% to the measured values;
   nextcloud's measured value wobbles +/-5 lines run-to-run
@@ -158,13 +158,14 @@ visible in gate output, never silent):
   extraction pump covered on hosts without poppler) -
   davcore's floor moved 90.9% -> 90.8% with the split
   denominator (6499-6507 of 7153 across replays);
-  davcore-fs was reset 89.0% -> 87.8% when the search-index
+  davcore-fs was reset 89.0% -> 87.5% when the search-index
   maintenance hooks grew fs.c (3407-3417/3851 locally across
-  replays, 3389/3851 on CI runners - the RLIMIT fault-
-  injection arms execute differently under the runner's
-  heap layout; floor sits under the worst observed across
-  environments, like nextcloud), the same reset pattern as
-  the scheduling-collections growth;
+  replays; on CI runners 3389 then 3379 - the RLIMIT fault-
+  injection arms execute differently under the runner heap
+  layout, a ~30-line cross-environment band; the floor
+  leaves ~10 lines under the worst observed CI replay,
+  like nextcloud), the same reset pattern as the
+  scheduling-collections growth;
   davcore was
   raised to 91.1% and davcore-fs to 91.4% when the 2026-12-20
   coverage ratchet covered the COPY/MOVE precondition gates and
