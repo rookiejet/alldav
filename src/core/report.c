@@ -316,11 +316,19 @@ static dav_err_t report_multiget(dav_store_t *store, const dav_request_t *req, d
     }
     const ad_xml_node_t *propn = report_prop_node(root);
     const ad_xml_node_t *data_node = NULL;
+    /* RFC 5397 clients ask for <address-data>; RFC 6352 uses
+     * <addressbook-data>. Accept either and inject under the
+     * requested local name so the found prop matches. */
+    const char *data_local = is_calendar ? "calendar-data" : "addressbook-data";
     time_t exp_start = 0, exp_end = 0;
     long limit_recs = -1;
     if (propn) {
-        data_node = child_ns(propn, is_calendar ? DAV_NS_CALDAV : DAV_NS_CARDDAV,
-                             is_calendar ? "calendar-data" : "addressbook-data");
+        data_node = child_ns(propn, is_calendar ? DAV_NS_CALDAV : DAV_NS_CARDDAV, data_local);
+        if (!data_node && !is_calendar) {
+            data_node = child_ns(propn, DAV_NS_CARDDAV, "address-data");
+            if (data_node)
+                data_local = "address-data";
+        }
         if (data_node && is_calendar &&
             parse_expand(data_node, &exp_start, &exp_end, &limit_recs) != 0)
             return report_bad_request(resp);
@@ -388,12 +396,13 @@ static dav_err_t report_multiget(dav_store_t *store, const dav_request_t *req, d
                         payload[content.len] = '\0';
                     }
                 }
-                if (payload &&
-                    dav_inject_data_prop(
-                        &all, is_calendar ? "C:calendar-data" : "CR:addressbook-data",
-                        is_calendar ? DAV_NS_CALDAV : DAV_NS_CARDDAV,
-                        is_calendar ? "calendar-data" : "addressbook-data", payload) != 0)
-                    free(payload);
+                if (payload) {
+                    char qn[40];
+                    snprintf(qn, sizeof(qn), "%s:%s", is_calendar ? "C" : "CR", data_local);
+                    if (dav_inject_data_prop(&all, qn, is_calendar ? DAV_NS_CALDAV : DAV_NS_CARDDAV,
+                                             data_local, payload) != 0)
+                        free(payload);
+                }
             }
             dav_meta_free(&rm);
             ad_buf_free(&content);

@@ -2631,6 +2631,22 @@ static void test_report_surface2(void) {
     CHECK(body_contains(&r, "404"));
     dav_response_free(&r);
 
+    /* addressbook-multiget requesting RFC 5397 <address-data> (DAVx5
+       shape: default ns, CARD prefix, content-type attr): the vCard
+       body must be injected under that name in a 200 propstat */
+    const char *amg_ad = "<?xml version=\"1.0\" encoding='UTF-8' ?>"
+                         "<CARD:addressbook-multiget xmlns=\"DAV:\" "
+                         "xmlns:CARD=\"urn:ietf:params:xml:ns:carddav\"><prop>"
+                         "<getcontenttype /><getetag />"
+                         "<CARD:address-data content-type=\"text/vcard\" /></prop>"
+                         "<href>/addr/bob.vcf</href></CARD:addressbook-multiget>";
+    CHECK(do_req("REPORT", "/addr", amg_ad, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(body_contains(&r, "Bobs Burgers"));
+    CHECK(body_contains(&r, "BEGIN:VCARD"));
+    CHECK(body_contains(&r, "200 OK"));
+    dav_response_free(&r);
+
     /* calendar-multiget with expand + limit-recurrences */
     const char *mgx = "<?xml version=\"1.0\"?><C:calendar-multiget xmlns:D=\"DAV:\" "
                       "xmlns:C=\"urn:ietf:params:xml:ns:caldav\"><D:prop>"
