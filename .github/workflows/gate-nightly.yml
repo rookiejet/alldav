@@ -48,6 +48,17 @@ jobs:
       - name: Run extended gate (litmus lockbomb + largefile)
         run: scripts/gate.sh --extended --only litmus,tester
 
+      # Dispatch micro-benchmarks: informational drift tracking
+      # against the docs/benchmarks.md baseline (the >20% rule
+      # is judged by a human, not a hard CI assertion - hosted
+      # runners are too noisy for per-push thresholds; the hard
+      # latency gate is the push-gate `latency` stage).
+      - name: Dispatch micro-benchmarks (informational)
+        run: |
+          cmake -S . -B build-bench -DCMAKE_BUILD_TYPE=RelWithDebInfo -DALLDAV_BUILD_BENCH=ON >/dev/null
+          cmake --build build-bench -j"$(nproc)" --target bench-dav
+          ./build-bench/bench-dav 2000 | tee bench-results.txt
+
       - name: Upload gate logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -55,3 +66,11 @@ jobs:
           name: gate-nightly-logs
           path: .gate-work/logs/
           retention-days: 14
+
+      - name: Upload benchmark results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-results
+          path: bench-results.txt
+          retention-days: 30

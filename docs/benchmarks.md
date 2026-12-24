@@ -24,24 +24,29 @@ Cases:
 | `lock_churn` | LOCK + UNLOCK pair on one resource |
 | `xml_parse` | `ad_xml_parse()` of a representative PROPFIND body |
 
-## Baseline (refreshed 2026-12-16, Void x86_64, gcc -O2 RelWithDebInfo)
+## Baseline (refreshed 2026-12-24, Void x86_64, gcc -O2 RelWithDebInfo)
 
-Host: AMD Ryzen 7 9700X under WSL2, gcc 14.2.1, cmake build with
+Host: AMD Ryzen 7 9700X under WSL2, cmake build with
 `-DCMAKE_BUILD_TYPE=RelWithDebInfo -DALLDAV_BUILD_BENCH=ON` (store
 on tmpfs under `/tmp`). Re-run with `./build-bench/bench-dav 2000`.
-The 2026-12-14 baseline medians were: put_small 0.0291 ms,
-get_small 0.0074 ms, propfind_d0 0.8503 ms, propfind_d1 3.0023 ms,
-lock_churn 0.0160 ms, xml_parse 0.0005 ms (before the fs_list
-optimisation below).
+The nightly workflow runs this informationally and uploads the
+results artifact (hosted runners are too noisy for a hard
+threshold; the hard gate is the push-gate `latency` stage below).
+The 2026-12-16 medians were: put_small 0.0350 ms,
+get_small 0.0095 ms, propfind_d0 0.3242 ms, propfind_d1 1.9357 ms,
+lock_churn 0.0165 ms, xml_parse 0.0005 ms. The 2026-12-24 refresh
+shows no case moved by more than 9% (host load variance band);
+the Nextcloud/search/preview tranches did not regress dispatch
+costs.
 
 | Case | Median | Throughput |
 |---|---|---|
-| put_small | 0.0350 ms | 28,583 ops/s |
-| get_small | 0.0095 ms | 105,064 ops/s |
-| propfind_d0 | 0.3242 ms | 3,084 ops/s |
-| propfind_d1 | 1.9357 ms | 517 ops/s |
-| lock_churn | 0.0165 ms | 62,696 ops/s |
-| xml_parse | 0.0005 ms | 1,956,200 ops/s |
+| put_small | 0.0380 ms | 26,336 ops/s |
+| get_small | 0.0091 ms | 109,314 ops/s |
+| propfind_d0 | 0.3300 ms | 3,030 ops/s |
+| propfind_d1 | 2.0102 ms | 497 ops/s |
+| lock_churn | 0.0154 ms | 64,855 ops/s |
+| xml_parse | 0.0005 ms | 1,996,010 ops/s |
 
 Update 2026-12-14 (fs_list single-walk optimisation): `fs_list` now
 stats each entry relative to the already-open directory fd instead
@@ -85,6 +90,29 @@ message or fix the regression before merge. Network-level
 comparisons against Radicale are measured below with the same
 harness; no Nextcloud server is available on this host, so no
 Nextcloud numbers are claimed.
+
+## Latency gate (push gate, since 2026-12-24)
+
+`tests/interop/latency_gate.py` is the hard gate for the
+latency class the correctness stages cannot see: it boots the
+production `alldavd` (h2o adapter, 4 workers, app-password auth,
+metrics on) against a seeded store and asserts per-case p95
+budgets over keep-alive connections (authenticated PROPFIND
+Depth:0/1, small GET, PUT+DELETE, one preview fetch). Budgets
+sit between the cached-auth shape (p95 <= ~7 ms locally) and
+the uncached shape (every request paying a full Argon2id
+verify, p95 35-70 ms); `ALLDAV_AUTH_CACHE=0` in the environment
+reproduces the uncached shape and must fail - that is the
+harness validation. Per-case budgets are env-overridable
+(`ALLDAV_LAT_<CASE>_P95_MS`) for loaded runners. Measured
+2026-12-24 (this host): cached propfind_d0 p95 0.96 ms,
+propfind_d1 6.9 ms, get_small 0.54 ms, put_delete 3.3 ms,
+preview 1.6 ms; uncached 35.4 / 39.0 / 32.0 / 69.7 / 34.2 ms.
+The daemon also exposes the auth path directly:
+`alldav_auth_cache_total{result="hit|miss"}`,
+`alldav_auth_backend_verify_seconds` and
+`alldav_auth_backend_verify_calls` on `/metrics`, so a slow
+directory or KDF is visible in production, not just to clients.
 
 ## Gate results (2026-12-14)
 

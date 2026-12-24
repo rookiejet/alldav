@@ -321,6 +321,12 @@ typedef struct {
     time_t started_at;
     _Atomic uint64_t n_req, n_2xx, n_3xx, n_4xx, n_5xx, n_other, n_bytes;
     _Atomic uint64_t n_auth_ok, n_auth_fail, n_auth_none, n_rate_limited;
+    /* auth-cache observability: hits skip backend verification;
+     * misses that reach a backend are timed (us) so a slow
+     * directory or KDF shows up in /metrics instead of surfacing
+     * only as client-visible latency */
+    _Atomic uint64_t n_auth_cache_hit, n_auth_cache_miss;
+    _Atomic uint64_t n_auth_backend_calls, auth_backend_us;
     SSL_CTX *ssl_ctx;
     bool http3_enabled;
     /* HTTP/3 (quicly) process-wide state, built once in
@@ -669,9 +675,15 @@ static auth_outcome_t auth_try(const dav_request_t *req, char *principal_out,
     unsigned int cmac_len = 0;
     bool have_cmac = auth_cache_mac(user, pass, cmac, &cmac_len);
     if (have_cmac && auth_cache_lookup(user, cmac, cmac_len, principal_out, principal_out_sz)) {
+        if (g_h2o)
+            atomic_fetch_add_explicit(&g_h2o->n_auth_cache_hit, 1, memory_order_relaxed);
         explicit_bzero(pass, sizeof(pass));
         return AUTH_OK;
     }
+    if (g_h2o)
+        atomic_fetch_add_explicit(&g_h2o->n_auth_cache_miss, 1, memory_order_relaxed);
+    struct timespec auth_t0, auth_t1;
+    (void)clock_gettime(CLOCK_MONOTONIC, &auth_t0);
     bool saw_unavailable = false;
     auth_outcome_t out = AUTH_DENIED;
 #ifdef ALLDAV_HAVE_LDAP
@@ -706,6 +718,13 @@ static auth_outcome_t auth_try(const dav_request_t *req, char *principal_out,
     }
     if (out == AUTH_DENIED && saw_unavailable)
         out = AUTH_UNAVAILABLE;
+    if (g_h2o) {
+        (void)clock_gettime(CLOCK_MONOTONIC, &auth_t1);
+        uint64_t us = (uint64_t)(auth_t1.tv_sec - auth_t0.tv_sec) * 1000000u +
+                      (uint64_t)(auth_t1.tv_nsec - auth_t0.tv_nsec) / 1000u;
+        atomic_fetch_add_explicit(&g_h2o->n_auth_backend_calls, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_h2o->auth_backend_us, us, memory_order_relaxed);
+    }
     if (out == AUTH_OK && have_cmac)
         auth_cache_store(user, cmac, cmac_len, principal_out);
     explicit_bzero(pass, sizeof(pass));
@@ -907,7 +926,7 @@ static void davh2o_logf(davlog_level_t level, const char *fmt, ...) {
  * loopback peer (the effective peer, so PROXY-supplied remote
  * addresses cannot reach this). */
 static void serve_metrics(h2o_req_t *req) {
-    char body[1536];
+    char body[2048];
     long up = g_h2o->started_at ? (long)(time(NULL) - g_h2o->started_at) : 0;
     int n = snprintf(
         body, sizeof(body),
@@ -929,6 +948,17 @@ static void serve_metrics(h2o_req_t *req) {
         "# HELP alldav_auth_rate_limited_total Auth attempts short-circuited by the rate limiter\n"
         "# TYPE alldav_auth_rate_limited_total counter\n"
         "alldav_auth_rate_limited_total %llu\n"
+        "# HELP alldav_auth_cache_total Shared auth-cache outcomes\n"
+        "# TYPE alldav_auth_cache_total counter\n"
+        "alldav_auth_cache_total{result=\"hit\"} %llu\n"
+        "alldav_auth_cache_total{result=\"miss\"} %llu\n"
+        "# HELP alldav_auth_backend_verify_seconds Cumulative backend verification time (cache "
+        "misses)\n"
+        "# TYPE alldav_auth_backend_verify_seconds counter\n"
+        "alldav_auth_backend_verify_seconds %.6f\n"
+        "# HELP alldav_auth_backend_verify_calls Backend verification calls (cache misses)\n"
+        "# TYPE alldav_auth_backend_verify_calls counter\n"
+        "alldav_auth_backend_verify_calls %llu\n"
         "# HELP alldav_jobs_total Copied-to-worker handoff outcomes\n"
         "# TYPE alldav_jobs_total counter\n"
         "alldav_jobs_total{result=\"done\"} %llu\n"
@@ -955,6 +985,11 @@ static void serve_metrics(h2o_req_t *req) {
         (unsigned long long)atomic_load_explicit(&g_h2o->n_auth_fail, memory_order_relaxed),
         (unsigned long long)atomic_load_explicit(&g_h2o->n_auth_none, memory_order_relaxed),
         (unsigned long long)atomic_load_explicit(&g_h2o->n_rate_limited, memory_order_relaxed),
+        (unsigned long long)atomic_load_explicit(&g_h2o->n_auth_cache_hit, memory_order_relaxed),
+        (unsigned long long)atomic_load_explicit(&g_h2o->n_auth_cache_miss, memory_order_relaxed),
+        (double)atomic_load_explicit(&g_h2o->auth_backend_us, memory_order_relaxed) / 1000000.0,
+        (unsigned long long)atomic_load_explicit(&g_h2o->n_auth_backend_calls,
+                                                 memory_order_relaxed),
         (unsigned long long)atomic_load_explicit(&g_h2o->n_jobs_done, memory_order_relaxed),
         (unsigned long long)atomic_load_explicit(&g_h2o->n_jobs_rejected, memory_order_relaxed),
         (unsigned long long)atomic_load_explicit(&g_h2o->jobq.pending, memory_order_relaxed), up,
@@ -4666,11 +4701,19 @@ int davh2o_serve(const davh2o_options_t *options) {
     pthread_mutex_init(&ctx.rl_mu, NULL);
     pthread_mutex_init(&ctx.rights_mu, NULL);
     pthread_mutex_init(&ctx.auth_cache_mu, NULL);
-    if (RAND_bytes(ctx.auth_cache_key, (int)sizeof(ctx.auth_cache_key)) != 1) {
+    /* ALLDAV_AUTH_CACHE=0 leaves the key zeroed: the shared cache
+     * stays off and every request verifies against the backends
+     * (operator escape hatch; the latency gate exercises this
+     * shape to prove its budgets catch the uncached path) */
+    const char *ac_env = getenv("ALLDAV_AUTH_CACHE");
+    bool cache_disabled = ac_env && strcmp(ac_env, "0") == 0;
+    if (!cache_disabled && RAND_bytes(ctx.auth_cache_key, (int)sizeof(ctx.auth_cache_key)) != 1) {
         /* Cache key unavailable: the cache stays off (zero key)
          * and every request verifies against the backends. */
-        memset(ctx.auth_cache_key, 0, sizeof(ctx.auth_cache_key));
+        cache_disabled = true;
     }
+    if (cache_disabled)
+        memset(ctx.auth_cache_key, 0, sizeof(ctx.auth_cache_key));
     ctx.workers = calloc((size_t)ctx.nworkers, sizeof(davh2o_worker_t));
     if (!ctx.workers) {
         free(ctx.mount_owned);

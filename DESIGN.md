@@ -800,7 +800,8 @@ is a gate by default. `scripts/gate.sh` runs: format → cppcheck →
 tidy → gcc/clang `-Werror` builds → ctest → ASan/TSan ctest →
 litmus (both adapters) → caldav-server-tester → interop →
 docs-sync (TODO/docs/README agreement, `scripts/check_docs.py`) →
-nc-matrix (Nextcloud Tier-1 contract) → framing (PUT/GET byte
+nc-matrix (Nextcloud Tier-1 contract) → latency (authenticated
+p95 budgets vs the production daemon) → framing (PUT/GET byte
 integrity across body sizes and framings plus descriptor
 stability, both adapters) → property (Hypothesis framing pilot
 plus filesystem state model over drawn cases) → fuzz

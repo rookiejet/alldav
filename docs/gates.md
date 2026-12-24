@@ -11,7 +11,11 @@ server tester, the Radicale interop round-trip, the docs-sync check
 Tier-1 client-contract matrix (`nc-matrix`) over HTTP on both adapters
 (`tests/interop/nextcloud_matrix.py`: oc: props/headers, checksums,
 chunking v2, MOVE/COPY oc:id semantics, bulk upload, comments,
-client discovery), the framing/body-integrity matrix (`framing`:
+client discovery), the authenticated-latency budgets (`latency`:
+p95 assertions against the production daemon with app-password
+auth and a worker pool - the smoke alarm for latency-class
+regressions; budgets sit between the cached-auth and
+uncached-auth shapes, see `docs/benchmarks.md`), the framing/body-integrity matrix (`framing`:
 PUT/GET byte equality across body sizes and request framings -
 Content-Length, Expect: 100-continue, chunked, slow-drip sockets -
 on both adapters; the framing stage also pins descriptor

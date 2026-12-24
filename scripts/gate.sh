@@ -17,6 +17,7 @@
 #   interop       Radicale vdir round-trip
 #   docs-sync     TODO/docs/README agreement (scripts/check_docs.py)
 #   nc-matrix     Nextcloud Tier-1 client contract over HTTP (both adapters)
+#   latency       authenticated p95 latency budgets vs production alldavd
 #   framing       PUT/GET byte integrity across sizes and framings (both adapters)
 #   property      Hypothesis framing pilot + filesystem state-model (tester venv)
 #   fuzz-seed     replay the seed corpus on every harness
@@ -410,6 +411,18 @@ stage_nc_matrix() {
     python3 tests/interop/nextcloud_matrix.py
 }
 
+stage_latency() {
+    # Authenticated-latency p95 budgets against the production
+    # daemon (app-password auth, worker pool, keep-alive): the
+    # smoke alarm for latency-class regressions the correctness
+    # stages cannot see (docs/benchmarks.md). Budgets sit
+    # between the cached-auth and uncached-auth shapes and are
+    # env-overridable per case (ALLDAV_LAT_*_P95_MS) for loaded
+    # runners. ensure_server_build provides build-clang/alldavd.
+    ensure_server_build || return 1
+    python3 tests/interop/latency_gate.py
+}
+
 stage_framing() {
     ensure_server_build || return 1
     python3 tests/interop/framing_matrix.py
@@ -639,6 +652,7 @@ run_stage tester      stage_tester
 run_stage interop     stage_interop
 run_stage docs-sync   stage_docs_sync
 run_stage nc-matrix   stage_nc_matrix
+run_stage latency     stage_latency
 run_stage framing     stage_framing
 run_stage property    stage_property
 run_stage fuzz-seed   stage_fuzz_seed
