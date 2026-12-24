@@ -5191,6 +5191,353 @@ static void test_search(void) {
     printf("search ok\n");
 }
 
+/* Full-text <contains> (search_index.c): files PUT through the
+ * core handler are indexed by the fs write hooks; contains
+ * matches content, respects AND/NOT composition, tracks
+ * move/delete, and the admin rebuild reconciles out-of-band
+ * changes. Without libsqlite3 the predicate matches nothing
+ * (asserted structurally). */
+static void test_search_contains(void) {
+    dav_response_t r;
+#ifdef ALLDAV_HAVE_SQLITE3
+    dav_search_config_t scfg = {true, NULL, 16LL << 20, 1LL << 20, 10};
+    const char *pdftool = getenv("ALLDAV_SEARCH_PDFTOTEXT");
+    if (pdftool && pdftool[0] && access(pdftool, X_OK) == 0)
+        scfg.pdftotext = pdftool;
+    if (!scfg.pdftotext) {
+        static const char *const pdf_cands[] = {"/usr/local/bin/pdftotext", "/usr/bin/pdftotext",
+                                                "/usr/sbin/pdftotext", NULL};
+        for (size_t i = 0; pdf_cands[i]; i++)
+            if (access(pdf_cands[i], X_OK) == 0) {
+                scfg.pdftotext = pdf_cands[i];
+                break;
+            }
+    }
+    dav_store_set_search_config(g_store, &scfg);
+    dav_search_index_t *ix = dav_search_index_open(g_store);
+    CHECK(ix != NULL);
+    if (!ix) {
+        dav_store_set_search_config(g_store, &(dav_search_config_t){0});
+        return;
+    }
+#endif
+    mkcol("/fts");
+    put("/fts/fox.txt", "The quick brown fox", 201);
+    put("/fts/dog.txt", "lazy dogs and databases", 201);
+    const char *q_zebra = "<?xml version=\"1.0\"?>"
+                          "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+                          "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+                          "<D:from><D:scope><D:href>/fts</D:href></D:scope></D:from>"
+                          "<D:where><D:contains>databases</D:contains></D:where>"
+                          "</D:basicsearch></D:searchrequest>";
+#ifdef ALLDAV_HAVE_SQLITE3
+    CHECK(dav_search_index_contains(ix, "/fts/dog.txt", "databases") == 1);
+    CHECK(dav_search_index_contains(ix, "/fts/fox.txt", "databases") == 0);
+    CHECK(dav_search_index_contains(ix, "/fts/fox.txt", "quick brown") == 1);
+    CHECK(dav_search_index_contains(ix, "/fts/fox.txt", "missing") == 0);
+    CHECK(dav_search_index_contains(ix, "/fts/fox.txt", "foxes") == 1); /* porter stem */
+    bool ok = false;
+    CHECK(dav_search_index_count(g_store, &ok) == 2 && ok);
+#endif
+    CHECK(do_req("SEARCH", "/fts", q_zebra, &r) == DAV_OK);
+    CHECK(r.status == 207);
+#ifdef ALLDAV_HAVE_SQLITE3
+    CHECK(search_contains_href(&r, "/fts/dog.txt"));
+    CHECK(!search_contains_href(&r, "/fts/fox.txt"));
+#else
+    CHECK(!search_contains_href(&r, "/fts/dog.txt"));
+#endif
+    dav_response_free(&r);
+    /* NOT contains inverts over the scope (unindexed files and
+     * collections evaluate false, so NOT contains is true) */
+    const char *q_not = "<?xml version=\"1.0\"?>"
+                        "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+                        "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+                        "<D:from><D:scope><D:href>/fts</D:href></D:scope></D:from>"
+                        "<D:where><D:not><D:contains>databases</D:contains></D:not></D:where>"
+                        "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/fts", q_not, &r) == DAV_OK);
+    CHECK(r.status == 207);
+#ifdef ALLDAV_HAVE_SQLITE3
+    CHECK(search_contains_href(&r, "/fts/fox.txt"));
+    CHECK(!search_contains_href(&r, "/fts/dog.txt"));
+#else
+    CHECK(search_contains_href(&r, "/fts/dog.txt"));
+#endif
+    dav_response_free(&r);
+#ifdef ALLDAV_HAVE_SQLITE3
+    /* DELETE maintenance, then MOVE maintenance */
+    CHECK(do_req("DELETE", "/fts/dog.txt", NULL, &r) == DAV_OK);
+    dav_response_free(&r);
+    CHECK(dav_search_index_contains(ix, "/fts/dog.txt", "databases") == 0);
+    CHECK(dav_search_index_count(g_store, &ok) == 1 && ok);
+    /* move maintenance through the ops directly (deterministic;
+     * the HTTP MOVE path lands in the same fs op) */
+    {
+        dav_meta_t wm;
+        dav_meta_init(&wm);
+        CHECK(g_store->ops->write_new(g_store, "/fts/moved.txt", "database theory", 15, &wm) ==
+              DAV_OK);
+        dav_meta_free(&wm);
+        CHECK(g_store->ops->move(g_store, "/fts/moved.txt", "/fts/renamed.txt", false) == DAV_OK);
+        CHECK(dav_search_index_contains(ix, "/fts/renamed.txt", "database") == 1);
+        CHECK(dav_search_index_contains(ix, "/fts/moved.txt", "database") == 0);
+        CHECK(g_store->ops->remove(g_store, "/fts/renamed.txt") == DAV_OK);
+        CHECK(dav_search_index_contains(ix, "/fts/renamed.txt", "database") == 0);
+    }
+    /* minimal one-page PDF: "ZebraManual words here" */
+    static const unsigned char tiny_pdf[] = {
+        0x25, 0x50, 0x44, 0x46, 0x2d, 0x31, 0x2e, 0x34, 0x0a, 0x31, 0x20, 0x30, 0x20, 0x6f, 0x62,
+        0x6a, 0x0a, 0x3c, 0x3c, 0x20, 0x2f, 0x54, 0x79, 0x70, 0x65, 0x20, 0x2f, 0x43, 0x61, 0x74,
+        0x61, 0x6c, 0x6f, 0x67, 0x20, 0x2f, 0x50, 0x61, 0x67, 0x65, 0x73, 0x20, 0x32, 0x20, 0x30,
+        0x20, 0x52, 0x20, 0x3e, 0x3e, 0x0a, 0x65, 0x6e, 0x64, 0x6f, 0x62, 0x6a, 0x0a, 0x32, 0x20,
+        0x30, 0x20, 0x6f, 0x62, 0x6a, 0x0a, 0x3c, 0x3c, 0x20, 0x2f, 0x54, 0x79, 0x70, 0x65, 0x20,
+        0x2f, 0x50, 0x61, 0x67, 0x65, 0x73, 0x20, 0x2f, 0x4b, 0x69, 0x64, 0x73, 0x20, 0x5b, 0x33,
+        0x20, 0x30, 0x20, 0x52, 0x5d, 0x20, 0x2f, 0x43, 0x6f, 0x75, 0x6e, 0x74, 0x20, 0x31, 0x20,
+        0x3e, 0x3e, 0x0a, 0x65, 0x6e, 0x64, 0x6f, 0x62, 0x6a, 0x0a, 0x33, 0x20, 0x30, 0x20, 0x6f,
+        0x62, 0x6a, 0x0a, 0x3c, 0x3c, 0x20, 0x2f, 0x54, 0x79, 0x70, 0x65, 0x20, 0x2f, 0x50, 0x61,
+        0x67, 0x65, 0x20, 0x2f, 0x50, 0x61, 0x72, 0x65, 0x6e, 0x74, 0x20, 0x32, 0x20, 0x30, 0x20,
+        0x52, 0x20, 0x2f, 0x4d, 0x65, 0x64, 0x69, 0x61, 0x42, 0x6f, 0x78, 0x20, 0x5b, 0x30, 0x20,
+        0x30, 0x20, 0x36, 0x31, 0x32, 0x20, 0x37, 0x39, 0x32, 0x5d, 0x20, 0x2f, 0x43, 0x6f, 0x6e,
+        0x74, 0x65, 0x6e, 0x74, 0x73, 0x20, 0x34, 0x20, 0x30, 0x20, 0x52, 0x20, 0x2f, 0x52, 0x65,
+        0x73, 0x6f, 0x75, 0x72, 0x63, 0x65, 0x73, 0x20, 0x3c, 0x3c, 0x20, 0x2f, 0x46, 0x6f, 0x6e,
+        0x74, 0x20, 0x3c, 0x3c, 0x20, 0x2f, 0x46, 0x31, 0x20, 0x35, 0x20, 0x30, 0x20, 0x52, 0x20,
+        0x3e, 0x3e, 0x20, 0x3e, 0x3e, 0x20, 0x3e, 0x3e, 0x0a, 0x65, 0x6e, 0x64, 0x6f, 0x62, 0x6a,
+        0x0a, 0x34, 0x20, 0x30, 0x20, 0x6f, 0x62, 0x6a, 0x0a, 0x3c, 0x3c, 0x20, 0x2f, 0x4c, 0x65,
+        0x6e, 0x67, 0x74, 0x68, 0x20, 0x35, 0x33, 0x20, 0x3e, 0x3e, 0x0a, 0x73, 0x74, 0x72, 0x65,
+        0x61, 0x6d, 0x0a, 0x42, 0x54, 0x20, 0x2f, 0x46, 0x31, 0x20, 0x32, 0x34, 0x20, 0x54, 0x66,
+        0x20, 0x37, 0x32, 0x20, 0x37, 0x32, 0x30, 0x20, 0x54, 0x64, 0x20, 0x28, 0x5a, 0x65, 0x62,
+        0x72, 0x61, 0x4d, 0x61, 0x6e, 0x75, 0x61, 0x6c, 0x20, 0x77, 0x6f, 0x72, 0x64, 0x73, 0x20,
+        0x68, 0x65, 0x72, 0x65, 0x29, 0x20, 0x54, 0x6a, 0x20, 0x45, 0x54, 0x0a, 0x65, 0x6e, 0x64,
+        0x73, 0x74, 0x72, 0x65, 0x61, 0x6d, 0x0a, 0x65, 0x6e, 0x64, 0x6f, 0x62, 0x6a, 0x0a, 0x35,
+        0x20, 0x30, 0x20, 0x6f, 0x62, 0x6a, 0x0a, 0x3c, 0x3c, 0x20, 0x2f, 0x54, 0x79, 0x70, 0x65,
+        0x20, 0x2f, 0x46, 0x6f, 0x6e, 0x74, 0x20, 0x2f, 0x53, 0x75, 0x62, 0x74, 0x79, 0x70, 0x65,
+        0x20, 0x2f, 0x54, 0x79, 0x70, 0x65, 0x31, 0x20, 0x2f, 0x42, 0x61, 0x73, 0x65, 0x46, 0x6f,
+        0x6e, 0x74, 0x20, 0x2f, 0x48, 0x65, 0x6c, 0x76, 0x65, 0x74, 0x69, 0x63, 0x61, 0x20, 0x3e,
+        0x3e, 0x0a, 0x65, 0x6e, 0x64, 0x6f, 0x62, 0x6a, 0x0a, 0x78, 0x72, 0x65, 0x66, 0x0a, 0x30,
+        0x20, 0x36, 0x0a, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x20, 0x36,
+        0x35, 0x35, 0x33, 0x35, 0x20, 0x66, 0x20, 0x0a, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30,
+        0x30, 0x30, 0x39, 0x20, 0x30, 0x30, 0x30, 0x30, 0x30, 0x20, 0x6e, 0x20, 0x0a, 0x30, 0x30,
+        0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x35, 0x38, 0x20, 0x30, 0x30, 0x30, 0x30, 0x30, 0x20,
+        0x6e, 0x20, 0x0a, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x31, 0x31, 0x35, 0x20, 0x30,
+        0x30, 0x30, 0x30, 0x30, 0x20, 0x6e, 0x20, 0x0a, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30, 0x30,
+        0x32, 0x34, 0x31, 0x20, 0x30, 0x30, 0x30, 0x30, 0x30, 0x20, 0x6e, 0x20, 0x0a, 0x30, 0x30,
+        0x30, 0x30, 0x30, 0x30, 0x30, 0x33, 0x34, 0x34, 0x20, 0x30, 0x30, 0x30, 0x30, 0x30, 0x20,
+        0x6e, 0x20, 0x0a, 0x74, 0x72, 0x61, 0x69, 0x6c, 0x65, 0x72, 0x0a, 0x3c, 0x3c, 0x20, 0x2f,
+        0x53, 0x69, 0x7a, 0x65, 0x20, 0x36, 0x20, 0x2f, 0x52, 0x6f, 0x6f, 0x74, 0x20, 0x31, 0x20,
+        0x30, 0x20, 0x52, 0x20, 0x3e, 0x3e, 0x0a, 0x73, 0x74, 0x61, 0x72, 0x74, 0x78, 0x72, 0x65,
+        0x66, 0x0a, 0x34, 0x31, 0x34, 0x0a, 0x25, 0x25, 0x45, 0x4f, 0x46, 0x0a,
+    };
+    /* Fake pdftotext script: always written; used as the cfg
+     * tool when the host lacks poppler (keeps the PDF pump
+     * covered everywhere), and swapped in for the failure
+     * case below. */
+    char fake_pdf[1024] = "";
+    {
+        const char *sroot = dav_store_root(g_store);
+        if (sroot) {
+            FILE *ff;
+            snprintf(fake_pdf, sizeof(fake_pdf), "%s/.alldav.d/search/fake-pdftotext.sh", sroot);
+            ff = fopen(fake_pdf, "w");
+            CHECK(ff != NULL);
+            if (ff) {
+                fputs("#!/bin/sh\n"
+                      "if [ -n \"$FAKE_PDFTOTEXT_FAIL\" ]; then exit 1; fi\n"
+                      "cat >/dev/null\n"
+                      "printf 'ZebraManual words here\\n'\n",
+                      ff);
+                fclose(ff);
+                CHECK(chmod(fake_pdf, 0755) == 0);
+                if (!scfg.pdftotext) {
+                    g_store->search_cfg.pdftotext = fake_pdf; /* test-lifetime buf */
+                    scfg.pdftotext = fake_pdf;
+                }
+            }
+        }
+    }
+    {
+        dav_meta_t wm2;
+        dav_meta_init(&wm2);
+        CHECK(g_store->ops->write_new(g_store, "/fts/doc.pdf", (const char *)tiny_pdf,
+                                      sizeof(tiny_pdf), &wm2) == DAV_OK);
+        dav_meta_free(&wm2);
+    }
+    if (scfg.pdftotext)
+        CHECK(dav_search_index_contains(ix, "/fts/doc.pdf", "ZebraManual") == 1);
+    else
+        printf("NOTE no pdftotext found: pdf contains assert skipped\n");
+    /* extraction edge cases: binary-sniffed text, unsupported
+     * extension, and a phrase carrying a quote */
+    {
+        static const char binbody[] = "pre\0post zebra";
+        dav_meta_t wm3;
+        dav_meta_init(&wm3);
+        CHECK(g_store->ops->write_new(g_store, "/fts/bin.txt", binbody, sizeof(binbody) - 1,
+                                      &wm3) == DAV_OK);
+        dav_meta_free(&wm3);
+        CHECK(dav_search_index_contains(ix, "/fts/bin.txt", "zebra") == 0);
+        dav_meta_init(&wm3);
+        CHECK(g_store->ops->write_new(g_store, "/fts/blob.bin", "zebra blob", 10, &wm3) == DAV_OK);
+        dav_meta_free(&wm3);
+        CHECK(dav_search_index_contains(ix, "/fts/blob.bin", "zebra") == 0);
+        dav_meta_init(&wm3);
+        CHECK(g_store->ops->write_new(g_store, "/fts/quo.txt", "say \"zebra\" now", 15, &wm3) ==
+              DAV_OK);
+        dav_meta_free(&wm3);
+        CHECK(dav_search_index_contains(ix, "/fts/quo.txt", "\"zebra\"") == 1);
+        /* rewriting identical bytes re-indexes cleanly (the
+         * row is replaced under the new mtime) */
+        dav_meta_init(&wm3);
+        CHECK(g_store->ops->write_new(g_store, "/fts/quo.txt", "say \"zebra\" now", 15, &wm3) ==
+              DAV_OK);
+        dav_meta_free(&wm3);
+        CHECK(dav_search_index_contains(ix, "/fts/quo.txt", "\"zebra\"") == 1);
+        /* NULL-argument guards */
+        CHECK(dav_search_index_contains(NULL, "/fts/quo.txt", "zebra") == -1);
+        CHECK(dav_search_index_contains(ix, NULL, "zebra") == 0);
+        CHECK(dav_search_index_contains(ix, "/fts/quo.txt", NULL) == 0);
+        CHECK(dav_search_index_contains(ix, "/fts/quo.txt", "") == 0);
+        /* maintenance NULL-guards are covered via the fs hooks
+         * (dav_search_index_path/remove/move are internal API) */
+        /* collection copy indexes the subtree (fs_copy hook) */
+        CHECK(g_store->ops->copy(g_store, "/fts", "/fts-copy", false, -1) == DAV_OK);
+        CHECK(dav_search_index_contains(ix, "/fts-copy/quo.txt", "\"zebra\"") == 1);
+        CHECK(dav_search_index_contains(ix, "/fts-copy/doc.pdf", "ZebraManual") ==
+              (scfg.pdftotext ? 1 : 0));
+        CHECK(do_req("DELETE", "/fts-copy", NULL, &r) == DAV_OK);
+        dav_response_free(&r);
+        CHECK(dav_search_index_contains(ix, "/fts-copy/quo.txt", "\"zebra\"") == 0);
+    }
+    /* PDF extractor failure (fake tool exits 1): no row, no
+     * error - extraction failures fail soft. */
+    {
+        dav_meta_t wm4;
+        const char *saved_tool = g_store->search_cfg.pdftotext;
+        CHECK(fake_pdf[0] != '\0');
+        g_store->search_cfg.pdftotext = fake_pdf;
+        CHECK(setenv("FAKE_PDFTOTEXT_FAIL", "1", 1) == 0);
+        dav_meta_init(&wm4);
+        CHECK(g_store->ops->write_new(g_store, "/fts/bad.pdf", (const char *)tiny_pdf,
+                                      sizeof(tiny_pdf), &wm4) == DAV_OK);
+        dav_meta_free(&wm4);
+        CHECK(unsetenv("FAKE_PDFTOTEXT_FAIL") == 0);
+        g_store->search_cfg.pdftotext = saved_tool;
+        CHECK(dav_search_index_contains(ix, "/fts/bad.pdf", "ZebraManual") == 0);
+        /* oversize text file skipped under a tiny extract cap */
+        {
+            int64_t saved = g_store->search_cfg.max_extract_bytes;
+            dav_meta_t wm5;
+            g_store->search_cfg.max_extract_bytes = 4;
+            dav_meta_init(&wm5);
+            CHECK(g_store->ops->write_new(g_store, "/fts/big.txt", "zebra zebra zebra", 17, &wm5) ==
+                  DAV_OK);
+            dav_meta_free(&wm5);
+            g_store->search_cfg.max_extract_bytes = saved;
+            CHECK(dav_search_index_contains(ix, "/fts/big.txt", "zebra") == 0);
+            /* extraction text capped under a tiny text cap */
+            saved = g_store->search_cfg.max_text_bytes;
+            g_store->search_cfg.max_text_bytes = 4;
+            dav_meta_init(&wm5);
+            CHECK(g_store->ops->write_new(g_store, "/fts/cap.txt", "zebra", 5, &wm5) == DAV_OK);
+            dav_meta_free(&wm5);
+            g_store->search_cfg.max_text_bytes = saved;
+            CHECK(dav_search_index_contains(ix, "/fts/cap.txt", "zebra") == 0);
+            CHECK(dav_search_index_contains(ix, "/fts/cap.txt", "ze") == 0);
+        }
+        /* disabled rebuild is a clean -1 */
+        {
+            bool saved_on = g_store->search_cfg.enabled;
+            g_store->search_cfg.enabled = false;
+            CHECK(dav_search_index_rebuild(g_store, NULL, NULL) == -1);
+            g_store->search_cfg.enabled = saved_on;
+        }
+        /* corrupt index file: open fails soft (NULL); and a
+         * root with no search dir at all opens empty */
+        {
+            char tmpl[] = "/tmp/alldav-ixcorrupt-XXXXXX";
+            char *cdir = mkdtemp(tmpl);
+            CHECK(cdir != NULL);
+            if (cdir) {
+                char sub[1024], cbuf[1024];
+                FILE *cf;
+                dav_search_index_t *bad;
+                CHECK(snprintf(sub, sizeof(sub), "%s/.alldav.d", cdir) < (int)sizeof(sub));
+                CHECK(mkdir(sub, 0755) == 0);
+                CHECK(snprintf(sub, sizeof(sub), "%s/.alldav.d/search", cdir) < (int)sizeof(sub));
+                CHECK(mkdir(sub, 0755) == 0);
+                CHECK(snprintf(cbuf, sizeof(cbuf), "%s/index.db", sub) < (int)sizeof(cbuf));
+                cf = fopen(cbuf, "w");
+                CHECK(cf != NULL);
+                if (cf) {
+                    fputs("not a sqlite database at all, just junk junk junk", cf);
+                    fclose(cf);
+                }
+                {
+                    dav_err_t e = DAV_OK;
+                    dav_store_t *cs = dav_store_open_fs(cdir, &e);
+                    CHECK(cs != NULL);
+                    if (cs) {
+                        dav_store_set_search_config(cs, &scfg);
+                        bad = dav_search_index_open(cs);
+                        CHECK(bad == NULL);
+                        /* junk removed: a fresh empty index opens clean */
+                        CHECK(unlink(cbuf) == 0);
+                        bad = dav_search_index_open(cs);
+                        CHECK(bad != NULL);
+                        if (bad) {
+                            bool ok2 = false;
+                            CHECK(dav_search_index_count(cs, &ok2) == 0 && ok2);
+                            dav_search_index_close(bad);
+                        }
+                        dav_store_close(cs);
+                    }
+                }
+            }
+        }
+    }
+    /* rebuild reconciles out-of-band writes/deletes */
+    {
+        const char *root = dav_store_root(g_store);
+        CHECK(root != NULL);
+        if (root) {
+            char pbuf[1024];
+            snprintf(pbuf, sizeof(pbuf), "%s/fts/oob.txt", root);
+            FILE *f = fopen(pbuf, "w");
+            CHECK(f != NULL);
+            if (f) {
+                fputs("out of band zebra", f);
+                fclose(f);
+            }
+        }
+        long nidx = -1, nrem = -1;
+        CHECK(dav_search_index_rebuild(g_store, &nidx, &nrem) == 0);
+        CHECK(nidx >= 1);
+        CHECK(dav_search_index_contains(ix, "/fts/oob.txt", "zebra") == 1);
+        /* vanished row pruned by rebuild (file unlinked behind
+         * the store's back, so no remove hook fires) */
+        {
+            char pbuf2[1024];
+            snprintf(pbuf2, sizeof(pbuf2), "%s/fts/oob.txt", root);
+            CHECK(unlink(pbuf2) == 0);
+        }
+        nidx = nrem = -1;
+        CHECK(dav_search_index_rebuild(g_store, &nidx, &nrem) == 0);
+        CHECK(nrem >= 1);
+        CHECK(dav_search_index_contains(ix, "/fts/oob.txt", "zebra") == 0);
+        /* disabled config: contains misses, maintenance no-ops */
+        dav_store_set_search_config(g_store, &(dav_search_config_t){0});
+        put("/fts/off.txt", "zebra", 201);
+        dav_search_index_t *ix2 = dav_search_index_open(g_store);
+        CHECK(ix2 == NULL);
+        dav_search_index_close(ix2);
+        dav_store_set_search_config(g_store, &scfg);
+    }
+    dav_search_index_close(ix);
+    dav_store_set_search_config(g_store, &(dav_search_config_t){0});
+#endif
+    printf("search contains ok\n");
+}
+
 static void test_options(void) {
     /* plain fs store: CalDAV caps (typed collections) but no
      * CardDAV/sync tokens, so addressbook/sync-token stay absent
@@ -11240,6 +11587,7 @@ int main(void) {
     test_report_surface5();
     test_filter_files();
     test_search();
+    test_search_contains();
     test_fs_multi();
     test_quota();
     test_basic_cycle();

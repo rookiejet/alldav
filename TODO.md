@@ -583,31 +583,30 @@ list (gate exclusions included, since they are also targets).
   provider advertises only `term`; theming icon version hashes
   (`?v=` suffixes) are not reproduced; non-files providers stay
   empty until their backing features exist.
-- **Full-text (content) search.** Today SEARCH matches store
-  metadata and dead props only; there is no content index, so
-  "find the document that mentions X" is unanswerable (filename/
-  type/date search works). The project is MIT (LICENSE), so the
-  engine must be permissive-licensed; GPL engines (Xapian,
-  Recoll, Sphinx/Manticore) are out for in-process linking and
-  only usable as separate operator-run processes. License-
-  compatible survey 2026-12-23 (licenses verified upstream;
+- **Full-text (content) search.** **Phase A landed
+  2026-12-24**: per-store SQLite FTS5 index under
+  `{root}/.alldav.d/search/index.db`, maintained by fs write
+  hooks (write/move/remove/copy), text extraction in-process
+  and PDF via a hardened pdftotext subprocess, DASL
+  `<contains>` predicate (porter-stemmed phrase matching),
+  `[search]` config (`enabled`, `pdftotext`,
+  `max_extract_bytes`, `max_text_bytes`,
+  `extract_timeout_seconds`), and
+  `alldav-admin search-index rebuild|status --root DIR` for
+  reconciliation. The index is advisory: rows are keyed by
+  (path, size, mtime_ns), stale rows simply miss, rebuild
+  converges. Remaining: unified-search `files` provider
+  content terms + ranked excerpts, `.doc`/media-metadata
+  extractors, and - only once this proves out in production -
+  revisiting SQLite for dead-props storage (today:
+  `.alldav.props` sidecar JSON per directory, DESIGN Sec.
+  7). Engine survey 2026-12-23 (licenses verified upstream;
   package/toolchain availability is not a criterion -- needed
   packages and toolchains can be installed or built):
   - **SQLite FTS5 -- SELECTED 2026-12-23** (public domain;
     amalgamation, no deps; sqlite3 3.55 already in the dav
     jail and FTS5 verified live there). Embedded, BM25
     ranking built in, per-user DB under `.alldav.d/search/`.
-    We own extraction + indexing; extractors are single-
-    purpose tools (poppler-utils for PDF text, antiword for
-    .doc, ffmpeg for media metadata) run under the
-    thumbnails doc's helper hardening
-    (docs/thumbnails-design.md Sec. 5.1). Once integrated,
-    revisit using SQLite for dead-props storage too (today:
-    `.alldav.props` sidecar JSON per directory, DESIGN Sec.
-    7): one embedded engine, transactional prop updates, and
-    free metadata queries -- but that is a storage-format
-    decision of its own, sequenced after the search DB proves
-    out in production.
   - **Meilisearch** (MIT core + OpenLDAP-licensed LMDB
     connector; enterprise features under BSL-1.1, not in the
     OSS build) and **Quickwit** (Apache-2.0): separate server
@@ -627,10 +626,10 @@ list (gate exclusions included, since they are also targets).
   - **Whoosh** (BSD, Python):
     license-clean but a Python sidecar process for indexing/
     query is the worst fit operationally of the list.
-  Query surface when it lands: DASL contains-style match
-  confined to the caller's tree + ranked excerpts on the
-  unified-search `files` provider. Walk-and-grep per query is
-  rejected at production tree sizes.
+  Query surface: DASL contains-style match confined to the
+  caller's tree (landed); ranked excerpts on the
+  unified-search `files` provider (remaining, above).
+  Walk-and-grep per query is rejected at production tree sizes.
 - **Nextcloud previews/thumbnails.** `nc:has-preview` is
   advertised true for image/video/audio files (2026-12-23,
   `a6416dc`) so the iOS media search terminates. Phases 1-2

@@ -996,7 +996,8 @@ static dav_err_t fs_write_finish(fs_impl_t *im, dav_store_t *s, const char *path
     (void)fsync(pfd);
     close(pfd);
     free_split(segs, copy);
-    (void)s;
+    /* search index maintenance (best-effort, advisory cache) */
+    dav_search_index_path(s, path);
     if (meta_out)
         return fill_meta(im, path, meta_out);
     return DAV_OK;
@@ -1225,6 +1226,7 @@ static dav_err_t fs_remove(dav_store_t *s, const char *path) {
     /* drop the removed resource's own dead-prop sidecar */
     sidecar_remove(im, path);
     collinfo_remove(im, path);
+    dav_search_index_remove(s, path);
     return DAV_OK;
 }
 
@@ -1681,12 +1683,15 @@ static dav_err_t fs_move(dav_store_t *s, const char *src, const char *dst, bool 
            this resource's sidecars (in the parent's .alldav.d) move too */
         sidecar_move(im, src, dst);
         collinfo_move(im, src, dst);
+        dav_search_index_move(s, src, dst);
         return DAV_OK;
     }
     if (e == EXDEV) {
         dav_err_t cr = copy_tree(im, s, src, dst, -1);
         if (cr != DAV_OK)
             return cr;
+        dav_search_index_remove(s, src);
+        dav_search_index_path(s, dst);
         return fs_delete_recursive(s, src);
     }
     return e == ENOENT ? DAV_ERR_NOTFOUND : DAV_ERR_IO;
@@ -1705,7 +1710,12 @@ static dav_err_t fs_copy(dav_store_t *s, const char *src, const char *dst, bool 
         return DAV_ERR_EXISTS;
     }
     dav_meta_free(&dm);
-    return copy_tree(im, s, src, dst, depth);
+    {
+        dav_err_t cr = copy_tree(im, s, src, dst, depth);
+        if (cr == DAV_OK)
+            dav_search_index_path(s, dst);
+        return cr;
+    }
 }
 
 /* ---- dead properties: per-resource sidecar files ----
@@ -4478,6 +4488,26 @@ uint64_t dav_store_quota(const dav_store_t *s) {
     return atomic_load_explicit(&s->quota_bytes, memory_order_relaxed);
 }
 
+void dav_store_set_search_config(dav_store_t *s, const dav_search_config_t *cfg) {
+    if (!s || !cfg)
+        return;
+    s->search_cfg = *cfg;
+}
+
+const char *dav_store_root(const dav_store_t *s) {
+    if (!s || !s->impl || !s->ops)
+        return NULL;
+    if (s->ops == &fs_ops || s->ops == &vdir_fs_ops) {
+        const fs_impl_t *im = (const fs_impl_t *)s->impl;
+        return im->is_vdir ? NULL : im->root;
+    }
+    if (s->ops == &comb_ops) {
+        const comb_impl_t *im = (const comb_impl_t *)s->impl;
+        return im->fs_store ? dav_store_root(im->fs_store) : NULL;
+    }
+    return NULL;
+}
+
 /* ---------------- per-user fs multi-root registry ----------------
  * Plain-files counterpart of the combined store's vdir principal
  * cache: one lazily opened fs delegate per principal at
@@ -4505,7 +4535,9 @@ struct dav_fs_multi {
     char *parent; /* absolute, no trailing slash */
     fsm_user_t *users;
     size_t nusers;
-    uint64_t quota_bytes; /* applied to delegates at open; 0 = unlimited */
+    uint64_t quota_bytes;           /* applied to delegates at open; 0 = unlimited */
+    dav_search_config_t search_cfg; /* applied to delegates at open */
+    bool search_cfg_set;
     pthread_mutex_t mu;
 };
 
@@ -4590,6 +4622,8 @@ dav_store_t *dav_fs_multi_for_user(dav_fs_multi_t *m, const char *uid, dav_err_t
     }
     if (m->quota_bytes > 0)
         dav_store_set_quota(ps, m->quota_bytes);
+    if (m->search_cfg_set)
+        dav_store_set_search_config(ps, &m->search_cfg);
     fsm_user_t *np = realloc(m->users, (m->nusers + 1) * sizeof(*np));
     if (!np) {
         dav_store_close(ps);
@@ -4620,6 +4654,17 @@ void dav_fs_multi_set_quota(dav_fs_multi_t *m, uint64_t quota_bytes) {
     m->quota_bytes = quota_bytes;
     for (size_t i = 0; i < m->nusers; i++)
         dav_store_set_quota(m->users[i].store, quota_bytes);
+    pthread_mutex_unlock(&m->mu);
+}
+
+void dav_fs_multi_set_search_config(dav_fs_multi_t *m, const dav_search_config_t *cfg) {
+    if (!m || !cfg)
+        return;
+    pthread_mutex_lock(&m->mu);
+    m->search_cfg = *cfg;
+    m->search_cfg_set = true;
+    for (size_t i = 0; i < m->nusers; i++)
+        dav_store_set_search_config(m->users[i].store, cfg);
     pthread_mutex_unlock(&m->mu);
 }
 

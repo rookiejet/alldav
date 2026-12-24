@@ -127,14 +127,20 @@ typedef struct {
                                                      default 4 GiB */
     const char *dav_mount;                        /* [dav] mount, default "" */
     long max_body_bytes;                          /* [limits] max_body_bytes, default 16 MiB */
-    long quota_bytes;         /* [limits] quota_bytes per owner; 0 = unlimited */
-    long shutdown_timeout;    /* [limits] shutdown_timeout (drain budget, s;
-                                 0 = 10s default) */
-    long auth_max_failures;   /* [limits] auth token-bucket capacity */
-    long auth_refill_seconds; /* [limits] seconds per refill token */
-    const char *log_level;    /* [log] level: error|warn|info|debug, default "info" */
-    const char *log_file;     /* [log] file; NULL = stderr */
-    bool log_metrics;         /* [log] metrics: loopback /metrics endpoint */
+    long quota_bytes;                    /* [limits] quota_bytes per owner; 0 = unlimited */
+    long shutdown_timeout;               /* [limits] shutdown_timeout (drain budget, s;
+                                            0 = 10s default) */
+    long auth_max_failures;              /* [limits] auth token-bucket capacity */
+    long auth_refill_seconds;            /* [limits] seconds per refill token */
+    const char *log_level;               /* [log] level: error|warn|info|debug, default "info" */
+    const char *log_file;                /* [log] file; NULL = stderr */
+    bool log_metrics;                    /* [log] metrics: loopback /metrics endpoint */
+    bool search_enabled;                 /* [search] enabled, default yes */
+    const char *search_pdftotext;        /* [search] pdftotext */
+    long search_max_extract_bytes;       /* [search] max_extract_bytes, default 16 MiB */
+    long search_max_text_bytes;          /* [search] max_text_bytes, default 1 MiB */
+    long search_extract_timeout_seconds; /* [search] extract_timeout_seconds,
+                                            default 10 */
 } ad_config_view_t;
 
 void ad_config_view(const ad_config_t *cfg, ad_config_view_t *view);

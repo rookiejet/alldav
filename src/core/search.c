@@ -3,7 +3,10 @@
 /*
  * DASL basicsearch (RFC 5323): scope + WHERE predicate + ORDER BY over a
  * subtree walk, reusing the REPORT prop machinery (collect once per
- * candidate, dav_write_prop_response for output). The Nextcloud files
+ * candidate, dav_write_prop_response for output). The <contains>
+ * predicate matches against the per-store FTS5 content index
+ * (search_index.c) when enabled; without a built index it simply
+ * matches nothing. The Nextcloud files
  * entry point runs the same handler with nc_inject_props enabled so the
  * oc:/nc: property set is present for both matching and output; see
  * dav_search_handle_ex in internal.h. Result budget mirrors REPORT
@@ -393,7 +396,8 @@ typedef enum {
     SW_NOT,
     SW_CMP, /* eq ne lt gt lte gte like */
     SW_ISDEFINED,
-    SW_ISCOLLECTION
+    SW_ISCOLLECTION,
+    SW_CONTAINS /* DASL <contains>: FTS5 phrase match on indexed content */
 } sw_kind_t;
 
 typedef enum { SW_EQ, SW_NE, SW_LT, SW_GT, SW_LTE, SW_GTE, SW_LIKE } sw_op_t;
@@ -463,6 +467,21 @@ static int sw_build(const ad_xml_node_t *n, sw_node_t *out, long *nops) {
     }
     if (node_is(n, DAV_NS, "is-collection")) {
         out->kind = SW_ISCOLLECTION;
+        return 0;
+    }
+    if (node_is(n, DAV_NS, "contains")) {
+        /* RFC 5323 contains: the element text is the phrase; no
+         * prop/literal children (a nested element is bad grammar).
+         * An empty phrase matches nothing downstream. */
+        for (const ad_xml_node_t *c = n->first_child; c; c = c->next_sibling)
+            if (c->local)
+                return -1;
+        size_t llen;
+        const char *lt = trim_range(ntext(n), &llen);
+        out->literal = strndup(lt, llen);
+        if (!out->literal)
+            return -2;
+        out->kind = SW_CONTAINS;
         return 0;
     }
     if (node_is(n, DAV_NS, "is-defined")) {
@@ -552,20 +571,26 @@ static bool sw_cmp_i64(int64_t a, int64_t b, sw_op_t op) {
     }
 }
 
-static bool sw_eval(const sw_node_t *n, const sp_row_t *row) {
+static bool sw_eval(const sw_node_t *n, const sp_row_t *row, dav_search_index_t *ix) {
     switch (n->kind) {
     case SW_AND:
         for (size_t i = 0; i < n->nkids; i++)
-            if (!sw_eval(&n->kids[i], row))
+            if (!sw_eval(&n->kids[i], row, ix))
                 return false;
         return true;
     case SW_OR:
         for (size_t i = 0; i < n->nkids; i++)
-            if (sw_eval(&n->kids[i], row))
+            if (sw_eval(&n->kids[i], row, ix))
                 return true;
         return false;
     case SW_NOT:
-        return !sw_eval(&n->kids[0], row);
+        return !sw_eval(&n->kids[0], row, ix);
+    case SW_CONTAINS:
+        /* collections have no indexed content; an unavailable
+         * index (disabled/no FTS5) matches nothing */
+        if (row->meta.kind != DAV_RES_FILE)
+            return false;
+        return dav_search_index_contains(ix, row->meta.path, n->literal) == 1;
     case SW_ISCOLLECTION:
         return row->meta.kind == DAV_RES_COLLECTION;
     case SW_ISDEFINED: {
@@ -773,6 +798,7 @@ typedef struct {
     bool prune_principals; /* hide the principals container at the store root */
     bool prune_virtual;    /* hide /inbox /outbox at the store root */
     dav_quota_memo_t *qmemo;
+    dav_search_index_t *ix; /* FTS5 query handle (may be NULL) */
     sp_row_t *rows;
     size_t nrows;
     size_t cap;
@@ -892,7 +918,7 @@ static void sp_walk(sp_ctx_t *ctx, const char *path, long depth) {
             sp_row_t probe;
             probe.meta = copy;
             probe.props = all;
-            bool match = ctx->where ? sw_eval(ctx->where, &probe) : true;
+            bool match = ctx->where ? sw_eval(ctx->where, &probe, ctx->ix) : true;
             if (match) {
                 int pr = sp_rows_push(ctx, &copy, &all);
                 if (pr < 0) {
@@ -1208,6 +1234,7 @@ dav_err_t dav_search_handle_ex(dav_store_t *store, const dav_request_t *req, dav
         ctx.qmemo = &qmemo;
         ctx.prune_principals = !nc_scope_mount;
         ctx.prune_virtual = true;
+        ctx.ix = dav_search_index_open(store);
         for (size_t i = 0; i < nscopes; i++) {
             sp_walk(&ctx, scopes[i].path, scopes[i].depth);
             if (ctx.oom) {
@@ -1217,6 +1244,7 @@ dav_err_t dav_search_handle_ex(dav_store_t *store, const dav_request_t *req, dav
         }
         rows = ctx.rows;
         nrows = ctx.nrows;
+        dav_search_index_close(ctx.ix);
         if (oom) {
             sp_rows_free(rows, nrows);
             rows = NULL;

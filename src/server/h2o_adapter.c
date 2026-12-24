@@ -39,6 +39,14 @@ int main(int argc, char **argv) {
         fprintf(stderr, "cannot open store %s (err %d)\n", argv[1], (int)err);
         return 1;
     }
+    {
+        const char *senv = getenv("ALLDAV_SEARCH");
+        const char *pdfenv = getenv("ALLDAV_SEARCH_PDFTOTEXT");
+        dav_search_config_t scfg = {!(senv && strcmp(senv, "0") == 0),
+                                    (pdfenv && pdfenv[0]) ? pdfenv : "/usr/local/bin/pdftotext",
+                                    16LL << 20, 1LL << 20, 10};
+        dav_store_set_search_config(store, &scfg);
+    }
     davh2o_options_t opts;
     memset(&opts, 0, sizeof(opts));
     opts.store = store;

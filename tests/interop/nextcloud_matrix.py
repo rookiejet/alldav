@@ -1202,6 +1202,40 @@ def run_adapter(label, binary, port, workdir):
         st, hd2, body = req(port, "SEARCH", NC, bob, {"Content-Type": "application/xml"})
         check(st in (400, 404) and b"pic.jpg" not in body,
               f"{p} cross-user scope refused without rows (got {st})")
+        # full-text <contains>: the PUT below is indexed by the
+        # fs write hooks; the predicate matches content, and
+        # ANDs with property predicates. Builds without the
+        # index answer 207-empty (asserted structurally).
+        st, hd2, _ = req(port, "PUT", f"{NC}/files/{USER}/media/fox.txt",
+                         b"the quick brown fox databases")
+        check(st in (201, 204), f"{p} PUT fox.txt -> 201/204 (got {st})")
+
+        def _contains_q(phrase):
+            return (
+                '<?xml version="1.0" encoding="utf-8" ?>'
+                '<D:searchrequest xmlns:D="DAV:">'
+                '<D:basicsearch>'
+                '<D:select><D:prop><D:displayname/></D:prop></D:select>'
+                f'<D:from><D:scope><D:href>{scope}</D:href>'
+                '<D:depth>infinity</D:depth></D:scope></D:from>'
+                f'<D:where><D:contains>{phrase}</D:contains></D:where>'
+                '</D:basicsearch></D:searchrequest>'
+            ).encode()
+
+        st, hd2, body = req(port, "SEARCH", NC, _contains_q("databases"),
+                            {"Content-Type": "application/xml"})
+        text = body.decode("utf-8", "replace")
+        hrefs = _hrefs(text)
+        check(st == 207, f"{p} contains SEARCH -> 207 (got {st})")
+        if f"{NC}/files/{USER}/media/fox.txt" in hrefs:
+            check(f"{NC}/files/{USER}/media/note.txt" not in hrefs,
+                  f"{p} contains matches only the hit file")
+            check(not any("pic.jpg" in h for h in hrefs),
+                  f"{p} contains excludes non-text rows")
+        else:
+            print(f"NOTE {p} full-text index unavailable in this build; "
+                  "contains answered empty (shape checked)")
+            check(not hrefs, f"{p} contains unavailable -> no rows (got {hrefs!r})")
 
         # --- unified search (OCS): providers list + files search ---
         uj = {"OCS-APIRequest": "true", "Accept": "application/json"}

@@ -98,6 +98,23 @@ dav_err_t dav_search_handle_ex(dav_store_t *store, const dav_request_t *req, dav
                                const char *nc_scope_mount, bool nc_per_user,
                                bool (*user_ok)(void *ud, const char *usr), void *user_ok_ud);
 
+/* Full-text search index (search_index.c): per-store FTS5 index
+ * under {root}/.alldav.d/search/index.db, maintained by the fs
+ * write hooks and consumed by DASL <contains>. Every entry
+ * point is a no-op / miss when the feature is disabled in the
+ * store config, the store has no filesystem root, or the build
+ * lacks libsqlite3/FTS5 - the index is an advisory cache and
+ * must never fail a DAV operation. */
+/* Query handle API is public (dav.h). */
+/* Maintenance (fs.c hooks + admin rebuild): extract and index
+ * one file (or walk a collection subtree when path is a
+ * directory), drop a path and its indexed children, or rename
+ * a path prefix. All best-effort. */
+void dav_search_index_path(dav_store_t *s, const char *path);
+void dav_search_index_remove(dav_store_t *s, const char *path);
+void dav_search_index_move(dav_store_t *s, const char *src, const char *dst);
+/* Rebuild/count are public (dav.h) for alldav-admin. */
+
 /* Filesystem clone fast path (fs.c): try to clone sfd's contents
  * into dfd (already created/truncated, positioned at 0) via a
  * filesystem reflink. Returns 1 cloned, 0 unsupported here

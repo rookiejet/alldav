@@ -25,11 +25,19 @@
  * <label>] [--password <pw>] alldav-admin --store-dir DIR public-link revoke <user> <id>
  *   alldav-admin --store-dir DIR public-link list <user>
  *
+ * Full-text search index (per-store FTS5 under
+ * {root}/.alldav.d/search/, maintained automatically on
+ * writes; rebuild reconciles drift):
+ *
+ *   alldav-admin search-index rebuild --root DIR
+ *   alldav-admin search-index status --root DIR
+ *
  * `add` mints a grant and prints the token-bearing URL path once;
  * the token is stored (it is the capability the URL carries, like
  * a session cookie value), and revoke drops the record.
  */
 #include "alldav/auth.h"
+#include "alldav/dav.h"
 #include "alldav/nextcloud.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -43,7 +51,9 @@ static void usage(FILE *out) {
                  "  public-link add <user> <path> [--rw] [--expires <epoch>] [--name <label>] "
                  "[--password <pw>]\n"
                  "  public-link revoke <user> <id>\n"
-                 "  public-link list <user>\n");
+                 "  public-link list <user>\n"
+                 "  search-index rebuild --root DIR\n"
+                 "  search-index status --root DIR\n");
 }
 
 /* ---- public-link administration (DESIGN Sec. 10) ---- */
@@ -137,17 +147,100 @@ static int public_link_main(const char *store_dir, int argc, char **argv, int i)
     return 2;
 }
 
+/* ---- full-text search index (per-store FTS5) ---- */
+
+static int search_index_main(int argc, char **argv, int i) {
+    /* i points just past "search-index"; --root may appear in
+     * any trailing position (the global parser also accepts it
+     * before the command and funnels it here) */
+    const char *root = NULL;
+    const char *sub = NULL;
+    for (; i < argc; i++) {
+        if (strcmp(argv[i], "--root") == 0 && i + 1 < argc)
+            root = argv[++i];
+        else if (!sub && (strcmp(argv[i], "rebuild") == 0 || strcmp(argv[i], "status") == 0))
+            sub = argv[i];
+        else {
+            usage(stderr);
+            return 2;
+        }
+    }
+    if (!root || !sub) {
+        usage(stderr);
+        return 2;
+    }
+    dav_err_t err = DAV_OK;
+    dav_store_t *store = dav_store_open_fs(root, &err);
+    if (!store) {
+        fprintf(stderr, "alldav-admin: cannot open store %s (err %d)\n", root, (int)err);
+        return 1;
+    }
+    const char *pdfenv = getenv("ALLDAV_SEARCH_PDFTOTEXT");
+    dav_search_config_t scfg = {true, (pdfenv && pdfenv[0]) ? pdfenv : NULL, 16LL << 20, 1LL << 20,
+                                10};
+    dav_store_set_search_config(store, &scfg);
+    int rc = 1;
+    if (strcmp(sub, "rebuild") == 0) {
+        long nidx = 0, nrem = 0;
+        if (dav_search_index_rebuild(store, &nidx, &nrem) != 0) {
+            fprintf(stderr, "alldav-admin: search index unavailable on %s (disabled or no FTS5)\n",
+                    root);
+        } else {
+            printf("indexed: %ld\nremoved: %ld\n", nidx, nrem);
+            rc = 0;
+        }
+    } else {
+        bool ok = false;
+        long n = dav_search_index_count(store, &ok);
+        if (!ok) {
+            fprintf(stderr, "alldav-admin: search index unavailable on %s (disabled or no FTS5)\n",
+                    root);
+        } else {
+            printf("documents: %ld\n", n);
+            rc = 0;
+        }
+    }
+    dav_store_close(store);
+    return rc;
+}
+
 int main(int argc, char **argv) {
     const char *store_dir = NULL;
+    const char *root_dir = NULL;
     int i = 1;
     while (i < argc && strncmp(argv[i], "--", 2) == 0) {
         if (strcmp(argv[i], "--store-dir") == 0 && i + 1 < argc) {
             store_dir = argv[i + 1];
             i += 2;
+        } else if (strcmp(argv[i], "--root") == 0 && i + 1 < argc) {
+            root_dir = argv[i + 1];
+            i += 2;
         } else {
             usage(stderr);
             return 2;
         }
+    }
+    if (i < argc && strcmp(argv[i], "search-index") == 0) {
+        ++i;
+        if (root_dir) {
+            /* --root was given before the command: append it
+             * to the handler's scan range */
+            int nargc = argc + 2;
+            char **nargv = malloc(sizeof(char *) * (size_t)nargc);
+            if (!nargv)
+                return 1;
+            int n = 0;
+            nargv[n++] = argv[0];
+            for (int k = i; k < argc; k++)
+                nargv[n++] = argv[k];
+            nargv[n++] = (char *)"--root";
+            nargv[n++] = (char *)root_dir;
+            nargv[n] = NULL;
+            int rc = search_index_main(n, nargv, 1);
+            free(nargv);
+            return rc;
+        }
+        return search_index_main(argc, argv, i);
     }
     if (!store_dir || i >= argc) {
         usage(stderr);

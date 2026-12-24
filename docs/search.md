@@ -669,3 +669,31 @@ No new config, no on-disk format changes, no schema. Reversible:
 removing the dispatch branches restores today's 405.
 (`creationdate` 6.2 and EXIF 6.3 are separate follow-up tranches,
 not part of this effort sketch.)
+
+## 11. Full-text content search (FTS5, Phase A)
+
+`<D:contains>phrase</D:contains>` in a DASL where-clause matches
+files whose extracted text contains the phrase. Backing store:
+a per-store SQLite FTS5 index at
+`{root}/.alldav.d/search/index.db` (`src/search/search_index.c`),
+maintained by fs write hooks (finish/move/remove/copy) and
+reconcilable with `alldav-admin search-index rebuild|status
+--root DIR`. Rows are keyed by (path, size, mtime_ns) and the
+index is advisory: a stale row simply misses, never errors.
+
+Extraction: plain-text-ish extensions are read in-process
+(bounded, NUL-sniffed, sanitized); PDF goes to a `pdftotext`
+subprocess under rlimits with output caps and a kill timeout.
+Everything fails soft - indexing problems never fail a DAV
+operation, and a build without libsqlite3 answers contains
+with no matches. Matching is a quoted FTS5 phrase under the
+porter unicode61 tokenizer, so terms stem (`foxes` finds
+`fox`); that is documented behavior, exposed as-is. The
+predicate matches files only and composes with the other
+DASL operators (AND/NOT verified in tests).
+
+Configuration is the `[search]` section (`enabled`,
+`pdftotext`, `max_extract_bytes`, `max_text_bytes`,
+`extract_timeout_seconds`; see docs/configuration.md). Remaining
+for later phases: unified-search `files` provider content terms
+with ranked excerpts, and `.doc`/media-metadata extractors.

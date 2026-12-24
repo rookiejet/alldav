@@ -270,6 +270,32 @@ value (it is read by every worker thread; mutating it would
 race) - raising the limit beyond the startup value therefore
 needs a restart to take full effect.
 
+## Full-text search index
+
+`[search]` configures the per-store SQLite FTS5 content index
+behind DASL `<contains>` (docs/search.md Sec. 11):
+
+- `enabled` (default true): maintain the index at write time
+  and answer contains queries. With no libsqlite3 in the
+  build the feature compiles out entirely.
+- `pdftotext` (default: probed at `/usr/local/bin/pdftotext`,
+  `/usr/bin/pdftotext`, `/usr/sbin/pdftotext`): path of the
+  poppler tool used to extract PDF text, run under rlimits
+  with a kill timeout. Hosts without it simply index no PDFs.
+- `max_extract_bytes` (default 16777216): files larger than
+  this are not indexed (PDFs exempt - only their extracted
+  text is produced).
+- `max_text_bytes` (default 1048576): cap on extracted text
+  stored per file.
+- `extract_timeout_seconds` (default 10): kill timeout for
+  the pdftotext subprocess.
+
+The index lives at `{root}/.alldav.d/search/index.db` and is
+an advisory cache: `alldav-admin search-index rebuild --root
+DIR` reconciles it after out-of-band changes, and
+`alldav-admin search-index status --root DIR` reports its
+size.
+
 ## Auth rate limiting
 
 Failed-authentication throttling (DESIGN Sec. 11.1): a token

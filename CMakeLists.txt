@@ -165,6 +165,36 @@ if(ALLDAV_USE_ICAL)
   endif()
 endif()
 
+# SQLite3 for the full-text search index (FTS5): probe-gated
+# like libical. davcore links it when present; without it the
+# index is absent, DASL <contains> matches nothing, and every
+# other feature is unaffected. FTS5 availability inside the
+# library is verified at runtime (compileoption check).
+option(ALLDAV_USE_SQLITE3 "Probe libsqlite3 for the search index" ON)
+set(ALLDAV_HAVE_SQLITE3 OFF)
+if(ALLDAV_USE_SQLITE3)
+  find_package(PkgConfig QUIET)
+  if(PkgConfig_FOUND)
+    pkg_check_modules(SQLITE3 QUIET sqlite3)
+  endif()
+  if(NOT SQLITE3_FOUND)
+    find_library(SQLITE3_LIB sqlite3)
+    find_path(SQLITE3_INCLUDE sqlite3.h)
+    if(SQLITE3_LIB AND SQLITE3_INCLUDE)
+      set(SQLITE3_FOUND TRUE)
+      set(SQLITE3_INCLUDE_DIRS ${SQLITE3_INCLUDE})
+      set(SQLITE3_LIBRARIES ${SQLITE3_LIB})
+    endif()
+  endif()
+  if(SQLITE3_FOUND)
+    alldav_resolve_pc_libs(SQLITE3)
+    set(ALLDAV_HAVE_SQLITE3 ON)
+    message(STATUS "search: libsqlite3 found (FTS5 index)")
+  else()
+    message(STATUS "libsqlite3 not found: full-text search index unavailable")
+  endif()
+endif()
+
 # Image codecs for the preview helper (docs/thumbnails-design.md
 # Sec. 5): probe-gated like libical. The daemon never links these;
 # only the alldavd-preview helper does. A missing library degrades
@@ -346,6 +376,7 @@ add_library(davcore STATIC
   src/core/dav.c
   src/core/report.c
   src/core/search.c
+  src/search/search_index.c
   src/core/queries.c
   src/core/locking.c
   src/store/fs.c
@@ -362,6 +393,11 @@ if(ALLDAV_HAVE_FICLONE)
 endif()
 target_include_directories(davcore PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
 target_link_libraries(davcore PUBLIC alldav-util davxml vdir lockdav)
+if(ALLDAV_HAVE_SQLITE3)
+  target_link_libraries(davcore PUBLIC ${SQLITE3_LIBRARIES})
+  target_compile_definitions(davcore PRIVATE ALLDAV_HAVE_SQLITE3=1)
+  target_include_directories(davcore PRIVATE ${SQLITE3_INCLUDE_DIRS})
+endif()
 alldav_harden(davcore)
 
 # ---- OpenSSL resolution (every consumer shares this find) ----
@@ -615,6 +651,9 @@ endif()
 if(ALLDAV_BUILD_TESTS)
   add_executable(test-dav tests/unit/test_dav.c)
   target_link_libraries(test-dav PRIVATE davcore)
+  if(ALLDAV_HAVE_SQLITE3)
+    target_compile_definitions(test-dav PRIVATE ALLDAV_HAVE_SQLITE3=1)
+  endif()
 alldav_harden(test-dav)
   add_test(NAME dav COMMAND test-dav WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
 endif()

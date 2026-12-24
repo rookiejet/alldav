@@ -276,6 +276,13 @@ int main(int argc, char **argv) {
     }
     if (store && v.journal_keep_entries > 0)
         dav_store_set_journal_keep(store, (uint64_t)v.journal_keep_entries);
+    {
+        dav_search_config_t scfg = {
+            v.search_enabled, v.search_pdftotext, (int64_t)v.search_max_extract_bytes,
+            (int64_t)v.search_max_text_bytes, (int)v.search_extract_timeout_seconds};
+        if (store)
+            dav_store_set_search_config(store, &scfg);
+    }
     if (!store) {
         fprintf(stderr, "alldavd: cannot open store %s (err %d)\n", v.storage_root, (int)derr);
         ad_config_free(cfg);
@@ -300,6 +307,12 @@ int main(int argc, char **argv) {
             return 1;
         }
         dav_fs_multi_set_quota(fs_multi, (uint64_t)v.quota_bytes);
+        {
+            dav_search_config_t scfg = {
+                v.search_enabled, v.search_pdftotext, (int64_t)v.search_max_extract_bytes,
+                (int64_t)v.search_max_text_bytes, (int)v.search_extract_timeout_seconds};
+            dav_fs_multi_set_search_config(fs_multi, &scfg);
+        }
     }
 
     davh2o_options_t opts;

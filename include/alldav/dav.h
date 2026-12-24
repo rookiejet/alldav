@@ -223,6 +223,20 @@ typedef struct {
 
 typedef struct dav_lock_table dav_lock_table_t;
 
+/* Full-text search index configuration (src/core/search_index.c):
+ * borrowed-pointer config attached to the store like the quota
+ * (set once at startup from daemon configuration; the strings
+ * must outlive the store). All-zero/disabled = no indexing and
+ * DASL <contains> matches nothing. Numeric caps <= 0 select the
+ * built-in defaults at the point of use. */
+typedef struct {
+    bool enabled;
+    const char *pdftotext;     /* extractor binary path, NULL = default */
+    int64_t max_extract_bytes; /* source size cap for indexing */
+    int64_t max_text_bytes;    /* extracted-text cap stored in FTS */
+    int extract_timeout_seconds;
+} dav_search_config_t;
+
 struct dav_store {
     const dav_store_ops_t *ops;
     void *impl;
@@ -234,6 +248,8 @@ struct dav_store {
      * the store root for single-owner (vdir) stores and the
      * owner's top-level segment for fs stores. */
     _Atomic uint64_t quota_bytes;
+    /* Search-index configuration (borrowed; see dav_store_set_search_config). */
+    dav_search_config_t search_cfg;
 };
 
 #define DAV_CAP_RANGES 0x01u
@@ -351,6 +367,35 @@ void dav_store_set_journal_keep(dav_store_t *s, uint64_t keep_entries);
 void dav_store_set_sched_virtual(dav_store_t *s, bool on);
 /* Current quota in bytes (0 = unlimited). */
 uint64_t dav_store_quota(const dav_store_t *s);
+/* Attach search-index configuration (copied by value; the
+ * pdftotext string is borrowed and must outlive the store).
+ * Must be set before serving (not thread-safe against
+ * in-flight requests). */
+void dav_store_set_search_config(dav_store_t *s, const dav_search_config_t *cfg);
+/* Set the search configuration applied to delegates opened
+ * from now on and to those already cached (multi-store twin
+ * of dav_store_set_search_config). */
+void dav_fs_multi_set_search_config(dav_fs_multi_t *m, const dav_search_config_t *cfg);
+/* Filesystem root of an fs (or combined) store, or NULL for
+ * vdir stores. The search index lives under
+ * {root}/.alldav.d/search/. */
+const char *dav_store_root(const dav_store_t *s);
+/* Reconcile the store's full-text index against its tree
+ * (admin rebuild): re-extract new/changed files, drop rows
+ * for vanished paths. Returns 0 with counts filled, -1 when
+ * the index is disabled/unavailable on this store. */
+int dav_search_index_rebuild(dav_store_t *s, long *n_indexed, long *n_removed);
+/* Number of indexed documents (0 when unavailable; *ok tells
+ * whether the index exists at all). */
+long dav_search_index_count(dav_store_t *s, bool *ok);
+/* Query handle for the store's index (see search_index.c).
+ * Opened per search; NULL when unavailable on this store. */
+typedef struct dav_search_index dav_search_index_t;
+dav_search_index_t *dav_search_index_open(dav_store_t *s);
+void dav_search_index_close(dav_search_index_t *ix);
+/* 1 when the indexed content of path contains the phrase, 0
+ * when not (or not indexed), -1 on error/unavailable. */
+int dav_search_index_contains(dav_search_index_t *ix, const char *path, const char *phrase);
 bool dav_store_is_managed_name(const char *name);
 
 /* Normalise a raw request-target path (percent-encoded, still encoded)
