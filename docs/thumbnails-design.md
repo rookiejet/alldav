@@ -126,6 +126,18 @@ Pipeline per request (cache miss):
    (etag revalidation is what NK relies on; send both).
 
 Cache layout: `{store_root}/.alldav.d/previews/{fileid}/{sizeclass}-{etaghash}.jpg`
+
+Single-flight (measured 2026-12-24): concurrent misses for
+the same entry coalesce on a per-fileid `flock`
+(`.alldav.d/previews/{fileid}/.lock`): the first request
+decodes under the lock, waiters re-check the cache after
+acquiring and serve the winner's entry. Without this, 8
+concurrent misses spawned 8 helpers (measured with a
+counting wrapper). flock failure degrades to unlocked
+decode, never to a failed request. The lock is per-fileid
+(not per size class), so different sizes of one file
+serialize their first decodes - acceptable, since hits are
+lock-free once cached.
 where etaghash is a hash of (mtime_ns, size) so an overwritten
 file misses naturally without any invalidation hook. `.alldav.d`
 is already hidden from DAV listings by the fs store. Cache is

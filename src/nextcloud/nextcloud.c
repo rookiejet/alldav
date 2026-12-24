@@ -39,6 +39,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -9257,6 +9258,69 @@ static void nc_preview_error(dav_response_t *resp, int status) {
     (void)ad_buf_append_str(&resp->body, "[]");
 }
 
+/* Cache-miss decode: obtain the source (bounded by the stat
+ * size so an oversized file never enters memory; video never
+ * enters memory at all - its open fd rides to the helper) and
+ * spawn the helper. Returns 0 with *out set, -1 on any failure
+ * (caller answers the stock 404). Extracted from the miss path
+ * so the single-flight lock can wrap it without leaking fds
+ * across early returns. */
+static int nc_preview_decode_miss(dav_store_t *store, const dav_nextcloud_options_t *options,
+                                  const char *store_path, bool is_video, uint64_t src_size,
+                                  int class_box, int mode, unsigned char **out, size_t *outlen) {
+    *out = NULL;
+    *outlen = 0;
+    char helper_buf[DAV_MAX_PATH];
+    const char *helper = nc_preview_helper_path(options, helper_buf, sizeof(helper_buf));
+    if (!helper)
+        return -1;
+    long long max_pixels =
+        options && options->preview_max_pixels > 0 ? options->preview_max_pixels : 100000000LL;
+    int timeout_s =
+        options && options->preview_timeout_seconds > 0 ? options->preview_timeout_seconds : 10;
+    if (is_video) {
+        long long max_video = options && options->preview_max_video_input_bytes > 0
+                                  ? options->preview_max_video_input_bytes
+                                  : (4LL << 30);
+        if (src_size > (uint64_t)max_video || src_size == 0)
+            return -1;
+        int vfd = -1;
+        dav_err_t oerr = DAV_OK;
+        dav_meta_t ometa;
+        dav_meta_init(&ometa);
+        int orc = store->ops->open_read(store, store_path, &vfd, &ometa, &oerr);
+        dav_meta_free(&ometa);
+        if (orc < 0 || vfd < 0)
+            return -1;
+        const char *ffpath = options && options->preview_ffmpeg && options->preview_ffmpeg[0]
+                                 ? options->preview_ffmpeg
+                                 : "/usr/local/bin/ffmpeg";
+        int src_rc = nc_preview_spawn_ex(helper, NULL, (size_t)src_size, class_box, class_box, mode,
+                                         max_pixels, timeout_s, out, outlen, 1, vfd, ffpath);
+        close(vfd);
+        return src_rc == 0 && *out ? 0 : -1;
+    }
+    long long max_input = options && options->preview_max_input_bytes > 0
+                              ? options->preview_max_input_bytes
+                              : (64LL << 20);
+    if (src_size > (uint64_t)max_input)
+        return -1;
+    ad_buf_t inbuf;
+    ad_buf_init(&inbuf);
+    dav_meta_t rmeta;
+    dav_meta_init(&rmeta);
+    dav_err_t rerr = store->ops->read_all(store, store_path, &inbuf, &rmeta);
+    dav_meta_free(&rmeta);
+    if (rerr != DAV_OK || inbuf.len == 0 || inbuf.len > (size_t)max_input) {
+        ad_buf_free(&inbuf);
+        return -1;
+    }
+    int src_rc = nc_preview_spawn(helper, (const unsigned char *)inbuf.data, inbuf.len, class_box,
+                                  class_box, mode, max_pixels, timeout_s, out, outlen);
+    ad_buf_free(&inbuf);
+    return src_rc == 0 && *out ? 0 : -1;
+}
+
 static dav_err_t nc_handle_preview(dav_store_t *store, const dav_nextcloud_options_t *options,
                                    const dav_request_t *req, const nc_route_info_t *ri,
                                    dav_response_t *resp) {
@@ -9468,128 +9532,91 @@ static dav_err_t nc_handle_preview(dav_store_t *store, const dav_nextcloud_optio
     }
 
     if (!jpg) {
-        /* cache miss: obtain the source bytes (bounded by the
-         * stat size first, so an oversized file never enters
-         * memory), then spawn the helper. Video never enters
-         * memory at all: its open fd is handed to the helper. */
-        char helper_buf[DAV_MAX_PATH];
-        const char *helper = nc_preview_helper_path(options, helper_buf, sizeof(helper_buf));
-        if (!helper) {
-            free(etag_src);
-            free(store_path);
-            nc_preview_error(resp, 404);
-            return DAV_OK;
-        }
-        long long max_pixels =
-            options && options->preview_max_pixels > 0 ? options->preview_max_pixels : 100000000LL;
-        int timeout_s =
-            options && options->preview_timeout_seconds > 0 ? options->preview_timeout_seconds : 10;
-        int src_rc = -1;
-        if (is_video) {
-            long long max_video = options && options->preview_max_video_input_bytes > 0
-                                      ? options->preview_max_video_input_bytes
-                                      : (4LL << 30);
-            if (src_size > (uint64_t)max_video || src_size == 0) {
-                free(etag_src);
-                free(store_path);
-                nc_preview_error(resp, 404);
-                return DAV_OK;
-            }
-            int vfd = -1;
-            dav_err_t oerr = DAV_OK;
-            dav_meta_t ometa;
-            dav_meta_init(&ometa);
-            int orc = store->ops->open_read(store, store_path, &vfd, &ometa, &oerr);
-            dav_meta_free(&ometa);
-            if (orc < 0 || vfd < 0) {
-                free(etag_src);
-                free(store_path);
-                nc_preview_error(resp, 404);
-                return DAV_OK;
-            }
-            const char *ffpath = options && options->preview_ffmpeg && options->preview_ffmpeg[0]
-                                     ? options->preview_ffmpeg
-                                     : "/usr/local/bin/ffmpeg";
-            src_rc = nc_preview_spawn_ex(helper, NULL, (size_t)src_size, class_box, class_box, mode,
-                                         max_pixels, timeout_s, &jpg, &jpglen, 1, vfd, ffpath);
-            close(vfd);
-        } else {
-            long long max_input = options && options->preview_max_input_bytes > 0
-                                      ? options->preview_max_input_bytes
-                                      : (64LL << 20);
-            if (src_size > (uint64_t)max_input) {
-                free(etag_src);
-                free(store_path);
-                nc_preview_error(resp, 404);
-                return DAV_OK;
-            }
-            ad_buf_t inbuf;
-            ad_buf_init(&inbuf);
-            dav_meta_t rmeta;
-            dav_meta_init(&rmeta);
-            dav_err_t rerr = store->ops->read_all(store, store_path, &inbuf, &rmeta);
-            dav_meta_free(&rmeta);
-            if (rerr != DAV_OK || inbuf.len == 0 || inbuf.len > (size_t)max_input) {
-                ad_buf_free(&inbuf);
-                free(etag_src);
-                free(store_path);
-                nc_preview_error(resp, 404);
-                return DAV_OK;
-            }
-            src_rc =
-                nc_preview_spawn(helper, (const unsigned char *)inbuf.data, inbuf.len, class_box,
-                                 class_box, mode, max_pixels, timeout_s, &jpg, &jpglen);
-            ad_buf_free(&inbuf);
-        }
-        if (src_rc != 0 || !jpg) {
-            free(etag_src);
-            free(store_path);
-            nc_preview_error(resp, 404);
-            return DAV_OK;
-        }
-        /* parent-side output validation: JPEG magic + size cap */
-        if (jpglen < 4 || jpg[0] != 0xff || jpg[1] != 0xd8 || jpg[jpglen - 2] != 0xff ||
-            jpg[jpglen - 1] != 0xd9 || jpglen > (16u << 20)) {
-            free(jpg);
-            free(etag_src);
-            free(store_path);
-            nc_preview_error(resp, 404);
-            return DAV_OK;
-        }
+        /* cache miss, single-flight: when a cache slot exists,
+         * take the per-id flock first and re-check the cache
+         * under it - concurrent misses for the same file then
+         * decode once and serve the winner's entry (measured:
+         * 8 concurrent misses spawned 8 helpers without this).
+         * flock failure degrades to the unlocked path. */
+        int lockfd = -1;
+        char dirpath[DAV_MAX_PATH + 128];
         if (have_cache_slot) {
-            /* single-flight converge: temp file + rename; a lost
-             * race just means the loser serves its own bytes */
-            char dirpath[DAV_MAX_PATH + 128];
-            char tmpl[DAV_MAX_PATH + 256];
             snprintf(dirpath, sizeof(dirpath), "%s/.alldav.d/previews/%s", root, safe_id);
             nc_mkdir_p(dirpath);
-            /* temp beside the cache file (same directory, so
-             * the rename is atomic); pid suffices - concurrent
-             * writers use distinct pids and converge on rename */
-            snprintf(tmpl, sizeof(tmpl), "%s/.tmp-%ld.jpg", dirpath, (long)getpid());
-            int cfd = open(tmpl, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
-            if (cfd >= 0) {
-                size_t done = 0;
-                bool ok = true;
-                while (done < jpglen) {
-                    ssize_t w = write(cfd, jpg + done, jpglen - done);
-                    if (w < 0) {
-                        if (errno == EINTR)
-                            continue;
-                        ok = false;
-                        break;
-                    }
-                    done += (size_t)w;
+            char lockpath[DAV_MAX_PATH + 160];
+            if (snprintf(lockpath, sizeof(lockpath), "%s/.lock", dirpath) < (int)sizeof(lockpath)) {
+                lockfd = open(lockpath, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+                if (lockfd >= 0 && flock(lockfd, LOCK_EX) != 0) {
+                    close(lockfd);
+                    lockfd = -1;
                 }
-                if (close(cfd) != 0)
-                    ok = false;
-                /* publish on full write; every other outcome
-                 * removes the temp file (a lost rename race
-                 * just re-decodes next time) */
-                if (!ok || rename(tmpl, cache_file) != 0)
-                    unlink(tmpl);
+            }
+            if (lockfd >= 0) {
+                jpg = nc_read_file_bounded(cache_file, 32u << 20, &jpglen);
+                if (jpg)
+                    from_cache = true;
             }
         }
+        if (!jpg) {
+            int src_rc = nc_preview_decode_miss(store, options, store_path, is_video, src_size,
+                                                class_box, mode, &jpg, &jpglen);
+            if (src_rc != 0 || !jpg) {
+                if (lockfd >= 0)
+                    close(lockfd);
+                free(etag_src);
+                free(store_path);
+                nc_preview_error(resp, 404);
+                return DAV_OK;
+            }
+        }
+        if (!from_cache) {
+            /* parent-side output validation: JPEG magic + size cap */
+            if (jpglen < 4 || jpg[0] != 0xff || jpg[1] != 0xd8 || jpg[jpglen - 2] != 0xff ||
+                jpg[jpglen - 1] != 0xd9 || jpglen > (16u << 20)) {
+                free(jpg);
+                if (lockfd >= 0)
+                    close(lockfd);
+                free(etag_src);
+                free(store_path);
+                nc_preview_error(resp, 404);
+                return DAV_OK;
+            }
+            if (have_cache_slot) {
+                /* atomic publish: temp file beside the cache file +
+                 * rename (under the single-flight lock above, so
+                 * this is belt-and-braces against a lockless writer) */
+                char tmpl[DAV_MAX_PATH + 256];
+                nc_mkdir_p(dirpath);
+                /* temp beside the cache file (same directory, so
+                 * the rename is atomic); pid suffices - concurrent
+                 * writers use distinct pids and converge on rename */
+                snprintf(tmpl, sizeof(tmpl), "%s/.tmp-%ld.jpg", dirpath, (long)getpid());
+                int cfd = open(tmpl, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+                if (cfd >= 0) {
+                    size_t done = 0;
+                    bool ok = true;
+                    while (done < jpglen) {
+                        ssize_t w = write(cfd, jpg + done, jpglen - done);
+                        if (w < 0) {
+                            if (errno == EINTR)
+                                continue;
+                            ok = false;
+                            break;
+                        }
+                        done += (size_t)w;
+                    }
+                    if (close(cfd) != 0)
+                        ok = false;
+                    /* publish on full write; every other outcome
+                     * removes the temp file (a lost rename race
+                     * just re-decodes next time) */
+                    if (!ok || rename(tmpl, cache_file) != 0)
+                        unlink(tmpl);
+                }
+            }
+        }
+        if (lockfd >= 0)
+            close(lockfd);
     }
 
     /* ETag over the served bytes; If-None-Match short-circuits */
