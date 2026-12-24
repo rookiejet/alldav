@@ -59,6 +59,23 @@ per-entry etag SHA-256 (inherent), XML serialisation. Next targets
 if Depth:1 matters: batch lock discovery for listings, and a
 sizes-only listing for the quota subtree walk.
 
+Update 2026-12-24 (sizes-only quota walk + lock prune throttle):
+`subtree_bytes` now prefers the store's `tree_bytes` op - an
+fstatat recursion with no etags, sidecars or path strings -
+instead of composing full list metas to read sizes back.
+gprof on the bench (200-member Depth:1) had attributed quota
+accounting ~33% of total bench time and lock discovery ~7%
+(before; both inflated by instrumentation): Depth:0 median
+0.3300 -> 0.1751 ms (-47%), Depth:1 2.0102 -> 1.8523 ms (-8%),
+other cases unchanged. The lock table additionally throttles
+expired-entry pruning to once per second with per-scan live
+filters (the O(nlocks x children) sweep per listing is gone;
+measured flat on the lock-free bench, protective when locks
+exist). A per-request lock snapshot memo was considered and
+not taken: the remaining discover floor (mutex + flock + two
+freshness stats per child) is ~2% and the memo's ownership
+churn across handlers outweighed it.
+
 Update 2026-12-16 (refresh): the re-measure initially showed
 propfind_d1 at 67 ms. Cause: per-owner quota reporting had made
 `collect_live_props` re-walk the quota-root subtree for every

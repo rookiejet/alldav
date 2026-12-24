@@ -663,6 +663,72 @@ static dav_err_t fs_list(dav_store_t *s, const char *path, dav_meta_t **out, siz
     return DAV_OK;
 }
 
+/* Sizes-only subtree walk (tree_bytes op): fstatat recursion from
+ * the resolved directory fd - no path strings, etags, sidecars or
+ * sorts. Visibility rules mirror fs_list exactly (dot-entries and
+ * symlinks skipped, invalid segments skipped, only regular files
+ * counted) so quota numbers match the list-composed walk.
+ * *budget decrements per entry seen; exhausting it fails the walk
+ * (core then treats usage as unknown, as before). */
+static dav_err_t fs_tree_walk(int dirfd, size_t *budget, uint64_t *used) {
+    DIR *d = fdopendir(dup(dirfd));
+    if (!d)
+        return DAV_ERR_IO;
+    dav_err_t err = DAV_OK;
+    struct dirent *de;
+    while ((de = readdir(d)) != NULL) {
+        if (de->d_name[0] == '.')
+            continue;
+        if (!ad_segment_valid(de->d_name, strlen(de->d_name)))
+            continue;
+        if (*budget == 0) {
+            err = DAV_ERR_IO; /* over budget: usage unknown */
+            break;
+        }
+        (*budget)--;
+        struct stat st;
+        if (fstatat(dirfd, de->d_name, &st, AT_SYMLINK_NOFOLLOW) != 0)
+            continue;
+        if (S_ISLNK(st.st_mode))
+            continue;
+        if (S_ISDIR(st.st_mode)) {
+            int sub = openat(dirfd, de->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (sub < 0)
+                continue;
+            err = fs_tree_walk(sub, budget, used);
+            close(sub);
+            if (err != DAV_OK)
+                break;
+        } else if (S_ISREG(st.st_mode)) {
+            *used += (uint64_t)st.st_size;
+        }
+    }
+    closedir(d);
+    return err;
+}
+
+static dav_err_t fs_tree_bytes(dav_store_t *s, const char *path, size_t *budget,
+                               uint64_t *used_out) {
+    fs_impl_t *im = (fs_impl_t *)s->impl;
+    *used_out = 0;
+    char **segs = NULL;
+    char *copy = NULL;
+    int n = split_path(im, path, &segs, &copy);
+    if (n < 0) {
+        free_split(segs, copy);
+        return n == -2 ? DAV_ERR_NOMEM : DAV_ERR_INVALID;
+    }
+    dav_err_t err = DAV_OK;
+    int dfd = resolve_dir(im, segs, n, &err);
+    free_split(segs, copy);
+    if (dfd < 0)
+        return err;
+    *used_out = 0;
+    err = fs_tree_walk(dfd, budget, used_out);
+    close(dfd);
+    return err;
+}
+
 static dav_err_t fs_read_all(dav_store_t *s, const char *path, ad_buf_t *out,
                              dav_meta_t *meta_out) {
     fs_impl_t *im = (fs_impl_t *)s->impl;
@@ -2394,6 +2460,7 @@ static const dav_store_ops_t fs_ops = {
     .mkcol_ex = fs_mkcol_ex,
     .single_owner = fs_single_owner,
     .files_only = fs_files_only,
+    .tree_bytes = fs_tree_bytes,
     .close = fs_close,
 };
 

@@ -689,6 +689,36 @@ list (gate exclusions included, since they are also targets).
   quadratic quota-walk regression in Depth:1 listings. No
   Nextcloud numbers (no server available here); regression
   value, not a blocker.
+- **Performance optimization targets** (surfaced 2026-12-24 from
+  the benchmark refresh + latency gate; evidence in
+  `docs/benchmarks.md`, ranked):
+  1. Depth:1 PROPFIND per-child costs dominate sync latency
+     (dispatch median 2.01 ms / gate p95 ~7 ms at 200 members,
+     linear in collection size): batch lock discovery for
+     listings (one lock-domain scan instead of per-child
+     flock+stat probes), then a sizes-only quota subtree walk.
+     Per-child dead-property sidecar opens and ETag SHA-256
+     remain after that (SHA-256 is inherent).
+  2. Preview cache-miss stampede: concurrent misses for one
+     file all spawn helpers and race the temp+rename publish.
+     A persistent helper with watchdog restart is the phase-3
+     shape (`docs/thumbnails-design.md`); measure the miss rate
+     first (first-sync of a photo library is the worst case) -
+     the latency gate measures only the cached-hit path.
+  3. Standalone adapter concurrency: fork-per-connection
+     behind a serial accept loop (Depth:1 collapsed to
+     34.8 ms median at 8 workers in the 2026-12-16 HTTP table,
+     pre-worker-pool). Only matters if standalone becomes a
+     production path; the h2o adapter is the production shape.
+  4. Auth backend split: `alldav_auth_backend_verify_seconds`
+     on /metrics now separates LDAP bind cost from Argon2id
+     verify cost on cache misses; revisit TTL/backoff tuning
+     once prod data shows which dominates. (The shared-cache
+     fix itself shipped 2026-12-24; the latency gate guards
+     the uncached shape.)
+  Not targets: PUT fsync cost (durability by design), XML
+  parsing and GET dispatch (noise-level), SEARCH full-tree
+  walks (tracked under full-text search / FTS5 above).
 
 ## Non-goals for v1 (deliberate, not TODOs)
 

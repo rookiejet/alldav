@@ -202,6 +202,15 @@ typedef struct {
     /* Member write/delete hooks for journalled stores: called by core
        PUT/DELETE paths after the fs-level mutation succeeds where the
        store needs to journal (vdir). NULL = not journalled. */
+    /* Sizes-only subtree walk for quota accounting: sums regular-file
+       sizes under path (same visibility rules as list: dot-entries
+       and symlinks skipped), decrementing *budget per entry seen.
+       DAV_OK with *used_out set when the walk completes within
+       budget; DAV_ERR_NOSUPP when unsupported (core falls back to
+       composing list); other errors and budget exhaustion also
+       report failure (core treats usage as unknown). NULL op =
+       unsupported. */
+    dav_err_t (*tree_bytes)(dav_store_t *s, const char *path, size_t *budget, uint64_t *used_out);
     void (*close)(dav_store_t *s);
 } dav_store_ops_t;
 

@@ -5448,6 +5448,44 @@ static void test_fs_multi(void) {
         dav_request_free(&req);
     }
     dav_fs_multi_set_quota(m, 0);
+    /* tree_bytes (sizes-only quota walk): sums regular files,
+     * skips symlinks and dot-entries, budget exhaustion fails,
+     * invalid paths refused. Alice's tree at this point holds
+     * notes.txt (16 B after the overwrite above) and
+     * second.txt was refused; seed a nested file, a symlink and
+     * a dotfile to pin the visibility rules. */
+    if (alice->ops->tree_bytes) {
+        dav_meta_t wm;
+        dav_meta_init(&wm);
+        CHECK(alice->ops->mkcol(alice, "/sub") == DAV_OK);
+        CHECK(alice->ops->write_new(alice, "/sub/deep.bin", "12345", 5, &wm) == DAV_OK);
+        dav_meta_free(&wm);
+        {
+            char pbuf[1024];
+            snprintf(pbuf, sizeof(pbuf), "%s/alice/link.bin", parent);
+            CHECK(symlink("notes.txt", pbuf) == 0);
+            snprintf(pbuf, sizeof(pbuf), "%s/alice/.hidden", parent);
+            FILE *hf = fopen(pbuf, "w");
+            CHECK(hf != NULL);
+            CHECK(fputs("0123456789", hf) >= 0);
+            fclose(hf);
+        }
+        size_t budget = 100000;
+        uint64_t used = 0;
+        CHECK(alice->ops->tree_bytes(alice, "/", &budget, &used) == DAV_OK);
+        CHECK(used == 16 + 5); /* symlink target + dotfile excluded */
+        CHECK(budget < 100000);
+        /* budget exhaustion: 2 entries cannot cover the tree */
+        budget = 2;
+        used = 0;
+        CHECK(alice->ops->tree_bytes(alice, "/", &budget, &used) != DAV_OK);
+        /* invalid path refused by the resolver */
+        budget = 100;
+        CHECK(alice->ops->tree_bytes(alice, "/../escape", &budget, &used) == DAV_ERR_INVALID);
+        /* missing path */
+        budget = 100;
+        CHECK(alice->ops->tree_bytes(alice, "/nosuchdir", &budget, &used) == DAV_ERR_NOTFOUND);
+    }
     /* SIGHUP path updates cached delegates */
     dav_fs_multi_set_quota(m, 64);
     CHECK(dav_store_quota(alice) == 64 && dav_store_quota(bob) == 64);

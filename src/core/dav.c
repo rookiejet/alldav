@@ -781,6 +781,22 @@ static char *href_wrap(const char *href) {
 /* Sum of file sizes under `path` (inclusive).  *budget is decremented
  * per entry visited; *over set when it runs out. */
 static uint64_t subtree_bytes(dav_store_t *store, const char *path, size_t *budget, bool *over) {
+    /* Sizes-only fast path when the backend offers it: the walk
+     * below composes full list metas (etags, sidecars) only to
+     * read .size back. Unsupported/error falls back to the
+     * composed walk with its exact budget semantics. */
+    if (store->ops->tree_bytes) {
+        uint64_t used = 0;
+        size_t b = *budget;
+        dav_err_t e = store->ops->tree_bytes(store, path, &b, &used);
+        if (e == DAV_OK) {
+            *budget = b;
+            return used;
+        }
+        /* budget exhaustion inside the op is not conclusive for
+         * the composed walk either only when it also runs out;
+         * fall through and let it decide with the full budget */
+    }
     uint64_t total = 0;
     dav_meta_t *kids = NULL;
     size_t nk = 0;

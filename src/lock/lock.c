@@ -63,6 +63,12 @@ struct dav_lock_table {
     size_t pos_lines;
     bool pos_valid;
     unsigned tmp_counter;
+    /* load_fresh prunes expired entries at most once per second;
+     * every cache scan filters by info_live itself, so a stale
+     * (expired but unpruned) entry is never observable - the
+     * throttle only avoids an O(ncache) sweep per call, which
+     * Depth:1 listings otherwise pay per child */
+    time_t last_prune;
 };
 
 /* ---------------- small helpers ---------------- */
@@ -259,6 +265,7 @@ static void cache_clear(dav_lock_table_t *tbl) {
     tbl->pos_valid = false;
     tbl->pos_off = 0;
     tbl->pos_lines = 0;
+    tbl->last_prune = 0;
 }
 
 static bool cache_push(dav_lock_table_t *tbl, dav_lock_info_t *info) {
@@ -511,8 +518,13 @@ static dav_err_t load_fresh(dav_lock_table_t *tbl) {
         e = replay_from(tbl, tbl->db_fd, tbl->pos_off, &consumed);
         tbl->pos_off += consumed;
     }
-    if (e == DAV_OK)
-        prune_expired(tbl, time(NULL));
+    if (e == DAV_OK) {
+        time_t now = time(NULL);
+        if (now != tbl->last_prune) {
+            prune_expired(tbl, now);
+            tbl->last_prune = now;
+        }
+    }
     return e;
 }
 
@@ -558,7 +570,9 @@ static dav_err_t maybe_compact(dav_lock_table_t *tbl) {
         return DAV_OK;
     if (st.st_size < (off_t)JOURNAL_COMPACT_BYTES && tbl->pos_lines < JOURNAL_COMPACT_LINES)
         return DAV_OK;
-    prune_expired(tbl, time(NULL));
+    time_t cnow = time(NULL);
+    prune_expired(tbl, cnow);
+    tbl->last_prune = cnow;
     char tmp_path[4096];
     int wn = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%ld.%u", tbl->db_path, (long)getpid(),
                       tbl->tmp_counter++);
@@ -719,8 +733,11 @@ dav_err_t dav_lock_acquire(dav_lock_table_t *tbl, const char *path_in, bool shar
     }
     /* conflict scan (RFC 4918 section 9.2) */
     bool conflict = false;
+    time_t now = time(NULL);
     for (size_t i = 0; i < tbl->ncache && !conflict; i++) {
         const dav_lock_info_t *l = &tbl->cache[i];
+        if (!info_live(l, now))
+            continue;
         if ((path_covers(l, path) || (depth_inf && path_is_ancestor(path, l->root_path))) &&
             (!shared || !l->shared))
             conflict = true;
@@ -797,8 +814,9 @@ dav_err_t dav_lock_unlock(dav_lock_table_t *tbl, const char *token, dav_lock_inf
         guard_unlock(tbl);
         return e;
     }
+    time_t now = time(NULL);
     for (size_t i = 0; i < tbl->ncache; i++) {
-        if (strcmp(tbl->cache[i].token, token) == 0) {
+        if (info_live(&tbl->cache[i], now) && strcmp(tbl->cache[i].token, token) == 0) {
             if (info_out && info_copy(info_out, &tbl->cache[i]) != 0) {
                 guard_unlock(tbl);
                 return DAV_ERR_NOMEM;
@@ -842,9 +860,10 @@ dav_err_t dav_lock_refresh(dav_lock_table_t *tbl, const char *token, long grant_
         guard_unlock(tbl);
         return e;
     }
+    time_t rnow = time(NULL);
     for (size_t i = 0; i < tbl->ncache; i++) {
-        if (strcmp(tbl->cache[i].token, token) == 0) {
-            time_t ne = grant_secs < 0 ? 0 : time(NULL) + (time_t)grant_secs;
+        if (info_live(&tbl->cache[i], rnow) && strcmp(tbl->cache[i].token, token) == 0) {
+            time_t ne = grant_secs < 0 ? 0 : rnow + (time_t)grant_secs;
             char *et = pct_encode(token);
             if (!et) {
                 guard_unlock(tbl);
@@ -883,8 +902,9 @@ dav_err_t dav_lock_by_token(dav_lock_table_t *tbl, const char *token, dav_lock_i
     e = load_fresh(tbl);
     dav_err_t rc = DAV_ERR_NOTFOUND;
     if (e == DAV_OK) {
+        time_t bnow = time(NULL);
         for (size_t i = 0; i < tbl->ncache; i++) {
-            if (strcmp(tbl->cache[i].token, token) == 0) {
+            if (info_live(&tbl->cache[i], bnow) && strcmp(tbl->cache[i].token, token) == 0) {
                 rc = info_copy(out, &tbl->cache[i]) == 0 ? DAV_OK : DAV_ERR_NOMEM;
                 break;
             }
@@ -903,9 +923,10 @@ bool dav_lock_token_covers(dav_lock_table_t *tbl, const char *path_in, const cha
         return false;
     bool found = false;
     if (load_fresh(tbl) == DAV_OK) {
+        time_t now = time(NULL);
         for (size_t i = 0; i < tbl->ncache && !found; i++) {
             const dav_lock_info_t *l = &tbl->cache[i];
-            if (strcmp(l->token, token) == 0 && path_covers(l, path))
+            if (info_live(l, now) && strcmp(l->token, token) == 0 && path_covers(l, path))
                 found = true;
         }
     }
@@ -923,8 +944,11 @@ bool dav_lock_write_blocked(dav_lock_table_t *tbl, const char *path_in, const ch
         return false;
     bool blocked = false;
     if (load_fresh(tbl) == DAV_OK) {
+        time_t now = time(NULL);
         for (size_t i = 0; i < tbl->ncache && !blocked; i++) {
             const dav_lock_info_t *l = &tbl->cache[i];
+            if (!info_live(l, now))
+                continue;
             bool hit = path_covers(l, path);
             if (!hit && include_descendants)
                 hit = path_is_ancestor(path, l->root_path);
@@ -947,9 +971,10 @@ size_t dav_lock_discover(dav_lock_table_t *tbl, const char *path_in, dav_lock_in
         return 0;
     size_t w = 0;
     if (load_fresh(tbl) == DAV_OK) {
+        time_t now = time(NULL);
         size_t count = 0;
         for (size_t i = 0; i < tbl->ncache; i++)
-            if (strcmp(tbl->cache[i].root_path, path) == 0)
+            if (info_live(&tbl->cache[i], now) && strcmp(tbl->cache[i].root_path, path) == 0)
                 count++;
         dav_lock_info_t *arr = count ? calloc(count, sizeof(*arr)) : NULL;
         if (count && !arr) {
@@ -957,7 +982,7 @@ size_t dav_lock_discover(dav_lock_table_t *tbl, const char *path_in, dav_lock_in
             return 0;
         }
         for (size_t i = 0; i < tbl->ncache; i++) {
-            if (strcmp(tbl->cache[i].root_path, path) == 0) {
+            if (info_live(&tbl->cache[i], now) && strcmp(tbl->cache[i].root_path, path) == 0) {
                 if (info_copy(&arr[w], &tbl->cache[i]) != 0) {
                     dav_lock_info_list_free(arr, count);
                     guard_unlock(tbl);
