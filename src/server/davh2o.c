@@ -47,6 +47,8 @@
 #include <netinet/in.h>
 #include <openssl/core_names.h>
 #include <openssl/err.h>
+#include <openssl/evp.h>
+#include <openssl/hmac.h>
 #include <openssl/params.h>
 #include <openssl/rand.h>
 #include <openssl/ssl.h>
@@ -266,6 +268,16 @@ typedef struct {
     pthread_mutex_t log_mu;           /* log_fp + log_level swaps */
     pthread_mutex_t rl_mu;            /* rl_buckets + rl params */
     pthread_mutex_t rights_mu;        /* grants + mode swaps */
+    pthread_mutex_t auth_cache_mu;    /* auth_cache entries */
+    unsigned char auth_cache_key[32]; /* per-process HMAC key; zeroed = off */
+    struct auth_cache_entry {
+        unsigned char mac[32]; /* HMAC-SHA256(user || NUL || password) */
+        unsigned int mac_len;
+        char user[256];
+        char principal[256];
+        time_t expires;
+        bool used;
+    } auth_cache[256];
     /* auth rate limiting (Sec. 11.1): token buckets keyed by
      * (effective peer, attempted username) */
     long rl_max_failures;
@@ -502,6 +514,118 @@ static bool auth_enabled(void) {
 
 typedef enum { AUTH_OK = 0, AUTH_DENIED, AUTH_UNAVAILABLE } auth_outcome_t;
 
+/* Shared positive-auth cache (Sec. 11.1): one table for the whole
+ * adapter, keyed by HMAC-SHA256(user || NUL || password) under a
+ * per-process random key, TTL 60s. The LDAP backend's own cache
+ * is per-worker-thread, so with several job workers a client's
+ * requests round-robin across backends and almost never hit it;
+ * app-password verification has no cache at all and pays a full
+ * Argon2 verify (plus a store-file rewrite) on every request.
+ * DAV clients authenticate on every request, so steady-state
+ * sync would pay backend verification costs hundreds of times.
+ * The shared cache collapses that to one verification per
+ * credential per TTL window. A password change or app-password
+ * revocation takes effect within the TTL - the same bound the
+ * LDAP backend cache already accepts. Misses fall through to
+ * the normal composition below; only successes are stored, so
+ * failures keep paying full verification (and the failure
+ * backoff in rl_fail). The password itself is never retained:
+ * only its HMAC under the random key. */
+#define AUTH_CACHE_TTL 60
+#define AUTH_CACHE_SIZE 256
+
+static bool auth_cache_mac(const char *user, const char *password, unsigned char *mac_out,
+                           unsigned int *mac_len) {
+    *mac_len = 0;
+    if (!g_h2o)
+        return false;
+    unsigned int kl = 0;
+    for (size_t i = 0; i < sizeof(g_h2o->auth_cache_key); i++)
+        kl |= g_h2o->auth_cache_key[i];
+    if (kl == 0)
+        return false; /* key not seeded (serve not initialized) */
+    size_t ulen = strlen(user);
+    size_t plen = strlen(password);
+    size_t mlen = ulen + 1 + plen;
+    char *msg = malloc(mlen ? mlen : 1);
+    if (!msg)
+        return false;
+    memcpy(msg, user, ulen);
+    msg[ulen] = '\0';
+    memcpy(msg + ulen + 1, password, plen);
+    if (!HMAC(EVP_sha256(), g_h2o->auth_cache_key, (int)sizeof(g_h2o->auth_cache_key),
+              (unsigned char *)msg, mlen, mac_out, mac_len)) {
+        *mac_len = 0;
+        explicit_bzero(msg, mlen);
+        free(msg);
+        return false;
+    }
+    explicit_bzero(msg, mlen);
+    free(msg);
+    return *mac_len > 0;
+}
+
+static bool auth_cache_lookup(const char *user, const unsigned char *mac, unsigned int mac_len,
+                              char *principal_out, size_t principal_outsz) {
+    if (!g_h2o || mac_len == 0)
+        return false;
+    time_t now = time(NULL);
+    pthread_mutex_lock(&g_h2o->auth_cache_mu);
+    for (size_t i = 0; i < AUTH_CACHE_SIZE; i++) {
+        struct auth_cache_entry *e = &g_h2o->auth_cache[i];
+        if (!e->used || e->expires <= now)
+            continue;
+        if (e->mac_len == mac_len && memcmp(e->mac, mac, mac_len) == 0 &&
+            strcmp(e->user, user) == 0) {
+            if (principal_out && principal_outsz > 0)
+                snprintf(principal_out, principal_outsz, "%s", e->principal);
+            pthread_mutex_unlock(&g_h2o->auth_cache_mu);
+            return true;
+        }
+    }
+    pthread_mutex_unlock(&g_h2o->auth_cache_mu);
+    return false;
+}
+
+static void auth_cache_store(const char *user, const unsigned char *mac, unsigned int mac_len,
+                             const char *principal) {
+    if (!g_h2o || mac_len == 0 || !user[0] || !principal[0])
+        return;
+    time_t now = time(NULL);
+    pthread_mutex_lock(&g_h2o->auth_cache_mu);
+    size_t victim = 0;
+    time_t oldest = 0;
+    for (size_t i = 0; i < AUTH_CACHE_SIZE; i++) {
+        struct auth_cache_entry *e = &g_h2o->auth_cache[i];
+        if (!e->used) {
+            victim = i;
+            break;
+        }
+        if (e->mac_len == mac_len && memcmp(e->mac, mac, mac_len) == 0 &&
+            strcmp(e->user, user) == 0) {
+            victim = i; /* refresh in place */
+            break;
+        }
+        if (e->expires <= now) {
+            victim = i;
+            break;
+        }
+        if (oldest == 0 || e->expires < oldest) {
+            oldest = e->expires;
+            victim = i;
+        }
+    }
+    struct auth_cache_entry *e = &g_h2o->auth_cache[victim];
+    memset(e, 0, sizeof(*e));
+    memcpy(e->mac, mac, mac_len);
+    e->mac_len = mac_len;
+    snprintf(e->user, sizeof(e->user), "%s", user);
+    snprintf(e->principal, sizeof(e->principal), "%s", principal);
+    e->expires = now + AUTH_CACHE_TTL;
+    e->used = true;
+    pthread_mutex_unlock(&g_h2o->auth_cache_mu);
+}
+
 /* Close the LDAP backend when built with support; no-op otherwise
  * (cleanup paths are shared). */
 static void ldap_ctx_close(davh2o_ctx_t *ctx) {
@@ -539,6 +663,15 @@ static auth_outcome_t auth_try(const dav_request_t *req, char *principal_out,
     char pass[256];
     if (!parse_basic(req, user, sizeof(user), pass, sizeof(pass)))
         return AUTH_DENIED;
+    /* Shared positive cache first: a hit skips backend
+     * verification entirely (see auth_cache_lookup). */
+    unsigned char cmac[32];
+    unsigned int cmac_len = 0;
+    bool have_cmac = auth_cache_mac(user, pass, cmac, &cmac_len);
+    if (have_cmac && auth_cache_lookup(user, cmac, cmac_len, principal_out, principal_out_sz)) {
+        explicit_bzero(pass, sizeof(pass));
+        return AUTH_OK;
+    }
     bool saw_unavailable = false;
     auth_outcome_t out = AUTH_DENIED;
 #ifdef ALLDAV_HAVE_LDAP
@@ -573,6 +706,8 @@ static auth_outcome_t auth_try(const dav_request_t *req, char *principal_out,
     }
     if (out == AUTH_DENIED && saw_unavailable)
         out = AUTH_UNAVAILABLE;
+    if (out == AUTH_OK && have_cmac)
+        auth_cache_store(user, cmac, cmac_len, principal_out);
     explicit_bzero(pass, sizeof(pass));
     return out;
 }
@@ -1516,7 +1651,14 @@ static void job_detach_latch(dav_job_t *job) {
  * remain reachable at their canonical prefixed paths. */
 static bool davh2o_is_principal_path(const char *store_path) {
     static const char pfx[] = "/principals/";
-    if (!store_path || strncmp(store_path, pfx, sizeof(pfx) - 1) != 0)
+    if (!store_path)
+        return false;
+    /* The container itself (/principals or /principals/) is a
+     * synthetic collection on the combined store; route it with
+     * the principal tier, never to a files delegate. */
+    if (strcmp(store_path, "/principals") == 0 || strcmp(store_path, "/principals/") == 0)
+        return true;
+    if (strncmp(store_path, pfx, sizeof(pfx) - 1) != 0)
         return false;
     const char *p = store_path + sizeof(pfx) - 1;
     if (strncmp(p, "users/", 6) == 0)
@@ -4523,6 +4665,12 @@ int davh2o_serve(const davh2o_options_t *options) {
     pthread_mutex_init(&ctx.log_mu, NULL);
     pthread_mutex_init(&ctx.rl_mu, NULL);
     pthread_mutex_init(&ctx.rights_mu, NULL);
+    pthread_mutex_init(&ctx.auth_cache_mu, NULL);
+    if (RAND_bytes(ctx.auth_cache_key, (int)sizeof(ctx.auth_cache_key)) != 1) {
+        /* Cache key unavailable: the cache stays off (zero key)
+         * and every request verifies against the backends. */
+        memset(ctx.auth_cache_key, 0, sizeof(ctx.auth_cache_key));
+    }
     ctx.workers = calloc((size_t)ctx.nworkers, sizeof(davh2o_worker_t));
     if (!ctx.workers) {
         free(ctx.mount_owned);
@@ -5021,6 +5169,7 @@ int davh2o_serve(const davh2o_options_t *options) {
         pthread_mutex_destroy(&ctx.log_mu);
         pthread_mutex_destroy(&ctx.rl_mu);
         pthread_mutex_destroy(&ctx.rights_mu);
+        pthread_mutex_destroy(&ctx.auth_cache_mu);
         return -1;
     }
     /* All loops spawned and accepting: tell the service manager
@@ -5113,5 +5262,6 @@ int davh2o_serve(const davh2o_options_t *options) {
     pthread_mutex_destroy(&ctx.log_mu);
     pthread_mutex_destroy(&ctx.rl_mu);
     pthread_mutex_destroy(&ctx.rights_mu);
+    pthread_mutex_destroy(&ctx.auth_cache_mu);
     return 0;
 }

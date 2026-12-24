@@ -238,6 +238,33 @@ static void test_combined_store(void) {
     dav_meta_init(&m);
     CHECK(cs->ops->stat(cs, "/nosuchuser/thing", &m) == DAV_ERR_NOTFOUND);
     dav_meta_free(&m);
+    /* the prefix container itself is a synthetic collection:
+     * stat succeeds and list carries one entry per provisioned
+     * principal at its canonical path (Apple discovery probes
+     * /principals/ directly; it must not 404) */
+    dav_meta_init(&m);
+    CHECK(cs->ops->stat(cs, "/principals", &m) == DAV_OK);
+    CHECK(m.kind == DAV_RES_COLLECTION);
+    CHECK(m.path && strcmp(m.path, "/principals") == 0);
+    dav_meta_free(&m);
+    dav_meta_init(&m);
+    CHECK(cs->ops->stat(cs, "/principals/", &m) == DAV_OK);
+    CHECK(m.kind == DAV_RES_COLLECTION);
+    dav_meta_free(&m);
+    {
+        dav_meta_t *kids = NULL;
+        size_t nk = 0;
+        CHECK(cs->ops->list(cs, "/principals/", &kids, &nk) == DAV_OK);
+        bool saw_alice = false;
+        for (size_t i = 0; i < nk; i++) {
+            if (kids[i].path && strcmp(kids[i].path, "/principals/alice") == 0 &&
+                kids[i].kind == DAV_RES_COLLECTION)
+                saw_alice = true;
+            dav_meta_free(&kids[i]);
+        }
+        free(kids);
+        CHECK(saw_alice);
+    }
     /* depth-1 root listing carries the fs entries at their own
      * paths only: the canonical /principals namespace (synthetic
      * container + merged principal homes) is hidden from files

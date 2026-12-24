@@ -484,17 +484,28 @@ ad_auth_err_t ad_app_password_verify_user(const char *store_dir, const char *use
         return lr == 1 ? AD_AUTH_ERR_NOTFOUND : AD_AUTH_ERR_IO;
     }
     ad_auth_err_t result = AD_AUTH_ERR_NOTFOUND;
+    bool used_dirty = false;
     for (size_t i = 0; i < n; i++) {
         if (ad_app_password_verify(arr[i].hash, password)) {
-            arr[i].last_used = (long)time(NULL);
             result = AD_AUTH_OK;
+            /* Persist last_used at most hourly: DAV clients
+             * authenticate on every request, and rewriting the
+             * store file (temp + fsync + rename) per success
+             * dominated request latency and contended between
+             * job workers. A crashed update only loses the
+             * timestamp, never the credential. */
+            long now = (long)time(NULL);
+            if (now - arr[i].last_used >= 3600) {
+                arr[i].last_used = now;
+                used_dirty = true;
+            }
             break;
         }
     }
-    if (result == AD_AUTH_OK) {
+    if (result == AD_AUTH_OK && used_dirty) {
         if (save_entries(path, arr, n) != 0)
             result = AD_AUTH_ERR_IO;
-    } else if (n == 0) {
+    } else if (result != AD_AUTH_OK && n == 0) {
         ensure_dummy();
         (void)ad_app_password_verify(g_dummy_hash, password);
     }

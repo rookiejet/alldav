@@ -393,6 +393,19 @@ stalls only the queued jobs (up to the op timeout), never the
 loop threads. `[auth_ldap]` changes need a restart (SIGHUP
 reload covers `[log]`, `[limits]`, `[rights]`).
 
+The daemon adapter adds a shared positive-auth cache in front
+of the whole credential composition (LDAP, app passwords, and
+the test stub): successful verifications are remembered for
+60s keyed by HMAC-SHA256(user, password) under a per-process
+random key, shared across all worker threads. DAV clients
+authenticate on every request; without the shared cache each
+request would pay full backend verification (a directory
+round-trip, or an Argon2id verify plus a store-file rewrite
+for app passwords), which measured at roughly 0.8s per request
+against a slow directory. A password change or app-password
+revocation takes effect within the 60s TTL. Failures are never
+cached.
+
 Without libargon2 at build time the library and admin tool are
 not built; enabling app passwords in config then fails at serve
 start with a clear error instead of being silently ignored.

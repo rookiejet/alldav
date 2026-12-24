@@ -3468,8 +3468,128 @@ static dav_store_t *comb_route(comb_impl_t *im, const char *path, const char **d
     return im->fs_store;
 }
 
+/* True when path is exactly the canonical principal prefix
+ * ("/principals" or "/principals/"): the synthetic container
+ * collection synthesized below. Only meaningful with a
+ * configured (non-bare) prefix. */
+static bool comb_is_prefix_root(comb_impl_t *im, const char *path) {
+    if (!path || im->principal_prefix_len == 0)
+        return false;
+    size_t pl = im->principal_prefix_len;
+    if (strncmp(path, im->principal_prefix, pl) != 0)
+        return false;
+    return path[pl] == '\0' || (path[pl] == '/' && path[pl + 1] == '\0');
+}
+
+/* Synthetic meta for the prefix container itself: a plain
+ * collection whose size/mtime track the collection-root dir. */
+static dav_err_t comb_prefix_meta(comb_impl_t *im, const char *path, dav_meta_t *out) {
+    dav_meta_init(out);
+    out->path = ad_xstrdup(path);
+    if (!out->path)
+        return DAV_ERR_NOMEM;
+    out->kind = DAV_RES_COLLECTION;
+    out->content_type = ad_xstrdup("");
+    out->etag = ad_xstrdup("\"\"");
+    if (!out->content_type || !out->etag) {
+        dav_meta_free(out);
+        return DAV_ERR_NOMEM;
+    }
+    char croot[4096];
+    int wn = snprintf(croot, sizeof(croot), "%s/collection-root", im->vdir_root);
+    struct stat st;
+    if (wn >= 0 && (size_t)wn < sizeof(croot) && stat(croot, &st) == 0) {
+        out->size = (uint64_t)st.st_size;
+        out->mtime_ns = (int64_t)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
+    }
+    return DAV_OK;
+}
+
+/* Listing of the prefix container: one collection entry per
+ * provisioned principal (collection-root/{uid} dirs), at
+ * canonical "{prefix}/{uid}" public paths. Direct stat/list on
+ * those paths routes to the vdir delegates as usual; this
+ * listing serves clients that walk the parent collection
+ * (Apple's discovery probes /principals/ itself). */
+static dav_err_t comb_prefix_list(comb_impl_t *im, dav_meta_t **out, size_t *nout) {
+    *out = NULL;
+    *nout = 0;
+    char croot[4096];
+    int wn = snprintf(croot, sizeof(croot), "%s/collection-root", im->vdir_root);
+    if (wn < 0 || (size_t)wn >= sizeof(croot))
+        return DAV_OK;
+    DIR *dir = opendir(croot);
+    if (!dir)
+        return DAV_OK;
+    dav_meta_t *kids = NULL;
+    size_t nk = 0;
+    struct dirent *de;
+    while ((de = readdir(dir)) != NULL) {
+        const char *nm = de->d_name;
+        if (nm[0] == '.' || !ad_segment_valid(nm, strlen(nm)))
+            continue;
+        char udir[4096];
+        int uw = snprintf(udir, sizeof(udir), "%s/%s", croot, nm);
+        struct stat st;
+        if (uw < 0 || (size_t)uw >= sizeof(udir) || stat(udir, &st) != 0 || !S_ISDIR(st.st_mode))
+            continue;
+        char want[1400];
+        int ww;
+        if (im->principal_prefix_len > 0)
+            ww = snprintf(want, sizeof(want), "%s/%s", im->principal_prefix, nm);
+        else
+            ww = snprintf(want, sizeof(want), "/%s", nm);
+        if (ww < 0 || (size_t)ww >= sizeof(want))
+            continue;
+        dav_meta_t m;
+        dav_meta_init(&m);
+        m.path = ad_xstrdup(want);
+        m.kind = DAV_RES_COLLECTION;
+        m.size = (uint64_t)st.st_size;
+        m.mtime_ns = (int64_t)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
+        m.etag = ad_xstrdup("\"\"");
+        m.content_type = ad_xstrdup("");
+        if (!m.path || !m.etag || !m.content_type) {
+            dav_meta_free(&m);
+            continue;
+        }
+        dav_meta_t *na = realloc(kids, (nk + 1) * sizeof(*na));
+        if (!na) {
+            dav_meta_free(&m);
+            continue;
+        }
+        kids = na;
+        kids[nk++] = m;
+    }
+    closedir(dir);
+    for (size_t i = 1; i < nk; i++) {
+        dav_meta_t tmp = kids[i];
+        size_t j = i;
+        while (j > 0 &&
+               strcmp(kids[j - 1].path ? kids[j - 1].path : "", tmp.path ? tmp.path : "") > 0) {
+            kids[j] = kids[j - 1];
+            j--;
+        }
+        kids[j] = tmp;
+    }
+    *out = kids;
+    *nout = nk;
+    return DAV_OK;
+}
+
 static dav_err_t comb_stat(dav_store_t *s, const char *path, dav_meta_t *out) {
     comb_impl_t *im = (comb_impl_t *)s->impl;
+    if (comb_is_prefix_root(im, path)) {
+        /* The container exists only when at least one principal
+         * is provisioned (or the backend dir itself exists);
+         * with no collection-root at all this stays a 404. */
+        char croot[4096];
+        int wn = snprintf(croot, sizeof(croot), "%s/collection-root", im->vdir_root);
+        struct stat st;
+        if (wn < 0 || (size_t)wn >= sizeof(croot) || stat(croot, &st) != 0)
+            return DAV_ERR_NOTFOUND;
+        return comb_prefix_meta(im, path, out);
+    }
     const char *dp = NULL;
     char *strip = NULL;
     dav_err_t e = DAV_OK;
@@ -3487,6 +3607,14 @@ static dav_err_t comb_stat(dav_store_t *s, const char *path, dav_meta_t *out) {
 
 static dav_err_t comb_list(dav_store_t *s, const char *path, dav_meta_t **out, size_t *nout) {
     comb_impl_t *im = (comb_impl_t *)s->impl;
+    if (comb_is_prefix_root(im, path)) {
+        char croot[4096];
+        int wn = snprintf(croot, sizeof(croot), "%s/collection-root", im->vdir_root);
+        struct stat st;
+        if (wn < 0 || (size_t)wn >= sizeof(croot) || stat(croot, &st) != 0)
+            return DAV_ERR_NOTFOUND;
+        return comb_prefix_list(im, out, nout);
+    }
     const char *dp = NULL;
     char *strip = NULL;
     dav_err_t e = DAV_OK;

@@ -350,7 +350,14 @@ static dav_store_t *store_for_user(const char *user) {
  * else is a files request for the caller's delegate. */
 static bool standalone_is_principal_path(const char *store_path) {
     static const char pfx[] = "/principals/";
-    if (!store_path || strncmp(store_path, pfx, sizeof(pfx) - 1) != 0)
+    if (!store_path)
+        return false;
+    /* The container itself (/principals or /principals/) is a
+     * synthetic collection on the combined store; route it with
+     * the principal tier, never to a files delegate. */
+    if (strcmp(store_path, "/principals") == 0 || strcmp(store_path, "/principals/") == 0)
+        return true;
+    if (strncmp(store_path, pfx, sizeof(pfx) - 1) != 0)
         return false;
     const char *p = store_path + sizeof(pfx) - 1;
     if (strncmp(p, "users/", 6) == 0)
