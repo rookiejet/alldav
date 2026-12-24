@@ -104,7 +104,12 @@ Sections: `[server]`, `[tls]`, `[auth_ldap]`,
   under it, the `shareType=3` OCS surface at
   `/ocs/v{1,2}.php/apps/files_sharing/api/v1/shares`, and the
   anonymous `/public.php/dav/files/{token}` mount, confined to
-  each grant's root.
+  each grant's root. `previews = yes` (default) serves
+  `/index.php/core/preview` thumbnails decoded by the
+  `alldavd-preview` helper (sibling of the daemon binary, or
+  `preview_helper`); `preview_timeout_seconds` (10),
+  `preview_max_input_bytes` (64 MiB), and `preview_max_pixels`
+  (100 MP) bound the work.
 
 # ENVIRONMENT
 

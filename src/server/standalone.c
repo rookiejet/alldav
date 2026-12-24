@@ -80,8 +80,24 @@ static dav_fs_multi_t *g_fs_multi = NULL;
  * files/{user} segment (ALLDAV_NC_USER). Per-connection children
  * inherit these (fork snapshot). */
 static int g_nextcloud = 0;
-static dav_nextcloud_options_t g_nc_options = {
-    "/remote.php/dav", NULL, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, false, NULL, NULL};
+static dav_nextcloud_options_t g_nc_options = {"/remote.php/dav",
+                                               NULL,
+                                               0,
+                                               NULL,
+                                               NULL,
+                                               NULL,
+                                               NULL,
+                                               NULL,
+                                               NULL,
+                                               NULL,
+                                               false,
+                                               NULL,
+                                               NULL,
+                                               true,
+                                               NULL,
+                                               0,
+                                               0,
+                                               0};
 
 static int g_debug;
 /* Debug logging (ALLDAV_DEBUG=1): mirror of the h2o adapter's
@@ -971,6 +987,11 @@ int main(int argc, char **argv) {
         const char *ap = getenv("ALLDAV_NC_APP_PASSWORDS_DIR");
         if (ap && ap[0])
             g_nc_options.app_password_dir = ap;
+        const char *pv = getenv("ALLDAV_NC_PREVIEWS");
+        g_nc_options.previews_enabled = !(pv && strcmp(pv, "0") == 0);
+        const char *pvh = getenv("ALLDAV_NC_PREVIEW_HELPER");
+        if (pvh && pvh[0])
+            g_nc_options.preview_helper = pvh;
         if (g_nc_options.login_flow_dir) {
             g_nc_options.auth_verify = standalone_verify_login_flow;
             g_nc_options.auth_verify_ud = NULL;

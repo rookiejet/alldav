@@ -1,11 +1,26 @@
 # Nextcloud previews/thumbnails -- design draft
 
-Status: draft (2026-12-23). Not implemented. Target: unblank the
-iOS/Android media grid and the Files thumbnails, which today show
-placeholder tiles. `nc:has-preview` has been advertised since
-`a6416dc` (true for image/video/audio files) so the iOS media
-search terminates; this draft covers actually serving the images
-the clients ask for when they see that flag.
+Status: phases 1-2 implemented (2026-12-23). The
+`NC_ROUTE_PREVIEW` route, the `alldavd-preview` helper with
+probe-gated JPEG/PNG/WebP decode, the on-disk cache, and the
+`[nextcloud] preview*` config keys are live in both adapters;
+unit, matrix, and stock-oracle coverage landed with them.
+Remaining phases (Sec. 6): HEIF, video posters, EXIF
+orientation. Target: unblank the iOS/Android media grid and the
+Files thumbnails, which until now showed placeholder tiles.
+`nc:has-preview` has been advertised since `a6416dc` (true for
+image/video/audio files) so the iOS media search terminates;
+this document covers actually serving the images the clients
+ask for when they see that flag.
+
+Implementation deviations from the draft below, recorded
+oracle-side (tests/interop/nextcloud_oracle.py EXPECTED):
+the helper always answers JPEG (stock preserves the source
+container), requested sizes land in the 32..2048 size-class
+box without a source-pixel cap (stock buckets at cached
+sizes), and undecodable targets answer the stock 404 `[]`
+instead of a mime-icon render or the `mimeFallback` 303
+redirect.
 
 ## 1. What clients ask for
 

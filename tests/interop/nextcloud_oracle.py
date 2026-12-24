@@ -122,6 +122,48 @@ EXPECTED = [
     # filter set; alldav supports term only and says so.
     ("ocs-key", "provider.files.filters.", "stock files-provider filters beyond term are not implemented; client falls back to term search"),
     ("ocs-key", "xml-provider.files.filters.", "stock files-provider filters beyond term, XML form"),
+    # --- previews (docs/thumbnails-design.md phases 1-2) ---
+    # Stock preserves the source container (a PNG source answers
+    # image/png); alldav always transcodes to JPEG. Clients only
+    # need an image players accept: this is the documented
+    # deviation recorded in the design doc.
+    ("header", "content-type",
+     "stock preserves source format (image/png for PNG sources); alldav always transcodes previews to image/jpeg"),
+    ("value", "preview body format",
+     "body container differs with the content-type deviation above (stock PNG/SVG bytes vs alldav JPEG bytes)"),
+    # Stock caps previews at the source pixels and quantizes the
+    # requested box to cached size classes; alldav scales into
+    # the requested class box (upscaling past the source). The
+    # client centers whatever box it gets; the render size
+    # differs, the contract does not.
+    ("value", "preview dims",
+     "stock serves source-sized previews (no upscale; bucketed cache sizes); alldav scales to the requested size-class box"),
+    # ETags are over the served bytes: different bytes, different
+    # hash, different algorithm (md5 stock, sha256 alldav).
+    ("header", "etag",
+     "preview ETag hashes differ: distinct bytes (format/size classes above) and md5 vs sha256 namespaces; presence handled by compare_headers volatile rule"),
+    # Stock renders a mime-type icon PNG for previews of
+    # undecodable files (text files, undecodable images with
+    # mimeFallback); alldav answers the stock 404 [] shape and
+    # never renders icons. Documented deviation.
+    ("status", "HTTP 200 vs 404",
+     "stock renders a mime-icon preview for undecodable files; alldav 404s (documented deviation, no icon rendering)"),
+    # mimeFallback=1 on an undecodable image: stock redirects to
+    # the filetype SVG; alldav has no icon surface and keeps the
+    # 404 [] shape. Same deviation as the previous entry.
+    ("status", "HTTP 303 vs 404",
+     "mimeFallback redirect to the stock filetype icon is not implemented; alldav answers 404 []"),
+    # Stock 405 carries no Allow header; alldav sends
+    # "Allow: GET, HEAD". Header superset on the error path.
+    ("header", "allow",
+     "alldav adds Allow: GET, HEAD to the preview 405; stock sends none"),
+    # Oracle GD lacks JPEG support, so stock cannot decode the
+    # seeded pic.jpg: 404 (or the 303 above with mimeFallback)
+    # while alldav serves the real preview. This is an oracle
+    # build artifact, not a contract difference: a stock server
+    # with JPEG GD agrees with alldav.
+    ("status", "HTTP 404 vs 200",
+     "oracle stock GD cannot decode JPEG seeds (404 vs alldav 200); oracle build artifact, not a contract difference"),
 ]
 
 CONTRACT_HEADERS = [
@@ -650,9 +692,169 @@ def scenario_unified_search():
             record(s2, "value", f"meta.{k}", ma_.get(k), mb_.get(k))
 
 
+def _jpeg_dims(body):
+    """(w, h) from the SOF segment, or None for non-JPEG bodies."""
+    if len(body) < 4 or body[0] != 0xFF or body[1] != 0xD8:
+        return None
+    i = 2
+    while i + 9 < len(body):
+        if body[i] != 0xFF:
+            i += 1
+            continue
+        mk = body[i + 1]
+        if mk in (0xC0, 0xC1, 0xC2):
+            return (int.from_bytes(body[i + 7:i + 9], "big"),
+                    int.from_bytes(body[i + 5:i + 7], "big"))
+        if mk in (0xD9, 0xDA):
+            break
+        seg = int.from_bytes(body[i + 2:i + 4], "big")
+        if seg < 2:
+            break
+        i += 2 + seg
+    return None
+
+
+def _preview_fid(base, rel):
+    """Mint/observe a file's oc:fileid via PROPFIND (each server
+    has its own id space; the runner never compares the values)."""
+    body = (b'<?xml version="1.0"?><d:propfind xmlns:d="DAV:" '
+            b'xmlns:oc="http://owncloud.org/ns"><d:prop><oc:fileid/></d:prop></d:propfind>')
+    st, _h, b = req(base, "PROPFIND", f"{NC}/files/{USER}/{rel}", body=body,
+                    headers={"Depth": "0", "Content-Type": "application/xml"})
+    if st != 207:
+        return None
+    m = re.search(r"<[^>]*fileid>([^<]+)<", b.decode("utf-8", "replace"))
+    return m.group(1) if m else None
+
+
+def _preview_pair(scen, label, path_a, path_b, **kw):
+    """One preview request pair with per-side paths (fileIds
+    differ per server). Status and contract headers compare
+    directly; image bodies compare by JPEG-ness and, when both
+    sides serve JPEG, by decoded dimensions."""
+    sa, ha, ba = req(ORACLE, "GET", path_a, **kw)
+    sb, hb, bb = req(ALLDAV, "GET", path_b, **kw)
+    compare_status(scen, sa, sb)
+    if sa == sb == 200:
+        compare_headers(scen, ha, hb)
+        da, db = _jpeg_dims(ba), _jpeg_dims(bb)
+        if (da is None) != (db is None):
+            record(scen, "value", "preview body format",
+                   "jpeg" if da else "non-jpeg", "jpeg" if db else "non-jpeg")
+        elif da is not None and da != db:
+            record(scen, "value", "preview dims", da, db)
+    return sa, ha, ba, sb, hb, bb
+
+
+def scenario_preview():
+    scen = "preview"
+    # real.png: decodable by both stacks (stock GD has PNG).
+    fa = _preview_fid(ORACLE, "media/real.png")
+    fb = _preview_fid(ALLDAV, "media/real.png")
+    if fa and fb:
+        _preview_pair(scen, "fileId png",
+                      f"/index.php/core/preview?fileId={fa}&x=32&y=32&a=1&mode=cover&forceIcon=0",
+                      f"/index.php/core/preview?fileId={fb}&x=32&y=32&a=1&mode=cover&forceIcon=0")
+        _preview_pair(scen, "fileId png big",
+                      f"/index.php/core/preview?fileId={fa}&x=512&y=512&a=1",
+                      f"/index.php/core/preview?fileId={fb}&x=512&y=512&a=1")
+        _preview_pair(scen, "fileId png defaults",
+                      f"/index.php/core/preview?fileId={fa}",
+                      f"/index.php/core/preview?fileId={fb}")
+        _preview_pair(scen, "fileId png mimeFallback",
+                      f"/index.php/core/preview?fileId={fa}&x=32&y=32&mimeFallback=1",
+                      f"/index.php/core/preview?fileId={fb}&x=32&y=32&mimeFallback=1")
+        # HEAD + conditional revalidation on the decodable PNG.
+        sa, ha, ba = req(ORACLE, "HEAD",
+                         f"/index.php/core/preview?fileId={fa}&x=32&y=32&a=1&mode=cover")
+        sb, hb, bb = req(ALLDAV, "HEAD",
+                         f"/index.php/core/preview?fileId={fb}&x=32&y=32&a=1&mode=cover")
+        compare_status(scen, sa, sb)
+        if sa == sb == 200:
+            for h in ("content-type", "etag"):
+                va = "<volatile>" if ha.get(h) else None
+                vb = "<volatile>" if hb.get(h) else None
+                if h == "content-type":
+                    va, vb = ha.get(h), hb.get(h)
+                if va != vb:
+                    record(scen, "header", h, va, vb)
+            et_a = ha.get("etag") or ""
+            et_b = hb.get("etag") or ""
+            sa2, _h2, _b2 = req(ORACLE, "GET",
+                                f"/index.php/core/preview?fileId={fa}&x=32&y=32&a=1&mode=cover",
+                                headers={"If-None-Match": et_a})
+            sb2, _h3, _b3 = req(ALLDAV, "GET",
+                                f"/index.php/core/preview?fileId={fb}&x=32&y=32&a=1&mode=cover",
+                                headers={"If-None-Match": et_b})
+            compare_status(scen, sa2, sb2)
+    # file= path form (preview.png spelling), PNG and JPEG seeds.
+    for fname in ("real.png", "pic.jpg"):
+        _preview_pair(scen, f"file= {fname}",
+                      f"/index.php/core/preview.png?file=/media/{fname}&x=32&y=32",
+                      f"/index.php/core/preview.png?file=/media/{fname}&x=32&y=32")
+        _preview_pair(scen, f"file= {fname} mimeFallback",
+                      f"/index.php/core/preview.png?file=/media/{fname}&x=32&y=32&mimeFallback=1",
+                      f"/index.php/core/preview.png?file=/media/{fname}&x=32&y=32&mimeFallback=1")
+    # pic.jpg by fileId: stock GD cannot decode JPEG in the
+    # oracle build (EXPECTED covers the status split).
+    ja = _preview_fid(ORACLE, "media/pic.jpg")
+    jb = _preview_fid(ALLDAV, "media/pic.jpg")
+    if ja and jb:
+        _preview_pair(scen, "fileId jpg",
+                      f"/index.php/core/preview?fileId={ja}&x=32&y=32",
+                      f"/index.php/core/preview?fileId={jb}&x=32&y=32")
+        _preview_pair(scen, "fileId jpg mimeFallback",
+                      f"/index.php/core/preview?fileId={ja}&x=32&y=32&mimeFallback=1",
+                      f"/index.php/core/preview?fileId={jb}&x=32&y=32&mimeFallback=1")
+    # undecodable target: stock renders a mime icon, alldav 404s
+    # (EXPECTED).
+    na = _preview_fid(ORACLE, "media/note.txt")
+    nb = _preview_fid(ALLDAV, "media/note.txt")
+    if na and nb:
+        _preview_pair(scen, "fileId text",
+                      f"/index.php/core/preview?fileId={na}&x=32&y=32",
+                      f"/index.php/core/preview?fileId={nb}&x=32&y=32")
+    _preview_pair(scen, "file= text",
+                  "/index.php/core/preview.png?file=/media/note.txt&x=32&y=32",
+                  "/index.php/core/preview.png?file=/media/note.txt&x=32&y=32")
+    # collections 404 on both.
+    for coll in ("media", "media/sub"):
+        ca = _preview_fid(ORACLE, coll)
+        cb = _preview_fid(ALLDAV, coll)
+        if ca and cb:
+            _preview_pair(scen, f"fileId collection {coll}",
+                          f"/index.php/core/preview?fileId={ca}&x=32&y=32",
+                          f"/index.php/core/preview?fileId={cb}&x=32&y=32")
+    # error shapes: identical statuses, body is the stock []
+    # envelope on both sides.
+    err_pairs = [
+        ("unknown fileId", "/index.php/core/preview?fileId=42424242&x=32&y=32",
+         "/index.php/core/preview?fileId=42424242&x=32&y=32"),
+        ("missing fileId", "/index.php/core/preview?x=32&y=32",
+         "/index.php/core/preview?x=32&y=32"),
+    ]
+    if fa and fb:
+        err_pairs.append(("x=0", f"/index.php/core/preview?fileId={fa}&x=0&y=32",
+                          f"/index.php/core/preview?fileId={fb}&x=0&y=32"))
+    for label, pa, pb in err_pairs:
+        sa, ha, ba = req(ORACLE, "GET", pa)
+        sb, hb, bb = req(ALLDAV, "GET", pb)
+        compare_status(scen, sa, sb)
+        if ba.strip() != bb.strip():
+            record(scen, "value", f"{label} body", ba[:40], bb[:40])
+    sa, _ha, _ba = req(ORACLE, "POST", "/index.php/core/preview")
+    sb, _hb, _bb = req(ALLDAV, "POST", "/index.php/core/preview")
+    compare_status(scen, sa, sb)
+    compare_headers(scen, _ha, _hb)
+    sa, _ha, _ba = req(ORACLE, "GET", "/index.php/core/preview?x=32&y=32", auth=False)
+    sb, _hb, _bb = req(ALLDAV, "GET", "/index.php/core/preview?x=32&y=32", auth=False)
+    compare_status(scen, sa, sb)
+
+
 def main():
     scenario_discovery()
     scenario_unified_search()
+    scenario_preview()
     full_scope = f"{NC}/files/{USER}"
     mount_rel = f"/files/{USER}"
     scenario_search("arbiter-full-scope", media_body(full_scope))

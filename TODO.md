@@ -622,22 +622,28 @@ list (gate exclusions included, since they are also targets).
   rejected at production tree sizes.
 - **Nextcloud previews/thumbnails.** `nc:has-preview` is
   advertised true for image/video/audio files (2026-12-23,
-  `a6416dc`) so the iOS media search terminates, but the
-  preview endpoint itself is unimplemented: clients request
-  `GET /index.php/core/preview?fileId=...&x=...&y=...` and get
-  404, so media/Files grids show placeholder tiles (no
-  spinner, no data loss). Design draft in
-  `docs/thumbnails-design.md`: `oc:fileid` emission **landed
-  2026-12-23** (same minted value as `oc:id`, oracle-verified
-  against stock), new authenticated `NC_ROUTE_PREVIEW`
-  decode isolated in a hardened helper process
-  (`alldavd-preview`: rlimits, fd hygiene, no store/config/
-  network access, parent-validated output; codecs never link
-  into the daemon), probe-gated JPEG/PNG/WebP/HEIF (libjpeg-
-  turbo, libpng, libwebp, libheif -- permissive/LGPL-licensed;
-  packages installed or built as needed), cache under
-  `.alldav.d/previews/` keyed by content identity, video
-  posters (ffmpeg inside the helper) deferred.
+  `a6416dc`) so the iOS media search terminates. Phases 1-2
+  of `docs/thumbnails-design.md` **landed 2026-12-23**:
+  `oc:fileid` emission (same minted value as `oc:id`,
+  oracle-verified against stock), authenticated
+  `NC_ROUTE_PREVIEW` (`/index.php/core/preview` by `fileId`
+  and the `preview.png` `file=` form; GET/HEAD, stock
+  `[]` 400/404 shapes, `image/jpeg` always, ETag over the
+  served bytes, `Cache-Control: private, max-age=86400,
+  immutable`), decode isolated in the hardened
+  `alldavd-preview` helper (pipes protocol, rlimits, fd
+  hygiene, no store/config/network; codecs never link into
+  the daemon; probe-gated libjpeg/libpng/libwebp), cache
+  under `.alldav.d/previews/` keyed by content identity,
+  size classes 32..2048. Remaining phases: HEIF (libheif),
+  video posters (ffmpeg inside the helper), EXIF
+  orientation; known deviations: always-JPEG output (stock
+  preserves the source container), no mime-icon rendering
+  for undecodable files or `mimeFallback` (stock answers a
+  200 icon / 303 redirect; alldav answers the 404 `[]`).
+  Config: `[nextcloud] previews` (yes), `preview_helper`,
+  `preview_timeout_seconds`, `preview_max_input_bytes`,
+  `preview_max_pixels` (defaults on/10s/64 MiB/100 MP).
 - **Nextcloud public links** (DESIGN Sec. 10, shape revised
   2026-12-19): **shipped** - mutable per-user grant store
   (`[nextcloud] public_links_dir`, `0700` dir with per-user

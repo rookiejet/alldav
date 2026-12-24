@@ -92,6 +92,11 @@ static const cfg_key_spec_t SCHEMA[] = {
     {S_NEXTCLOUD, "productname", CT_STRING, 0, 0, NULL, false},
     {S_NEXTCLOUD, "public_links_dir", CT_STRING, 0, 0, NULL, false},
     {S_NEXTCLOUD, "login_flow_dir", CT_STRING, 0, 0, NULL, false},
+    {S_NEXTCLOUD, "previews", CT_BOOL, 0, 0, "yes", false},
+    {S_NEXTCLOUD, "preview_helper", CT_STRING, 0, 0, NULL, false},
+    {S_NEXTCLOUD, "preview_timeout_seconds", CT_LONG, 0, 600, "10", false},
+    {S_NEXTCLOUD, "preview_max_input_bytes", CT_LONG, 0, (1L << 31), "67108864", false},
+    {S_NEXTCLOUD, "preview_max_pixels", CT_LONG, 0, (1L << 31), "100000000", false},
     /* [limits] */
     {S_LIMITS, "max_body_bytes", CT_LONG, 1024, AD_POLICY_MAX_BODY_BYTES, "16777216", false},
     {S_LIMITS, "auth_max_failures", CT_LONG, 1, 100000, "10", false},
@@ -249,6 +254,14 @@ void ad_config_view(const ad_config_t *cfg, ad_config_view_t *view) {
     view->nextcloud_productname = ad_config_get(cfg, S_NEXTCLOUD, "productname");
     view->nextcloud_public_links_dir = ad_config_get(cfg, S_NEXTCLOUD, "public_links_dir");
     view->nextcloud_login_flow_dir = ad_config_get(cfg, S_NEXTCLOUD, "login_flow_dir");
+    view->nextcloud_previews = ad_config_get_bool(cfg, S_NEXTCLOUD, "previews", true);
+    view->nextcloud_preview_helper = ad_config_get(cfg, S_NEXTCLOUD, "preview_helper");
+    view->nextcloud_preview_timeout_seconds =
+        ad_config_get_long(cfg, S_NEXTCLOUD, "preview_timeout_seconds", 10);
+    view->nextcloud_preview_max_input_bytes =
+        ad_config_get_long(cfg, S_NEXTCLOUD, "preview_max_input_bytes", 64L << 20);
+    view->nextcloud_preview_max_pixels =
+        ad_config_get_long(cfg, S_NEXTCLOUD, "preview_max_pixels", 100000000L);
     view->dav_mount = ad_config_get(cfg, S_DAV, "mount");
     view->max_body_bytes = ad_config_get_long(cfg, S_LIMITS, "max_body_bytes", 16L << 20);
     view->auth_max_failures = ad_config_get_long(cfg, S_LIMITS, "auth_max_failures", 10);

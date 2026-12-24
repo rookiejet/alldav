@@ -53,6 +53,10 @@ int main(int argc, char **argv) {
     opts.nc_options.user = (ncu && ncu[0]) ? ncu : NULL;
     const char *pl = getenv("ALLDAV_NC_PUBLIC_LINKS_DIR");
     opts.nc_options.public_links_dir = (pl && pl[0]) ? pl : NULL;
+    const char *pv = getenv("ALLDAV_NC_PREVIEWS");
+    opts.nc_options.previews_enabled = !(pv && strcmp(pv, "0") == 0);
+    const char *pvh = getenv("ALLDAV_NC_PREVIEW_HELPER");
+    opts.nc_options.preview_helper = (pvh && pvh[0]) ? pvh : NULL;
     if (opts.nextcloud_enabled)
         fprintf(stderr, "alldavd-h2o nextcloud=on user=%s\n",
                 opts.nc_options.user ? opts.nc_options.user : "(any)");

@@ -101,6 +101,26 @@ typedef struct {
      * before. */
     dav_store_t *(*store_for_owner)(void *ud, const char *owner);
     void *store_for_owner_ud;
+    /* Preview generation (docs/thumbnails-design.md): when
+     * enabled, NC_ROUTE_PREVIEW answers /index.php/core/preview
+     * by spawning the preview_helper decode process per cache
+     * miss; when disabled the route does not match (404).
+     * previews_enabled defaults off in the struct; adapters set
+     * it from configuration (default on when the helper was
+     * built - the [nextcloud] previews key, Sec. 6). */
+    bool previews_enabled;
+    /* Path to the alldavd-preview helper executable. NULL/empty:
+     * resolved next to the running daemon binary (via
+     * /proc/self/exe or kern.proc.path where available);
+     * unresolvable = previews answer 404. */
+    const char *preview_helper;
+    /* Parent-side spawn timeout in seconds; <= 0 selects 10. */
+    int preview_timeout_seconds;
+    /* Source size cap in bytes read before spawning; <= 0
+     * selects 64 MiB. */
+    int64_t preview_max_input_bytes;
+    /* Helper-side decoded-pixel cap; <= 0 selects 100 MP. */
+    int64_t preview_max_pixels;
 } dav_nextcloud_options_t;
 
 bool dav_nextcloud_chunk_name(const char *name, long *out);

@@ -322,6 +322,11 @@ int main(int argc, char **argv) {
     opts.nc_options.productname = v.nextcloud_productname;
     opts.nc_options.public_links_dir = v.nextcloud_public_links_dir;
     opts.nc_options.login_flow_dir = v.nextcloud_login_flow_dir;
+    opts.nc_options.previews_enabled = v.nextcloud_previews;
+    opts.nc_options.preview_helper = v.nextcloud_preview_helper;
+    opts.nc_options.preview_timeout_seconds = (int)v.nextcloud_preview_timeout_seconds;
+    opts.nc_options.preview_max_input_bytes = v.nextcloud_preview_max_input_bytes;
+    opts.nc_options.preview_max_pixels = v.nextcloud_preview_max_pixels;
 #else
     if (v.nextcloud_enabled) {
         fprintf(stderr, "alldavd: [nextcloud] enabled but built without libnextcloud\n");

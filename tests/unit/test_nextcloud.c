@@ -3,8 +3,10 @@
 #include "alldav/auth.h"
 #include "alldav/dav.h"
 #include "alldav/nextcloud.h"
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 /* Sanitizer detection for the allocator fault-injection guards
  * below: some toolchains (FreeBSD clang) never defined the
  * __SANITIZE_* macros under -fsanitize, and newer clang dropped
@@ -46,8 +48,24 @@ static char g_dir[256];
 int dav_clone_file_fd(int sfd, int dfd);
 int dav_copy_bytes_fd(int sfd, int dfd);
 
-static const dav_nextcloud_options_t g_nc = {
-    "/remote.php/dav", "alice", 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, false, NULL, NULL};
+static const dav_nextcloud_options_t g_nc = {"/remote.php/dav",
+                                             "alice",
+                                             0,
+                                             NULL,
+                                             NULL,
+                                             NULL,
+                                             NULL,
+                                             NULL,
+                                             NULL,
+                                             NULL,
+                                             false,
+                                             NULL,
+                                             NULL,
+                                             false,
+                                             NULL,
+                                             0,
+                                             0,
+                                             0};
 
 #if defined(__GLIBC__) && !defined(SFX_SANITIZED)
 /* Fault injection under an RLIMIT_AS cap: trim the arena, read the
@@ -265,8 +283,8 @@ static dav_err_t nc_req_pu(const char *method, const char *path, const char *bod
         req.has_body = true;
     }
     dav_nextcloud_options_t pu = {
-        "/remote.php/dav",  NULL, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, true,
-        pu_store_for_owner, NULL};
+        "/remote.php/dav",  NULL, 0,     NULL, NULL, NULL, NULL, NULL, NULL, NULL, true,
+        pu_store_for_owner, NULL, false, NULL, 0,    0,    0};
     dav_response_init(resp);
     dav_err_t e = dav_nextcloud_dispatch(g_store, &req, &pu, resp);
     if (resp->file_fd >= 0 && resp->file_len > 0) {
@@ -362,8 +380,8 @@ int main(void) {
             rq.has_body = true;
             rq.principal = strdup("puowner");
             dav_nextcloud_options_t puopts = {
-                "/remote.php/dav",  NULL, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, true,
-                pu_store_for_owner, NULL};
+                "/remote.php/dav",  NULL, 0,     NULL, NULL, NULL, NULL, NULL, NULL, NULL, true,
+                pu_store_for_owner, NULL, false, NULL, 0,    0,    0};
             dav_response_init(&resp);
             CHECK(dav_nextcloud_dispatch(g_pu_store, &rq, &puopts, &resp) == DAV_OK);
             CHECK(resp.status == 207);
@@ -515,8 +533,8 @@ int main(void) {
             req.path = strdup("/remote.php/dav/calendars/puowner/cal/");
             req.principal = strdup("puowner");
             dav_nextcloud_options_t puopts = {
-                "/remote.php/dav",  NULL, 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, true,
-                pu_store_for_owner, NULL};
+                "/remote.php/dav",  NULL, 0,     NULL, NULL, NULL, NULL, NULL, NULL, NULL, true,
+                pu_store_for_owner, NULL, false, NULL, 0,    0,    0};
             CHECK(dav_nextcloud_is_alias_request(&puopts, &req) == true);
             CHECK(dav_nextcloud_is_request(&puopts, &req) == true);
             dav_request_free(&req);
@@ -548,8 +566,8 @@ int main(void) {
             req.path = strdup(pbuf);
             dav_response_init(&resp);
             dav_nextcloud_options_t puopts = {
-                "/remote.php/dav",  NULL, 0, NULL, NULL, ldir, NULL, NULL, NULL, NULL, true,
-                pu_store_for_owner, NULL};
+                "/remote.php/dav",  NULL, 0,     NULL, NULL, ldir, NULL, NULL, NULL, NULL, true,
+                pu_store_for_owner, NULL, false, NULL, 0,    0,    0};
             CHECK(dav_nextcloud_dispatch(g_store, &req, &puopts, &resp) == DAV_OK);
             CHECK(resp.status == 200);
             dav_response_free(&resp);
@@ -1226,7 +1244,12 @@ int main(void) {
                                              NULL,
                                              false,
                                              NULL,
-                                             NULL};
+                                             NULL,
+                                             false,
+                                             NULL,
+                                             0,
+                                             0,
+                                             0};
         CHECK(dav_nextcloud_sweep_uploads(g_store, &ncdefault) == 1);
         /* aged session gone (PROPFIND on the uploads area), fresh kept */
         const char *h0[] = {"Depth: 0"};
@@ -1252,7 +1275,12 @@ int main(void) {
                                               NULL,
                                               false,
                                               NULL,
-                                              NULL};
+                                              NULL,
+                                              false,
+                                              NULL,
+                                              0,
+                                              0,
+                                              0};
         snprintf(pathbuf, sizeof(pathbuf), "%s/.alldav.d/uploads/alice/fresh1", g_dir);
         CHECK(utime(pathbuf, &oldt) == 0);
         CHECK(dav_nextcloud_sweep_uploads(g_store, &ncdisabled) == 0);
@@ -1343,7 +1371,12 @@ int main(void) {
                                             NULL,
                                             false,
                                             NULL,
-                                            NULL};
+                                            NULL,
+                                            false,
+                                            NULL,
+                                            0,
+                                            0,
+                                            0};
             dav_request_t req;
             dav_request_init(&req);
             req.method = "GET";
@@ -1628,8 +1661,9 @@ int main(void) {
         /* options with NULL mount falls back to the default mount;
            a trailing-slash mount is trimmed */
         {
-            const dav_nextcloud_options_t defopt = {NULL, NULL, 0,    NULL,  NULL, NULL, NULL,
-                                                    NULL, NULL, NULL, false, NULL, NULL};
+            const dav_nextcloud_options_t defopt = {NULL, NULL,  0,    NULL, NULL,  NULL,
+                                                    NULL, NULL,  NULL, NULL, false, NULL,
+                                                    NULL, false, NULL, 0,    0,     0};
             dav_request_t rq;
             dav_request_init(&rq);
             rq.method = "GET";
@@ -1650,7 +1684,12 @@ int main(void) {
                                                    NULL,
                                                    false,
                                                    NULL,
-                                                   NULL};
+                                                   NULL,
+                                                   false,
+                                                   NULL,
+                                                   0,
+                                                   0,
+                                                   0};
             dav_request_t rq;
             dav_request_init(&rq);
             rq.method = "GET";
@@ -1665,8 +1704,9 @@ int main(void) {
             memset(bigmount, 'm', sizeof(bigmount) - 1);
             bigmount[0] = '/';
             bigmount[sizeof(bigmount) - 1] = '\0';
-            const dav_nextcloud_options_t bigopt = {bigmount, NULL, 0,    NULL,  NULL, NULL, NULL,
-                                                    NULL,     NULL, NULL, false, NULL, NULL};
+            const dav_nextcloud_options_t bigopt = {bigmount, NULL,  0,    NULL, NULL,  NULL,
+                                                    NULL,     NULL,  NULL, NULL, false, NULL,
+                                                    NULL,     false, NULL, 0,    0,     0};
             snprintf(bigpath, sizeof(bigpath), "%s/principals/users/alice/x", bigmount);
             dav_request_t rq;
             dav_request_init(&rq);
@@ -1900,7 +1940,12 @@ int main(void) {
                                                NULL,
                                                false,
                                                NULL,
-                                               NULL};
+                                               NULL,
+                                               false,
+                                               NULL,
+                                               0,
+                                               0,
+                                               0};
         CHECK(dav_nextcloud_sweep_uploads(g_store, &shopt) == 0);
         CHECK(access(sess, F_OK) == 0);
         /* age the nested chunk too: now the session is swept */
@@ -2163,7 +2208,12 @@ int main(void) {
                                               NULL,
                                               false,
                                               NULL,
-                                              NULL};
+                                              NULL,
+                                              false,
+                                              NULL,
+                                              0,
+                                              0,
+                                              0};
         /* layout <root>/.alldav.d/uploads/{user}/{session} */
         char cmd[1024];
         snprintf(cmd, sizeof(cmd), "mkdir -p %s/.alldav.d/uploads/alice/goodsess", dir2);
@@ -3166,8 +3216,9 @@ int main(void) {
                 moff += 511;
                 longmount[moff] = '\0';
             }
-            const dav_nextcloud_options_t longopts = {
-                longmount, "alice", 0, NULL, NULL, NULL, NULL, NULL, NULL, NULL, false, NULL, NULL};
+            const dav_nextcloud_options_t longopts = {longmount, "alice", 0,    NULL, NULL,  NULL,
+                                                      NULL,      NULL,    NULL, NULL, false, NULL,
+                                                      NULL,      false,   NULL, 0,    0,     0};
             static char bigdest[3 * DAV_MAX_PATH];
             char seg[256];
             memset(seg, 'a', sizeof(seg) - 2);
@@ -3216,7 +3267,12 @@ int main(void) {
                                                        NULL,
                                                        false,
                                                        NULL,
-                                                       NULL};
+                                                       NULL,
+                                                       false,
+                                                       NULL,
+                                                       0,
+                                                       0,
+                                                       0};
         const char *cmnt = "/remote.php/dav/comments/files/42";
         const char *json_ct[] = {"Content-Type: application/json"};
         const char *post1 = "{\"actorType\":\"users\",\"verb\":\"comment\","
@@ -4051,7 +4107,12 @@ int main(void) {
                                                                NULL,
                                                                false,
                                                                NULL,
-                                                               NULL};
+                                                               NULL,
+                                                               false,
+                                                               NULL,
+                                                               0,
+                                                               0,
+                                                               0};
                 dav_request_t areq;
                 dav_request_init(&areq);
                 areq.method = "POST";
@@ -4349,7 +4410,12 @@ int main(void) {
                                                  NULL,
                                                  false,
                                                  NULL,
-                                                 NULL};
+                                                 NULL,
+                                                 false,
+                                                 NULL,
+                                                 0,
+                                                 0,
+                                                 0};
             CHECK(dav_nextcloud_is_discovery_request("/nextcloud/status.php", &sub));
             CHECK(!dav_nextcloud_is_discovery_request("/status.php", &sub));
             const dav_nextcloud_options_t exp = {"/remote.php/dav",
@@ -4364,7 +4430,12 @@ int main(void) {
                                                  NULL,
                                                  false,
                                                  NULL,
-                                                 NULL};
+                                                 NULL,
+                                                 false,
+                                                 NULL,
+                                                 0,
+                                                 0,
+                                                 0};
             CHECK(dav_nextcloud_is_discovery_request("/nc/status.php", &exp));
             CHECK(!dav_nextcloud_is_discovery_request("/status.php", &exp));
         }
@@ -4535,7 +4606,12 @@ int main(void) {
                                                         NULL,
                                                         false,
                                                         NULL,
-                                                        NULL};
+                                                        NULL,
+                                                        false,
+                                                        NULL,
+                                                        0,
+                                                        0,
+                                                        0};
                 dav_request_t q;
                 dav_request_init(&q);
                 q.method = "GET";
@@ -4942,6 +5018,867 @@ int main(void) {
             dav_response_free(&resp);
             dav_request_free(&q);
         }
+        /* preview generation (docs/thumbnails-design.md): route
+         * matching, query probe, error shapes, and - when the
+         * build probed a codec and the helper binary sits beside
+         * the test binary - the real spawn/cache path */
+        {
+            dav_nextcloud_options_t pv = g_nc;
+            pv.previews_enabled = true;
+            /* wants_query covers preview only when enabled */
+            CHECK(dav_nextcloud_wants_query("/index.php/core/preview", &pv));
+            CHECK(dav_nextcloud_wants_query("/index.php/core/preview.png", &pv));
+            CHECK(dav_nextcloud_wants_query("/remote.php/dav/index.php/core/preview", &pv));
+            CHECK(!dav_nextcloud_wants_query("/index.php/core/preview", &g_nc));
+            CHECK(!dav_nextcloud_wants_query("/index.php/core/previewx", &pv));
+            /* never anonymous discovery */
+            CHECK(!dav_nextcloud_is_discovery_request("/index.php/core/preview", &pv));
+            CHECK(!dav_nextcloud_is_discovery_request("/index.php/core/preview.png", &pv));
+
+            /* seed tiny real images through the store ops:
+             * nc_req bodies are C strings and cannot carry NULs.
+             * Both fixtures are generated bytes (16x12 RGB
+             * gradient), re-verified decodable by the helper. */
+            static const unsigned char tiny_jpg[] = {
+                0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0x01, 0x00,
+                0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0xff, 0xdb, 0x00, 0x43, 0x00, 0x03, 0x02, 0x02,
+                0x03, 0x02, 0x02, 0x03, 0x03, 0x03, 0x03, 0x04, 0x03, 0x03, 0x04, 0x05, 0x08, 0x05,
+                0x05, 0x04, 0x04, 0x05, 0x0a, 0x07, 0x07, 0x06, 0x08, 0x0c, 0x0a, 0x0c, 0x0c, 0x0b,
+                0x0a, 0x0b, 0x0b, 0x0d, 0x0e, 0x12, 0x10, 0x0d, 0x0e, 0x11, 0x0e, 0x0b, 0x0b, 0x10,
+                0x16, 0x10, 0x11, 0x13, 0x14, 0x15, 0x15, 0x15, 0x0c, 0x0f, 0x17, 0x18, 0x16, 0x14,
+                0x18, 0x12, 0x14, 0x15, 0x14, 0xff, 0xdb, 0x00, 0x43, 0x01, 0x03, 0x04, 0x04, 0x05,
+                0x04, 0x05, 0x09, 0x05, 0x05, 0x09, 0x14, 0x0d, 0x0b, 0x0d, 0x14, 0x14, 0x14, 0x14,
+                0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14,
+                0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14,
+                0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14, 0x14,
+                0x14, 0x14, 0x14, 0x14, 0xff, 0xc0, 0x00, 0x11, 0x08, 0x00, 0x0c, 0x00, 0x10, 0x03,
+                0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01, 0xff, 0xc4, 0x00, 0x1f, 0x00,
+                0x00, 0x01, 0x05, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b,
+                0xff, 0xc4, 0x00, 0xb5, 0x10, 0x00, 0x02, 0x01, 0x03, 0x03, 0x02, 0x04, 0x03, 0x05,
+                0x05, 0x04, 0x04, 0x00, 0x00, 0x01, 0x7d, 0x01, 0x02, 0x03, 0x00, 0x04, 0x11, 0x05,
+                0x12, 0x21, 0x31, 0x41, 0x06, 0x13, 0x51, 0x61, 0x07, 0x22, 0x71, 0x14, 0x32, 0x81,
+                0x91, 0xa1, 0x08, 0x23, 0x42, 0xb1, 0xc1, 0x15, 0x52, 0xd1, 0xf0, 0x24, 0x33, 0x62,
+                0x72, 0x82, 0x09, 0x0a, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x25, 0x26, 0x27, 0x28, 0x29,
+                0x2a, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48,
+                0x49, 0x4a, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5a, 0x63, 0x64, 0x65, 0x66,
+                0x67, 0x68, 0x69, 0x6a, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7a, 0x83, 0x84,
+                0x85, 0x86, 0x87, 0x88, 0x89, 0x8a, 0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99,
+                0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6, 0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4, 0xb5,
+                0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2, 0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca,
+                0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7, 0xd8, 0xd9, 0xda, 0xe1, 0xe2, 0xe3, 0xe4, 0xe5,
+                0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xf1, 0xf2, 0xf3, 0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9,
+                0xfa, 0xff, 0xc4, 0x00, 0x1f, 0x01, 0x00, 0x03, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+                0x01, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05,
+                0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0xff, 0xc4, 0x00, 0xb5, 0x11, 0x00, 0x02, 0x01,
+                0x02, 0x04, 0x04, 0x03, 0x04, 0x07, 0x05, 0x04, 0x04, 0x00, 0x01, 0x02, 0x77, 0x00,
+                0x01, 0x02, 0x03, 0x11, 0x04, 0x05, 0x21, 0x31, 0x06, 0x12, 0x41, 0x51, 0x07, 0x61,
+                0x71, 0x13, 0x22, 0x32, 0x81, 0x08, 0x14, 0x42, 0x91, 0xa1, 0xb1, 0xc1, 0x09, 0x23,
+                0x33, 0x52, 0xf0, 0x15, 0x62, 0x72, 0xd1, 0x0a, 0x16, 0x24, 0x34, 0xe1, 0x25, 0xf1,
+                0x17, 0x18, 0x19, 0x1a, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x35, 0x36, 0x37, 0x38, 0x39,
+                0x3a, 0x43, 0x44, 0x45, 0x46, 0x47, 0x48, 0x49, 0x4a, 0x53, 0x54, 0x55, 0x56, 0x57,
+                0x58, 0x59, 0x5a, 0x63, 0x64, 0x65, 0x66, 0x67, 0x68, 0x69, 0x6a, 0x73, 0x74, 0x75,
+                0x76, 0x77, 0x78, 0x79, 0x7a, 0x82, 0x83, 0x84, 0x85, 0x86, 0x87, 0x88, 0x89, 0x8a,
+                0x92, 0x93, 0x94, 0x95, 0x96, 0x97, 0x98, 0x99, 0x9a, 0xa2, 0xa3, 0xa4, 0xa5, 0xa6,
+                0xa7, 0xa8, 0xa9, 0xaa, 0xb2, 0xb3, 0xb4, 0xb5, 0xb6, 0xb7, 0xb8, 0xb9, 0xba, 0xc2,
+                0xc3, 0xc4, 0xc5, 0xc6, 0xc7, 0xc8, 0xc9, 0xca, 0xd2, 0xd3, 0xd4, 0xd5, 0xd6, 0xd7,
+                0xd8, 0xd9, 0xda, 0xe2, 0xe3, 0xe4, 0xe5, 0xe6, 0xe7, 0xe8, 0xe9, 0xea, 0xf2, 0xf3,
+                0xf4, 0xf5, 0xf6, 0xf7, 0xf8, 0xf9, 0xfa, 0xff, 0xda, 0x00, 0x0c, 0x03, 0x01, 0x00,
+                0x02, 0x11, 0x03, 0x11, 0x00, 0x3f, 0x00, 0xf9, 0xc3, 0xc2, 0x7f, 0x03, 0xfe, 0xe7,
+                0xfa, 0x3f, 0xe9, 0x5e, 0xcd, 0xe1, 0x3f, 0x81, 0xff, 0x00, 0x73, 0xfd, 0x1f, 0xf4,
+                0xaf, 0x78, 0xf0, 0x9f, 0x84, 0xb4, 0xdf, 0x93, 0xf7, 0x15, 0xec, 0xde, 0x13, 0xf0,
+                0x96, 0x9b, 0xf2, 0x7e, 0xe2, 0xb9, 0xb3, 0x8e, 0x32, 0xc4, 0xeb, 0xb9, 0xe2, 0xf8,
+                0x6d, 0xc7, 0xf8, 0xbf, 0x73, 0x7e, 0x87, 0xff, 0xd9,
+            };
+            static const unsigned char tiny_png[] = {
+                0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+                0x44, 0x52, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x0c, 0x08, 0x02, 0x00, 0x00,
+                0x00, 0xe4, 0x85, 0xaa, 0xd6, 0x00, 0x00, 0x00, 0x1b, 0x49, 0x44, 0x41, 0x54, 0x78,
+                0x9c, 0x63, 0x64, 0x60, 0x68, 0x10, 0x60, 0x60, 0x20, 0x1e, 0xb1, 0x30, 0x88, 0x32,
+                0x90, 0x04, 0x46, 0x35, 0x8c, 0x14, 0x0d, 0x00, 0x73, 0x28, 0x02, 0x85, 0x19, 0xd6,
+                0xb3, 0xe6, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+            };
+            {
+                dav_meta_t wm;
+                dav_meta_init(&wm);
+                CHECK(g_store->ops->write_new(g_store, "/tiny.jpg", (const char *)tiny_jpg,
+                                              sizeof(tiny_jpg), &wm) == DAV_OK);
+                dav_meta_free(&wm);
+                dav_meta_init(&wm);
+                CHECK(g_store->ops->write_new(g_store, "/tiny.png", (const char *)tiny_png,
+                                              sizeof(tiny_png), &wm) == DAV_OK);
+                dav_meta_free(&wm);
+            }
+            /* mint the ids via PROPFIND (the listings that observe
+             * them) */
+            char tiny_jpg_id[32] = {0};
+            char tiny_png_id[32] = {0};
+            CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/tiny.jpg", NULL, NULL, 0,
+                         &resp) == DAV_OK);
+            {
+                const char *idpos = strstr(resp.body.data ? resp.body.data : "", "fileid>");
+                CHECK(idpos != NULL);
+                if (idpos) {
+                    const char *gt = strchr(idpos, '>');
+                    CHECK(gt && sscanf(gt + 1, "%31[^<]", tiny_jpg_id) == 1);
+                }
+            }
+            dav_response_free(&resp);
+            CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/tiny.png", NULL, NULL, 0,
+                         &resp) == DAV_OK);
+            {
+                const char *idpos = strstr(resp.body.data ? resp.body.data : "", "fileid>");
+                CHECK(idpos != NULL);
+                if (idpos) {
+                    const char *gt = strchr(idpos, '>');
+                    CHECK(gt && sscanf(gt + 1, "%31[^<]", tiny_png_id) == 1);
+                }
+            }
+            dav_response_free(&resp);
+            CHECK(tiny_jpg_id[0] != '\0');
+            CHECK(tiny_png_id[0] != '\0');
+
+            /* helper path: sibling of the test binary (cwd is the
+             * build dir); explicit nonexistent path for the
+             * spawn-failure case */
+            char helper_path[DAV_MAX_PATH];
+            snprintf(helper_path, sizeof(helper_path), "%s/alldavd-preview", ".");
+            bool helper_present = access(helper_path, X_OK) == 0;
+            pv.preview_helper = helper_present ? helper_path : "/nonexistent/alldavd-preview";
+
+            dav_request_t q;
+            /* error shapes (no spawn involved) */
+            dav_request_init(&q);
+            q.method = "GET";
+            q.path = strdup("/index.php/core/preview");
+            CHECK(dav_request_set_header(&q, "X-Alldav-Query", "x=32&y=32") == 0);
+            dav_response_init(&resp);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &pv, &resp) == DAV_OK);
+            CHECK(resp.status == 400);
+            CHECK(contains(&resp, "[]"));
+            dav_response_free(&resp);
+            dav_request_free(&q);
+
+            dav_request_init(&q);
+            q.method = "GET";
+            q.path = strdup("/index.php/core/preview");
+            {
+                char qq[128];
+                snprintf(qq, sizeof(qq), "fileId=%s&x=0&y=32", tiny_jpg_id);
+                CHECK(dav_request_set_header(&q, "X-Alldav-Query", qq) == 0);
+            }
+            dav_response_init(&resp);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &pv, &resp) == DAV_OK);
+            CHECK(resp.status == 400);
+            dav_response_free(&resp);
+            dav_request_free(&q);
+
+            dav_request_init(&q);
+            q.method = "GET";
+            q.path = strdup("/index.php/core/preview");
+            CHECK(dav_request_set_header(&q, "X-Alldav-Query", "fileId=42424242&x=32&y=32") == 0);
+            dav_response_init(&resp);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &pv, &resp) == DAV_OK);
+            CHECK(resp.status == 404);
+            CHECK(contains(&resp, "[]"));
+            dav_response_free(&resp);
+            dav_request_free(&q);
+
+            /* POST is not a preview verb */
+            dav_request_init(&q);
+            q.method = "POST";
+            q.path = strdup("/index.php/core/preview");
+            dav_response_init(&resp);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &pv, &resp) == DAV_OK);
+            CHECK(resp.status == 405);
+            CHECK(hdr(&resp, "Allow") != NULL && strstr(hdr(&resp, "Allow"), "GET") != NULL);
+            dav_response_free(&resp);
+            dav_request_free(&q);
+
+            /* disabled previews: route does not match at all */
+            dav_request_init(&q);
+            q.method = "GET";
+            q.path = strdup("/index.php/core/preview");
+            dav_response_init(&resp);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &g_nc, &resp) == DAV_ERR_NOSUPP);
+            dav_response_free(&resp);
+            dav_request_free(&q);
+
+            /* text file: helper refuses (unsupported) or is absent
+             * -> 404 either way */
+            dav_request_init(&q);
+            q.method = "GET";
+            q.path = strdup("/index.php/core/preview");
+            {
+                /* note.txt was seeded by the SEARCH block above */
+                char qq[256];
+                snprintf(qq, sizeof(qq), "file=/media/note.txt&x=32&y=32");
+                CHECK(dav_request_set_header(&q, "X-Alldav-Query", qq) == 0);
+            }
+            dav_response_init(&resp);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &pv, &resp) == DAV_OK);
+            CHECK(resp.status == 404);
+            dav_response_free(&resp);
+            dav_request_free(&q);
+
+            /* success path: real decode through the helper in
+             * every probed format (JPEG and/or PNG). The served
+             * bytes are JPEG in both cases (the helper always
+             * transcodes). */
+            if (helper_present) {
+                const char *seed_ids[2];
+#if defined(ALLDAV_TEST_PREVIEW_JPEG)
+                seed_ids[0] = tiny_jpg_id;
+#else
+                seed_ids[0] = NULL;
+#endif
+#if defined(ALLDAV_TEST_PREVIEW_PNG)
+                seed_ids[1] = tiny_png_id;
+#else
+                seed_ids[1] = NULL;
+#endif
+                for (int si = 0; si < 2; si++) {
+                    if (!seed_ids[si])
+                        continue;
+                    char qq[192];
+                    snprintf(qq, sizeof(qq), "fileId=%s&x=32&y=32&a=1&mode=cover", seed_ids[si]);
+                    dav_request_init(&q);
+                    q.method = "GET";
+                    q.path = strdup("/index.php/core/preview");
+                    CHECK(dav_request_set_header(&q, "X-Alldav-Query", qq) == 0);
+                    dav_response_init(&resp);
+                    CHECK(dav_nextcloud_dispatch(g_store, &q, &pv, &resp) == DAV_OK);
+                    CHECK(resp.status == 200);
+                    CHECK(hdr(&resp, "Content-Type") != NULL &&
+                          strcmp(hdr(&resp, "Content-Type"), "image/jpeg") == 0);
+                    CHECK(hdr(&resp, "ETag") != NULL);
+                    CHECK(hdr(&resp, "Cache-Control") != NULL &&
+                          strstr(hdr(&resp, "Cache-Control"), "max-age=86400") != NULL);
+                    CHECK(resp.body.len > 4);
+                    CHECK((unsigned char)resp.body.data[0] == 0xff &&
+                          (unsigned char)resp.body.data[1] == 0xd8);
+                    CHECK((unsigned char)resp.body.data[resp.body.len - 2] == 0xff &&
+                          (unsigned char)resp.body.data[resp.body.len - 1] == 0xd9);
+                    char etag_buf[96];
+                    snprintf(etag_buf, sizeof(etag_buf), "%s",
+                             hdr(&resp, "ETag") ? hdr(&resp, "ETag") : "");
+                    dav_response_free(&resp);
+                    dav_request_free(&q);
+                    /* cache file landed under the store root */
+                    {
+                        char probe[DAV_MAX_PATH + 256];
+                        snprintf(probe, sizeof(probe), "%s/.alldav.d/previews/%s", g_dir,
+                                 seed_ids[si]);
+                        CHECK(access(probe, F_OK) == 0);
+                    }
+                    /* conditional revalidation -> 304 */
+                    dav_request_init(&q);
+                    q.method = "GET";
+                    q.path = strdup("/index.php/core/preview");
+                    CHECK(dav_request_set_header(&q, "X-Alldav-Query", qq) == 0);
+                    CHECK(dav_request_set_header(&q, "If-None-Match", etag_buf) == 0);
+                    dav_response_init(&resp);
+                    CHECK(dav_nextcloud_dispatch(g_store, &q, &pv, &resp) == DAV_OK);
+                    CHECK(resp.status == 304);
+                    dav_response_free(&resp);
+                    dav_request_free(&q);
+                    /* HEAD answers headers without a body */
+                    dav_request_init(&q);
+                    q.method = "HEAD";
+                    q.path = strdup("/index.php/core/preview");
+                    CHECK(dav_request_set_header(&q, "X-Alldav-Query", qq) == 0);
+                    dav_response_init(&resp);
+                    CHECK(dav_nextcloud_dispatch(g_store, &q, &pv, &resp) == DAV_OK);
+                    CHECK(resp.status == 200);
+                    CHECK(resp.body.len == 0);
+                    dav_response_free(&resp);
+                    dav_request_free(&q);
+                }
+            } else {
+                /* helper absent in this build dir: miss -> 404 */
+                dav_request_init(&q);
+                q.method = "GET";
+                q.path = strdup("/index.php/core/preview");
+                {
+                    char qq[160];
+                    snprintf(qq, sizeof(qq), "fileId=%s&x=32&y=32", tiny_jpg_id);
+                    CHECK(dav_request_set_header(&q, "X-Alldav-Query", qq) == 0);
+                }
+                dav_response_init(&resp);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &pv, &resp) == DAV_OK);
+                CHECK(resp.status == 404);
+                dav_response_free(&resp);
+                dav_request_free(&q);
+            }
+            /* sibling resolution: no configured helper - the
+             * daemon-side resolver finds ./alldavd-preview via
+             * /proc/self/exe (the test binary's directory). A fresh
+             * class box keeps this a cache miss so the resolver and
+             * the spawn actually run. */
+            {
+                dav_nextcloud_options_t pv2 = pv;
+                pv2.preview_helper = NULL;
+                dav_request_init(&q);
+                q.method = "GET";
+                q.path = strdup("/index.php/core/preview");
+                {
+                    char qq[160];
+                    snprintf(qq, sizeof(qq), "fileId=%s&x=64&y=64&a=1", tiny_jpg_id);
+                    CHECK(dav_request_set_header(&q, "X-Alldav-Query", qq) == 0);
+                }
+                dav_response_init(&resp);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &pv2, &resp) == DAV_OK);
+                if (helper_present)
+                    CHECK(resp.status == 200);
+                else
+                    CHECK(resp.status == 404);
+                dav_response_free(&resp);
+                dav_request_free(&q);
+            }
+            /* file= forms: no-slash spelling, user-root fallback,
+             * and the unnormalizable spelling */
+            {
+                dav_request_init(&q);
+                q.method = "GET";
+                q.path = strdup("/index.php/core/preview.png");
+                CHECK(dav_request_set_header(&q, "X-Alldav-Query", "file=tiny.jpg&x=32&y=32") == 0);
+                dav_response_init(&resp);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &pv, &resp) == DAV_OK);
+                CHECK(resp.status == (helper_present ? 200 : 404));
+                dav_response_free(&resp);
+                dav_request_free(&q);
+
+                dav_request_init(&q);
+                q.method = "GET";
+                q.path = strdup("/index.php/core/preview.png");
+                CHECK(dav_request_set_header(&q, "X-Alldav-Query", "file=/tiny.jpg&x=32&y=32") ==
+                      0);
+                dav_response_init(&resp);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &pv, &resp) == DAV_OK);
+                CHECK(resp.status == (helper_present ? 200 : 404));
+                dav_response_free(&resp);
+                dav_request_free(&q);
+
+                /* dot-segments clamp at the root during
+                 * normalization (confined), so the traversal
+                 * spelling stats to a missing store path: 404 */
+                dav_request_init(&q);
+                q.method = "GET";
+                q.path = strdup("/index.php/core/preview.png");
+                CHECK(dav_request_set_header(&q, "X-Alldav-Query",
+                                             "file=/../etc/passwd&x=32&y=32") == 0);
+                dav_response_init(&resp);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &pv, &resp) == DAV_OK);
+                CHECK(resp.status == 404);
+                dav_response_free(&resp);
+                dav_request_free(&q);
+
+                /* overlong file= value: normalization rejects
+                 * (path cap) -> 400 */
+                {
+                    char big[4400];
+                    int off = snprintf(big, sizeof(big), "file=/");
+                    for (int i = 0; i < 4300 && off + 1 < (int)sizeof(big) - 24; i++)
+                        big[off++] = 'a';
+                    big[off] = '\0';
+                    strcat(big, "&x=32&y=32");
+                    dav_request_init(&q);
+                    q.method = "GET";
+                    q.path = strdup("/index.php/core/preview.png");
+                    CHECK(dav_request_set_header(&q, "X-Alldav-Query", big) == 0);
+                    dav_response_init(&resp);
+                    CHECK(dav_nextcloud_dispatch(g_store, &q, &pv, &resp) == DAV_OK);
+                    CHECK(resp.status == 400);
+                    dav_response_free(&resp);
+                    dav_request_free(&q);
+                }
+            }
+            /* dimension edges: -1 (original size class), garbage
+             * numbers fall back to the 32 default, below -1 is 400 */
+            {
+                char qq[160];
+                dav_request_init(&q);
+                q.method = "GET";
+                q.path = strdup("/index.php/core/preview");
+                snprintf(qq, sizeof(qq), "fileId=%s&x=-1&y=-1&a=1", tiny_jpg_id);
+                CHECK(dav_request_set_header(&q, "X-Alldav-Query", qq) == 0);
+                dav_response_init(&resp);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &pv, &resp) == DAV_OK);
+                CHECK(resp.status == (helper_present ? 200 : 404));
+                dav_response_free(&resp);
+                dav_request_free(&q);
+
+                dav_request_init(&q);
+                q.method = "GET";
+                q.path = strdup("/index.php/core/preview");
+                snprintf(qq, sizeof(qq), "fileId=%s&x=big&y=32&a=1", tiny_jpg_id);
+                CHECK(dav_request_set_header(&q, "X-Alldav-Query", qq) == 0);
+                dav_response_init(&resp);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &pv, &resp) == DAV_OK);
+                CHECK(resp.status == (helper_present ? 200 : 404));
+                dav_response_free(&resp);
+                dav_request_free(&q);
+
+                dav_request_init(&q);
+                q.method = "GET";
+                q.path = strdup("/index.php/core/preview");
+                snprintf(qq, sizeof(qq), "fileId=%s&x=-2&y=32", tiny_jpg_id);
+                CHECK(dav_request_set_header(&q, "X-Alldav-Query", qq) == 0);
+                dav_response_init(&resp);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &pv, &resp) == DAV_OK);
+                CHECK(resp.status == 400);
+                dav_response_free(&resp);
+                dav_request_free(&q);
+            }
+            /* collection by fileId and by file= both 404 */
+            {
+                char fidbuf[64] = {0};
+                CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/media", NULL, NULL, 0,
+                             &resp) == DAV_OK);
+                {
+                    const char *idpos = strstr(resp.body.data ? resp.body.data : "", "fileid>");
+                    if (idpos) {
+                        const char *gt = strchr(idpos, '>');
+                        if (gt)
+                            (void)!sscanf(gt + 1, "%63[^<]", fidbuf);
+                    }
+                }
+                dav_response_free(&resp);
+                CHECK(fidbuf[0] != '\0');
+                dav_request_init(&q);
+                q.method = "GET";
+                q.path = strdup("/index.php/core/preview");
+                {
+                    char qq[160];
+                    snprintf(qq, sizeof(qq), "fileId=%s&x=32&y=32", fidbuf);
+                    CHECK(dav_request_set_header(&q, "X-Alldav-Query", qq) == 0);
+                }
+                dav_response_init(&resp);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &pv, &resp) == DAV_OK);
+                CHECK(resp.status == 404);
+                dav_response_free(&resp);
+                dav_request_free(&q);
+
+                dav_request_init(&q);
+                q.method = "GET";
+                q.path = strdup("/index.php/core/preview.png");
+                CHECK(dav_request_set_header(&q, "X-Alldav-Query", "file=/media&x=32&y=32") == 0);
+                dav_response_init(&resp);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &pv, &resp) == DAV_OK);
+                CHECK(resp.status == 404);
+                dav_response_free(&resp);
+                dav_request_free(&q);
+            }
+            /* input cap: an explicit tiny max_input_bytes refuses
+             * before any spawn (fresh class box 256) */
+            {
+                dav_nextcloud_options_t pv3 = pv;
+                pv3.preview_max_input_bytes = 10;
+                dav_request_init(&q);
+                q.method = "GET";
+                q.path = strdup("/index.php/core/preview");
+                {
+                    char qq[160];
+                    snprintf(qq, sizeof(qq), "fileId=%s&x=256&y=256&a=1", tiny_jpg_id);
+                    CHECK(dav_request_set_header(&q, "X-Alldav-Query", qq) == 0);
+                }
+                dav_response_init(&resp);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &pv3, &resp) == DAV_OK);
+                CHECK(resp.status == 404);
+                dav_response_free(&resp);
+                dav_request_free(&q);
+            }
+            /* empty source file: the read yields zero bytes and
+             * the miss path answers the stock 404 */
+            {
+                dav_meta_t wm;
+                dav_meta_init(&wm);
+                CHECK(g_store->ops->write_new(g_store, "/empty.jpg", "", 0, &wm) == DAV_OK);
+                dav_meta_free(&wm);
+                dav_request_init(&q);
+                q.method = "GET";
+                q.path = strdup("/index.php/core/preview.png");
+                CHECK(dav_request_set_header(&q, "X-Alldav-Query", "file=/empty.jpg&x=32&y=32") ==
+                      0);
+                dav_response_init(&resp);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &pv, &resp) == DAV_OK);
+                CHECK(resp.status == 404);
+                dav_response_free(&resp);
+                dav_request_free(&q);
+            }
+            /* long no-slash file= value tripping the copy guard */
+            {
+                char big[DAV_MAX_PATH + 64];
+                int off = snprintf(big, sizeof(big), "file=");
+                for (int i = 0; i < DAV_MAX_PATH; i++)
+                    big[off++] = 'b';
+                big[off] = '\0';
+                strcat(big, "&x=32&y=32");
+                dav_request_init(&q);
+                q.method = "GET";
+                q.path = strdup("/index.php/core/preview.png");
+                CHECK(dav_request_set_header(&q, "X-Alldav-Query", big) == 0);
+                dav_response_init(&resp);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &pv, &resp) == DAV_OK);
+                CHECK(resp.status == 400);
+                dav_response_free(&resp);
+                dav_request_free(&q);
+            }
+            /* helper configured but not executable: spawn fails,
+             * miss answers the stock 404 (fresh class box 128) */
+            {
+                dav_nextcloud_options_t pv4 = pv;
+                pv4.preview_helper = "/nonexistent/alldavd-preview";
+                dav_request_init(&q);
+                q.method = "GET";
+                q.path = strdup("/index.php/core/preview");
+                {
+                    char qq[160];
+                    snprintf(qq, sizeof(qq), "fileId=%s&x=128&y=128&a=1", tiny_jpg_id);
+                    CHECK(dav_request_set_header(&q, "X-Alldav-Query", qq) == 0);
+                }
+                dav_response_init(&resp);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &pv4, &resp) == DAV_OK);
+                CHECK(resp.status == 404);
+                dav_response_free(&resp);
+                dav_request_free(&q);
+            }
+            /* class fallthrough: an over-2048 request still maps
+             * to the top class (fresh box keyed by the clamp) */
+            {
+                dav_request_init(&q);
+                q.method = "GET";
+                q.path = strdup("/index.php/core/preview");
+                {
+                    char qq[160];
+                    snprintf(qq, sizeof(qq), "fileId=%s&x=4096&y=4096&a=1", tiny_jpg_id);
+                    CHECK(dav_request_set_header(&q, "X-Alldav-Query", qq) == 0);
+                }
+                dav_response_init(&resp);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &pv, &resp) == DAV_OK);
+                CHECK(resp.status == (helper_present ? 200 : 404));
+                dav_response_free(&resp);
+                dav_request_free(&q);
+            }
+            /* fake-helper fault arms: each mode exercises one
+             * spawn-failure path of the parent protocol loop. A
+             * fresh source file per mode keeps every case a cache
+             * miss (the cache key includes the source identity).
+             * The parent write loop needs SIGPIPE ignored here
+             * exactly as the production adapters arrange (EPIPE
+             * then surfaces as a write error, not a signal). */
+            CHECK(signal(SIGPIPE, SIG_IGN) != SIG_ERR);
+            for (int fmode = 0; fmode < 10; fmode++) {
+                char srcpath[64];
+                snprintf(srcpath, sizeof(srcpath), "/fake%d.jpg", fmode);
+                {
+                    dav_meta_t wm;
+                    dav_meta_init(&wm);
+                    if (fmode == 9) {
+                        /* large source: the parent fills the pipe
+                         * buffer, then faults writing to a helper
+                         * that has already exited */
+                        char *big = malloc(300000);
+                        CHECK(big != NULL);
+                        memset(big, 0x5a, 300000);
+                        CHECK(g_store->ops->write_new(g_store, srcpath, big, 300000, &wm) ==
+                              DAV_OK);
+                        free(big);
+                    } else {
+                        CHECK(g_store->ops->write_new(g_store, srcpath, (const char *)tiny_jpg,
+                                                      sizeof(tiny_jpg), &wm) == DAV_OK);
+                    }
+                    dav_meta_free(&wm);
+                }
+                char script[DAV_MAX_PATH + 128];
+                snprintf(script, sizeof(script), "%s/fakehelper%d.sh", g_dir, fmode);
+                {
+                    FILE *sf = fopen(script, "w");
+                    CHECK(sf != NULL);
+                    const char *body = NULL;
+                    switch (fmode) {
+                    case 0: /* exits at once: EOF before any byte */
+                        body = "#!/bin/sh\nexit 0\n";
+                        break;
+                    case 1: /* drains nothing, then sleeps: timeout */
+                        body = "#!/bin/sh\nsleep 5\n";
+                        break;
+                    case 2: /* garbage status byte */
+                        body = "#!/bin/sh\ncat >/dev/null 0<&3\nexec 3<&-\nprintf Xgarbage >&4\n";
+                        break;
+                    case 3: /* unsupported status byte */
+                        body = "#!/bin/sh\ncat >/dev/null 0<&3\nexec 3<&-\nprintf U >&4\n";
+                        break;
+                    case 4: /* good status, bad JPEG tail */
+                        body = "#!/bin/sh\ncat >/dev/null 0<&3\nexec 3<&-\n"
+                               "printf 'O\\377\\330\\000\\021\\042' >&4\n";
+                        break;
+                    case 5: /* good status, short body */
+                        body = "#!/bin/sh\ncat >/dev/null 0<&3\nexec 3<&-\n"
+                               "printf 'O\\377\\330' >&4\n";
+                        break;
+                    case 6: /* floods past the output cap */
+                        body = "#!/bin/sh\ncat >/dev/null 0<&3\nexec 3<&-\n"
+                               "head -c 17000000 /dev/zero >&4\n";
+                        break;
+                    case 7: /* status only: length malformed */
+                        body = "#!/bin/sh\ncat >/dev/null 0<&3\nexec 3<&-\nprintf O >&4\n";
+                        break;
+                    case 8: /* valid JPEG head, wrong second byte */
+                        body = "#!/bin/sh\ncat >/dev/null 0<&3\nexec 3<&-\n"
+                               "printf 'O\\377\\000\\377\\331' >&4\n";
+                        break;
+                    default: /* exits at once under a large input:
+                              * the parent write loop faults */
+                        body = "#!/bin/sh\nexit 0\n";
+                        break;
+                    }
+                    CHECK(fputs(body, sf) >= 0);
+                    CHECK(fclose(sf) == 0);
+                    CHECK(chmod(script, 0755) == 0);
+                }
+                dav_nextcloud_options_t pv5 = pv;
+                pv5.preview_helper = script;
+                pv5.preview_timeout_seconds = 1;
+                dav_request_init(&q);
+                q.method = "GET";
+                q.path = strdup("/index.php/core/preview");
+                {
+                    char qq[224];
+                    snprintf(qq, sizeof(qq), "file=%s&x=32&y=32", srcpath);
+                    CHECK(dav_request_set_header(&q, "X-Alldav-Query", qq) == 0);
+                }
+                dav_response_init(&resp);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &pv5, &resp) == DAV_OK);
+                CHECK(resp.status == 404);
+                dav_response_free(&resp);
+                dav_request_free(&q);
+                CHECK(unlink(script) == 0);
+            }
+            /* deep fileId walk: seed a top-level inbox collection
+             * and a nested file below the (already created) cache
+             * tree so the walk's dot-segment and root-skip arms and
+             * its recursion all fire before finding the nested id */
+            {
+                dav_meta_t wm;
+                dav_meta_init(&wm);
+                /* inbox may already exist from earlier seeding;
+                 * the walk's root-skip arm fires either way once
+                 * a listing of / walks past it */
+                {
+                    dav_meta_t sm;
+                    dav_meta_init(&sm);
+                    if (g_store->ops->stat(g_store, "/inbox", &sm) != DAV_OK)
+                        CHECK(g_store->ops->mkcol(g_store, "/inbox") == DAV_OK);
+                    dav_meta_free(&sm);
+                }
+                {
+                    dav_meta_t sm;
+                    dav_meta_init(&sm);
+                    if (g_store->ops->stat(g_store, "/media", &sm) != DAV_OK)
+                        CHECK(g_store->ops->mkcol(g_store, "/media") == DAV_OK);
+                    dav_meta_free(&sm);
+                }
+                CHECK(g_store->ops->write_new(g_store, "/media/deep.jpg", (const char *)tiny_jpg,
+                                              sizeof(tiny_jpg), &wm) == DAV_OK);
+                dav_meta_free(&wm);
+                char deep_id[32] = {0};
+                CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/media/deep.jpg", NULL, NULL,
+                             0, &resp) == DAV_OK);
+                {
+                    const char *idpos = strstr(resp.body.data ? resp.body.data : "", "fileid>");
+                    CHECK(idpos != NULL);
+                    if (idpos) {
+                        const char *gt = strchr(idpos, '>');
+                        CHECK(gt && sscanf(gt + 1, "%31[^<]", deep_id) == 1);
+                    }
+                }
+                dav_response_free(&resp);
+                CHECK(deep_id[0] != '\0');
+                dav_request_init(&q);
+                q.method = "GET";
+                q.path = strdup("/index.php/core/preview");
+                {
+                    char qq[160];
+                    snprintf(qq, sizeof(qq), "fileId=%s&x=32&y=32&a=1", deep_id);
+                    CHECK(dav_request_set_header(&q, "X-Alldav-Query", qq) == 0);
+                }
+                dav_response_init(&resp);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &pv, &resp) == DAV_OK);
+                CHECK(resp.status == (helper_present ? 200 : 404));
+                dav_response_free(&resp);
+                dav_request_free(&q);
+            }
+            /* hostile cache slot: a directory where the cache file
+             * belongs, and an oversize cache file - both must miss
+             * and degrade to a live decode (or 404 when the helper
+             * is absent) instead of erroring out */
+            {
+                /* the 32-box for tiny.jpg is warmed by the success
+                 * path above; locate its hash slot by listing the
+                 * id directory */
+                char iddir[DAV_MAX_PATH + 256];
+                snprintf(iddir, sizeof(iddir), "%s/.alldav.d/previews/%s", g_dir, tiny_jpg_id);
+                char slot[DAV_MAX_PATH + 256] = {0};
+                DIR *dd = opendir(iddir);
+                CHECK(dd != NULL);
+                struct dirent *de;
+                while ((de = readdir(dd)) != NULL) {
+                    if (de->d_name[0] == '3' && de->d_name[1] == '2' && de->d_name[2] == '-') {
+                        size_t dl = strlen(iddir), nl = strlen(de->d_name);
+                        CHECK(dl + 1 + nl < sizeof(slot));
+                        memcpy(slot, iddir, dl);
+                        slot[dl] = '/';
+                        memcpy(slot + dl + 1, de->d_name, nl + 1);
+                        break;
+                    }
+                }
+                closedir(dd);
+                CHECK(slot[0] != '\0');
+                CHECK(unlink(slot) == 0);
+                CHECK(mkdir(slot, 0700) == 0);
+                dav_request_init(&q);
+                q.method = "GET";
+                q.path = strdup("/index.php/core/preview");
+                {
+                    char qq[160];
+                    snprintf(qq, sizeof(qq), "fileId=%s&x=32&y=32&a=1", tiny_jpg_id);
+                    CHECK(dav_request_set_header(&q, "X-Alldav-Query", qq) == 0);
+                }
+                dav_response_init(&resp);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &pv, &resp) == DAV_OK);
+                CHECK(resp.status == (helper_present ? 200 : 404));
+                dav_response_free(&resp);
+                dav_request_free(&q);
+                /* replace with an oversize file: bounded read
+                 * refuses it and the miss path re-decodes */
+                {
+                    char sub[DAV_MAX_PATH + 300];
+                    snprintf(sub, sizeof(sub), "%s/inner", slot);
+                    CHECK(rmdir(slot) == 0);
+                    int tfd = open(slot, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+                    CHECK(tfd >= 0);
+                    CHECK(ftruncate(tfd, (off_t)33u << 20) == 0);
+                    close(tfd);
+                    (void)sub;
+                }
+                dav_request_init(&q);
+                q.method = "GET";
+                q.path = strdup("/index.php/core/preview");
+                {
+                    char qq[160];
+                    snprintf(qq, sizeof(qq), "fileId=%s&x=32&y=32&a=1", tiny_jpg_id);
+                    CHECK(dav_request_set_header(&q, "X-Alldav-Query", qq) == 0);
+                }
+                dav_response_init(&resp);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &pv, &resp) == DAV_OK);
+                CHECK(resp.status == (helper_present ? 200 : 404));
+                dav_response_free(&resp);
+                dav_request_free(&q);
+                CHECK(unlink(slot) == 0);
+            }
+            /* unknown id after the tree is populated: the walk
+             * runs to completion (dot-segments and root skips
+             * included) before answering 404 */
+            {
+                dav_request_init(&q);
+                q.method = "GET";
+                q.path = strdup("/index.php/core/preview");
+                CHECK(dav_request_set_header(&q, "X-Alldav-Query", "fileId=99999999&x=32&y=32") ==
+                      0);
+                dav_response_init(&resp);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &pv, &resp) == DAV_OK);
+                CHECK(resp.status == 404);
+                dav_response_free(&resp);
+                dav_request_free(&q);
+            }
+            /* user-root fallback: the verbatim path misses, the
+             * {mount}/files/{user} spelling hits */
+            {
+                const char *chain[] = {"/remote.php", "/remote.php/dav", "/remote.php/dav/files",
+                                       "/remote.php/dav/files/alice"};
+                for (size_t ci = 0; ci < sizeof(chain) / sizeof(chain[0]); ci++) {
+                    dav_meta_t sm;
+                    dav_meta_init(&sm);
+                    if (g_store->ops->stat(g_store, chain[ci], &sm) != DAV_OK)
+                        CHECK(g_store->ops->mkcol(g_store, chain[ci]) == DAV_OK);
+                    dav_meta_free(&sm);
+                }
+                dav_meta_t wm;
+                dav_meta_init(&wm);
+                CHECK(g_store->ops->write_new(g_store, "/remote.php/dav/files/alice/ull9.jpg",
+                                              (const char *)tiny_jpg, sizeof(tiny_jpg),
+                                              &wm) == DAV_OK);
+                dav_meta_free(&wm);
+                dav_request_init(&q);
+                q.method = "GET";
+                q.path = strdup("/index.php/core/preview.png");
+                CHECK(dav_request_set_header(&q, "X-Alldav-Query", "file=/ull9.jpg&x=32&y=32") ==
+                      0);
+                dav_response_init(&resp);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &pv, &resp) == DAV_OK);
+                CHECK(resp.status == (helper_present ? 200 : 404));
+                dav_response_free(&resp);
+                dav_request_free(&q);
+            }
+            /* cache-write failure: the temp slot is a symlink to
+             * /dev/full, so the publish write fails ENOSPC and the
+             * answer still serves the decoded bytes */
+            if (helper_present) {
+                dav_meta_t wm;
+                dav_meta_init(&wm);
+                CHECK(g_store->ops->write_new(g_store, "/fullsp.jpg", (const char *)tiny_jpg,
+                                              sizeof(tiny_jpg), &wm) == DAV_OK);
+                dav_meta_free(&wm);
+                char full_id[32] = {0};
+                CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/fullsp.jpg", NULL, NULL, 0,
+                             &resp) == DAV_OK);
+                {
+                    const char *idpos = strstr(resp.body.data ? resp.body.data : "", "fileid>");
+                    CHECK(idpos != NULL);
+                    if (idpos) {
+                        const char *gt = strchr(idpos, '>');
+                        CHECK(gt && sscanf(gt + 1, "%31[^<]", full_id) == 1);
+                    }
+                }
+                dav_response_free(&resp);
+                CHECK(full_id[0] != '\0');
+                {
+                    char iddir[DAV_MAX_PATH + 256];
+                    char tmplink[DAV_MAX_PATH + 300];
+                    snprintf(iddir, sizeof(iddir), "%s/.alldav.d/previews/%s", g_dir, full_id);
+                    /* the id dir may not exist yet (first decode):
+                     * the handler mkdirs it during publish */
+                    CHECK(mkdir(g_dir, 0700) == 0 || errno == EEXIST);
+                    {
+                        char p1[DAV_MAX_PATH + 128];
+                        char p2[DAV_MAX_PATH + 200];
+                        snprintf(p1, sizeof(p1), "%s/.alldav.d", g_dir);
+                        snprintf(p2, sizeof(p2), "%s/.alldav.d/previews", g_dir);
+                        (void)mkdir(p1, 0700);
+                        (void)mkdir(p2, 0700);
+                        (void)mkdir(iddir, 0700);
+                    }
+                    snprintf(tmplink, sizeof(tmplink), "%s/.tmp-%ld.jpg", iddir, (long)getpid());
+                    CHECK(symlink("/dev/full", tmplink) == 0);
+                    dav_request_init(&q);
+                    q.method = "GET";
+                    q.path = strdup("/index.php/core/preview");
+                    {
+                        char qq[160];
+                        snprintf(qq, sizeof(qq), "fileId=%s&x=32&y=32&a=1", full_id);
+                        CHECK(dav_request_set_header(&q, "X-Alldav-Query", qq) == 0);
+                    }
+                    dav_response_init(&resp);
+                    CHECK(dav_nextcloud_dispatch(g_store, &q, &pv, &resp) == DAV_OK);
+                    CHECK(resp.status == 200);
+                    dav_response_free(&resp);
+                    dav_request_free(&q);
+                    /* the failed publish unlinks the temp link */
+                    CHECK(access(tmplink, F_OK) != 0);
+                }
+            }
+        }
         /* format selection arms: query string fallback (the unit
          * harness passes the full target), non-json Accept falls
          * through to the query scan, format=jsonx is not a match. */
@@ -5026,7 +5963,12 @@ int main(void) {
                                                    NULL,
                                                    false,
                                                    NULL,
-                                                   NULL};
+                                                   NULL,
+                                                   false,
+                                                   NULL,
+                                                   0,
+                                                   0,
+                                                   0};
             dav_request_t q;
             dav_request_init(&q);
             q.method = "GET";
@@ -5042,8 +5984,9 @@ int main(void) {
         /* "/dav"-suffixed mount root derivation + trailing-slash
          * mount trimming */
         {
-            const dav_nextcloud_options_t davm = {"/dav", "alice", 0,    NULL,  NULL, NULL, NULL,
-                                                  NULL,   NULL,    NULL, false, NULL, NULL};
+            const dav_nextcloud_options_t davm = {"/dav", "alice", 0,    NULL, NULL,  NULL,
+                                                  NULL,   NULL,    NULL, NULL, false, NULL,
+                                                  NULL,   false,   NULL, 0,    0,     0};
             CHECK(dav_nextcloud_is_discovery_request("/status.php", &davm));
             const dav_nextcloud_options_t slashm = {"/remote.php/dav/",
                                                     "alice",
@@ -5057,7 +6000,12 @@ int main(void) {
                                                     NULL,
                                                     false,
                                                     NULL,
-                                                    NULL};
+                                                    NULL,
+                                                    false,
+                                                    NULL,
+                                                    0,
+                                                    0,
+                                                    0};
             CHECK(dav_nextcloud_is_discovery_request("/status.php", &slashm));
         }
         /* productname from options (escaping) */
@@ -5074,7 +6022,12 @@ int main(void) {
                                                    NULL,
                                                    false,
                                                    NULL,
-                                                   NULL};
+                                                   NULL,
+                                                   false,
+                                                   NULL,
+                                                   0,
+                                                   0,
+                                                   0};
             dav_request_t q;
             dav_request_init(&q);
             q.method = "GET";
@@ -5111,7 +6064,12 @@ int main(void) {
                                                  NULL,
                                                  false,
                                                  NULL,
-                                                 NULL};
+                                                 NULL,
+                                                 false,
+                                                 NULL,
+                                                 0,
+                                                 0,
+                                                 0};
             dav_request_t q;
             dav_request_init(&q);
             q.method = "GET";
@@ -7607,7 +8565,12 @@ int main(void) {
                                               NULL,
                                               false,
                                               NULL,
-                                              NULL};
+                                              NULL,
+                                              false,
+                                              NULL,
+                                              0,
+                                              0,
+                                              0};
         const char *M = "GET";
         dav_request_t q;
         dav_response_t pr;
@@ -8009,7 +8972,12 @@ int main(void) {
                                                   NULL,
                                                   false,
                                                   NULL,
-                                                  NULL};
+                                                  NULL,
+                                                  false,
+                                                  NULL,
+                                                  0,
+                                                  0,
+                                                  0};
             CHECK(!dav_nextcloud_is_public_request(u, &nopt));
         }
 
@@ -8632,7 +9600,12 @@ int main(void) {
                                                        NULL,
                                                        false,
                                                        NULL,
-                                                       NULL};
+                                                       NULL,
+                                                       false,
+                                                       NULL,
+                                                       0,
+                                                       0,
+                                                       0};
             dav_nc_public_link_t bob_l;
             CHECK(dav_nextcloud_public_add(pdir, "bob", "/pubfile.txt", "r", 0, NULL, NULL,
                                            &bob_l) == DAV_NC_PUB_OK);

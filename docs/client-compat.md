@@ -2,7 +2,8 @@
 
 Status: prototype landed 2026-12-23 (`tests/interop/nextcloud_oracle.py`
 against pinned stock 33.0.10.1, SQLite, PHP built-in server;
-see Sec. 11a/11b for the first-run and unified-search findings).
+see Sec. 11a/11b/11c for the first-run, unified-search, and
+preview findings).
 Real-client captures and gate promotion remain open. Target: replace
 feature-by-feature discovery from production client reports with
 a repeatable compatibility pipeline.
@@ -493,7 +494,7 @@ seed; alldav `true` by type -- narrowing is a thumbnails
 phase-4 decision); charset quoting in Content-Type
 (representation normalization).
 
-Not yet covered: real-client captures (Sec. 5), preview/avatar
+Not yet covered: real-client captures (Sec. 5), avatar
 request shapes, and the `nextcloudcmd` gate-stage decision
 (Sec. 10). The oracle is a prototype harness, not a gate stage.
 
@@ -541,3 +542,44 @@ above. Stock's welcome files were removed from the oracle
 seed so SEARCH row sets compare like-for-like (the runner's
 precondition); terms for unified-search scenarios were picked
 to hit only the seeded media tree on both sides.
+
+## 11c. Preview findings (2026-12-23 third run)
+
+Scope added: `/index.php/core/preview` (by `fileId`) and the
+`preview.png` `file=` form: public shapes (success headers,
+HEAD, `If-None-Match`), both seeds (`real.png` decodable by
+both stacks, `pic.jpg` JPEG), undecodable targets (text
+file, collection), `mimeFallback=1`, and error shapes
+(unknown fileId, missing fileId, `x=0`, POST, anonymous).
+Runner state: 161 diffs, 0 unclassified.
+
+Live stock contract confirmed in the oracle (design in
+`docs/thumbnails-design.md`):
+
+- Both spellings answer 200 with the **source container
+  preserved** (`image/png` for a PNG source), `ETag` over the
+  served bytes, `Cache-Control: private, max-age=86400,
+  immutable`, `Expires +1d`; HEAD and conditional GET behave
+  identically. Sizes are bucketed server-side with **no
+  upscale past the source** (a 512 request against a 64x48
+  seed returns the 64x48-class bytes).
+- Undecodable files (text) get a **200 mime-icon PNG**;
+  undecodable images with `mimeFallback=1` get
+  **303 to `/core/img/filetypes/image.svg`**; collections and
+  unknown ids get **404 `[]`**; missing fileId and `x=0` get
+  **400 `[]`**; POST gets **405** with no `Allow` header;
+  anonymous gets 401.
+- The oracle's PHP GD has no JPEG support: stock 404s the
+  JPEG seed above. Alldav serves it. That is an oracle build
+  artifact, not a contract difference.
+
+Implemented deviations, all EXPECTED-classified with the
+reason in the runner: alldav always transcodes to
+`image/jpeg` (body container differs from stock's preserved
+format and from the icon renders); alldav scales into the
+requested 32..2048 size-class box, upscaletolerant (stock
+caps at cached bucket sizes); alldav answers the 404 `[]`
+shape for undecodable targets instead of icon/303 renders;
+alldav adds `Allow: GET, HEAD` to the 405. ETag values are
+volatile-normalized by the runner (different bytes and hash
+namespace: md5 stock, sha256 alldav).

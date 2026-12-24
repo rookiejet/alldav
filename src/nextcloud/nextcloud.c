@@ -32,16 +32,26 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <poll.h>
+#include <signal.h>
+#include <spawn.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __FreeBSD__
+#include <sys/sysctl.h>
+#endif
 
 /* Internal core surface shared with libdavcore (not installed). */
 #include "../core/internal.h"
+
+extern char **environ;
 
 /* ------------------------------------------------------------------ */
 /* small helpers                                                       */
@@ -1085,7 +1095,13 @@ typedef enum {
      * so these never join the anonymous discovery bypass even
      * though they match beside the discovery endpoints. */
     NC_ROUTE_USEARCH_LIST,
-    NC_ROUTE_USEARCH_SEARCH
+    NC_ROUTE_USEARCH_SEARCH,
+    /* Preview generation: GET {root}/index.php/core/preview
+     * (by fileId, the NK form) and .../preview.png (by file
+     * path, the web-UI form). Authenticated only - previews are
+     * per-user objects (stock 401s anonymous calls); the route
+     * matches only when previews are enabled in the options. */
+    NC_ROUTE_PREVIEW
 } nc_route_t;
 
 typedef struct {
@@ -1404,6 +1420,32 @@ static nc_route_t nc_login_flow_match(const char *root, const char *path,
     return NC_ROUTE_NONE;
 }
 
+/* Preview route matcher: {root}/index.php/core/preview (fileId
+ * form) and {root}/index.php/core/preview.png (file form) when
+ * previews are enabled. The files themselves are addressed by
+ * query parameter, so store_path stays "/". Authenticated only:
+ * like unified search this must never join the discovery
+ * bypass (see dav_nextcloud_is_discovery_request). */
+static nc_route_t nc_preview_match(const char *root, const char *path,
+                                   const dav_nextcloud_options_t *opt, nc_route_info_t *ri) {
+    if (!opt || !opt->previews_enabled)
+        return NC_ROUTE_NONE;
+    size_t rl = strlen(root);
+    if (strncmp(path, root, rl) != 0 || path[rl] != '/')
+        return NC_ROUTE_NONE;
+    const char *prest = path + rl;
+    static const char pfx[] = "/index.php/core/preview";
+    if (strncmp(prest, pfx, sizeof(pfx) - 1) != 0)
+        return NC_ROUTE_NONE;
+    const char *tail = prest + sizeof(pfx) - 1;
+    if (tail[0] != '\0' && strcmp(tail, ".png") != 0)
+        return NC_ROUTE_NONE;
+    snprintf(ri->mount, sizeof(ri->mount), "%s", path);
+    snprintf(ri->store_path, sizeof(ri->store_path), "%s", "/");
+    ri->route = NC_ROUTE_PREVIEW;
+    return NC_ROUTE_PREVIEW;
+}
+
 /* Per-user identity binding for the {user}-segment file areas.
  * In per-user mode the segment must name the authenticated
  * principal exactly (req->principal, stamped by the adapter
@@ -1456,6 +1498,11 @@ static nc_route_t nc_route_r(const dav_nextcloud_options_t *opt, const dav_reque
         /* login flow v2 handshake lives at the discovery root
          * beside the shares/public surfaces */
         dr = nc_login_flow_match(root, path, opt, ri);
+        if (dr != NC_ROUTE_NONE)
+            return dr;
+        /* preview generation lives beside them too (files are
+         * addressed by query parameter, not by path) */
+        dr = nc_preview_match(root, path, opt, ri);
         if (dr != NC_ROUTE_NONE)
             return dr;
         /* shares with an id and the public mount live beside the
@@ -1511,6 +1558,16 @@ static nc_route_t nc_route_r(const dav_nextcloud_options_t *opt, const dav_reque
         nc_route_t lr = nc_login_flow_match(root, rest, opt, ri);
         if (lr != NC_ROUTE_NONE)
             return lr;
+    }
+
+    /* preview generation, mount-relative spelling (same adapter
+     * stripping as login flow) */
+    if (starts_with(rest, "/index.php/core/preview") >= 0) {
+        char rootbuf[DAV_MAX_PATH];
+        const char *root = nc_discovery_root(opt, rootbuf, sizeof(rootbuf));
+        nc_route_t pr = nc_preview_match(root, rest, opt, ri);
+        if (pr != NC_ROUTE_NONE)
+            return pr;
     }
 
     /* bulk (POST /dav/bulk): per-part X-File-Path values carry the
@@ -7935,7 +7992,8 @@ bool dav_nextcloud_is_login_flow_request(const char *path, const dav_nextcloud_o
 }
 
 /* Query-stamping probe for the adapters (see the header
- * declaration): login-flow endpoints plus unified search. */
+ * declaration): login-flow endpoints, unified search, and
+ * preview generation (fileId/x/y ride the query string). */
 bool dav_nextcloud_wants_query(const char *path, const dav_nextcloud_options_t *options) {
     if (!path || !options)
         return false;
@@ -7948,6 +8006,9 @@ bool dav_nextcloud_wants_query(const char *path, const dav_nextcloud_options_t *
     nc_route_t r = nc_discovery_match(root, path, &ri);
     if (r == NC_ROUTE_USEARCH_LIST || r == NC_ROUTE_USEARCH_SEARCH)
         return true;
+    memset(&ri, 0, sizeof(ri));
+    if (nc_preview_match(root, path, options, &ri) != NC_ROUTE_NONE)
+        return true;
     const char *mount = options->mount && options->mount[0] ? options->mount : "/remote.php/dav";
     size_t ml = strlen(mount);
     while (ml > 0 && mount[ml - 1] == '/')
@@ -7958,7 +8019,10 @@ bool dav_nextcloud_wants_query(const char *path, const dav_nextcloud_options_t *
             rest = "/";
         memset(&ri, 0, sizeof(ri));
         r = nc_discovery_match(root, rest, &ri);
-        return r == NC_ROUTE_USEARCH_LIST || r == NC_ROUTE_USEARCH_SEARCH;
+        if (r == NC_ROUTE_USEARCH_LIST || r == NC_ROUTE_USEARCH_SEARCH)
+            return true;
+        memset(&ri, 0, sizeof(ri));
+        return nc_preview_match(root, rest, options, &ri) != NC_ROUTE_NONE;
     }
     return false;
 }
@@ -8808,6 +8872,677 @@ static dav_err_t nc_handle_unified_search(dav_store_t *store,
     return DAV_OK;
 }
 
+/* ------------------------------------------------------------------ */
+/* preview generation (docs/thumbnails-design.md)                      */
+/* ------------------------------------------------------------------ */
+
+/* Helper executable path: configured value wins; otherwise the
+ * sibling of the running daemon binary (alldavd-preview next to
+ * alldavd). Resolution is best-effort (Linux /proc/self/exe,
+ * FreeBSD kern.proc.path); NULL when unavailable, which makes
+ * cache misses answer 404. */
+static const char *nc_preview_helper_path(const dav_nextcloud_options_t *options, char *buf,
+                                          size_t bufsz) {
+    if (options && options->preview_helper && options->preview_helper[0])
+        return options->preview_helper;
+    char exe[DAV_MAX_PATH];
+    ssize_t n = -1;
+#ifdef __linux__
+    n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+#elif defined(__FreeBSD__)
+    size_t elen = sizeof(exe) - 1;
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PATHNAME, -1};
+    n = sysctl(mib, 4, exe, &elen, NULL, 0) == 0 ? (ssize_t)elen - 1 : -1;
+#else
+    (void)exe;
+    n = -1;
+#endif
+    if (n <= 0)
+        return NULL;
+    exe[n] = '\0';
+    char *slash = strrchr(exe, '/');
+    if (!slash)
+        return NULL;
+    *slash = '\0';
+    if (snprintf(buf, bufsz, "%s/alldavd-preview", exe) >= (int)bufsz)
+        return NULL;
+    return buf;
+}
+
+static int nc_preview_class_of(long want) {
+    static const int classes[] = {32, 64, 128, 256, 512, 1024, 2048};
+    for (size_t i = 0; i < sizeof(classes) / sizeof(classes[0]); i++)
+        if (want <= classes[i])
+            return classes[i];
+    return 2048;
+}
+
+/* Depth-first walk resolving a persisted oc:id to a store path.
+ * Compares stored ids only (never mints): a preview for a file
+ * nobody has listed yet 404s until a listing mints it, which is
+ * the same lifecycle as the id's first observation elsewhere. */
+typedef struct {
+    dav_store_t *store;
+    const char *want_id;
+    char *found; /* malloc'd store path or NULL */
+} nc_preview_find_t;
+
+static void nc_preview_find_walk(nc_preview_find_t *f, const char *dir, bool at_root) {
+    if (f->found)
+        return;
+    dav_meta_t *kids = NULL;
+    size_t nk = 0;
+    if (f->store->ops->list(f->store, dir, &kids, &nk) != DAV_OK)
+        return;
+    for (size_t i = 0; i < nk && !f->found; i++) {
+        dav_meta_t *m = &kids[i];
+        if (!m->path || m->path[0] != '/')
+            continue;
+        bool dotseg = false;
+        for (const char *p = m->path; *p; p++)
+            if (*p == '/' && p[1] == '.') {
+                dotseg = true;
+                break;
+            }
+        if (dotseg)
+            continue;
+        if (at_root) {
+            const char *seg = m->path + 1;
+            size_t sl = strcspn(seg, "/");
+            if ((sl == 5 && memcmp(seg, "inbox", 5) == 0) ||
+                (sl == 6 && memcmp(seg, "outbox", 6) == 0))
+                continue;
+        }
+        if (m->kind == DAV_RES_COLLECTION) {
+            nc_preview_find_walk(f, m->path, false);
+            continue;
+        }
+        char *id = nc_get_id(f->store, m->path);
+        if (id && strcmp(id, f->want_id) == 0)
+            f->found = xstrdup(m->path);
+        free(id);
+    }
+    for (size_t i = 0; i < nk; i++)
+        dav_meta_free(&kids[i]);
+    free(kids);
+}
+
+/* mkdir -p for the cache chain (best-effort; cache failures
+ * degrade to serve-uncached, never to an error answer). */
+static void nc_mkdir_p(const char *path) {
+    char buf[DAV_MAX_PATH];
+    size_t len = strlen(path);
+    if (len >= sizeof(buf))
+        return;
+    memcpy(buf, path, len + 1);
+    for (size_t i = 1; i < len; i++) {
+        if (buf[i] == '/') {
+            buf[i] = '\0';
+            mkdir(buf, 0700);
+            buf[i] = '/';
+        }
+    }
+    mkdir(buf, 0700);
+}
+
+/* Read a whole cache file (bounded). Returns malloc'd bytes. */
+static unsigned char *nc_read_file_bounded(const char *path, size_t maxlen, size_t *outlen) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return NULL;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < 0 || (uint64_t)st.st_size > maxlen) {
+        close(fd);
+        return NULL;
+    }
+    size_t len = (size_t)st.st_size;
+    unsigned char *buf = malloc(len ? len : 1);
+    if (!buf) {
+        close(fd);
+        return NULL;
+    }
+    size_t done = 0;
+    while (done < len) {
+        ssize_t r = read(fd, buf + done, len - done);
+        if (r < 0) {
+            if (errno == EINTR)
+                continue;
+            free(buf);
+            close(fd);
+            return NULL;
+        }
+        if (r == 0)
+            break;
+        done += (size_t)r;
+    }
+    close(fd);
+    *outlen = done;
+    return buf;
+}
+
+/* Spawn the decode helper over two pipes and run one decode:
+ * header line + source bytes in (fd 3), status byte + JPEG bytes
+ * out (fd 4). The helper reads its whole input before writing,
+ * so the parent's blocking write loop cannot deadlock. EOF,
+ * crash, spawn failure and timeout all collapse to "no
+ * preview". Output is validated by the caller (JPEG magic +
+ * size cap). */
+static int nc_preview_spawn(const char *helper, const unsigned char *in, size_t inlen, long tw,
+                            long th, int mode, long long max_pixels, int timeout_seconds,
+                            unsigned char **out, size_t *outlen) {
+    *out = NULL;
+    *outlen = 0;
+    int pin[2] = {-1, -1}, pout[2] = {-1, -1};
+    if (pipe2(pin, O_CLOEXEC) != 0 || pipe2(pout, O_CLOEXEC) != 0) {
+        if (pin[0] >= 0)
+            close(pin[0]);
+        if (pin[1] >= 0)
+            close(pin[1]);
+        return -1;
+    }
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    int devnull = open("/dev/null", O_RDWR | O_CLOEXEC);
+    if (devnull < 0) {
+        posix_spawn_file_actions_destroy(&fa);
+        close(pin[0]);
+        close(pin[1]);
+        close(pout[0]);
+        close(pout[1]);
+        return -1;
+    }
+    (void)posix_spawn_file_actions_adddup2(&fa, pin[0], 3);
+    (void)posix_spawn_file_actions_adddup2(&fa, pout[1], 4);
+    (void)posix_spawn_file_actions_adddup2(&fa, devnull, STDIN_FILENO);
+    (void)posix_spawn_file_actions_adddup2(&fa, devnull, STDOUT_FILENO);
+    (void)posix_spawn_file_actions_adddup2(&fa, devnull, STDERR_FILENO);
+    /* close the parent-side originals - but never fds 3/4: a
+     * pipe end may already BE 3 or 4 in this process, in which
+     * case the dup2 above was a no-op and closing it here would
+     * kill the protocol channel in the child */
+    if (pin[0] != 3 && pin[0] != 4)
+        (void)posix_spawn_file_actions_addclose(&fa, pin[0]);
+    if (pin[1] != 3 && pin[1] != 4)
+        (void)posix_spawn_file_actions_addclose(&fa, pin[1]);
+    if (pout[0] != 3 && pout[0] != 4)
+        (void)posix_spawn_file_actions_addclose(&fa, pout[0]);
+    if (pout[1] != 3 && pout[1] != 4)
+        (void)posix_spawn_file_actions_addclose(&fa, pout[1]);
+    if (devnull != 3 && devnull != 4)
+        (void)posix_spawn_file_actions_addclose(&fa, devnull);
+
+    char hdr[160];
+    int hlen = snprintf(hdr, sizeof(hdr), "ALLDAV-PV1 %ld %ld %d %lld %zu\n", tw, th, mode,
+                        max_pixels, inlen);
+    if (hlen <= 0 || hlen >= (int)sizeof(hdr)) {
+        posix_spawn_file_actions_destroy(&fa);
+        close(pin[0]);
+        close(pin[1]);
+        close(pout[0]);
+        close(pout[1]);
+        close(devnull);
+        return -1;
+    }
+    char *argv3[2];
+    argv3[0] = (char *)helper;
+    argv3[1] = NULL;
+    pid_t pid = -1;
+    int rc = posix_spawn(&pid, helper, &fa, NULL, argv3, environ);
+    posix_spawn_file_actions_destroy(&fa);
+    close(pin[0]);
+    close(pout[1]);
+    close(devnull);
+    if (rc != 0 || pid < 0) {
+        close(pin[1]);
+        close(pout[0]);
+        return -1;
+    }
+    /* write header + input; the helper drains continuously */
+    const unsigned char *parts[2] = {(const unsigned char *)hdr, in};
+    size_t plens[2] = {(size_t)hlen, inlen};
+    bool write_failed = false;
+    for (int part = 0; part < 2 && !write_failed; part++) {
+        size_t po = 0;
+        while (po < plens[part]) {
+            ssize_t w = write(pin[1], parts[part] + po, plens[part] - po);
+            if (w < 0) {
+                if (errno == EINTR)
+                    continue;
+                write_failed = true;
+                break;
+            }
+            if (w == 0) {
+                write_failed = true;
+                break;
+            }
+            po += (size_t)w;
+        }
+    }
+    close(pin[1]);
+
+    /* read reply to EOF under the timeout */
+    size_t cap = 1u << 16, len = 0;
+    unsigned char *buf = malloc(cap);
+    if (!buf) {
+        (void)kill(pid, SIGKILL);
+        (void)waitpid(pid, NULL, 0);
+        close(pout[0]);
+        return -1;
+    }
+    long long deadline_ms = timeout_seconds * 1000LL;
+    long long waited_ms = 0;
+    bool timed_out = false;
+    int rfd = pout[0];
+    for (;;) {
+        struct pollfd pfd;
+        pfd.fd = rfd;
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int slice = 250;
+        int pr = poll(&pfd, 1, slice);
+        if (pr < 0 && errno == EINTR)
+            continue;
+        waited_ms += slice;
+        if (pr == 0) {
+            if (waited_ms >= deadline_ms) {
+                timed_out = true;
+                break;
+            }
+            continue;
+        }
+        if (pr < 0)
+            break;
+        if (len == cap) {
+            if (cap >= (16u << 20)) { /* output hard cap */
+                timed_out = true;
+                break;
+            }
+            cap *= 2;
+            unsigned char *nb = realloc(buf, cap);
+            if (!nb)
+                break;
+            buf = nb;
+        }
+        ssize_t r = read(rfd, buf + len, cap - len);
+        if (r < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
+        }
+        if (r == 0)
+            break; /* EOF */
+        len += (size_t)r;
+    }
+    close(rfd);
+    if (timed_out || write_failed)
+        (void)kill(pid, SIGKILL);
+    int wstatus = 0;
+    while (waitpid(pid, &wstatus, 0) < 0 && errno == EINTR)
+        ;
+    if (timed_out || write_failed || len == 0) {
+        free(buf);
+        return -1;
+    }
+    int status = buf[0];
+    if (status != 'O') {
+        free(buf);
+        return status == 'U' ? -2 : -1;
+    }
+    if (len < 3 || buf[1] != 0xff || buf[2] != 0xd8) {
+        free(buf);
+        return -1;
+    }
+    memmove(buf, buf + 1, len - 1);
+    *out = buf;
+    *outlen = len - 1;
+    return 0;
+}
+
+/* Stock-shaped error envelope for the preview route: the stock
+ * controller answers DataResponse([], ...) - a bare "[]" JSON
+ * array with the matching status code. */
+static void nc_preview_error(dav_response_t *resp, int status) {
+    resp->status = status;
+    dav_response_set_header(resp, "Content-Type", "application/json; charset=utf-8");
+    (void)ad_buf_append_str(&resp->body, "[]");
+}
+
+static dav_err_t nc_handle_preview(dav_store_t *store, const dav_nextcloud_options_t *options,
+                                   const dav_request_t *req, const nc_route_info_t *ri,
+                                   dav_response_t *resp) {
+    (void)ri;
+    const char *method = req->method ? req->method : "";
+    bool is_head = strcmp(method, "HEAD") == 0;
+    if (!is_head && strcmp(method, "GET") != 0) {
+        resp->status = 405;
+        dav_response_set_header(resp, "Allow", "GET, HEAD");
+        return DAV_OK;
+    }
+
+    nc_form_field_t *fields = NULL;
+    size_t nfields = 0;
+    const char *qs = dav_request_header(req, NC_QUERY_HEADER);
+    if (qs && qs[0])
+        (void)nc_form_parse(qs, strlen(qs), &fields, &nfields);
+
+    /* dimensions: stock defaults 32x32; 0 rejects with 400;
+     * -1 means "use the original" (we clamp to the top class) */
+    long x = 32, y = 32;
+    const char *xs = nc_form_get(fields, nfields, "x");
+    const char *ys = nc_form_get(fields, nfields, "y");
+    char *endp = NULL;
+    if (xs && xs[0]) {
+        long v = strtol(xs, &endp, 10);
+        x = (endp && *endp == '\0') ? v : 32;
+    }
+    if (ys && ys[0]) {
+        long v = strtol(ys, &endp, 10);
+        y = (endp && *endp == '\0') ? v : 32;
+    }
+    if (x == 0 || y == 0 || x < -1 || y < -1) {
+        nc_preview_error(resp, 400);
+        nc_form_free(fields, nfields);
+        return DAV_OK;
+    }
+    if (x < 0)
+        x = 2048;
+    if (y < 0)
+        y = 2048;
+    long want = x > y ? x : y;
+    int class_box = nc_preview_class_of(want);
+
+    /* aspect/crop: a=1 preserves aspect (fit); otherwise mode
+     * cover crops center, anything else stretches to the box */
+    bool keep_aspect = false;
+    const char *as = nc_form_get(fields, nfields, "a");
+    if (as && (strcmp(as, "1") == 0 || strcasecmp(as, "true") == 0))
+        keep_aspect = true;
+    const char *modes = nc_form_get(fields, nfields, "mode");
+    int mode = keep_aspect ? 0 : (modes && strcmp(modes, "cover") == 0 ? 1 : 2);
+
+    /* resolve the target path (copy the id out before freeing
+     * the form fields: it names the cache directory below) */
+    char fid_copy[128];
+    fid_copy[0] = '\0';
+    char *store_path = NULL;
+    bool by_id = false;
+    const char *fid_s = nc_form_get(fields, nfields, "fileId");
+    if (fid_s && fid_s[0])
+        snprintf(fid_copy, sizeof(fid_copy), "%s", fid_s);
+    const char *file_s = nc_form_get(fields, nfields, "file");
+    if (fid_s && fid_s[0]) {
+        nc_preview_find_t f;
+        f.store = store;
+        f.want_id = fid_s;
+        f.found = NULL;
+        nc_preview_find_walk(&f, "/", true);
+        store_path = f.found;
+        by_id = store_path != NULL;
+        if (!store_path) {
+            nc_preview_error(resp, 404);
+            nc_form_free(fields, nfields);
+            return DAV_OK;
+        }
+    } else if (file_s && file_s[0]) {
+        char norm[DAV_MAX_PATH];
+        /* file= is user-root-relative on stock; our store paths
+         * are absolute, so normalize the slash-prefixed form */
+        char withslash[DAV_MAX_PATH];
+        const char *cand = file_s;
+        if (file_s[0] != '/') {
+            if (strlen(file_s) + 1 >= sizeof(withslash)) {
+                nc_preview_error(resp, 400);
+                nc_form_free(fields, nfields);
+                return DAV_OK;
+            }
+            withslash[0] = '/';
+            strcpy(withslash + 1, file_s);
+            cand = withslash;
+        }
+        if (dav_normalize_path(cand, norm, sizeof(norm)) != 0 || norm[0] == '\0') {
+            nc_preview_error(resp, 400);
+            nc_form_free(fields, nfields);
+            return DAV_OK;
+        }
+        store_path = xstrdup(norm);
+        if (!store_path) {
+            nc_preview_error(resp, 404);
+            nc_form_free(fields, nfields);
+            return DAV_OK;
+        }
+        /* user-root-relative fallback for shared stores: the
+         * stock form names the path inside the caller's files
+         * area, i.e. {mount}/files/{user}{file} on a shared
+         * store; in per-user mode the delegate root already is
+         * the files area and the verbatim form above resolved */
+        {
+            dav_meta_t m;
+            dav_meta_init(&m);
+            bool exists = store->ops->stat(store, store_path, &m) == DAV_OK;
+            dav_meta_free(&m);
+            if (!exists) {
+                const char *usr = (req->principal && req->principal[0])
+                                      ? req->principal
+                                      : (options && options->user ? options->user : NULL);
+                const char *mount = options && options->mount && options->mount[0]
+                                        ? options->mount
+                                        : "/remote.php/dav";
+                char ucand[DAV_MAX_PATH];
+                if (usr && usr[0] &&
+                    snprintf(ucand, sizeof(ucand), "%s/files/%s%s", mount, usr, store_path) <
+                        (int)sizeof(ucand)) {
+                    dav_meta_init(&m);
+                    bool ex2 = store->ops->stat(store, ucand, &m) == DAV_OK;
+                    dav_meta_free(&m);
+                    if (ex2) {
+                        free(store_path);
+                        store_path = xstrdup(ucand);
+                    }
+                }
+            }
+        }
+    } else {
+        nc_preview_error(resp, 400);
+        nc_form_free(fields, nfields);
+        return DAV_OK;
+    }
+    nc_form_free(fields, nfields);
+
+    /* stat: collections and missing nodes 404 (stock parity) */
+    dav_meta_t meta;
+    dav_meta_init(&meta);
+    if (store->ops->stat(store, store_path, &meta) != DAV_OK || meta.kind != DAV_RES_FILE) {
+        dav_meta_free(&meta);
+        free(store_path);
+        nc_preview_error(resp, 404);
+        return DAV_OK;
+    }
+    char *etag_src = xstrdup(meta.etag ? meta.etag : "");
+    int64_t src_mtime_ns = meta.mtime_ns;
+    uint64_t src_size = meta.size;
+    dav_meta_free(&meta);
+
+    /* cache key: content identity (mtime_ns, size) inside the
+     * caller's store root; a NULL root (non-fs store) simply
+     * disables caching */
+    const char *root = nc_store_root(store);
+    char cache_file[DAV_MAX_PATH + 256];
+    cache_file[0] = '\0';
+    char src_hash[65];
+    {
+        char keybuf[96];
+        snprintf(keybuf, sizeof(keybuf), "%lld:%llu", (long long)src_mtime_ns,
+                 (unsigned long long)src_size);
+        ad_sha256_hex(keybuf, strlen(keybuf), src_hash);
+    }
+    const char *cache_id = by_id ? fid_copy : NULL;
+    char idbuf[128];
+    if (!cache_id) {
+        char *id = nc_get_id(store, store_path);
+        snprintf(idbuf, sizeof(idbuf), "%s", id ? id : "noid");
+        free(id);
+        cache_id = idbuf;
+    }
+    /* fileid values are our 8-digit mints; a hostile file= path
+     * could carry an id with separators - sanitize to one safe
+     * segment (the id only names the cache dir) */
+    char safe_id[128];
+    {
+        size_t si = 0;
+        for (size_t i = 0; cache_id[i] && si + 1 < sizeof(safe_id); i++) {
+            char c = cache_id[i];
+            safe_id[si++] = (isalnum((unsigned char)c) || c == '-' || c == '_') ? c : '_';
+        }
+        safe_id[si] = '\0';
+        if (si == 0)
+            snprintf(safe_id, sizeof(safe_id), "noid");
+    }
+    bool have_cache_slot = false;
+    if (root && root[0]) {
+        if (snprintf(cache_file, sizeof(cache_file), "%s/.alldav.d/previews/%s/%d-%s.jpg", root,
+                     safe_id, class_box, src_hash) < (int)sizeof(cache_file))
+            have_cache_slot = true;
+    }
+
+    unsigned char *jpg = NULL;
+    size_t jpglen = 0;
+    bool from_cache = false;
+    if (have_cache_slot) {
+        jpg = nc_read_file_bounded(cache_file, 32u << 20, &jpglen);
+        if (jpg)
+            from_cache = true;
+    }
+
+    if (!jpg) {
+        /* cache miss: read the source (bounded by the stat size
+         * first, so an oversized file never enters memory), then
+         * spawn the helper */
+        long long max_input = options && options->preview_max_input_bytes > 0
+                                  ? options->preview_max_input_bytes
+                                  : (64LL << 20);
+        if (src_size > (uint64_t)max_input) {
+            free(etag_src);
+            free(store_path);
+            nc_preview_error(resp, 404);
+            return DAV_OK;
+        }
+        ad_buf_t inbuf;
+        ad_buf_init(&inbuf);
+        dav_meta_t rmeta;
+        dav_meta_init(&rmeta);
+        dav_err_t rerr = store->ops->read_all(store, store_path, &inbuf, &rmeta);
+        dav_meta_free(&rmeta);
+        if (rerr != DAV_OK || inbuf.len == 0 || inbuf.len > (size_t)max_input) {
+            ad_buf_free(&inbuf);
+            free(etag_src);
+            free(store_path);
+            nc_preview_error(resp, 404);
+            return DAV_OK;
+        }
+        unsigned char *in = (unsigned char *)inbuf.data;
+        size_t inlen = inbuf.len;
+
+        char helper_buf[DAV_MAX_PATH];
+        const char *helper = nc_preview_helper_path(options, helper_buf, sizeof(helper_buf));
+        if (!helper) {
+            ad_buf_free(&inbuf);
+            free(etag_src);
+            free(store_path);
+            nc_preview_error(resp, 404);
+            return DAV_OK;
+        }
+        long long max_pixels =
+            options && options->preview_max_pixels > 0 ? options->preview_max_pixels : 100000000LL;
+        int timeout_s =
+            options && options->preview_timeout_seconds > 0 ? options->preview_timeout_seconds : 10;
+        int src_rc = nc_preview_spawn(helper, in, inlen, class_box, class_box, mode, max_pixels,
+                                      timeout_s, &jpg, &jpglen);
+        ad_buf_free(&inbuf);
+        if (src_rc != 0 || !jpg) {
+            free(etag_src);
+            free(store_path);
+            nc_preview_error(resp, 404);
+            return DAV_OK;
+        }
+        /* parent-side output validation: JPEG magic + size cap */
+        if (jpglen < 4 || jpg[0] != 0xff || jpg[1] != 0xd8 || jpg[jpglen - 2] != 0xff ||
+            jpg[jpglen - 1] != 0xd9 || jpglen > (16u << 20)) {
+            free(jpg);
+            free(etag_src);
+            free(store_path);
+            nc_preview_error(resp, 404);
+            return DAV_OK;
+        }
+        if (have_cache_slot) {
+            /* single-flight converge: temp file + rename; a lost
+             * race just means the loser serves its own bytes */
+            char dirpath[DAV_MAX_PATH + 128];
+            char tmpl[DAV_MAX_PATH + 256];
+            snprintf(dirpath, sizeof(dirpath), "%s/.alldav.d/previews/%s", root, safe_id);
+            nc_mkdir_p(dirpath);
+            /* temp beside the cache file (same directory, so
+             * the rename is atomic); pid suffices - concurrent
+             * writers use distinct pids and converge on rename */
+            snprintf(tmpl, sizeof(tmpl), "%s/.tmp-%ld.jpg", dirpath, (long)getpid());
+            int cfd = open(tmpl, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+            if (cfd >= 0) {
+                size_t done = 0;
+                bool ok = true;
+                while (done < jpglen) {
+                    ssize_t w = write(cfd, jpg + done, jpglen - done);
+                    if (w < 0) {
+                        if (errno == EINTR)
+                            continue;
+                        ok = false;
+                        break;
+                    }
+                    done += (size_t)w;
+                }
+                if (close(cfd) != 0)
+                    ok = false;
+                /* publish on full write; every other outcome
+                 * removes the temp file (a lost rename race
+                 * just re-decodes next time) */
+                if (!ok || rename(tmpl, cache_file) != 0)
+                    unlink(tmpl);
+            }
+        }
+    }
+
+    /* ETag over the served bytes; If-None-Match short-circuits */
+    char etag_hex[65];
+    ad_sha256_hex(jpg, jpglen, etag_hex);
+    char etag_val[80];
+    snprintf(etag_val, sizeof(etag_val), "\"%s\"", etag_hex);
+    const char *inm = dav_request_header(req, "If-None-Match");
+    resp->status = 200;
+    dav_response_set_header(resp, "Content-Type", "image/jpeg");
+    dav_response_set_header(resp, "ETag", etag_val);
+    dav_response_set_header(resp, "Cache-Control", "private, max-age=86400, immutable");
+    {
+        time_t exp = time(NULL) + 86400;
+        struct tm tmv;
+        char expbuf[40];
+        if (gmtime_r(&exp, &tmv) &&
+            strftime(expbuf, sizeof(expbuf), "%a, %d %b %Y %H:%M:%S GMT", &tmv) > 0)
+            dav_response_set_header(resp, "Expires", expbuf);
+    }
+    (void)from_cache;
+    if (inm && strcmp(inm, etag_val) == 0) {
+        resp->status = 304;
+        free(jpg);
+        free(etag_src);
+        free(store_path);
+        return DAV_OK;
+    }
+    if (!is_head)
+        (void)ad_buf_append(&resp->body, jpg, jpglen);
+    free(jpg);
+    free(etag_src);
+    free(store_path);
+    return DAV_OK;
+}
+
 dav_err_t dav_nextcloud_dispatch(dav_store_t *store, const dav_request_t *req,
                                  const dav_nextcloud_options_t *options, dav_response_t *resp) {
     if (!store || !req || !req->method || !req->path || !resp)
@@ -8856,6 +9591,9 @@ dav_err_t dav_nextcloud_dispatch(dav_store_t *store, const dav_request_t *req,
     if (ri.route == NC_ROUTE_LOGIN_INIT || ri.route == NC_ROUTE_LOGIN_POLL ||
         ri.route == NC_ROUTE_LOGIN_FLOW || ri.route == NC_ROUTE_LOGIN_GRANT) {
         return nc_handle_login_flow(options, req, &ri, resp);
+    }
+    if (ri.route == NC_ROUTE_PREVIEW) {
+        return nc_handle_preview(store, options, req, &ri, resp);
     }
     /* DASL basicsearch: the arbiter form (NC_ROUTE_SEARCH) and the
      * files-addressed form (any SEARCH routed NC_ROUTE_FILES).

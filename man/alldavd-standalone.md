@@ -70,6 +70,17 @@ ALLDAV_NC_USER
   `files/{user}` and `uploads/{user}` segments naming this user are
   accepted. Unset means any user segment is accepted.
 
+ALLDAV_NC_PREVIEWS
+: Preview generation toggle for `/index.php/core/preview`:
+  enabled unless exactly `0`. Decodes run in the
+  `alldavd-preview` helper (sibling binary, or
+  ALLDAV_NC_PREVIEW_HELPER); without a usable helper previews
+  answer 404 while the rest of the mount is unaffected.
+
+ALLDAV_NC_PREVIEW_HELPER
+: Path to the `alldavd-preview` helper executable. Unset
+  resolves the sibling of this binary.
+
 # SIGNALS
 
 SIGINT, SIGTERM
