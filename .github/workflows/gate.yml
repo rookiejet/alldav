@@ -38,6 +38,7 @@ jobs:
             libical-dev libldap2-dev libssl-dev zlib1g-dev libargon2-dev \
             libneon27-dev libsqlite3-dev poppler-utils \
             libjpeg-dev libpng-dev libwebp-dev libheif-dev \
+            libheif-plugin-libde265 \
             clang-format cppcheck clang-tidy llvm \
             python3 python3-venv
 
@@ -114,7 +115,7 @@ jobs:
             pkg install -y git cmake ninja pkgconf gcc12 cppcheck llvm \
               libical openldap26-client openssl libargon2 neon python3 \
               sqlite3 poppler-utils \
-              jpeg-turbo libpng webp libheif
+              jpeg-turbo png webp libheif
           run: |
             # vmactions syncs the checkout into the VM; locate it
             # rather than assuming the exact synced path.
