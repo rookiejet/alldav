@@ -212,10 +212,13 @@ static void pv_harden(void) {
     rl.rlim_cur = 20;
     rl.rlim_max = 20;
     (void)setrlimit(RLIMIT_CPU, &rl);
-    /* Address space: 1 GiB covers a 100 MP RGB decode (300 MiB)
-     * plus codec working set with headroom. */
+    /* Address space: 1 GiB soft covers a 100 MP RGB decode
+     * (300 MiB) plus still-codec working set with headroom.
+     * The hard ceiling is 8 GiB so the video arm can raise
+     * the soft limit for ffmpeg (HEVC reservations exceed
+     * 1 GiB; see pv_decode_video). */
     rl.rlim_cur = (rlim_t)1024 * 1024 * 1024;
-    rl.rlim_max = rl.rlim_cur;
+    rl.rlim_max = (rlim_t)8 * 1024 * 1024 * 1024;
     (void)setrlimit(RLIMIT_AS, &rl);
     /* No file writes of any size: a rogue codec writing a temp
      * file dies on SIGXFSZ instead of persisting anything. The
@@ -903,9 +906,24 @@ static int pv_ppm_header(const unsigned char *b, size_t n, uint32_t *out_w, uint
  * grandchild inherits this helper's rlimits; its stdin/stdout
  * are pipes, stderr goes to /dev/null, and it inherits no
  * protocol fd. Pixel cap is checked on the PPM header before
- * the (potentially large) pixel payload is accepted. */
+ * the (potentially large) pixel payload is accepted.
+ *
+ * Address space: pv_harden's 1 GiB suits the still-image
+ * codecs but starves ffmpeg's HEVC decoder, whose thread
+ * arenas and buffer reservations exceed it (measured: fails
+ * at 1 GiB, works at 2 GiB for a 320x240 HEVC clip). The
+ * limit is virtual reservation space, not resident memory,
+ * so the video arm raises it to 8 GiB before spawning; the
+ * parent timeout and the jail bound real resource use. */
 static int pv_decode_video(uint64_t in_len, uint64_t max_pixels, const char *ffmpeg_path,
                            pv_image_t *out) {
+    {
+        struct rlimit rl;
+        if (getrlimit(RLIMIT_AS, &rl) == 0) {
+            rl.rlim_cur = rl.rlim_max; /* ceiling set by pv_harden */
+            (void)setrlimit(RLIMIT_AS, &rl);
+        }
+    }
     int pin[2] = {-1, -1}, pout[2] = {-1, -1};
     if (pipe(pin) != 0 || pipe(pout) != 0)
         goto fail_pipes;
@@ -971,7 +989,11 @@ static int pv_decode_video(uint64_t in_len, uint64_t max_pixels, const char *ffm
         if (fl >= 0)
             (void)fcntl(PV_SRC_FD, F_SETFL, fl | O_NONBLOCK);
 
+        /* chunk stages source bytes awaiting ffmpeg's stdin;
+         * rdbuf is the stdout readscratch - the two must never
+         * alias, or a stdout read clobbers staged input */
         unsigned char chunk[65536];
+        unsigned char rdbuf[65536];
         size_t chunk_len = 0, chunk_off = 0;
         uint64_t src_read = 0;
         /* src_eof: no further source reads (EOF, in_len reached,
@@ -1014,7 +1036,7 @@ static int pv_decode_video(uint64_t in_len, uint64_t max_pixels, const char *ffm
                 continue; /* parent timeout / alarm bounds the stall */
             bool bad = false;
             if (ri < nf && (pfds[ri].revents & (POLLIN | POLLHUP | POLLERR))) {
-                ssize_t r = read(rfd, chunk, sizeof(chunk));
+                ssize_t r = read(rfd, rdbuf, sizeof(rdbuf));
                 if (r == 0 || (r < 0 && errno != EINTR && errno != EAGAIN)) {
                     ff_eof = true;
                 } else if (r > 0) {
@@ -1038,7 +1060,7 @@ static int pv_decode_video(uint64_t in_len, uint64_t max_pixels, const char *ffm
                                 room = hdr_cap - hdr_len;
                             }
                             size_t take = left < room ? left : room;
-                            memcpy(hdr_acc + hdr_len, chunk + off, take);
+                            memcpy(hdr_acc + hdr_len, rdbuf + off, take);
                             hdr_len += take;
                             off += take;
                             left -= take;
@@ -1083,7 +1105,7 @@ static int pv_decode_video(uint64_t in_len, uint64_t max_pixels, const char *ffm
                         } else {
                             size_t room = pixels_need - pixels_len;
                             size_t take = left < room ? left : room;
-                            memcpy(pixels + pixels_len, chunk + off, take);
+                            memcpy(pixels + pixels_len, rdbuf + off, take);
                             pixels_len += take;
                             off += take;
                             left -= take;
