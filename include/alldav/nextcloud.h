@@ -121,6 +121,16 @@ typedef struct {
     int64_t preview_max_input_bytes;
     /* Helper-side decoded-pixel cap; <= 0 selects 100 MP. */
     int64_t preview_max_pixels;
+    /* ffmpeg executable for video-poster extraction (spawned by
+     * the helper, never by the daemon). NULL/empty selects
+     * "/usr/local/bin/ffmpeg"; a missing binary makes video
+     * previews answer 404 while images keep working. */
+    const char *preview_ffmpeg;
+    /* Video source size cap in bytes for the streamed poster
+     * path; <= 0 selects 4 GiB. (Video bytes never enter daemon
+     * memory: the opened source fd is handed to the helper,
+     * which pumps it into ffmpeg's stdin.) */
+    int64_t preview_max_video_input_bytes;
 } dav_nextcloud_options_t;
 
 bool dav_nextcloud_chunk_name(const char *name, long *out);

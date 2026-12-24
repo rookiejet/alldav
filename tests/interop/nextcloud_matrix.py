@@ -152,6 +152,44 @@ def bulk_req(port, parts, boundary="NCBULKBOUNDARY"):
                {"Content-Type": f"multipart/related; boundary={boundary}"})
 
 
+# Tiny 64x48 1s H.264 MP4 for the video-poster preview case
+# (same bytes as the helper smoke fixture; moov at end).
+MP4_B64 = (
+    "AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAAAAIZnJlZQAAA1RtZGF0AAACoAYF//+c"
+    "3EXpvebZSLeWLNgg2SPu73gyNjQgLSBjb3JlIDE2NSAtIEguMjY0L01QRUctNCBBVkMgY29kZWMg"
+    "LSBDb3B5bGVmdCAyMDAzLTIwMjUgLSBodHRwOi8vd3d3LnZpZGVvbGFuLm9yZy94MjY0Lmh0bWwg"
+    "LSBvcHRpb25zOiBjYWJhYz0xIHJlZj0zIGRlYmxvY2s9MTowOjAgYW5hbHlzZT0weDM6MHgxMTMg"
+    "bWU9aGV4IHN1Ym1lPTcgcHN5PTEgcHN5X3JkPTEuMDA6MC4wMCBtaXhlZF9yZWY9MSBtZV9yYW5n"
+    "ZT0xNiBjaHJvbWFfbWU9MSB0cmVsbGlzPTEgOHg4ZGN0PTEgY3FtPTAgZGVhZHpvbmU9MjEsMTEg"
+    "ZmFzdF9wc2tpcD0xIGNocm9tYV9xcF9vZmZzZXQ9LTIgdGhyZWFkcz0xIGxvb2thaGVhZF90aHJl"
+    "YWRzPTEgc2xpY2VkX3RocmVhZHM9MCBucj0wIGRlY2ltYXRlPTEgaW50ZXJsYWNlZD0wIGJsdXJh"
+    "eV9jb21wYXQ9MCBjb25zdHJhaW5lZF9pbnRyYT0wIGJmcmFtZXM9MyBiX3B5cmFtaWQ9MiBiX2Fk"
+    "YXB0PTEgYl9iaWFzPTAgZGlyZWN0PTEgd2VpZ2h0Yj0xIG9wZW5fZ29wPTAgd2VpZ2h0cD0yIGtl"
+    "eWludD0yNTAga2V5aW50X21pbj0xMCBzY2VuZWN1dD00MCBpbnRyYV9yZWZyZXNoPTAgcmNfbG9v"
+    "a2FoZWFkPTQwIHJjPWNyZiBtYnRyZWU9MSBjcmY9MjMuMCBxY29tcD0wLjYwIHFwbWluPTAgcXBt"
+    "YXg9NjkgcXBzdGVwPTQgaXBfcmF0aW89MS40MCBhcT0xOjEuMDAAgAAAACRliIQAEf/+5+P8Cmsr"
+    "EcS/TVAozem13Ki6Nce2KM2pLx924T8AAAAKQZokbEEP/qpysAAAAAhBnkJ4h38K+QAAAAgBnmF0"
+    "Q38N6AAAAAgBnmNqQ38N6QAAABBBmmhJqEFomUwId//+qdOhAAAACkGehkURLDv/CvkAAAAIAZ6l"
+    "dEN/DekAAAAIAZ6nakN/DegAAAAQQZqpSahBbJlMCG///qfuQAAAA7Jtb292AAAAbG12aGQAAAAA"
+    "AAAAAAAAAAAAAAPoAAAD6AABAAABAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAA"
+    "AAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAAC3HRyYWsAAABcdGtoZAAA"
+    "AAMAAAAAAAAAAAAAAAEAAAAAAAAD6AAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEA"
+    "AAAAAAAAAAAAAAAAAEAAAAAAQAAAADAAAAAAACRlZHRzAAAAHGVsc3QAAAAAAAAAAQAAA+gAAAgA"
+    "AAEAAAAAAlRtZGlhAAAAIG1kaGQAAAAAAAAAAAAAAAAAACgAAAAoAFXEAAAAAAAtaGRscgAAAAAA"
+    "AAAAdmlkZQAAAAAAAAAAAAAAAFZpZGVvSGFuZGxlcgAAAAH/bWluZgAAABR2bWhkAAAAAQAAAAAA"
+    "AAAAAAAAJGRpbmYAAAAcZHJlZgAAAAAAAAABAAAADHVybCAAAAABAAABv3N0YmwAAAC/c3RzZAAA"
+    "AAAAAAABAAAAr2F2YzEAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAQAAwAEgAAABIAAAAAAAAAAEV"
+    "TGF2YzYwLjMxLjEwMiBsaWJ4MjY0AAAAAAAAAAAAAAAY//8AAAA1YXZjQwFkAAr/4QAYZ2QACqzZ"
+    "RHsBEAAAAwAQAAADAUDxIllgAQAGaOvjyyLA/fj4AAAAABBwYXNwAAAAAQAAAAEAAAAUYnRydAAA"
+    "AAAAABpgAAAaYAAAABhzdHRzAAAAAAAAAAEAAAAKAAAEAAAAABRzdHNzAAAAAAAAAAEAAAABAAAA"
+    "YGN0dHMAAAAAAAAACgAAAAEAAAgAAAAAAQAAFAAAAAABAAAIAAAAAAEAAAAAAAAAAQAABAAAAAAB"
+    "AAAUAAAAAAEAAAgAAAAAAQAAAAAAAAABAAAEAAAAAAEAAAgAAAAAHHN0c2MAAAAAAAAAAQAAAAEA"
+    "AAAKAAAAAQAAADxzdHN6AAAAAAAAAAAAAAAKAAACzAAAAA4AAAAMAAAADAAAAAwAAAAUAAAADgAA"
+    "AAwAAAAMAAAAFAAAABRzdGNvAAAAAAAAAAEAAAAwAAAAYnVkdGEAAABabWV0YQAAAAAAAAAhaGRs"
+    "cgAAAAAAAAAAbWRpcmFwcGwAAAAAAAAAAAAAAAAtaWxzdAAAACWpdG9vAAAAHWRhdGEAAAABAAAA"
+    "AExhdmY2MC4xNi4xMDE="
+)
+
 def run_adapter(label, binary, port, workdir):
     root = os.path.join(workdir, label + "-root")
     os.makedirs(root)
@@ -167,6 +205,9 @@ def run_adapter(label, binary, port, workdir):
                    ALLDAV_NC_APP_PASSWORDS_DIR=ap_dir,
                    ALLDAV_NC_LOGIN_FLOW_USER=USER,
                    ALLDAV_NC_LOGIN_FLOW_PASS="hunter2")
+        _ff = shutil.which("ffmpeg")
+        if _ff:
+            env["ALLDAV_NC_PREVIEW_FFMPEG"] = _ff
     else:
         cfg = os.path.join(workdir, label + ".ini")
         with open(cfg, "w") as f:
@@ -178,7 +219,8 @@ def run_adapter(label, binary, port, workdir):
                 "[nextcloud]\nenabled = yes\nuser = alice\n"
                 f"public_links_dir = {links_dir}\n"
                 f"login_flow_dir = {lf_dir}\n"
-                "[auth_app_password]\n"
+                + (f"preview_ffmpeg = {shutil.which('ffmpeg')}\n" if shutil.which("ffmpeg") else "")
+                + "[auth_app_password]\n"
                 f"store_dir = {ap_dir}\n"
                 "[log]\nlevel = error\n"
             )
@@ -1304,6 +1346,33 @@ def run_adapter(label, binary, port, workdir):
                                   "/index.php/core/preview.png?file=/media/tiny.png&x=32&y=32")
             check(st5 == 200 and body5[:2] == b"\xff\xd8",
                   f"{p} preview file= form -> 200 JPEG (got {st5})")
+            # video poster: tiny mp4 seed (1s H.264, moov at
+            # end), preview via fileId. Decodes only where an
+            # ffmpeg binary is configured for the helper; the
+            # 404 shape holds either way.
+            tiny_mp4 = _b64.b64decode(
+                MP4_B64,
+            )
+            st, hd2, body = req(port, "PUT", f"{NC}/files/{USER}/media/tiny.mp4", tiny_mp4)
+            check(st in (201, 204), f"{p} preview seed tiny.mp4 PUT (got {st})")
+            st, hd2, body = req(port, "PROPFIND", f"{NC}/files/{USER}/media/tiny.mp4",
+                                headers={"Depth": "0", "Content-Type": "application/xml"},
+                                body=b'<?xml version="1.0"?><d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns"><d:prop><oc:fileid/></d:prop></d:propfind>')
+            mFID = _re.search(r"<[^>]*fileid>([^<]+)<", body.decode("utf-8", "replace"))
+            vfid = mFID.group(1) if mFID else ""
+            check(bool(vfid), f"{p} video preview seed fileid minted ({vfid!r})")
+            if vfid:
+                st, hd2, body = req(port, "GET",
+                                    f"/index.php/core/preview?fileId={vfid}&x=32&y=32&a=1")
+                if st == 200:
+                    check(body[:2] == b"\xff\xd8" and body[-2:] == b"\xff\xd9",
+                          f"{p} video poster JPEG magic + EOI (len {len(body)})")
+                    check(hd2.get("content-type") == "image/jpeg",
+                          f"{p} video poster Content-Type image/jpeg")
+                else:
+                    print(f"NOTE {p} video poster unavailable (ffmpeg unconfigured?) "
+                          f"got {st}; 404 shape checked")
+                    check(st == 404, f"{p} video poster unavailable -> 404 (got {st})")
         else:
             # codec-less build or helper missing: decode unavailable,
             # endpoint must still answer the stock error shapes

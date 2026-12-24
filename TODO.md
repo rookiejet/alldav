@@ -645,17 +645,21 @@ list (gate exclusions included, since they are also targets).
   `alldavd-preview` helper (pipes protocol, rlimits, fd
   hygiene, no store/config/network; codecs never link into
   the daemon; probe-gated libjpeg/libpng/libwebp/libheif -
-  one libheif probe covers HEIF/HEIC and AVIF), cache
+  one libheif probe covers HEIF/HEIC and AVIF; video posters
+  via an ffmpeg grandchild inside the helper (source fd
+  streamed helper-side, one PPM frame back, missing binary
+  degrades video only)), cache
   under `.alldav.d/previews/` keyed by content identity,
   size classes 32..2048. Remaining phases:
-  video posters (ffmpeg inside the helper), EXIF
-  orientation; known deviations: always-JPEG output (stock
+  EXIF orientation; known deviations: always-JPEG output (stock
   preserves the source container), no mime-icon rendering
   for undecodable files or `mimeFallback` (stock answers a
   200 icon / 303 redirect; alldav answers the 404 `[]`).
   Config: `[nextcloud] previews` (yes), `preview_helper`,
   `preview_timeout_seconds`, `preview_max_input_bytes`,
-  `preview_max_pixels` (defaults on/10s/64 MiB/100 MP).
+  `preview_max_pixels`, `preview_ffmpeg`,
+  `preview_max_video_input_bytes`
+  (defaults on/10s/64 MiB/100 MP//usr/local/bin/ffmpeg/4 GiB).
 - **Nextcloud public links** (DESIGN Sec. 10, shape revised
   2026-12-19): **shipped** - mutable per-user grant store
   (`[nextcloud] public_links_dir`, `0700` dir with per-user

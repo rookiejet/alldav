@@ -3,13 +3,23 @@
  * Protocol (two pipes dup2'd by the parent: reads arrive on
  * fd 3, replies leave on fd 4):
  *   parent -> helper: header line "ALLDAV-PV1 <w> <h> <mode>
- *                     <max_pixels> <in_len>\n" then in_len bytes
- *                     of source image, then pipe close.
+ *                     <max_pixels> <in_len> [kind]\n", then:
+ *                     kind 0/absent (image): in_len bytes of
+ *                     source image on fd 3, then pipe close.
+ *                     kind 1 (video): nothing more on fd 3; the
+ *                     source video is the open file on fd 5 and
+ *                     in_len is its full size. The helper pumps
+ *                     it into an ffmpeg grandchild's stdin and
+ *                     reads one PPM frame back (Sec. 5.1 video
+ *                     shape: the decoder is always a child
+ *                     process, here nested one level deeper).
  *   helper -> parent: one status byte ('O' ok, 'U' unsupported
  *                     format, 'E' decode error) followed on 'O'
  *                     by JPEG bytes until EOF; helper exits 0.
  * mode: 0 = fit within box (preserve aspect), 1 = cover-crop to
  * box, 2 = stretch to exact box.
+ * argv[1] (video kind only): ffmpeg executable path; empty or
+ * absent selects the compiled-in default.
  *
  * The daemon never links codec libraries; every decode of
  * attacker-controlled bytes happens here, after fd hygiene and
@@ -17,24 +27,33 @@
  * parent validates the returned JPEG before caching/serving.
  *
  * Build-time probes gate each codec (ALLDAV_HAVE_LIBJPEG,
- * ALLDAV_HAVE_LIBPNG, ALLDAV_HAVE_LIBWEBP); a format without a
- * probed codec answers 'U'. The helper always builds.
+ * ALLDAV_HAVE_LIBPNG, ALLDAV_HAVE_LIBWEBP, ALLDAV_HAVE_LIBHEIF);
+ * a format without a probed codec answers 'U'. Video posters
+ * need no link-time codec: they are gated at runtime on the
+ * ffmpeg executable existing, and answer 'U' when it does not.
+ * The helper always builds.
  */
 #define _GNU_SOURCE 1
 #define _DEFAULT_SOURCE 1
 
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
 #include <setjmp.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+
+extern char **environ;
 
 #ifdef ALLDAV_HAVE_LIBJPEG
 #include <jpeglib.h>
@@ -61,9 +80,12 @@
 
 #define PV_FD 3     /* input pipe read end (protocol documented above) */
 #define PV_OUT_FD 4 /* output pipe write end */
+#define PV_SRC_FD 5 /* video kind: open source file handed over by the parent */
 #define PV_MAX_INPUT_HARD ((unsigned long long)256 * 1024 * 1024)
+#define PV_MAX_VIDEO_HARD ((unsigned long long)16 * 1024 * 1024 * 1024ULL)
 #define PV_MAX_OUTPUT_HARD ((size_t)32 * 1024 * 1024)
 #define PV_JPEG_QUALITY 85
+#define PV_DEFAULT_FFMPEG "/usr/local/bin/ffmpeg"
 
 /* Out-of-memory jump buffer for the libjpeg error manager. */
 #ifdef ALLDAV_HAVE_LIBJPEG
@@ -167,7 +189,10 @@ static void pv_close_extra_fds(void) {
             if (de->d_name[0] == '.')
                 continue;
             long fd = strtol(de->d_name, NULL, 10);
-            if (fd > PV_OUT_FD && fd != dfd)
+            /* fds 3/4 are the protocol pipes; fd 5 is the video
+             * source file (kind 1) and must survive until the
+             * ffmpeg pump hands it over */
+            if (fd > PV_SRC_FD && fd != dfd)
                 close((int)fd);
         }
         closedir(d);
@@ -176,7 +201,7 @@ static void pv_close_extra_fds(void) {
     long maxfds = sysconf(_SC_OPEN_MAX);
     if (maxfds > 65536)
         maxfds = 65536;
-    for (long fd = PV_OUT_FD + 1; fd < maxfds; fd++)
+    for (long fd = PV_SRC_FD + 1; fd < maxfds; fd++)
         close((int)fd);
 }
 
@@ -619,10 +644,352 @@ static int pv_decode_any(const unsigned char *in, size_t len, uint64_t max_pixel
     return 0; /* unknown format: unsupported (GIF/TIFF/SVG deferred) */
 }
 
-int main(void) {
+/* ---------------------------------------------------------------- */
+/* video posters: ffmpeg grandchild, one PPM frame back             */
+/* ---------------------------------------------------------------- */
+
+/* Parse a binary PPM (P6) header from the accumulator: returns 1
+ * and fills w/h/hdrlen (byte offset where pixel data begins) on
+ * success, 0 when more bytes are needed, -1 on malformed input.
+ * The ffmpeg ppm muxer emits no comments; the tokenizer still
+ * skips them. maxval must be 255 (8-bit samples). */
+static int pv_ppm_header(const unsigned char *b, size_t n, uint32_t *out_w, uint32_t *out_h,
+                         size_t *out_hdrlen) {
+    size_t i = 0;
+    if (n < 2)
+        return 0;
+    if (b[0] != 'P' || b[1] != '6')
+        return -1;
+    i = 2;
+    unsigned long long tok[3] = {0, 0, 0};
+    for (int t = 0; t < 3; t++) {
+        /* skip whitespace and #-comments */
+        for (;;) {
+            if (i >= n)
+                return 0;
+            unsigned char c = b[i];
+            if (c == '#') {
+                while (i < n && b[i] != '\n')
+                    i++;
+                continue;
+            }
+            if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+                i++;
+                continue;
+            }
+            break;
+        }
+        if (i >= n)
+            return 0;
+        if (b[i] < '0' || b[i] > '9')
+            return -1;
+        unsigned long long v = 0;
+        while (i < n && b[i] >= '0' && b[i] <= '9') {
+            v = v * 10 + (unsigned long long)(b[i] - '0');
+            if (v > 0xffffffffULL)
+                return -1;
+            i++;
+        }
+        if (i >= n)
+            return 0; /* token or its terminator not fully here yet */
+        tok[t] = v;
+    }
+    /* exactly one whitespace byte separates maxval from pixels */
+    if (i >= n)
+        return 0;
+    if (!(b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n'))
+        return -1;
+    if (tok[2] != 255 || tok[0] == 0 || tok[1] == 0 || tok[0] > 0xffffffffULL ||
+        tok[1] > 0xffffffffULL)
+        return -1;
+    *out_w = (uint32_t)tok[0];
+    *out_h = (uint32_t)tok[1];
+    *out_hdrlen = i + 1;
+    return 1;
+}
+
+/* Kind 1 (video): pump the source file on PV_SRC_FD into an
+ * ffmpeg grandchild, read back its first video frame as PPM,
+ * hand the pixels to the shared resample/encode path. Returns
+ * 1 on success (out filled), 0 when ffmpeg cannot be spawned at
+ * all (missing binary: unsupported), -1 on decode failure. The
+ * grandchild inherits this helper's rlimits; its stdin/stdout
+ * are pipes, stderr goes to /dev/null, and it inherits no
+ * protocol fd. Pixel cap is checked on the PPM header before
+ * the (potentially large) pixel payload is accepted. */
+static int pv_decode_video(uint64_t in_len, uint64_t max_pixels, const char *ffmpeg_path,
+                           pv_image_t *out) {
+    int pin[2] = {-1, -1}, pout[2] = {-1, -1};
+    if (pipe(pin) != 0 || pipe(pout) != 0)
+        goto fail_pipes;
+    int devnull = open("/dev/null", O_RDWR);
+    if (devnull < 0)
+        goto fail_pipes;
+    {
+        posix_spawn_file_actions_t fa;
+        posix_spawn_file_actions_init(&fa);
+        (void)posix_spawn_file_actions_adddup2(&fa, pin[0], STDIN_FILENO);
+        (void)posix_spawn_file_actions_adddup2(&fa, pout[1], STDOUT_FILENO);
+        (void)posix_spawn_file_actions_adddup2(&fa, devnull, STDERR_FILENO);
+        (void)posix_spawn_file_actions_addclose(&fa, pin[0]);
+        (void)posix_spawn_file_actions_addclose(&fa, pin[1]);
+        (void)posix_spawn_file_actions_addclose(&fa, pout[0]);
+        (void)posix_spawn_file_actions_addclose(&fa, pout[1]);
+        (void)posix_spawn_file_actions_addclose(&fa, devnull);
+        (void)posix_spawn_file_actions_addclose(&fa, PV_FD);
+        (void)posix_spawn_file_actions_addclose(&fa, PV_OUT_FD);
+        (void)posix_spawn_file_actions_addclose(&fa, PV_SRC_FD);
+        char *const ffargv[] = {(char *)ffmpeg_path,
+                                "-hide_banner",
+                                "-loglevel",
+                                "error",
+                                "-an",
+                                "-sn",
+                                "-dn",
+                                "-i",
+                                "pipe:0",
+                                "-map",
+                                "0:v:0",
+                                "-frames:v",
+                                "1",
+                                "-f",
+                                "image2pipe",
+                                "-c:v",
+                                "ppm",
+                                "pipe:1",
+                                NULL};
+        pid_t pid = -1;
+        int src = posix_spawn(&pid, ffmpeg_path, &fa, NULL, ffargv, environ);
+        posix_spawn_file_actions_destroy(&fa);
+        (void)close(devnull);
+        if (src != 0) {
+            close(pin[0]);
+            close(pin[1]);
+            close(pout[0]);
+            close(pout[1]);
+            return src == ENOENT ? 0 : -1;
+        }
+        /* pump loop: helper writes happen on pin[1], reads on
+         * pout[0]; both ends nonblocking under poll() */
+        close(pin[0]);
+        close(pout[1]);
+        int wfd = pin[1], rfd = pout[0];
+        int fl = fcntl(wfd, F_GETFL, 0);
+        if (fl >= 0)
+            (void)fcntl(wfd, F_SETFL, fl | O_NONBLOCK);
+        fl = fcntl(rfd, F_GETFL, 0);
+        if (fl >= 0)
+            (void)fcntl(rfd, F_SETFL, fl | O_NONBLOCK);
+        fl = fcntl(PV_SRC_FD, F_GETFL, 0);
+        if (fl >= 0)
+            (void)fcntl(PV_SRC_FD, F_SETFL, fl | O_NONBLOCK);
+
+        unsigned char chunk[65536];
+        size_t chunk_len = 0, chunk_off = 0;
+        uint64_t src_read = 0;
+        /* src_eof: no further source reads (EOF, in_len reached,
+         * or ffmpeg stopped accepting input); a staged chunk is
+         * still flushed before wfd closes */
+        bool src_eof = false, have_header = false, got_frame = false, ff_eof = false;
+        unsigned char *hdr_acc = NULL;
+        size_t hdr_len = 0, hdr_cap = 0;
+        unsigned char *pixels = NULL;
+        size_t pixels_len = 0, pixels_need = 0;
+        uint32_t fw = 0, fh = 0;
+        while (!got_frame && !ff_eof) {
+            struct pollfd pfds[2];
+            int nf = 0, wi = -1, ri = -1;
+            if (wfd >= 0 && chunk_off < chunk_len) {
+                wi = nf;
+                pfds[nf].fd = wfd;
+                pfds[nf].events = POLLOUT;
+                pfds[nf].revents = 0;
+                nf++;
+            } else if (wfd >= 0 && !src_eof) {
+                wi = nf;
+                pfds[nf].fd = PV_SRC_FD;
+                pfds[nf].events = POLLIN;
+                pfds[nf].revents = 0;
+                nf++;
+            }
+            ri = nf;
+            pfds[nf].fd = rfd;
+            pfds[nf].events = POLLIN;
+            pfds[nf].revents = 0;
+            nf++;
+            int pr = poll(pfds, (nfds_t)nf, 500);
+            if (pr < 0) {
+                if (errno == EINTR)
+                    continue;
+                break;
+            }
+            if (pr == 0)
+                continue; /* parent timeout / alarm bounds the stall */
+            bool bad = false;
+            if (ri < nf && (pfds[ri].revents & (POLLIN | POLLHUP | POLLERR))) {
+                ssize_t r = read(rfd, chunk, sizeof(chunk));
+                if (r == 0 || (r < 0 && errno != EINTR && errno != EAGAIN)) {
+                    ff_eof = true;
+                } else if (r > 0) {
+                    size_t off = 0, left = (size_t)r;
+                    while (left > 0 && !bad && !got_frame) {
+                        if (!have_header) {
+                            size_t room = hdr_cap - hdr_len;
+                            if (room == 0) {
+                                if (hdr_cap >= 65536) {
+                                    bad = true;
+                                    break;
+                                }
+                                size_t ncap = hdr_cap ? hdr_cap * 2 : 4096;
+                                unsigned char *nb = realloc(hdr_acc, ncap);
+                                if (!nb) {
+                                    bad = true;
+                                    break;
+                                }
+                                hdr_acc = nb;
+                                hdr_cap = ncap;
+                                room = hdr_cap - hdr_len;
+                            }
+                            size_t take = left < room ? left : room;
+                            memcpy(hdr_acc + hdr_len, chunk + off, take);
+                            hdr_len += take;
+                            off += take;
+                            left -= take;
+                            size_t hdrlen = 0;
+                            int ph = pv_ppm_header(hdr_acc, hdr_len, &fw, &fh, &hdrlen);
+                            if (ph < 0) {
+                                bad = true;
+                                break;
+                            }
+                            if (ph == 1) {
+                                if (!pv_pixels_ok(fw, fh, max_pixels)) {
+                                    bad = true;
+                                    break;
+                                }
+                                __uint128_t need128 = (__uint128_t)fw * fh * 3u;
+                                if (need128 > ((__uint128_t)1 << 62)) {
+                                    bad = true;
+                                    break;
+                                }
+                                pixels_need = (size_t)need128;
+                                pixels = malloc(pixels_need ? pixels_need : 1);
+                                if (!pixels) {
+                                    bad = true;
+                                    break;
+                                }
+                                have_header = true;
+                                /* move any post-header bytes that
+                                 * arrived in this chunk */
+                                size_t over = hdr_len - hdrlen;
+                                if (over > 0) {
+                                    if (over > pixels_need)
+                                        over = pixels_need;
+                                    memcpy(pixels, hdr_acc + hdrlen, over);
+                                    pixels_len = over;
+                                }
+                                free(hdr_acc);
+                                hdr_acc = NULL;
+                                hdr_len = hdr_cap = 0;
+                                if (pixels_len >= pixels_need)
+                                    got_frame = true;
+                            }
+                        } else {
+                            size_t room = pixels_need - pixels_len;
+                            size_t take = left < room ? left : room;
+                            memcpy(pixels + pixels_len, chunk + off, take);
+                            pixels_len += take;
+                            off += take;
+                            left -= take;
+                            if (pixels_len >= pixels_need)
+                                got_frame = true;
+                        }
+                    }
+                }
+            }
+            if (bad)
+                break;
+            if (!got_frame && wi >= 0 && nf > wi &&
+                (pfds[wi].revents & (POLLIN | POLLOUT | POLLHUP | POLLERR))) {
+                if (chunk_off < chunk_len) {
+                    ssize_t w = write(wfd, chunk + chunk_off, chunk_len - chunk_off);
+                    if (w > 0) {
+                        chunk_off += (size_t)w;
+                        if (chunk_off >= chunk_len) {
+                            chunk_len = chunk_off = 0;
+                            if (src_eof && wfd >= 0) {
+                                close(wfd); /* EOF for ffmpeg */
+                                wfd = -1;
+                            }
+                        }
+                    } else if (w < 0 && errno != EINTR && errno != EAGAIN) {
+                        src_eof = true; /* EPIPE: ffmpeg stopped reading */
+                        chunk_len = chunk_off = 0;
+                        close(wfd);
+                        wfd = -1;
+                    }
+                } else if (!src_eof) {
+                    /* read the next chunk (bounded by in_len) */
+                    uint64_t remain = in_len - src_read;
+                    size_t want = remain < sizeof(chunk) ? (size_t)remain : sizeof(chunk);
+                    if (want == 0) {
+                        src_eof = true;
+                        close(wfd);
+                        wfd = -1;
+                    } else {
+                        ssize_t r = read(PV_SRC_FD, chunk, want);
+                        if (r > 0) {
+                            chunk_len = (size_t)r;
+                            chunk_off = 0;
+                            src_read += (uint64_t)r;
+                            if (src_read >= in_len)
+                                src_eof = true;
+                        } else if (r == 0 || (errno != EINTR && errno != EAGAIN)) {
+                            src_eof = true;
+                            close(wfd);
+                            wfd = -1;
+                        }
+                    }
+                }
+            }
+        }
+        if (wfd >= 0)
+            close(wfd);
+        close(rfd);
+        /* deterministic cleanup: the grandchild either exited
+         * on its own (frame complete / EOF) or is killed here;
+         * waitpid reaps it either way */
+        (void)kill(pid, SIGKILL);
+        int wst = 0;
+        while (waitpid(pid, &wst, 0) < 0 && errno == EINTR)
+            ;
+        free(hdr_acc);
+        if (got_frame && pixels) {
+            out->rgb = pixels;
+            out->w = fw;
+            out->h = fh;
+            return 1;
+        }
+        free(pixels);
+        return -1;
+    }
+
+fail_pipes:
+    if (pin[0] >= 0)
+        close(pin[0]);
+    if (pin[1] >= 0)
+        close(pin[1]);
+    if (pout[0] >= 0)
+        close(pout[0]);
+    if (pout[1] >= 0)
+        close(pout[1]);
+    return -1;
+}
+
+int main(int argc, char **argv) {
     (void)signal(SIGPIPE, SIG_DFL);
     pv_harden();
     pv_close_extra_fds();
+    const char *ffmpeg_path = (argc > 1 && argv[1] && argv[1][0]) ? argv[1] : PV_DEFAULT_FFMPEG;
 
     char header[256];
     if (pv_read_line(header, sizeof(header)) < 0)
@@ -633,18 +1000,29 @@ int main(void) {
         header[--hlen] = '\0';
     unsigned tw = 0, th = 0, mode = 0;
     unsigned long long max_pixels = 0, in_len = 0;
+    unsigned kind = 0;
     {
         char *p = header;
         char *end = NULL;
         bool ok = strncmp(p, "ALLDAV-PV1 ", 11) == 0;
         if (ok) {
             p += 11;
-            unsigned long long v[5] = {0, 0, 0, 0, 0};
+            unsigned long long v[6] = {0, 0, 0, 0, 0, 0};
+            int nf = 0;
             for (int i = 0; ok && i < 5; i++) {
                 errno = 0;
                 v[i] = strtoull(p, &end, 10);
                 ok = errno == 0 && end != p && (*end == ' ' || *end == '\0');
                 p = ok ? end + (*end == ' ') : p;
+                nf = i + 1;
+            }
+            /* optional 6th field: kind (0 image, 1 video) */
+            if (ok && *end == ' ') {
+                errno = 0;
+                v[5] = strtoull(end + 1, &end, 10);
+                ok = errno == 0 && *end == '\0';
+                if (ok)
+                    nf = 6;
             }
             ok = ok && *end == '\0';
             if (ok) {
@@ -653,14 +1031,53 @@ int main(void) {
                 mode = (unsigned)v[2];
                 max_pixels = v[3];
                 in_len = v[4];
+                kind = nf == 6 ? (unsigned)v[5] : 0;
                 ok = v[0] <= 0xffffffffULL && v[1] <= 0xffffffffULL && v[2] <= 2 && in_len != 0 &&
-                     in_len <= PV_MAX_INPUT_HARD;
+                     kind <= 1 &&
+                     (kind == 1 ? in_len <= PV_MAX_VIDEO_HARD : in_len <= PV_MAX_INPUT_HARD);
             }
         }
         if (!ok || tw == 0 || th == 0) {
             (void)pv_reply_one('E', NULL, 0);
             return 2;
         }
+    }
+    if (kind == 1) {
+        pv_image_t vimg;
+        memset(&vimg, 0, sizeof(vimg));
+        int vdec = pv_decode_video(in_len, max_pixels, ffmpeg_path, &vimg);
+        if (vdec == 0) {
+            (void)pv_reply_one('U', NULL, 0);
+            return 0;
+        }
+        if (vdec < 0) {
+            (void)pv_reply_one('E', NULL, 0);
+            return 0;
+        }
+        if (pv_resample(&vimg, tw, th, (int)mode) != 0) {
+            free(vimg.rgb);
+            (void)pv_reply_one('E', NULL, 0);
+            return 0;
+        }
+#ifdef ALLDAV_HAVE_LIBJPEG
+        unsigned char *vjpg = NULL;
+        size_t vjpglen = 0;
+        if (pv_encode_jpeg(&vimg, &vjpg, &vjpglen) != 0 || vjpglen == 0 ||
+            vjpglen > PV_MAX_OUTPUT_HARD) {
+            free(vjpg);
+            free(vimg.rgb);
+            (void)pv_reply_one('E', NULL, 0);
+            return 0;
+        }
+        int vrc = pv_reply_one('O', vjpg, vjpglen);
+        free(vjpg);
+        free(vimg.rgb);
+        return vrc == 0 ? 0 : 2;
+#else
+        free(vimg.rgb);
+        (void)pv_reply_one('U', NULL, 0);
+        return 0;
+#endif
     }
     unsigned char *in = malloc((size_t)in_len);
     if (!in) {

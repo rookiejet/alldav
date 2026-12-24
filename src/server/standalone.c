@@ -97,6 +97,8 @@ static dav_nextcloud_options_t g_nc_options = {"/remote.php/dav",
                                                NULL,
                                                0,
                                                0,
+                                               0,
+                                               NULL,
                                                0};
 
 static int g_debug;
@@ -1018,6 +1020,9 @@ int main(int argc, char **argv) {
         const char *pvh = getenv("ALLDAV_NC_PREVIEW_HELPER");
         if (pvh && pvh[0])
             g_nc_options.preview_helper = pvh;
+        const char *pvm = getenv("ALLDAV_NC_PREVIEW_FFMPEG");
+        if (pvm && pvm[0])
+            g_nc_options.preview_ffmpeg = pvm;
         if (g_nc_options.login_flow_dir) {
             g_nc_options.auth_verify = standalone_verify_login_flow;
             g_nc_options.auth_verify_ud = NULL;

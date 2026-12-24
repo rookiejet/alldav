@@ -121,16 +121,20 @@ typedef struct {
     long
         nextcloud_preview_max_input_bytes; /* [nextcloud] preview_max_input_bytes, default 64 MiB */
     long nextcloud_preview_max_pixels;     /* [nextcloud] preview_max_pixels, default 100 MP */
-    const char *dav_mount;                 /* [dav] mount, default "" */
-    long max_body_bytes;                   /* [limits] max_body_bytes, default 16 MiB */
-    long quota_bytes;                      /* [limits] quota_bytes per owner; 0 = unlimited */
-    long shutdown_timeout;                 /* [limits] shutdown_timeout (drain budget, s;
-                                              0 = 10s default) */
-    long auth_max_failures;                /* [limits] auth token-bucket capacity */
-    long auth_refill_seconds;              /* [limits] seconds per refill token */
-    const char *log_level;                 /* [log] level: error|warn|info|debug, default "info" */
-    const char *log_file;                  /* [log] file; NULL = stderr */
-    bool log_metrics;                      /* [log] metrics: loopback /metrics endpoint */
+    const char *nextcloud_preview_ffmpeg;  /* [nextcloud] preview_ffmpeg */
+    long nextcloud_preview_max_video_input_bytes; /* [nextcloud]
+                                                     preview_max_video_input_bytes,
+                                                     default 4 GiB */
+    const char *dav_mount;                        /* [dav] mount, default "" */
+    long max_body_bytes;                          /* [limits] max_body_bytes, default 16 MiB */
+    long quota_bytes;         /* [limits] quota_bytes per owner; 0 = unlimited */
+    long shutdown_timeout;    /* [limits] shutdown_timeout (drain budget, s;
+                                 0 = 10s default) */
+    long auth_max_failures;   /* [limits] auth token-bucket capacity */
+    long auth_refill_seconds; /* [limits] seconds per refill token */
+    const char *log_level;    /* [log] level: error|warn|info|debug, default "info" */
+    const char *log_file;     /* [log] file; NULL = stderr */
+    bool log_metrics;         /* [log] metrics: loopback /metrics endpoint */
 } ad_config_view_t;
 
 void ad_config_view(const ad_config_t *cfg, ad_config_view_t *view);

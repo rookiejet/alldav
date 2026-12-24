@@ -9027,17 +9027,49 @@ static unsigned char *nc_read_file_bounded(const char *path, size_t maxlen, size
  * crash, spawn failure and timeout all collapse to "no
  * preview". Output is validated by the caller (JPEG magic +
  * size cap). */
+static int nc_preview_spawn_ex(const char *helper, const unsigned char *in, size_t inlen, long tw,
+                               long th, int mode, long long max_pixels, int timeout_seconds,
+                               unsigned char **out, size_t *outlen, int kind, int src_fd,
+                               const char *ffmpeg_path);
 static int nc_preview_spawn(const char *helper, const unsigned char *in, size_t inlen, long tw,
                             long th, int mode, long long max_pixels, int timeout_seconds,
                             unsigned char **out, size_t *outlen) {
+    return nc_preview_spawn_ex(helper, in, inlen, tw, th, mode, max_pixels, timeout_seconds, out,
+                               outlen, 0, -1, NULL);
+}
+
+/* kind 0 (image): in/inlen are the buffered source bytes,
+ * written to the helper pipe as before. kind 1 (video):
+ * inlen is the source file size and src_fd its open descriptor;
+ * nothing is written but the header - the fd is dup2'd to the
+ * helper's fd 5 and the helper pumps it into ffmpeg itself.
+ * ffmpeg_path rides in helper argv[1] (video only). */
+static int nc_preview_spawn_ex(const char *helper, const unsigned char *in, size_t inlen, long tw,
+                               long th, int mode, long long max_pixels, int timeout_seconds,
+                               unsigned char **out, size_t *outlen, int kind, int src_fd,
+                               const char *ffmpeg_path) {
     *out = NULL;
     *outlen = 0;
+    /* dup the source fd above the protocol range first: the
+     * caller's fd may itself be 3, 4 or 5, and the spawn file
+     * actions dup2 other fds onto those numbers before the
+     * source dup2 would run */
+    int vsrc = -1;
+    if (kind == 1) {
+        if (src_fd < 0)
+            return -1;
+        vsrc = fcntl(src_fd, F_DUPFD_CLOEXEC, 6);
+        if (vsrc < 0)
+            return -1;
+    }
     int pin[2] = {-1, -1}, pout[2] = {-1, -1};
     if (pipe2(pin, O_CLOEXEC) != 0 || pipe2(pout, O_CLOEXEC) != 0) {
         if (pin[0] >= 0)
             close(pin[0]);
         if (pin[1] >= 0)
             close(pin[1]);
+        if (vsrc >= 0)
+            close(vsrc);
         return -1;
     }
     posix_spawn_file_actions_t fa;
@@ -9049,6 +9081,8 @@ static int nc_preview_spawn(const char *helper, const unsigned char *in, size_t 
         close(pin[1]);
         close(pout[0]);
         close(pout[1]);
+        if (vsrc >= 0)
+            close(vsrc);
         return -1;
     }
     (void)posix_spawn_file_actions_adddup2(&fa, pin[0], 3);
@@ -9070,10 +9104,20 @@ static int nc_preview_spawn(const char *helper, const unsigned char *in, size_t 
         (void)posix_spawn_file_actions_addclose(&fa, pout[1]);
     if (devnull != 3 && devnull != 4)
         (void)posix_spawn_file_actions_addclose(&fa, devnull);
+    if (vsrc >= 0) {
+        /* video source -> helper fd 5 (after the 3/4 dup2s, so a
+         * coincidental protocol-range number cannot clobber it);
+         * vsrc >= 6 by construction, so closing it in the child
+         * is always safe */
+        (void)posix_spawn_file_actions_adddup2(&fa, vsrc, 5);
+        (void)posix_spawn_file_actions_addclose(&fa, vsrc);
+    }
 
     char hdr[160];
-    int hlen = snprintf(hdr, sizeof(hdr), "ALLDAV-PV1 %ld %ld %d %lld %zu\n", tw, th, mode,
-                        max_pixels, inlen);
+    int hlen = kind == 1 ? snprintf(hdr, sizeof(hdr), "ALLDAV-PV1 %ld %ld %d %lld %zu 1\n", tw, th,
+                                    mode, max_pixels, inlen)
+                         : snprintf(hdr, sizeof(hdr), "ALLDAV-PV1 %ld %ld %d %lld %zu\n", tw, th,
+                                    mode, max_pixels, inlen);
     if (hlen <= 0 || hlen >= (int)sizeof(hdr)) {
         posix_spawn_file_actions_destroy(&fa);
         close(pin[0]);
@@ -9081,25 +9125,31 @@ static int nc_preview_spawn(const char *helper, const unsigned char *in, size_t 
         close(pout[0]);
         close(pout[1]);
         close(devnull);
+        if (vsrc >= 0)
+            close(vsrc);
         return -1;
     }
-    char *argv3[2];
+    char *argv3[3];
     argv3[0] = (char *)helper;
-    argv3[1] = NULL;
+    argv3[1] = kind == 1 ? (char *)(ffmpeg_path ? ffmpeg_path : "") : NULL;
+    argv3[2] = NULL;
     pid_t pid = -1;
     int rc = posix_spawn(&pid, helper, &fa, NULL, argv3, environ);
     posix_spawn_file_actions_destroy(&fa);
     close(pin[0]);
     close(pout[1]);
     close(devnull);
+    if (vsrc >= 0)
+        close(vsrc);
     if (rc != 0 || pid < 0) {
         close(pin[1]);
         close(pout[0]);
         return -1;
     }
-    /* write header + input; the helper drains continuously */
+    /* write header + input; the helper drains continuously.
+     * kind 1 sends the header only (the payload rides fd 5) */
     const unsigned char *parts[2] = {(const unsigned char *)hdr, in};
-    size_t plens[2] = {(size_t)hlen, inlen};
+    size_t plens[2] = {(size_t)hlen, kind == 1 ? 0 : inlen};
     bool write_failed = false;
     for (int part = 0; part < 2 && !write_failed; part++) {
         size_t po = 0;
@@ -9360,6 +9410,10 @@ static dav_err_t nc_handle_preview(dav_store_t *store, const dav_nextcloud_optio
     char *etag_src = xstrdup(meta.etag ? meta.etag : "");
     int64_t src_mtime_ns = meta.mtime_ns;
     uint64_t src_size = meta.size;
+    /* video posters ride the same route: the guessed content
+     * type (stat-filled by extension on the fs store) selects
+     * the streamed ffmpeg path over the buffered image path */
+    bool is_video = meta.content_type && strncmp(meta.content_type, "video/", 6) == 0;
     dav_meta_free(&meta);
 
     /* cache key: content identity (mtime_ns, size) inside the
@@ -9414,38 +9468,13 @@ static dav_err_t nc_handle_preview(dav_store_t *store, const dav_nextcloud_optio
     }
 
     if (!jpg) {
-        /* cache miss: read the source (bounded by the stat size
-         * first, so an oversized file never enters memory), then
-         * spawn the helper */
-        long long max_input = options && options->preview_max_input_bytes > 0
-                                  ? options->preview_max_input_bytes
-                                  : (64LL << 20);
-        if (src_size > (uint64_t)max_input) {
-            free(etag_src);
-            free(store_path);
-            nc_preview_error(resp, 404);
-            return DAV_OK;
-        }
-        ad_buf_t inbuf;
-        ad_buf_init(&inbuf);
-        dav_meta_t rmeta;
-        dav_meta_init(&rmeta);
-        dav_err_t rerr = store->ops->read_all(store, store_path, &inbuf, &rmeta);
-        dav_meta_free(&rmeta);
-        if (rerr != DAV_OK || inbuf.len == 0 || inbuf.len > (size_t)max_input) {
-            ad_buf_free(&inbuf);
-            free(etag_src);
-            free(store_path);
-            nc_preview_error(resp, 404);
-            return DAV_OK;
-        }
-        unsigned char *in = (unsigned char *)inbuf.data;
-        size_t inlen = inbuf.len;
-
+        /* cache miss: obtain the source bytes (bounded by the
+         * stat size first, so an oversized file never enters
+         * memory), then spawn the helper. Video never enters
+         * memory at all: its open fd is handed to the helper. */
         char helper_buf[DAV_MAX_PATH];
         const char *helper = nc_preview_helper_path(options, helper_buf, sizeof(helper_buf));
         if (!helper) {
-            ad_buf_free(&inbuf);
             free(etag_src);
             free(store_path);
             nc_preview_error(resp, 404);
@@ -9455,9 +9484,63 @@ static dav_err_t nc_handle_preview(dav_store_t *store, const dav_nextcloud_optio
             options && options->preview_max_pixels > 0 ? options->preview_max_pixels : 100000000LL;
         int timeout_s =
             options && options->preview_timeout_seconds > 0 ? options->preview_timeout_seconds : 10;
-        int src_rc = nc_preview_spawn(helper, in, inlen, class_box, class_box, mode, max_pixels,
-                                      timeout_s, &jpg, &jpglen);
-        ad_buf_free(&inbuf);
+        int src_rc = -1;
+        if (is_video) {
+            long long max_video = options && options->preview_max_video_input_bytes > 0
+                                      ? options->preview_max_video_input_bytes
+                                      : (4LL << 30);
+            if (src_size > (uint64_t)max_video || src_size == 0) {
+                free(etag_src);
+                free(store_path);
+                nc_preview_error(resp, 404);
+                return DAV_OK;
+            }
+            int vfd = -1;
+            dav_err_t oerr = DAV_OK;
+            dav_meta_t ometa;
+            dav_meta_init(&ometa);
+            int orc = store->ops->open_read(store, store_path, &vfd, &ometa, &oerr);
+            dav_meta_free(&ometa);
+            if (orc < 0 || vfd < 0) {
+                free(etag_src);
+                free(store_path);
+                nc_preview_error(resp, 404);
+                return DAV_OK;
+            }
+            const char *ffpath = options && options->preview_ffmpeg && options->preview_ffmpeg[0]
+                                     ? options->preview_ffmpeg
+                                     : "/usr/local/bin/ffmpeg";
+            src_rc = nc_preview_spawn_ex(helper, NULL, (size_t)src_size, class_box, class_box, mode,
+                                         max_pixels, timeout_s, &jpg, &jpglen, 1, vfd, ffpath);
+            close(vfd);
+        } else {
+            long long max_input = options && options->preview_max_input_bytes > 0
+                                      ? options->preview_max_input_bytes
+                                      : (64LL << 20);
+            if (src_size > (uint64_t)max_input) {
+                free(etag_src);
+                free(store_path);
+                nc_preview_error(resp, 404);
+                return DAV_OK;
+            }
+            ad_buf_t inbuf;
+            ad_buf_init(&inbuf);
+            dav_meta_t rmeta;
+            dav_meta_init(&rmeta);
+            dav_err_t rerr = store->ops->read_all(store, store_path, &inbuf, &rmeta);
+            dav_meta_free(&rmeta);
+            if (rerr != DAV_OK || inbuf.len == 0 || inbuf.len > (size_t)max_input) {
+                ad_buf_free(&inbuf);
+                free(etag_src);
+                free(store_path);
+                nc_preview_error(resp, 404);
+                return DAV_OK;
+            }
+            src_rc =
+                nc_preview_spawn(helper, (const unsigned char *)inbuf.data, inbuf.len, class_box,
+                                 class_box, mode, max_pixels, timeout_s, &jpg, &jpglen);
+            ad_buf_free(&inbuf);
+        }
         if (src_rc != 0 || !jpg) {
             free(etag_src);
             free(store_path);

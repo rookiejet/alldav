@@ -1,11 +1,12 @@
 # Nextcloud previews/thumbnails -- design draft
 
-Status: phases 1-3 implemented (2026-12-23/24). The
+Status: phases 1-4 implemented (2026-12-23/24). The
 `NC_ROUTE_PREVIEW` route, the `alldavd-preview` helper with
-probe-gated JPEG/PNG/WebP/HEIF+AVIF decode, the on-disk cache, and the
+probe-gated JPEG/PNG/WebP/HEIF+AVIF decode and ffmpeg video
+posters, the on-disk cache, and the
 `[nextcloud] preview*` config keys are live in both adapters;
 unit, matrix, and stock-oracle coverage landed with them.
-Remaining phases (Sec. 6): video posters, EXIF orientation.
+Remaining phases (Sec. 6): EXIF orientation.
 Target: unblank the iOS/Android media grid and the
 Files thumbnails, which until now showed placeholder tiles.
 `nc:has-preview` has been advertised since `a6416dc` (true for
@@ -257,6 +258,24 @@ in the daemon's address space:
   Sec. 9 collapses: the decoder is always a child process,
   just with one more level of nesting.
 
+Implementation note (phase 4, landed): video bytes never
+enter daemon or helper memory as a buffer. The parent opens
+the source via the store's `open_read` and hands the fd to
+the helper on fd 5 (protocol kind 1 in the header; the
+ffmpeg path rides in helper argv[1] from
+`[nextcloud] preview_ffmpeg`, default
+`/usr/local/bin/ffmpeg`). The helper `poll()`-pumps fd 5
+into the grandchild's stdin while draining its stdout as a
+single PPM frame (`-f image2pipe -c:v ppm`, first video
+stream, one frame): input is consumed sequentially, so
+moov-at-end containers (the phone default) work without
+seeking, and the pixel cap is checked on the PPM header
+before the pixel payload is accepted. A missing ffmpeg
+binary answers "unsupported" (route 404s) while images keep
+working; the same `preview_timeout_seconds` bounds the
+whole extraction. First decodable frame, no seek offset;
+ffmpeg's own displaymatrix rotation applies to phone video.
+
 ## 6. Configuration
 
 New keys under `[nextcloud]`, all optional with shipped
@@ -271,7 +290,14 @@ defaults:
   drop to; default: keep the daemon's dropped uid).
 - `preview_timeout_seconds` (default 10; parent kills and
   404s past it).
-- `preview_max_input_bytes` (default 67108864).
+- `preview_max_input_bytes` (default 67108864; buffered image
+  path only).
+- `preview_max_video_input_bytes` (default 4294967296;
+  streamed video path - the source fd goes straight to the
+  helper, so the cap is a stat-size sanity bound, not a
+  memory bound).
+- `preview_ffmpeg` (path to the ffmpeg executable the helper
+  spawns for video posters; default `/usr/local/bin/ffmpeg`).
 - `preview_max_pixels` (default 100000000).
 - `preview_cache_max_bytes` (default 0 = unbounded; eviction
   is a later tranche -- cache files are keyed by content
@@ -304,8 +330,10 @@ requests: ignore (full image), clients do not range previews.
    and AVIF items alike.
 4. **Video posters**: ffmpeg first-frame extraction inside the
    helper (Sec. 5.1) once images ship (ffmpeg is installable
-   from ports; presence at draft time is not a gate). Until
-   then video rows answer 404 (placeholder).
+   from ports; presence at draft time is not a gate). Done:
+   streamed fd hand-over + poll pump + PPM frame (see the
+   Sec. 5.1 implementation note); a missing ffmpeg binary
+   degrades video to the placeholder 404 only.
 5. **EXIF orientation** rides the Sec. 6.3 parser work in
    docs/search.md when it lands; until then sideways photos
    stay sideways (upstream-parity gap, cosmetic).
@@ -360,7 +388,9 @@ requests: ignore (full image), clients do not range previews.
   the 1.23 decode signature and the per-platform header layout
   were the only surprises).
 - Phase 4 (video): likely a session (ffmpeg subprocess inside
-  the helper, Sec. 5.1).
+  the helper, Sec. 5.1) - done; the surprises were the
+  image2pipe+ppm encoder pairing (no ppm muxer) and keeping
+  the pump deadlock-free under poll.
 - Tests: unit fixtures generated in-test (tiny JPEGs via
   libjpeg encode or canned bytes), nc-matrix end-to-end on
   both adapters, one fuzz harness for the decode entry.

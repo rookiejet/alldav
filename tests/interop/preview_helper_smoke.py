@@ -24,6 +24,62 @@ def check(cond, msg):
         fails.append(msg)
 
 
+def run_helper_video(payload, ffmpeg, w=32, h=32, mode=0, max_pixels=100000000):
+    # kind=1 protocol: header line only on fd 3 (with the kind
+    # field), source file open on fd 5, ffmpeg path in argv[1];
+    # the helper pumps fd 5 into its ffmpeg grandchild itself.
+    in_r, in_w = os.pipe()
+    out_r, out_w = os.pipe()
+    src_r, src_w = os.pipe()
+    os.write(src_w, payload)
+    os.close(src_w)
+
+    def preexec():
+        os.dup2(in_r, 3)
+        os.dup2(out_w, 4)
+        os.dup2(src_r, 5)
+
+    proc = subprocess.Popen([HELPER, ffmpeg], stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            pass_fds=(3, 4, 5), preexec_fn=preexec)
+    os.close(in_r)
+    os.close(out_w)
+    os.close(src_r)
+    hdr = f"ALLDAV-PV1 {w} {h} {mode} {max_pixels} {len(payload)} 1\n".encode()
+    os.write(in_w, hdr)
+    os.close(in_w)
+    out = b""
+    os.set_blocking(out_r, False)
+    import time as _time
+    deadline = _time.time() + 30
+    while _time.time() < deadline:
+        try:
+            chunk = os.read(out_r, 65536)
+        except BlockingIOError:
+            _time.sleep(0.05)
+            continue
+        if not chunk:
+            break
+        out += chunk
+        if proc.poll() is not None:
+            try:
+                while True:
+                    chunk = os.read(out_r, 65536)
+                    if not chunk:
+                        break
+                    out += chunk
+            except BlockingIOError:
+                pass
+            break
+    else:
+        proc.kill()
+        check(False, "video helper answered within timeout")
+        return b"?"
+    os.close(out_r)
+    proc.wait(timeout=10)
+    return out
+
+
 def run_helper(payload, w=32, h=32, mode=0, max_pixels=100000000):
     # the helper protocol expects its input pipe on fd 3 and its
     # output pipe on fd 4, matching the daemon's posix_spawn dup2;
@@ -161,6 +217,45 @@ HEIC_B64 = (
 )
 
 
+# Tiny 64x48 1s H.264 MP4 (moov at end - the pipe pump must
+# stream the whole file before ffmpeg can decode frame 1).
+# Base64-embedded like the still fixtures above.
+MP4_B64 = (
+    "AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAAAAIZnJlZQAAA1RtZGF0AAACoAYF//+c"
+    "3EXpvebZSLeWLNgg2SPu73gyNjQgLSBjb3JlIDE2NSAtIEguMjY0L01QRUctNCBBVkMgY29kZWMg"
+    "LSBDb3B5bGVmdCAyMDAzLTIwMjUgLSBodHRwOi8vd3d3LnZpZGVvbGFuLm9yZy94MjY0Lmh0bWwg"
+    "LSBvcHRpb25zOiBjYWJhYz0xIHJlZj0zIGRlYmxvY2s9MTowOjAgYW5hbHlzZT0weDM6MHgxMTMg"
+    "bWU9aGV4IHN1Ym1lPTcgcHN5PTEgcHN5X3JkPTEuMDA6MC4wMCBtaXhlZF9yZWY9MSBtZV9yYW5n"
+    "ZT0xNiBjaHJvbWFfbWU9MSB0cmVsbGlzPTEgOHg4ZGN0PTEgY3FtPTAgZGVhZHpvbmU9MjEsMTEg"
+    "ZmFzdF9wc2tpcD0xIGNocm9tYV9xcF9vZmZzZXQ9LTIgdGhyZWFkcz0xIGxvb2thaGVhZF90aHJl"
+    "YWRzPTEgc2xpY2VkX3RocmVhZHM9MCBucj0wIGRlY2ltYXRlPTEgaW50ZXJsYWNlZD0wIGJsdXJh"
+    "eV9jb21wYXQ9MCBjb25zdHJhaW5lZF9pbnRyYT0wIGJmcmFtZXM9MyBiX3B5cmFtaWQ9MiBiX2Fk"
+    "YXB0PTEgYl9iaWFzPTAgZGlyZWN0PTEgd2VpZ2h0Yj0xIG9wZW5fZ29wPTAgd2VpZ2h0cD0yIGtl"
+    "eWludD0yNTAga2V5aW50X21pbj0xMCBzY2VuZWN1dD00MCBpbnRyYV9yZWZyZXNoPTAgcmNfbG9v"
+    "a2FoZWFkPTQwIHJjPWNyZiBtYnRyZWU9MSBjcmY9MjMuMCBxY29tcD0wLjYwIHFwbWluPTAgcXBt"
+    "YXg9NjkgcXBzdGVwPTQgaXBfcmF0aW89MS40MCBhcT0xOjEuMDAAgAAAACRliIQAEf/+5+P8Cmsr"
+    "EcS/TVAozem13Ki6Nce2KM2pLx924T8AAAAKQZokbEEP/qpysAAAAAhBnkJ4h38K+QAAAAgBnmF0"
+    "Q38N6AAAAAgBnmNqQ38N6QAAABBBmmhJqEFomUwId//+qdOhAAAACkGehkURLDv/CvkAAAAIAZ6l"
+    "dEN/DekAAAAIAZ6nakN/DegAAAAQQZqpSahBbJlMCG///qfuQAAAA7Jtb292AAAAbG12aGQAAAAA"
+    "AAAAAAAAAAAAAAPoAAAD6AABAAABAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEAAAAAAAAA"
+    "AAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACAAAC3HRyYWsAAABcdGtoZAAA"
+    "AAMAAAAAAAAAAAAAAAEAAAAAAAAD6AAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAEA"
+    "AAAAAAAAAAAAAAAAAEAAAAAAQAAAADAAAAAAACRlZHRzAAAAHGVsc3QAAAAAAAAAAQAAA+gAAAgA"
+    "AAEAAAAAAlRtZGlhAAAAIG1kaGQAAAAAAAAAAAAAAAAAACgAAAAoAFXEAAAAAAAtaGRscgAAAAAA"
+    "AAAAdmlkZQAAAAAAAAAAAAAAAFZpZGVvSGFuZGxlcgAAAAH/bWluZgAAABR2bWhkAAAAAQAAAAAA"
+    "AAAAAAAAJGRpbmYAAAAcZHJlZgAAAAAAAAABAAAADHVybCAAAAABAAABv3N0YmwAAAC/c3RzZAAA"
+    "AAAAAAABAAAAr2F2YzEAAAAAAAAAAQAAAAAAAAAAAAAAAAAAAAAAQAAwAEgAAABIAAAAAAAAAAEV"
+    "TGF2YzYwLjMxLjEwMiBsaWJ4MjY0AAAAAAAAAAAAAAAY//8AAAA1YXZjQwFkAAr/4QAYZ2QACqzZ"
+    "RHsBEAAAAwAQAAADAUDxIllgAQAGaOvjyyLA/fj4AAAAABBwYXNwAAAAAQAAAAEAAAAUYnRydAAA"
+    "AAAAABpgAAAaYAAAABhzdHRzAAAAAAAAAAEAAAAKAAAEAAAAABRzdHNzAAAAAAAAAAEAAAABAAAA"
+    "YGN0dHMAAAAAAAAACgAAAAEAAAgAAAAAAQAAFAAAAAABAAAIAAAAAAEAAAAAAAAAAQAABAAAAAAB"
+    "AAAUAAAAAAEAAAgAAAAAAQAAAAAAAAABAAAEAAAAAAEAAAgAAAAAHHN0c2MAAAAAAAAAAQAAAAEA"
+    "AAAKAAAAAQAAADxzdHN6AAAAAAAAAAAAAAAKAAACzAAAAA4AAAAMAAAADAAAAAwAAAAUAAAADgAA"
+    "AAwAAAAMAAAAFAAAABRzdGNvAAAAAAAAAAEAAAAwAAAAYnVkdGEAAABabWV0YQAAAAAAAAAhaGRs"
+    "cgAAAAAAAAAAbWRpcmFwcGwAAAAAAAAAAAAAAAAtaWxzdAAAACWpdG9vAAAAHWRhdGEAAAABAAAA"
+    "AExhdmY2MC4xNi4xMDE="
+)
+
 def main():
     if not os.path.exists(HELPER):
         print(f"SKIP helper not built: {HELPER}")
@@ -200,6 +295,30 @@ def main():
             sz = jpeg_size(out[1:])
             check(sz is not None and sz[0] <= 32 and sz[1] <= 32,
                   f"{label}: fits 32x32 box (got {sz})")
+        # video posters (kind=1, ffmpeg grandchild inside the
+        # helper): decode where an ffmpeg binary is configured,
+        # else "U"; garbage/truncated/capped refuse cleanly.
+        import shutil as _shutil
+        ffmpeg = _shutil.which("ffmpeg")
+        mp4 = base64.b64decode(MP4_B64)
+        if ffmpeg:
+            out = run_helper_video(mp4, ffmpeg, 32, 32, 0)
+            check(out[:1] == b"O", f"mp4: status O (got {out[:1]!r})")
+            if out[:1] == b"O":
+                check(is_jpeg(out[1:]), "mp4: JPEG magic + EOI")
+                sz = jpeg_size(out[1:])
+                check(sz is not None and sz[0] <= 32 and sz[1] <= 32,
+                      f"mp4: fits 32x32 box (got {sz})")
+            out = run_helper_video(b"not a video at all" * 4, ffmpeg, 32, 32, 0)
+            check(out[:1] in (b"E", b"U"), f"mp4 garbage: refused cleanly (got {out[:1]!r})")
+            out = run_helper_video(mp4[:200], ffmpeg, 32, 32, 0)
+            check(out[:1] in (b"E", b"U"), f"mp4 truncated: refused cleanly (got {out[:1]!r})")
+            out = run_helper_video(mp4, ffmpeg, 32, 32, 0, max_pixels=1000)
+            check(out[:1] == b"E", f"mp4 pixel cap: refused (got {out[:1]!r})")
+        else:
+            print("NOTE no ffmpeg on PATH: mp4 decode cases skipped")
+        out = run_helper_video(mp4, "/nonexistent/ffmpeg", 32, 32, 0)
+        check(out[:1] == b"U", f"mp4 no ffmpeg binary: unsupported (got {out[:1]!r})")
         # unsupported format answers U, garbage answers E or U but never crashes/hangs
         out = run_helper(b"GIF89a" + b"\x00" * 64, 32, 32, 0)
         check(out[:1] in (b"U", b"E"), f"gif: refused cleanly (got {out[:1]!r})")
