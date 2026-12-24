@@ -5969,23 +5969,48 @@ int main(void) {
                         int hi = fcntl(status_pipe[1], F_DUPFD_CLOEXEC, 900);
                         if (hi < 0)
                             exit(92);
-                        /* measure the inherited open-fd count */
-                        int nopen = 0;
-                        DIR *pd = opendir("/proc/self/fd");
-                        if (!pd)
-                            exit(43); /* no procfs (FreeBSD): skip */
-                        struct dirent *pe;
-                        while ((pe = readdir(pd)) != NULL)
-                            if (pe->d_name[0] != '.')
-                                nopen++;
-                        closedir(pd);
-                        nopen--; /* the DIR fd itself */
-                        struct rlimit rl;
-                        if (getrlimit(RLIMIT_NOFILE, &rl) != 0)
-                            exit(90);
-                        rl.rlim_cur = (rlim_t)nopen + (spike == 0 ? 1 : 3);
-                        if (setrlimit(RLIMIT_NOFILE, &rl) != 0)
-                            exit(91);
+                        /* Skip when procfs is unavailable
+                         * (FreeBSD): the calibration below
+                         * probes /proc/self/fd only for this
+                         * gate, then fills deterministically. */
+                        {
+                            DIR *pd = opendir("/proc/self/fd");
+                            if (!pd)
+                                exit(43);
+                            closedir(pd);
+                        }
+                        /* Density-independent calibration:
+                         * cap RLIMIT_NOFILE at 64, count the
+                         * inherited fds below the cap, then
+                         * fill every remaining gap with
+                         * /dev/null until exactly `budget`
+                         * slots stay free. (Counting open fds
+                         * and adding a budget overstates the
+                         * headroom whenever the inherited
+                         * table is sparse, as in CI-created
+                         * processes with gaps from earlier
+                         * tests: free slots below nopen+budget
+                         * then exceed the budget and the
+                         * spike spuriously succeeds.) */
+                        {
+                            struct rlimit rl;
+                            if (getrlimit(RLIMIT_NOFILE, &rl) != 0)
+                                exit(90);
+                            rl.rlim_cur = 64;
+                            if (setrlimit(RLIMIT_NOFILE, &rl) != 0)
+                                exit(91);
+                            int budget = spike == 0 ? 1 : 3;
+                            int below = 0;
+                            for (int fd = 0; fd < 64; fd++)
+                                if (fcntl(fd, F_GETFD) >= 0)
+                                    below++;
+                            while (below < 64 - budget) {
+                                int f = open("/dev/null", O_RDONLY);
+                                if (f < 0)
+                                    break;
+                                below++;
+                            }
+                        }
                         dav_request_t cq;
                         dav_request_init(&cq);
                         cq.method = "GET";
