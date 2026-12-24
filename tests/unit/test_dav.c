@@ -32,6 +32,9 @@
 
 /* If-header parser fuzz/test surface (src/core/internal.h). */
 int dav_if_header_wellformed(const char *v);
+/* Prop collection (src/core/internal.h). */
+int dav_collect_props(dav_store_t *store, const char *mount, const dav_meta_t *meta,
+                      dav_prop_list_t *out);
 /* XML response writer wrappers (src/core/internal.h). */
 int davw_open(ad_xmlw_t *w, const char *q);
 int davw_close(ad_xmlw_t *w, const char *q);
@@ -571,6 +574,43 @@ static void test_combined_store(void) {
                 saw = true;
         dav_props_free(&pl);
         CHECK(saw);
+    }
+    /* listing annotation equivalence: the child carrying the
+     * dead prop above stays unannotated (collect reads its
+     * sidecar and surfaces the prop); a sibling without one is
+     * annotated no_dead_props and collects no dead props */
+    {
+        dav_meta_t *kids = NULL;
+        size_t nk = 0;
+        CHECK(cs->ops->list(cs, "/", &kids, &nk) == DAV_OK);
+        bool saw_hello = false, saw_other = false;
+        for (size_t i = 0; i < nk; i++) {
+            dav_prop_list_t pl;
+            dav_props_init(&pl);
+            CHECK(dav_collect_props(cs, "", &kids[i], &pl) == 0);
+            bool has_dead = false;
+            for (size_t k = 0; k < pl.nprops; k++)
+                if (strcmp(pl.props[k].local, "dead") == 0)
+                    has_dead = true;
+            if (kids[i].path && strcmp(kids[i].path, "/hello.txt") == 0) {
+                saw_hello = true;
+                CHECK(!kids[i].no_dead_props); /* sidecar exists: unannotated */
+                CHECK(has_dead);
+            } else if (!kids[i].no_dead_props) {
+                /* unannotated siblings are allowed (conservative
+                 * paths), but must still collect correctly */
+                if (kids[i].path && strcmp(kids[i].path, "/hello.txt") != 0)
+                    CHECK(!has_dead);
+            } else {
+                saw_other = true;
+                CHECK(!has_dead);
+            }
+            dav_props_free(&pl);
+            dav_meta_free(&kids[i]);
+        }
+        free(kids);
+        CHECK(saw_hello);
+        CHECK(saw_other);
     }
     {
         dav_sync_changes_t ch;

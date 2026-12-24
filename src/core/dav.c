@@ -1407,7 +1407,10 @@ static int collect_props_impl(dav_store_t *store, const char *mount, const dav_m
                               dav_prop_list_t *out, dav_quota_memo_t *qmemo) {
     if (collect_live_props(store, mount, meta, out, qmemo) != 0)
         return -1;
-    if ((store->caps & DAV_CAP_DEAD_PROPS) && store->ops->props_get_all) {
+    /* meta->no_dead_props: the listing that produced this meta
+     * already proved the dead-prop sidecar absent (fs sibling
+     * scan); skipping props_get_all is then exact, not a guess */
+    if (!meta->no_dead_props && (store->caps & DAV_CAP_DEAD_PROPS) && store->ops->props_get_all) {
         dav_prop_list_t dead;
         dav_props_init(&dead);
         if (store->ops->props_get_all(store, meta->path, &dead) == 0) {

@@ -124,10 +124,14 @@ visible in gate output, never silent):
   davcore-fs previously 2026-12-20, davcore reset 2026-12-23):
   alldav-util 100.0%,
   davxml 100.0%, davconfig 98.4%, adical 91.8%, davcore 90.9%,
-  lockdav 94.7%, nextcloud 91.5%, davcore-fs 89.0%, vdir 90.7%, davappauth 92.8% (all blocking; the 2026-12-24
+  lockdav 94.7%, nextcloud 91.4%, davcore-fs 89.0%, vdir 90.7%, davappauth 92.8% (all blocking; the 2026-12-24
   ratchet raised davconfig 97.2% -> 98.4%, lockdav 94.1% ->
-  94.7%, davappauth 92.2% -> 92.8% and nextcloud 91.4% ->
-  91.5% to the measured values; davcore-fs held at 89.0%
+  94.7% and davappauth 92.2% -> 92.8% to the measured values;
+  nextcloud measured 91.5% but wobbles +/-5 lines run-to-run
+  (8824 vs 8825 across identical replays - the forked-child
+  EMFILE cases flush profiles racily), so its floor stays
+  91.4%, a hair under the measured display, until that race
+  is removed; davcore-fs held at 89.0%
   after the /principals container edges (missing and
   non-directory collection-root, junk entries, delegate list
   failure) were covered in test_dav; davcore was

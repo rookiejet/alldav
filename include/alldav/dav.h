@@ -79,6 +79,13 @@ typedef struct {
     int64_t mtime_ns;
     char *etag;         /* quoted strong etag */
     char *content_type; /* may be NULL */
+    /* Listing-time dead-property annotation: the store's list
+     * already determined this resource has no dead-property
+     * sidecar, so prop collection may skip props_get_all.
+     * False (the default) means unknown - collect normally.
+     * Set only by list implementations that can prove absence
+     * (fs sibling-sidecar scan); never set by stat/fill paths. */
+    bool no_dead_props;
 } dav_meta_t;
 
 void dav_meta_init(dav_meta_t *m);

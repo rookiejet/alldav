@@ -59,6 +59,19 @@ per-entry etag SHA-256 (inherent), XML serialisation. Next targets
 if Depth:1 matters: batch lock discovery for listings, and a
 sizes-only listing for the quota subtree walk.
 
+Update 2026-12-24 (dead-prop listing annotation): `fs_list`
+now scans the sibling `.alldav.d` directory once per listing
+and annotates each meta `no_dead_props` when its `<name>.props`
+sidecar is absent (absent directory: all children annotated);
+prop collection skips the per-child `props_get_all` for
+annotated metas. Equivalence is exact - `props_get_all`
+answers empty iff the sidecar is ENOENT, which the scan
+proves - and unannotated metas (sched-injected, scan failures,
+overlong names) collect normally. A/B stash-swap on
+bench_dav: propfind_d1 median 1.80 -> 1.31 ms (-27%), both
+runs; propfind_d0 unchanged (0.174 ms; one sidecar open).
+This was the largest remaining per-child cost in Depth:1.
+
 Update 2026-12-24 (etag memo): `etag_for_stat` is memoised in
 the fs store keyed by the stat tuple it hashes (dev, ino, size,
 mtime) - a pure function, so hits are exact. A/B re-measure

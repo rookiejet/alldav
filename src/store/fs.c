@@ -510,6 +510,12 @@ static dav_err_t fs_stat(dav_store_t *s, const char *path, dav_meta_t *out) {
     return fill_meta((fs_impl_t *)s->impl, path, out);
 }
 
+/* bsearch comparator for a char* key over char** elements: the
+ * key pointer is the string itself, elements are char* slots. */
+static int cmp_strkey(const void *a, const void *b) {
+    return strcmp((const char *)a, *(const char *const *)b);
+}
+
 static dav_err_t fs_list(dav_store_t *s, const char *path, dav_meta_t **out, size_t *nout) {
     fs_impl_t *im = (fs_impl_t *)s->impl;
     *out = NULL;
@@ -661,6 +667,83 @@ static dav_err_t fs_list(dav_store_t *s, const char *path, dav_meta_t **out, siz
             cap = nc;
         }
         arr[cnt++] = m;
+    }
+    /* Dead-prop annotation: the children's sidecars live in the
+     * sibling .alldav.d directory as "<name>.props". One scan of
+     * that directory annotates every meta (no_dead_props when no
+     * sidecar exists); without the directory, none exist. Any
+     * other failure leaves metas unannotated and collect falls
+     * back to per-child props_get_all. Runs before the sched
+     * injection below (injected metas stay unannotated).
+     * Equivalence: props_get_all answers empty iff the sidecar
+     * is ENOENT (read_lines r==1) - exactly what absence from
+     * this scan proves. */
+    if (dir_fd >= 0 && cnt > 0) {
+        int adfd = openat(dir_fd, ".alldav.d", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (adfd < 0 && errno == ENOENT) {
+            for (size_t i = 0; i < cnt; i++)
+                arr[i].no_dead_props = true;
+        } else if (adfd >= 0) {
+            char **pnames = NULL;
+            size_t npn = 0, pcap = 0;
+            bool oom = false;
+            DIR *ad = fdopendir(adfd);
+            if (ad) {
+                struct dirent *ae;
+                while (!oom && (ae = readdir(ad)) != NULL) {
+                    size_t nl = strlen(ae->d_name);
+                    if (nl <= 6 || strcmp(ae->d_name + nl - 6, ".props") != 0)
+                        continue;
+                    if (npn == pcap) {
+                        size_t nc2 = pcap ? pcap * 2 : 32;
+                        char **na2 = realloc(pnames, nc2 * sizeof(char *));
+                        if (!na2) {
+                            oom = true;
+                            break;
+                        }
+                        pnames = na2;
+                        pcap = nc2;
+                    }
+                    pnames[npn] = strdup(ae->d_name);
+                    if (!pnames[npn]) {
+                        oom = true;
+                        break;
+                    }
+                    npn++;
+                }
+                closedir(ad); /* closes adfd */
+            } else {
+                close(adfd);
+            }
+            if (!oom) {
+                /* sort + binary search per child */
+                for (size_t i = 1; i < npn; i++) {
+                    char *tmp = pnames[i];
+                    size_t j = i;
+                    while (j > 0 && strcmp(pnames[j - 1], tmp) > 0) {
+                        pnames[j] = pnames[j - 1];
+                        j--;
+                    }
+                    pnames[j] = tmp;
+                }
+                for (size_t i = 0; i < cnt; i++) {
+                    const char *bn = strrchr(arr[i].path, '/');
+                    bn = bn ? bn + 1 : arr[i].path;
+                    char want[280];
+                    int wn = snprintf(want, sizeof(want), "%s.props", bn);
+                    if (wn < 0 || (size_t)wn >= sizeof(want))
+                        continue; /* cannot prove absence: leave unannotated */
+                    bool found =
+                        npn > 0 && bsearch(want, pnames, npn, sizeof(char *),
+                                           (int (*)(const void *, const void *))cmp_strkey) != NULL;
+                    if (!found)
+                        arr[i].no_dead_props = true;
+                }
+            }
+            for (size_t i = 0; i < npn; i++)
+                free(pnames[i]);
+            free(pnames);
+        }
     }
     if (sched_root && dir_fd >= 0) {
         /* Inject the virtual scheduling collections whose backing
