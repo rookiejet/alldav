@@ -2820,7 +2820,11 @@ static void test_report_surface2(void) {
     CHECK(r.status == 207);
     CHECK(body_contains(&r, "urn:alldav:sync:"));
     CHECK(body_contains(&r, "10485760"));
-    CHECK(!body_contains(&r, "404"));
+    /* NB: match the status text, not bare "404" - the sync
+     * token's hex component contains "404" on ~1 run in 10
+     * and made this check flakily fail (pre-existing flake,
+     * observed on the unmodified tree) */
+    CHECK(!body_contains(&r, "404 Not Found"));
     dav_response_free(&r);
     /* on the calendar the CardDAV-only supported-address-data
        correctly lands in the 404 propstat; everything else 200s */
