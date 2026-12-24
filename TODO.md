@@ -644,9 +644,10 @@ list (gate exclusions included, since they are also targets).
   immutable`), decode isolated in the hardened
   `alldavd-preview` helper (pipes protocol, rlimits, fd
   hygiene, no store/config/network; codecs never link into
-  the daemon; probe-gated libjpeg/libpng/libwebp), cache
+  the daemon; probe-gated libjpeg/libpng/libwebp/libheif -
+  one libheif probe covers HEIF/HEIC and AVIF), cache
   under `.alldav.d/previews/` keyed by content identity,
-  size classes 32..2048. Remaining phases: HEIF (libheif),
+  size classes 32..2048. Remaining phases:
   video posters (ffmpeg inside the helper), EXIF
   orientation; known deviations: always-JPEG output (stock
   preserves the source container), no mime-icon rendering

@@ -8,6 +8,7 @@ Codec coverage depends on the build probes: formats without a
 probed library must answer 'U', never crash. Exit 0 iff every
 check passes.
 """
+import base64
 import os
 import subprocess
 import sys
@@ -105,7 +106,10 @@ def jpeg_size(b):
 
 
 def make_images(tmp):
-    from PIL import Image
+    try:
+        from PIL import Image
+    except ImportError:
+        return None, None, None
     jpg = os.path.join(tmp, "in.jpg")
     png = os.path.join(tmp, "in.png")
     webp = os.path.join(tmp, "in.webp")
@@ -123,12 +127,48 @@ def make_images(tmp):
     return jpg, png, webp
 
 
+# Tiny 64x48 gradient fixtures (same pattern as the PIL images
+# above), base64-embedded so the smoke needs no AV1/HEVC
+# encoder at test time. Builds without libheif answer "U".
+AVIF_B64 = (
+    "AAAAIGZ0eXBhdmlmAAAAAGF2aWZtaWYxbWlhZk1BMUEAAADrbWV0YQAAAAAAAAAhaGRscgAAAAAA"
+    "AAAAcGljdAAAAAAAAAAAAAAAAAAAAAAOcGl0bQAAAAAAAQAAAB5pbG9jAAAAAEQAAAEAAQAAAAEA"
+    "AAETAAAA6AAAAChpaW5mAAAAAAABAAAAGmluZmUCAAAAAAEAAGF2MDFDb2xvcgAAAABqaXBycAAA"
+    "AEtpcGNvAAAAFGlzcGUAAAAAAAAAQAAAADAAAAAQcGl4aQAAAAADCAgIAAAADGF2MUOBIAAAAAAA"
+    "E2NvbHJuY2x4AAEADQAGgAAAABdpcG1hAAAAAAAAAAEAAQQBAoMEAAAA8G1kYXQSAAoJOBV/vaQE"
+    "NBpAMtgBF4JjBMJJJJMggADdbV8fTlpuRgY1ILRqaHBskSzNEBun1GhymrNbd85m9o92FVyBY8gd"
+    "30SQIM1YSWaPnMrR0n/NVTcb0vRpQVPlir/cF+bNNRmv4PeM83fO8P7/bfgdTbOUS7gFG/MywwSb"
+    "C3t5B8apM2sW2Kjq2i5XCaAmW6BXvxK3xPCjERsXvfh/lNM2MxMsl2jv8kna9YIu2Sjv2jAE6+5z"
+    "RbcKFyMfw7HrGA1EyAR+h9BSD8+XU2q0U/GjGS5eSFq5OOf+9IYnbpgsmxTJGiKJc9yA"
+)
+
+HEIC_B64 = (
+    "AAAAHGZ0eXBoZWljAAAAAG1pZjFoZWljbWlhZgAAAX1tZXRhAAAAAAAAACFoZGxyAAAAAAAAAABw"
+    "aWN0AAAAAAAAAAAAAAAAAAAAACJpbG9jAAAAAERAAAEAAQAAAAABoQABAAAAAAAAAagAAAAjaWlu"
+    "ZgAAAAAAAQAAABVpbmZlAgAAAAABAABodmMxAAAAAA5waXRtAAAAAAABAAAA/WlwcnAAAADdaXBj"
+    "bwAAAHZodmNDAQNwAAAAkAAAAAAAHvAA/P34+AAADwNgAAEAGEABDAH//wNwAAADAJAAAAMAAAMA"
+    "HroCQGEAAQAqQgEBA3AAAAMAkAAAAwAAAwAeoCCBBZbq5Ka5uAhoMCAAAAMDIAAAAwAhYgABAAZE"
+    "AcFzwIkAAAATY29scm5jbHgAAQANAAaAAAAAFGlzcGUAAAAAAAAAQAAAAEAAAAAoY2xhcAAAAEAA"
+    "AAABAAAAMAAAAAEAAAAAAAAAAv////AAAAACAAAAEHBpeGkAAAAAAwgICAAAABhpcG1hAAAAAAAA"
+    "AAEAAQWBAgMFhAAAAbBtZGF0AAABpCgBrwW44zUyid8VvBDZirhS/k7aFHH+sKiW2uEALfBfDxOY"
+    "rkN3yX1CExv8xoy++XQu8+P9XP+mECzdOf/0uOeVZE5PiO8xenYPQ/w50NFf5Kn68tNBoRCGFZAk"
+    "zLxpPjU2Msa4xP6MNHUZxgikhLpn1kPO6rH7ajZpfLUQ5aYE/V4Vv9eOf/f/UVdVbCgxAngTfQg0"
+    "2qyVC3MNksTQk43KFzG08eqkcS0VdwQMBl9QZxB/B2G/HP/svD7VxJOiXjsd49nC7dfs/fItVNlB"
+    "IY048bcMF6roFXLK1LzjXe84GqBTLit3KDvTKfoic1t6pJru7AY45VRmikHR/H7wfvUfc02FbCT7"
+    "YShM2ppoxgDbqriuwwJliUev+WxOjLpqoVSNfobx5XhYjnq4KkUWITFa/0NBSINA7Zejs+CiOSPz"
+    "gloaxSBA6EexLuJXrF7fh2R4zMyc+6ChkNeLi0lhngAOq1tJVfX3+3VM/t/2wVpJoPE9OVG9yhYi"
+    "GgAF37L6v41sJXCNafLk9dcu1GVG4+g2PmOP7dS33nPzW7QyfM3JQqPZXw=="
+)
+
+
 def main():
     if not os.path.exists(HELPER):
         print(f"SKIP helper not built: {HELPER}")
         return 0
     with tempfile.TemporaryDirectory() as tmp:
         jpg_p, png_p, webp_p = make_images(tmp)
+        if jpg_p is None:
+            print("NOTE no PIL: skipping jpeg/png/webp fixture cases")
         for label, path in (("jpeg", jpg_p), ("png", png_p), ("webp", webp_p)):
             if not path or not os.path.exists(path):
                 continue
@@ -147,15 +187,29 @@ def main():
             if out2[:1] == b"O":
                 sz2 = jpeg_size(out2[1:])
                 check(sz2 == (32, 32), f"{label}: cover-crop exactly 32x32 (got {sz2})")
+        # libheif-backed formats (HEIF/HEIC via HEVC, AVIF via AV1):
+        # decode to JPEG where the library is probed in, else "U".
+        for label, blob in (("avif", AVIF_B64), ("heic", HEIC_B64)):
+            data = base64.b64decode(blob)
+            out = run_helper(data, 32, 32, 0)
+            if out[:1] == b"U":
+                check(True, f"{label}: unsupported in this build (answers U)")
+                continue
+            check(out[:1] == b"O", f"{label}: status O (got {out[:1]!r})")
+            check(is_jpeg(out[1:]), f"{label}: JPEG magic + EOI")
+            sz = jpeg_size(out[1:])
+            check(sz is not None and sz[0] <= 32 and sz[1] <= 32,
+                  f"{label}: fits 32x32 box (got {sz})")
         # unsupported format answers U, garbage answers E or U but never crashes/hangs
         out = run_helper(b"GIF89a" + b"\x00" * 64, 32, 32, 0)
         check(out[:1] in (b"U", b"E"), f"gif: refused cleanly (got {out[:1]!r})")
         out = run_helper(b"not an image at all", 32, 32, 0)
         check(out[:1] in (b"U", b"E"), f"garbage: refused cleanly (got {out[:1]!r})")
         # truncated jpeg answers E (decoder failure), not a crash
-        data = open(jpg_p, "rb").read()[:40]
-        out = run_helper(data, 32, 32, 0)
-        check(out[:1] in (b"E", b"U"), f"truncated jpeg: refused cleanly (got {out[:1]!r})")
+        if jpg_p:
+            data = open(jpg_p, "rb").read()[:40]
+            out = run_helper(data, 32, 32, 0)
+            check(out[:1] in (b"E", b"U"), f"truncated jpeg: refused cleanly (got {out[:1]!r})")
     print(f"\n{len(fails)} failure(s)")
     return 1 if fails else 0
 

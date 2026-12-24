@@ -45,6 +45,19 @@
 #ifdef ALLDAV_HAVE_LIBWEBP
 #include <webp/decode.h>
 #endif
+#ifdef ALLDAV_HAVE_LIBHEIF
+/* Umbrella header location varies: Linux ships <heif/heif.h>,
+ * the FreeBSD port ships <libheif/heif.h>. */
+#if defined(__has_include)
+#if __has_include(<heif/heif.h>)
+#include <heif/heif.h>
+#elif __has_include(<libheif/heif.h>)
+#include <libheif/heif.h>
+#endif
+#else
+#include <heif/heif.h>
+#endif
+#endif
 
 #define PV_FD 3     /* input pipe read end (protocol documented above) */
 #define PV_OUT_FD 4 /* output pipe write end */
@@ -357,6 +370,69 @@ static int pv_decode_webp(const unsigned char *in, size_t len, uint64_t max_pixe
 }
 #endif
 
+#ifdef ALLDAV_HAVE_LIBHEIF
+/* HEIF/HEIC (HEVC items) and AVIF (AV1 items) through libheif:
+ * the reader parses the container, the primary image handle
+ * carries the coded size (pixel cap checked before any decode),
+ * and heif_decode_image converts to interleaved RGB24. The
+ * decoded plane stride may exceed w*3 - copy row by row. */
+static int pv_decode_heif(const unsigned char *in, size_t len, uint64_t max_pixels,
+                          pv_image_t *out) {
+    struct heif_context *ctx = heif_context_alloc();
+    if (!ctx)
+        return -1;
+    struct heif_error err = heif_context_read_from_memory(ctx, in, len, NULL);
+    if (err.code != heif_error_Ok) {
+        heif_context_free(ctx);
+        return -1;
+    }
+    struct heif_image_handle *handle = NULL;
+    err = heif_context_get_primary_image_handle(ctx, &handle);
+    if (err.code != heif_error_Ok || !handle) {
+        heif_context_free(ctx);
+        return -1;
+    }
+    int iw = heif_image_handle_get_ispe_width(handle);
+    int ih = heif_image_handle_get_ispe_height(handle);
+    int rc = -1;
+    struct heif_image *img = NULL;
+    if (iw > 0 && ih > 0 && pv_pixels_ok((uint32_t)iw, (uint32_t)ih, max_pixels)) {
+        struct heif_decoding_options *opts = heif_decoding_options_alloc();
+        err =
+            heif_decode_image(handle, &img, heif_colorspace_RGB, heif_chroma_interleaved_RGB, opts);
+        if (opts)
+            heif_decoding_options_free(opts);
+        if (err.code == heif_error_Ok && img) {
+            /* Size the copy from the decoded plane itself: the
+             * signalled ISPE size is not guaranteed to match what
+             * the decoder produced, and rows may be padded. */
+            int w = heif_image_get_width(img, heif_channel_interleaved);
+            int h = heif_image_get_height(img, heif_channel_interleaved);
+            size_t stride = 0;
+            const uint8_t *plane =
+                heif_image_get_plane_readonly2(img, heif_channel_interleaved, &stride);
+            if (plane && w > 0 && h > 0 && stride >= (size_t)w * 3u &&
+                pv_pixels_ok((uint32_t)w, (uint32_t)h, max_pixels)) {
+                out->rgb = malloc((size_t)w * (size_t)h * 3u);
+                if (out->rgb) {
+                    for (int y = 0; y < h; y++)
+                        memcpy(out->rgb + (size_t)y * (size_t)w * 3u, plane + (size_t)y * stride,
+                               (size_t)w * 3u);
+                    out->w = (uint32_t)w;
+                    out->h = (uint32_t)h;
+                    rc = 0;
+                }
+            }
+        }
+    }
+    if (img)
+        heif_image_release(img);
+    heif_image_handle_release(handle);
+    heif_context_free(ctx);
+    return rc;
+}
+#endif
+
 /* ---------------------------------------------------------------- */
 /* resample: area-average when shrinking, bilinear when growing     */
 /* ---------------------------------------------------------------- */
@@ -522,7 +598,25 @@ static int pv_decode_any(const unsigned char *in, size_t len, uint64_t max_pixel
         return 0;
 #endif
     }
-    return 0; /* unknown format: unsupported (GIF/TIFF/SVG/HEIF deferred) */
+    /* ISOBMFF: size(4) "ftyp" major-brand(4) - HEIF-image and AVIF
+     * brands route to libheif (one API decodes both; which
+     * decoder plugs in is libheif's linkage). */
+    if (len >= 12 && memcmp(in + 4, "ftyp", 4) == 0) {
+        static const char *const heif_brands[] = {"heic", "heix", "hevc", "hevx", "heim",
+                                                  "heis", "hevm", "hevs", "mif1", "mif2",
+                                                  "msf1", "avif", "avis"};
+        for (size_t i = 0; i < sizeof(heif_brands) / sizeof(heif_brands[0]); i++) {
+            if (memcmp(in + 8, heif_brands[i], 4) == 0) {
+#ifdef ALLDAV_HAVE_LIBHEIF
+                return pv_decode_heif(in, len, max_pixels, out) == 0 ? 1 : -1;
+#else
+                return 0;
+#endif
+            }
+        }
+        return 0; /* some other ISOBMFF flavour: unsupported */
+    }
+    return 0; /* unknown format: unsupported (GIF/TIFF/SVG deferred) */
 }
 
 int main(void) {

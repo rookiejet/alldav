@@ -1,12 +1,12 @@
 # Nextcloud previews/thumbnails -- design draft
 
-Status: phases 1-2 implemented (2026-12-23). The
+Status: phases 1-3 implemented (2026-12-23/24). The
 `NC_ROUTE_PREVIEW` route, the `alldavd-preview` helper with
-probe-gated JPEG/PNG/WebP decode, the on-disk cache, and the
+probe-gated JPEG/PNG/WebP/HEIF+AVIF decode, the on-disk cache, and the
 `[nextcloud] preview*` config keys are live in both adapters;
 unit, matrix, and stock-oracle coverage landed with them.
-Remaining phases (Sec. 6): HEIF, video posters, EXIF
-orientation. Target: unblank the iOS/Android media grid and the
+Remaining phases (Sec. 6): video posters, EXIF orientation.
+Target: unblank the iOS/Android media grid and the
 Files thumbnails, which until now showed placeholder tiles.
 `nc:has-preview` has been advertised since `a6416dc` (true for
 image/video/audio files) so the iOS media search terminates;
@@ -172,6 +172,20 @@ include-suffix / absolute library path treatment libical got.
 Base-system OpenSSL rules do not apply to image libs.
 `ALLDAV_OPENSSL_BASE_ONLY` stays orthogonal.
 
+Implementation note (phase 3, landed): one libheif probe
+covers HEIF/HEIC (HEVC items) and AVIF (AV1 items) -- the
+dispatch sniffs the ISOBMFF major brand, and which decoder
+plugs in (aom/dav1d for AV1, x265/OpenH264 for HEVC) is the
+port's linkage, not ours. The header location differs per
+platform (`heif/heif.h` on Linux, `libheif/heif.h` on
+FreeBSD) and the FreeBSD libheif.pc ships no Cflags, so the
+probe falls back to the pc's includedir. Decode is
+5-argument in libheif 1.23 (`colorspace` + `chroma`
+parameters), sizes come from the decoded plane (never the
+signalled ISPE size), and rows are stride-copied. Both
+fixtures are embedded in the helper smoke test; builds
+without libheif answer "unsupported" and the route 404s.
+
 GIF: no permissive lib chosen yet. Options: (a) hand-roll a minimal
 GIF decoder (LZW; first frame only; ~300 lines, fuzzable),
 (b) skip GIF in v1 (animated GIFs are rare in photo libraries;
@@ -284,8 +298,10 @@ requests: ignore (full image), clients do not range previews.
    fixtures (including a helper-crash case); nc-matrix asserts
    a real JPEG scales to the requested box and `If-None-Match`
    yields 304.
-3. **WebP + HEIF** (probe-gated additions inside the helper;
-   HEIF is what iOS photos commonly are).
+3. **WebP + HEIF (+AVIF)** (probe-gated additions inside the
+   helper; HEIF is what iOS photos commonly are). Done:
+   libwebp probe, and one libheif probe covering HEIF/HEIC
+   and AVIF items alike.
 4. **Video posters**: ffmpeg first-frame extraction inside the
    helper (Sec. 5.1) once images ship (ffmpeg is installable
    from ports; presence at draft time is not a gate). Until
@@ -340,7 +356,9 @@ requests: ignore (full image), clients do not range previews.
 - Phase 1 (fileid + route skeleton): half a session, mostly
   tests.
 - Phase 2 (helper + JPEG/PNG + cache + config): one focused session.
-- Phase 3 (WebP/HEIF): an hour each including probes.
+- Phase 3 (WebP/HEIF+AVIF): an hour each including probes (done;
+  the 1.23 decode signature and the per-platform header layout
+  were the only surprises).
 - Phase 4 (video): likely a session (ffmpeg subprocess inside
   the helper, Sec. 5.1).
 - Tests: unit fixtures generated in-test (tiny JPEGs via
