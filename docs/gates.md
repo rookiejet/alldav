@@ -116,11 +116,17 @@ visible in gate output, never silent):
   DESIGN Sec. 14 target (>=90% lines on parsers/path/auth/
   sync): those are blocking below their floor in
   `stage_coverage` (`BLOCKING_FLOORS`). Current floors
-  (source-based; davcore/nextcloud/davcore-fs re-measured
-  2026-12-20, the rest 2026-12-16; davcore reset 2026-12-23):
+  (source-based; all re-measured 2026-12-24; davcore/nextcloud/
+  davcore-fs previously 2026-12-20, davcore reset 2026-12-23):
   alldav-util 100.0%,
-  davxml 100.0%, davconfig 97.2%, adical 91.8%, davcore 90.9%,
-  lockdav 94.1%, nextcloud 91.4%, davcore-fs 89.0%, vdir 90.7%, davappauth 92.2% (all blocking; davcore was
+  davxml 100.0%, davconfig 98.4%, adical 91.8%, davcore 90.9%,
+  lockdav 94.7%, nextcloud 91.5%, davcore-fs 89.0%, vdir 90.7%, davappauth 92.8% (all blocking; the 2026-12-24
+  ratchet raised davconfig 97.2% -> 98.4%, lockdav 94.1% ->
+  94.7%, davappauth 92.2% -> 92.8% and nextcloud 91.4% ->
+  91.5% to the measured values; davcore-fs held at 89.0%
+  after the /principals container edges (missing and
+  non-directory collection-root, junk entries, delegate list
+  failure) were covered in test_dav; davcore was
   raised to 91.1% and davcore-fs to 91.4% when the 2026-12-20
   coverage ratchet covered the COPY/MOVE precondition gates and
   the cross-device move fallback (see the measured note below);
@@ -161,6 +167,16 @@ visible in gate output, never silent):
   report.c 94.1%, locking.c 93.5%), davcore-fs 90.2%, adical
   91.8%, vdir 90.7%, lockdav 94.1%, davxml 100.0%, nextcloud
   95.8%, davappauth 92.2%, alldav-util 100.0%, davconfig 97.2%.
+  Measured 2026-12-24 after the preview-helper and DAVx5/iOS
+  fix tranches: 91.6% overall (24329/26572 lines) - davconfig
+  98.4% (504/512), lockdav 94.7% (771/814), davappauth 92.8%
+  (687/740), adical 91.8%, davcore 90.9%, vdir 90.7%,
+  davcore-fs 89.0% (3248/3648; the /principals container grew
+  fs.c by ~130 lines and its edge arms are covered in test_dav),
+  nextcloud 91.5% (8825/9649; the preview spawn EMFILE arms are
+  covered by forked-child rlimit cases in test_nextcloud,
+  Linux-only behind a procfs guard - the FreeBSD CI job skips
+  this stage). Floors ratcheted to these measured values.
   Measured 2026-12-19 after the client-discovery slice:
   nextcloud 95.7% (3475/3630 lines), still above its 95.5% floor;
   overall 92.7% (16837/18156 lines). The remaining uncovered

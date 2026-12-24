@@ -27,6 +27,7 @@
 #include <errno.h>
 #include <setjmp.h>
 #include <signal.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -47,8 +48,8 @@
 
 #define PV_FD 3     /* input pipe read end (protocol documented above) */
 #define PV_OUT_FD 4 /* output pipe write end */
-#define PV_MAX_INPUT_HARD (256u * 1024u * 1024u)
-#define PV_MAX_OUTPUT_HARD (32u * 1024u * 1024u)
+#define PV_MAX_INPUT_HARD ((unsigned long long)256 * 1024 * 1024)
+#define PV_MAX_OUTPUT_HARD ((size_t)32 * 1024 * 1024)
 #define PV_JPEG_QUALITY 85
 
 /* Out-of-memory jump buffer for the libjpeg error manager. */
@@ -183,7 +184,7 @@ static void pv_harden(void) {
      * limit is nonzero because some kernels apply RLIMIT_FSIZE
      * to pipes as well (the protocol channel itself); 1 MiB
      * bounds file writes without ever tripping the protocol. */
-    rl.rlim_cur = 1024 * 1024;
+    rl.rlim_cur = (rlim_t)1024 * 1024;
     rl.rlim_max = rl.rlim_cur;
     (void)setrlimit(RLIMIT_FSIZE, &rl);
     /* A handful of fds (the protocol socket plus stdio). */
@@ -532,15 +533,40 @@ int main(void) {
     char header[256];
     if (pv_read_line(header, sizeof(header)) < 0)
         return 2;
+    /* pv_read_line keeps the terminator; strip it before parsing */
+    size_t hlen = strlen(header);
+    while (hlen > 0 && (header[hlen - 1] == '\n' || header[hlen - 1] == '\r'))
+        header[--hlen] = '\0';
     unsigned tw = 0, th = 0, mode = 0;
     unsigned long long max_pixels = 0, in_len = 0;
-    char magic[32] = {0};
-    if (sscanf(header, "%31s %u %u %u %llu %llu", magic, &tw, &th, &mode, &max_pixels, &in_len) !=
-            6 ||
-        strcmp(magic, "ALLDAV-PV1") != 0 || tw == 0 || th == 0 || mode > 2 || in_len == 0 ||
-        in_len > PV_MAX_INPUT_HARD) {
-        (void)pv_reply_one('E', NULL, 0);
-        return 2;
+    {
+        char *p = header;
+        char *end = NULL;
+        bool ok = strncmp(p, "ALLDAV-PV1 ", 11) == 0;
+        if (ok) {
+            p += 11;
+            unsigned long long v[5] = {0, 0, 0, 0, 0};
+            for (int i = 0; ok && i < 5; i++) {
+                errno = 0;
+                v[i] = strtoull(p, &end, 10);
+                ok = errno == 0 && end != p && (*end == ' ' || *end == '\0');
+                p = ok ? end + (*end == ' ') : p;
+            }
+            ok = ok && *end == '\0';
+            if (ok) {
+                tw = (unsigned)v[0];
+                th = (unsigned)v[1];
+                mode = (unsigned)v[2];
+                max_pixels = v[3];
+                in_len = v[4];
+                ok = v[0] <= 0xffffffffULL && v[1] <= 0xffffffffULL && v[2] <= 2 && in_len != 0 &&
+                     in_len <= PV_MAX_INPUT_HARD;
+            }
+        }
+        if (!ok || tw == 0 || th == 0) {
+            (void)pv_reply_one('E', NULL, 0);
+            return 2;
+        }
     }
     unsigned char *in = malloc((size_t)in_len);
     if (!in) {

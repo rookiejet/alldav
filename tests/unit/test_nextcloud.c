@@ -29,6 +29,7 @@
 #include <string.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #include <utime.h>
@@ -5876,6 +5877,86 @@ int main(void) {
                     dav_request_free(&q);
                     /* the failed publish unlinks the temp link */
                     CHECK(access(tmplink, F_OK) != 0);
+                }
+            }
+            /* spawn-setup EMFILE arms: in a forked child, an
+             * RLIMIT_NOFILE sized a few fds above the inherited
+             * open count runs out mid-setup (first pipe pair,
+             * then the /dev/null open) and must collapse to the
+             * stock 404. Handler file opens are sequential, so
+             * one spare fd covers them before the spawn. */
+            if (helper_present) {
+                for (int spike = 0; spike < 2; spike++) {
+                    dav_meta_t wm;
+                    dav_meta_init(&wm);
+                    char fresh[48];
+                    snprintf(fresh, sizeof(fresh), "/emf%d.jpg", spike);
+                    CHECK(g_store->ops->write_new(g_store, fresh, (const char *)tiny_jpg,
+                                                  sizeof(tiny_jpg), &wm) == DAV_OK);
+                    dav_meta_free(&wm);
+                    int status_pipe[2];
+                    CHECK(pipe(status_pipe) == 0);
+                    pid_t kid = fork();
+                    CHECK(kid >= 0);
+                    if (kid == 0) {
+                        close(status_pipe[0]);
+                        int hi = fcntl(status_pipe[1], F_DUPFD_CLOEXEC, 900);
+                        if (hi < 0)
+                            exit(92);
+                        /* measure the inherited open-fd count */
+                        int nopen = 0;
+                        DIR *pd = opendir("/proc/self/fd");
+                        if (!pd)
+                            exit(43); /* no procfs (FreeBSD): skip */
+                        struct dirent *pe;
+                        while ((pe = readdir(pd)) != NULL)
+                            if (pe->d_name[0] != '.')
+                                nopen++;
+                        closedir(pd);
+                        nopen--; /* the DIR fd itself */
+                        struct rlimit rl;
+                        if (getrlimit(RLIMIT_NOFILE, &rl) != 0)
+                            exit(90);
+                        rl.rlim_cur = (rlim_t)nopen + (spike == 0 ? 1 : 3);
+                        if (setrlimit(RLIMIT_NOFILE, &rl) != 0)
+                            exit(91);
+                        dav_request_t cq;
+                        dav_request_init(&cq);
+                        cq.method = "GET";
+                        cq.path = strdup("/index.php/core/preview.png");
+                        char qq[128];
+                        snprintf(qq, sizeof(qq), "file=%s&x=32&y=32", fresh);
+                        int st = -1;
+                        if (cq.path && dav_request_set_header(&cq, "X-Alldav-Query", qq) == 0) {
+                            dav_response_t cresp;
+                            dav_response_init(&cresp);
+                            if (dav_nextcloud_dispatch(g_store, &cq, &pv, &cresp) == DAV_OK)
+                                st = cresp.status;
+                            dav_response_free(&cresp);
+                        }
+                        dav_request_free(&cq);
+                        dprintf(hi, "%d\n", st);
+                        /* exit() (not _exit) so the coverage
+                         * runtime flushes this child's counts;
+                         * the parent's later flush supersedes
+                         * the shared profile file */
+                        exit(st == 404 ? 0 : 42);
+                    }
+                    close(status_pipe[1]);
+                    char buf[32] = {0};
+                    ssize_t nr = read(status_pipe[0], buf, sizeof(buf) - 1);
+                    close(status_pipe[0]);
+                    int wstatus = 0;
+                    CHECK(waitpid(kid, &wstatus, 0) == kid);
+                    /* nr > 0 unless the child took the no-procfs
+                     * skip (exit 43, no reply written) */
+                    CHECK(nr > 0 || (WIFEXITED(wstatus) && WEXITSTATUS(wstatus) == 43));
+                    if (!(WIFEXITED(wstatus) &&
+                          (WEXITSTATUS(wstatus) == 0 || WEXITSTATUS(wstatus) == 43)))
+                        fprintf(stderr, "EMFILE spike %d: child reply=%s status=%d\n", spike, buf,
+                                wstatus);
+                    CHECK(WIFEXITED(wstatus) &&
+                          (WEXITSTATUS(wstatus) == 0 || WEXITSTATUS(wstatus) == 43));
                 }
             }
         }

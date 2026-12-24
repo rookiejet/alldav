@@ -265,6 +265,90 @@ static void test_combined_store(void) {
         free(kids);
         CHECK(saw_alice);
     }
+    /* prefix container edges: a combined store whose vdir root
+     * has no collection-root yet keeps the container at 404
+     * (stat and list both), and junk entries inside an existing
+     * collection-root (dot-dir, plain file, invalid segment) are
+     * skipped by the container listing */
+    {
+        char evdir_tmpl[] = "/tmp/alldav-combvd-e-XXXXXX";
+        char *evdir = mkdtemp(evdir_tmpl);
+        CHECK(evdir != NULL);
+        dav_store_t *es = dav_store_open_combined(fdir, evdir, NULL, &err);
+        CHECK(es != NULL && err == DAV_OK);
+        dav_meta_init(&m);
+        CHECK(es->ops->stat(es, "/principals", &m) == DAV_ERR_NOTFOUND);
+        dav_meta_free(&m);
+        {
+            dav_meta_t *kids = NULL;
+            size_t nk = 0;
+            CHECK(es->ops->list(es, "/principals/", &kids, &nk) == DAV_ERR_NOTFOUND);
+            CHECK(kids == NULL && nk == 0);
+            free(kids);
+        }
+        dav_store_close(es);
+        /* junk entries in the populated store's collection-root */
+        {
+            char cmd[1200];
+            snprintf(cmd, sizeof(cmd),
+                     "mkdir -p %s/collection-root/.hidden %s/collection-root/bob/sub && "
+                     "touch %s/collection-root/stray.txt %s/collection-root/.dotfile",
+                     vdir, vdir, vdir, vdir);
+            CHECK(system(cmd) == 0);
+        }
+        {
+            dav_meta_t *kids = NULL;
+            size_t nk = 0;
+            CHECK(cs->ops->list(cs, "/principals/", &kids, &nk) == DAV_OK);
+            bool saw_bob = false, saw_junk = false;
+            for (size_t i = 0; i < nk; i++) {
+                if (kids[i].path && strcmp(kids[i].path, "/principals/bob") == 0)
+                    saw_bob = true;
+                if (kids[i].path &&
+                    (strstr(kids[i].path, ".hidden") || strstr(kids[i].path, "stray") ||
+                     strstr(kids[i].path, ".dotfile")))
+                    saw_junk = true;
+                dav_meta_free(&kids[i]);
+            }
+            free(kids);
+            CHECK(saw_bob);
+            CHECK(!saw_junk);
+        }
+        /* collection-root as a regular file: the container stat
+         * succeeds (the name exists) but the listing finds no
+         * directory to read and answers empty-OK */
+        {
+            char fvdir_tmpl[] = "/tmp/alldav-combvd-f-XXXXXX";
+            char *fvdir = mkdtemp(fvdir_tmpl);
+            CHECK(fvdir != NULL);
+            char pbuf[1024];
+            snprintf(pbuf, sizeof(pbuf), "%s/collection-root", fvdir);
+            FILE *f = fopen(pbuf, "w");
+            CHECK(f != NULL);
+            CHECK(fputs("not a dir", f) >= 0);
+            fclose(f);
+            dav_store_t *fs2 = dav_store_open_combined(fdir, fvdir, NULL, &err);
+            CHECK(fs2 != NULL && err == DAV_OK);
+            dav_meta_init(&m);
+            CHECK(fs2->ops->stat(fs2, "/principals", &m) == DAV_OK);
+            CHECK(m.kind == DAV_RES_COLLECTION);
+            dav_meta_free(&m);
+            dav_meta_t *kids = NULL;
+            size_t nk = 0;
+            CHECK(fs2->ops->list(fs2, "/principals/", &kids, &nk) == DAV_OK);
+            CHECK(nk == 0);
+            free(kids);
+            dav_store_close(fs2);
+        }
+        /* delegate list failure under a stripped principal path
+         * propagates (a file listed as a collection) */
+        {
+            dav_meta_t *kids = NULL;
+            size_t nk = 0;
+            CHECK(cs->ops->list(cs, "/principals/alice/personal/e1.ics", &kids, &nk) != DAV_OK);
+            free(kids);
+        }
+    }
     /* depth-1 root listing carries the fs entries at their own
      * paths only: the canonical /principals namespace (synthetic
      * container + merged principal homes) is hidden from files
