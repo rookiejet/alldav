@@ -205,6 +205,16 @@ static void pv_close_extra_fds(void) {
         close((int)fd);
 }
 
+/* Sanitizer-runtime presence probes (weak symbols: resolve
+ * to NULL when the runtime is not linked). Only the address
+ * is compared, never called. */
+extern void __asan_region_is_poisoned(void) __attribute__((weak));
+extern void __tsan_acquire(void) __attribute__((weak));
+
+static bool pv_sanitizer_linked(void) {
+    return __asan_region_is_poisoned != NULL || __tsan_acquire != NULL;
+}
+
 static void pv_harden(void) {
     struct rlimit rl;
     /* CPU seconds: decode work is short; the parent timeout is
@@ -216,16 +226,19 @@ static void pv_harden(void) {
      * (300 MiB) plus still-codec working set with headroom.
      * The hard ceiling is 8 GiB so the video arm can raise
      * the soft limit for ffmpeg (HEVC reservations exceed
-     * 1 GiB; see pv_decode_video). Skipped under sanitizers:
-     * ASan/TSan reserve multi-terabyte shadow mappings at
-     * startup, so any cap here makes their allocator fail
-     * with ENOMEM before the first decode (test builds only;
-     * production never links a sanitizer runtime). */
-#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
-    rl.rlim_cur = (rlim_t)1024 * 1024 * 1024;
-    rl.rlim_max = (rlim_t)8 * 1024 * 1024 * 1024;
-    (void)setrlimit(RLIMIT_AS, &rl);
-#endif
+     * 1 GiB; see pv_decode_video). Skipped when a sanitizer
+     * runtime is linked: ASan/TSan reserve multi-terabyte
+     * shadow mappings at startup, so any cap here makes
+     * their allocator fail with ENOMEM before the first
+     * decode (test builds only; production never links a
+     * sanitizer runtime). Detected via weak symbols - the
+     * __SANITIZE_* macros are not defined by every vendor
+     * clang (FreeBSD base clang 19 defines neither). */
+    if (!pv_sanitizer_linked()) {
+        rl.rlim_cur = (rlim_t)1024 * 1024 * 1024;
+        rl.rlim_max = (rlim_t)8 * 1024 * 1024 * 1024;
+        (void)setrlimit(RLIMIT_AS, &rl);
+    }
     /* No file writes of any size: a rogue codec writing a temp
      * file dies on SIGXFSZ instead of persisting anything. The
      * limit is nonzero because some kernels apply RLIMIT_FSIZE
