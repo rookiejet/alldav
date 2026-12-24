@@ -256,7 +256,7 @@ static unsigned char *ix_extract_pdf(const dav_search_config_t *cfg, const unsig
         (void)setrlimit(RLIMIT_CPU, &rl);
         rl.rlim_cur = rl.rlim_max = (rlim_t)512 * 1024 * 1024;
         (void)setrlimit(RLIMIT_AS, &rl);
-        rl.rlim_cur = rl.rlim_max = 1024 * 1024;
+        rl.rlim_cur = rl.rlim_max = (rlim_t)1024 * 1024;
         (void)setrlimit(RLIMIT_FSIZE, &rl);
         rl.rlim_cur = rl.rlim_max = 32;
         (void)setrlimit(RLIMIT_NOFILE, &rl);
@@ -335,9 +335,7 @@ static unsigned char *ix_extract_pdf(const dav_search_config_t *cfg, const unsig
         if (pfds[ri].revents & (POLLIN | POLLHUP | POLLERR)) {
             unsigned char tmp[65536];
             ssize_t r = read(rfd, tmp, sizeof(tmp));
-            if (r == 0) {
-                done = true;
-            } else if (r > 0) {
+            if (r > 0) {
                 if (olen + (size_t)r > (size_t)cap)
                     r = (ssize_t)((size_t)cap > olen ? (size_t)cap - olen : 0);
                 if (r > 0) {
@@ -360,8 +358,8 @@ static unsigned char *ix_extract_pdf(const dav_search_config_t *cfg, const unsig
                 }
                 if ((int64_t)olen >= cap)
                     done = true; /* have the bounded prefix we keep */
-            } else if (errno != EINTR && errno != EAGAIN) {
-                done = true;
+            } else if (r == 0 || (errno != EINTR && errno != EAGAIN)) {
+                done = true; /* EOF or fatal read error */
             }
         }
     }

@@ -1053,8 +1053,8 @@ int main(int argc, char **argv) {
         if (puf && strcmp(puf, "1") == 0) {
             const char *froot = getenv("ALLDAV_FILES_ROOT");
             const char *parent = (froot && froot[0]) ? froot : root;
-            if (g_nprincipals == 0 &&
-                !(getenv("ALLDAV_BASIC_USER") && getenv("ALLDAV_BASIC_USER")[0])) {
+            const char *basic_user = getenv("ALLDAV_BASIC_USER");
+            if (g_nprincipals == 0 && !(basic_user && basic_user[0])) {
                 fprintf(stderr,
                         "ALLDAV_PER_USER_FILES requires ALLDAV_BASIC_USER or ALLDAV_UIDS\n");
                 return 1;
