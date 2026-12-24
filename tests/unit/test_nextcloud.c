@@ -6003,9 +6003,11 @@ int main(void) {
                         dav_request_free(&cq);
                         dprintf(hi, "%d\n", st);
                         /* exit() (not _exit) so the coverage
-                         * runtime flushes this child's counts;
-                         * the parent's later flush supersedes
-                         * the shared profile file */
+                         * runtime flushes this child's counts
+                         * (the gate replay uses a %m-%p profile
+                         * pattern, so the flush lands in this
+                         * child's own file and merges with the
+                         * parent's) */
                         exit(st == 404 ? 0 : 42);
                     }
                     close(status_pipe[1]);

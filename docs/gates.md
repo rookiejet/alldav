@@ -124,14 +124,27 @@ visible in gate output, never silent):
   davcore-fs previously 2026-12-20, davcore reset 2026-12-23):
   alldav-util 100.0%,
   davxml 100.0%, davconfig 98.4%, adical 91.8%, davcore 90.9%,
-  lockdav 94.7%, nextcloud 91.4%, davcore-fs 89.0%, vdir 90.7%, davappauth 92.8% (all blocking; the 2026-12-24
+  lockdav 94.7%, nextcloud 91.3%, davcore-fs 89.0%, vdir 90.7%, davappauth 92.8% (all blocking; the 2026-12-24
   ratchet raised davconfig 97.2% -> 98.4%, lockdav 94.1% ->
   94.7% and davappauth 92.2% -> 92.8% to the measured values;
-  nextcloud measured 91.5% but wobbles +/-5 lines run-to-run
-  (8824 vs 8825 across identical replays - the forked-child
-  EMFILE cases flush profiles racily), so its floor stays
-  91.4%, a hair under the measured display, until that race
-  is removed; davcore-fs held at 89.0%
+  nextcloud's measured value wobbles +/-5 lines run-to-run
+  (8879-8884 of 9718 across identical replays). Root-caused
+  2026-12-24: the wobble is execution nondeterminism in the
+  RLIMIT_AS fault-injection arms (the NC_ADD NOMEM arm and
+  the PROPFIND 500 path trip only when the AS cap happens to
+  bite inside those calls; heap layout varies run to run),
+  not profile flushing - per-line diffs over six replays
+  showed exactly those arms flipping. The coverage replay
+  still moved to a %m-%p profile pattern so forked test
+  children (EMFILE cases, lock suite) flush to their own
+  files instead of racing the parent's exit flush on one
+  %m file; that removes the lost-child-counts class but
+  cannot stabilize arms whose execution is itself
+  heap-layout-dependent. Floor therefore sits at 91.3%, a
+  few lines under the worst observed replay, until the
+  fault-injection arms become deterministic (counting
+  allocator) - a floor set at the display value would fail
+  intermittently on replay variance alone. davcore-fs held at 89.0%
   after the /principals container edges (missing and
   non-directory collection-root, junk entries, delegate list
   failure) were covered in test_dav; davcore was
