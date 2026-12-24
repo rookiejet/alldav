@@ -1113,6 +1113,12 @@ def run_adapter(label, binary, port, workdir):
         # iOS media loop's early-exit keys on it
         check(prop_text(text, "has-preview") == "true",
               f"{p} nc:has-preview true for image rows")
+        # oc:fileid defined (stock parity; preview endpoint keys on
+        # it) and oc:favorite defined "0" in the 200 propstat
+        check(prop_text(text, "fileid") is not None and prop_text(text, "fileid") != "",
+              f"{p} oc:fileid defined for rows")
+        check(prop_text(text, "favorite") == "0",
+              f"{p} oc:favorite defined 0 for rows")
         # files-addressed form answers identically
         st, hd2, body = req(port, "SEARCH", f"{NC}/files/{USER}", _media_q(scope),
                             {"Content-Type": "application/xml"})

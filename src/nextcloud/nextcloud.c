@@ -431,17 +431,31 @@ static int nc_inject_props(dav_store_t *store, dav_store_t *upload_store, const 
 
     char numbuf[64];
 
-    /* oc:id - persisted per node; mint on first sight. */
+    /* oc:id - persisted per node; mint on first sight. oc:fileid
+     * carries the same minted value: stock keeps the numeric
+     * fileid and the composite id distinct, but clients treat
+     * both as opaque strings (the preview endpoint keys on
+     * fileid), and one persisted mint keeps them consistent. */
     {
         dav_prop_t *existing = nc_find_prop(all, DAV_NS_OWNCLOUD, "id");
-        if (!existing && store_path) {
-            char *id = nc_ensure_id(store, store_path);
-            if (id) {
-                NC_ADD("oc:id", DAV_NS_OWNCLOUD, "id", id);
-                free(id);
-            }
+        const char *idval = existing && existing->value ? existing->value : NULL;
+        char *minted = NULL;
+        if (!idval && store_path) {
+            minted = nc_ensure_id(store, store_path);
+            idval = minted;
         }
+        if (idval) {
+            NC_ADD("oc:id", DAV_NS_OWNCLOUD, "id", idval);
+            NC_ADD("oc:fileid", DAV_NS_OWNCLOUD, "fileid", idval);
+        }
+        free(minted);
     }
+    /* oc:favorite - defined on every row ("0" until a favorites
+     * surface lands): stock emits it in the 200 propstat, and
+     * NextcloudKit reads it from there; an empty 404 element
+     * would read as missing. The SEARCH eq-oc:favorite clause
+     * keeps working (0 compares false). */
+    NC_ADD("oc:favorite", DAV_NS_OWNCLOUD, "favorite", "0");
     /* oc:size - files: own size; collections: subtree total. */
     {
         uint64_t sz =

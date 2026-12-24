@@ -3743,8 +3743,9 @@ static void test_search(void) {
     CHECK(search_contains_href(&r, "/srch/b.png"));
     CHECK(search_contains_href(&r, "/srch/sub/d.jpg"));
     CHECK(!search_contains_href(&r, "/srch/note.txt"));
-    /* An mp4 file carries no video content type from the extension
-     * table (octet-stream) and must NOT match the media query. */
+    /* .mp4 guesses video/mp4 from the extension table and matches
+     * the video/% arm of the media query (stock parity). */
+    CHECK(search_contains_href(&r, "/srch/c.mp4"));
     dav_response_free(&r);
 
     /* LIKE interior/suffix/underscore patterns on displayname. */
@@ -6457,6 +6458,24 @@ static void test_fs_surface(void) {
         {"ct.md", "text/markdown"},
         {"ct.css", "text/css"},
         {"ct.js", "application/javascript"},
+        {"ct.mp4", "video/mp4"},
+        {"ct.m4v", "video/mp4"},
+        {"ct.mov", "video/quicktime"},
+        {"ct.webm", "video/webm"},
+        {"ct.mkv", "video/x-matroska"},
+        {"ct.avi", "video/x-msvideo"},
+        {"ct.mp3", "audio/mpeg"},
+        {"ct.wav", "audio/x-wav"},
+        {"ct.m4a", "audio/mp4"},
+        {"ct.ogg", "audio/ogg"},
+        {"ct.flac", "audio/flac"},
+        {"ct.webp", "image/webp"},
+        {"ct.bmp", "image/bmp"},
+        {"ct.tif", "image/tiff"},
+        {"ct.tiff", "image/tiff"},
+        {"ct.heic", "image/heic"},
+        {"ct.heif", "image/heif"},
+        {"ct.svg", "image/svg+xml"},
         {"ct.bin", "application/octet-stream"},
         {"ctnoext", "application/octet-stream"},
     };

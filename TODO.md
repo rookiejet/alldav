@@ -134,21 +134,26 @@ list (gate exclusions included, since they are also targets).
   grammar and response expectations: XML comments in iOS SEARCH
   bodies (`1c8e43c`), mount-relative SEARCH scope hrefs
   (`79b43c9`), and missing `nc:has-preview` in the 200 propstat
-  (`a6416dc`). Design draft: `docs/client-compat.md`. Sequencing:
-  (1) boot a pinned stock Nextcloud 33.x oracle with a
-  deterministic seed and capture discovery/capabilities plus one
-  SEARCH scenario; (2) build the normalized differential runner
-  (status/headers, parsed bodies, propstat placement, OCS key/type
-  sets, final state) with classified expected diffs --
-  `implement`, `omit-with-fallback`, `normalize`, `stock-drift`,
-  or `harness-error`; (3) generate the capabilities inventory and
-  eliminate or track every `absent-fallback-unknown` branch used
-  by pinned clients; (4) freeze sanitized real-client fixtures
+  (`a6416dc`). Design: `docs/client-compat.md`. **Prototype done
+  2026-12-23**: pinned stock 33.0.10.1 (SQLite, static PHP 8.4.23,
+  checksum-verified tarball) seeded identically to alldav;
+  `tests/interop/nextcloud_oracle.py` runs discovery +
+  capabilities and 5 SEARCH scenarios with normalized, classified
+  diffs (96 diffs, 0 unclassified). First-run fixes landed with
+  it: `oc:fileid`/`oc:favorite` now emit in the 200 propstat
+  (stock parity; fileid also unblocks thumbnails Sec. 3), and the
+  extension content-type table gained the media types (`.mp4`
+  guessed octet-stream before, so `video/%` could never match).
+  Recorded as expected diffs: stock-only capability blocks/keys
+  (the Sec. 7 inventory), stock 404/501 SEARCH route refusals
+  alldav supersets, the fake-mp4 has-preview seed artifact.
+  Remaining, in order: (3) confirm every absent capability block
+  against pinned-client captures (fallbacks currently assumed,
+  not proven); (4) freeze sanitized real-client fixtures
   (desktop sync first, then iOS files/media/manual search) with
-  replay bindings for server-generated values; only then
-  (5) promote stable scenarios into `nc-matrix`, seed the fuzz
-  corpus with permissiveness-exposing bodies, and decide the
-  gate/dependency policy for promoting
+  replay bindings; (5) promote stable scenarios into `nc-matrix`,
+  seed the fuzz corpus with permissiveness-exposing bodies, and
+  decide the gate/dependency policy for promoting
   `tests/interop/nextcloudcmd_smoke.sh` from manual smoke to a
   gate stage. Do not add a gate stage until its runner and
   expected-diff rules are stable.
@@ -622,8 +627,9 @@ list (gate exclusions included, since they are also targets).
   `GET /index.php/core/preview?fileId=...&x=...&y=...` and get
   404, so media/Files grids show placeholder tiles (no
   spinner, no data loss). Design draft in
-  `docs/thumbnails-design.md`: emit `oc:fileid` (same minted
-  value as `oc:id`), new authenticated `NC_ROUTE_PREVIEW`,
+  `docs/thumbnails-design.md`: `oc:fileid` emission **landed
+  2026-12-23** (same minted value as `oc:id`, oracle-verified
+  against stock), new authenticated `NC_ROUTE_PREVIEW`
   decode isolated in a hardened helper process
   (`alldavd-preview`: rlimits, fd hygiene, no store/config/
   network access, parent-validated output; codecs never link

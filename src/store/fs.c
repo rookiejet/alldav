@@ -291,6 +291,41 @@ static const char *content_type_for(const char *path) {
         return "text/css";
     if (!strcasecmp(ext, "js"))
         return "application/javascript";
+    /* media types: clients filter SEARCH/PROPFIND on these
+     * prefixes (image/%, video/%), so the guessed type must be
+     * right for the extensions cameras and phones produce */
+    if (!strcasecmp(ext, "webp"))
+        return "image/webp";
+    if (!strcasecmp(ext, "bmp"))
+        return "image/bmp";
+    if (!strcasecmp(ext, "tif") || !strcasecmp(ext, "tiff"))
+        return "image/tiff";
+    if (!strcasecmp(ext, "heic"))
+        return "image/heic";
+    if (!strcasecmp(ext, "heif"))
+        return "image/heif";
+    if (!strcasecmp(ext, "svg"))
+        return "image/svg+xml";
+    if (!strcasecmp(ext, "mp4") || !strcasecmp(ext, "m4v"))
+        return "video/mp4";
+    if (!strcasecmp(ext, "mov"))
+        return "video/quicktime";
+    if (!strcasecmp(ext, "webm"))
+        return "video/webm";
+    if (!strcasecmp(ext, "mkv"))
+        return "video/x-matroska";
+    if (!strcasecmp(ext, "avi"))
+        return "video/x-msvideo";
+    if (!strcasecmp(ext, "mp3"))
+        return "audio/mpeg";
+    if (!strcasecmp(ext, "wav"))
+        return "audio/x-wav";
+    if (!strcasecmp(ext, "m4a"))
+        return "audio/mp4";
+    if (!strcasecmp(ext, "ogg"))
+        return "audio/ogg";
+    if (!strcasecmp(ext, "flac"))
+        return "audio/flac";
     return "application/octet-stream";
 }
 

@@ -687,6 +687,14 @@ int main(void) {
          * element reads as false on every row */
         CHECK(contains(&resp, "has-preview>true<"));
         CHECK(!contains(&resp, "has-preview/>"));
+        /* oc:fileid (same minted value as oc:id) and oc:favorite
+         * ("0" until favorited) are defined in the 200 propstat,
+         * matching stock: preview requests key on fileid, and the
+         * favorites filter reads favorite from the first propstat */
+        CHECK(contains(&resp, ":fileid>"));
+        CHECK(!contains(&resp, ":fileid/>"));
+        CHECK(contains(&resp, ":favorite>0<"));
+        CHECK(!contains(&resp, ":favorite/>"));
         /* the scope node itself is never a row */
         CHECK(!contains(&resp, "/remote.php/dav/files/alice</D:href>"));
         dav_response_free(&resp);

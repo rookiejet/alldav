@@ -1,6 +1,9 @@
 # Client compatibility: stock oracle, captures, and capabilities contract
 
-Status: draft (2026-12-23). Not implemented. Target: replace
+Status: prototype landed 2026-12-23 (`tests/interop/nextcloud_oracle.py`
+against pinned stock 33.0.10.1, SQLite, PHP built-in server;
+see Sec. 11a for the first-run findings). Real-client captures
+and gate promotion remain open. Target: replace
 feature-by-feature discovery from production client reports with
 a repeatable compatibility pipeline.
 
@@ -446,3 +449,50 @@ Nextcloud contract gap is either covered by a replay fixture or
 listed as an intentional omission with a tested fallback, and no
 capability branch used by a pinned client remains
 `absent-fallback-unknown` without a tracked follow-up.
+
+## 11a. First-run findings (2026-12-23 prototype)
+
+Setup: stock `nextcloud-33.0.10.tar.bz2` (sha256
+`427110b9...d7cae`, verified against the upstream `.sha256`),
+static PHP 8.4.23, SQLite, `occ maintenance:install`, users
+alice/bob, alice seeded with `media/{pic.jpg, clip.mp4,
+note.txt, sub/pic2.png}` at mtime 1700000000. AllDAV side: the
+standalone adapter over an identical tree. Runner:
+`tests/interop/nextcloud_oracle.py` (discovery + 5 SEARCH
+scenarios). Final state: 96 diffs, 0 unclassified.
+
+Implemented from the diff (same tranche):
+
+- `oc:fileid` and `oc:favorite` were 404-propstat on alldav,
+  200-propstat on stock (`favorite` reads `0`). Both are now
+  injected (`fileid` = the `oc:id` mint; `favorite` = `0`
+  unless a stored dead prop says otherwise). The fileid half
+  also satisfies the emission prerequisite in
+  `docs/thumbnails-design.md` Sec. 3.
+- The extension content-type table had no video/audio types:
+  `.mp4` guessed `application/octet-stream`, so the media
+  query's `video/%` arm could never match (stock: `video/mp4`).
+  Table extended (mp4/m4v/mov/webm/mkv/avi, mp3/wav/m4a/ogg/
+  flac, webp/bmp/tif/heic/heif/svg); the pre-existing unit
+  expectation that mp4 must NOT match was flipped.
+
+Classified expected diffs (recorded in the runner's EXPECTED
+list with reasons): stock-only capability blocks (activity,
+app_api, bruteforce, circles, downloadlimit, notifications,
+password_policy, provisioning_api, recommendations,
+systemtags, theming, user_status, weather_status) and
+stock-only keys inside shared core/dav/files/files_sharing
+blocks -- the Sec. 7 inventory, all `absent-fallback` pending
+client-capture confirmation; alldav's extra `core.status`
+embedding (harmless superset); stock 404 on the arbiter
+full-mount scope and 501 on files-addressed SEARCH (alldav
+superset, both forms answered); `has-preview` on the fake-bytes
+seed clip.mp4 (stock `false` because it cannot decode the
+seed; alldav `true` by type -- narrowing is a thumbnails
+phase-4 decision); charset quoting in Content-Type
+(representation normalization).
+
+Not yet covered: real-client captures (Sec. 5), unified-search
+provider endpoints, preview/avatar request shapes, and the
+`nextcloudcmd` gate-stage decision (Sec. 10). The oracle is a
+prototype harness, not a gate stage.

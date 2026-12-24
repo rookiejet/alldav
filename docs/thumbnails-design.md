@@ -56,7 +56,8 @@ rights-checked in shared mode (Sec. 5).
 
 ## 3. fileId: emit it, resolve it
 
-`oc:fileid` is currently undefined everywhere (404 propstat);
+`oc:fileid` emission landed 2026-12-23 (oracle-verified
+against stock 33.0.10; see docs/client-compat.md Sec. 11a):
 `oc:id` is a persisted 8-digit numeric string minted by
 `nc_ensure_id` and stored as a dead prop. NK decodes
 `fileId` from `oc:fileid` as a string and echoes it back
@@ -64,10 +65,11 @@ verbatim in the preview URL, so the existing minted value can
 serve as both:
 
 - Inject `oc:fileid` with the same value as `oc:id` in
-  `nc_inject_props` (nextcloud.c). One mint, two names, no new
-  persistence. (Upstream keeps them distinct -- `id` is the
-  `oc:{instanceid}{fileid}` composite -- but no client requires
-  the composite form; NK treats both as opaque strings.)
+  `nc_inject_props` (nextcloud.c) -- **done**. One mint, two
+  names, no new persistence. (Upstream keeps them distinct --
+  `id` is the `oc:{instanceid}{fileid}` composite -- but no
+  client requires the composite form; NK treats both as opaque
+  strings, and the stock oracle's SEARCH rows carry both).
 - Resolve `fileId -> path` inside the caller's store: walk the
   tree comparing each node's persisted `oc:id` dead prop. This
   is O(tree) on a cold cache miss; memoize id->path in a small
