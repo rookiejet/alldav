@@ -28,10 +28,13 @@ jobs:
           # archives matter here, and a hard apt-get update failure
           # would otherwise abort the step before installing.
           sudo apt-get update || true
+          # libsqlite3-dev + poppler-utils: the FTS5 search index
+          # is probe-gated; without them CI compiles the stub and
+          # never exercises the real path (davsearch floor too).
           sudo apt-get install -y \
             gcc clang cmake pkg-config \
             libical-dev libldap2-dev libssl-dev zlib1g-dev libargon2-dev \
-            libneon27-dev \
+            libneon27-dev libsqlite3-dev poppler-utils \
             clang-format cppcheck clang-tidy llvm \
             python3 python3-venv
 
@@ -106,7 +109,8 @@ jobs:
             # packages), and argon2's package is libargon2.  A single
             # unmatched name makes pkg install fail atomically.
             pkg install -y git cmake ninja pkgconf gcc12 cppcheck llvm \
-              libical openldap26-client openssl libargon2 neon python3
+              libical openldap26-client openssl libargon2 neon python3 \
+              sqlite3 poppler-utils
           run: |
             # vmactions syncs the checkout into the VM; locate it
             # rather than assuming the exact synced path.
