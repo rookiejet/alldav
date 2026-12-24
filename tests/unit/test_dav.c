@@ -2548,8 +2548,14 @@ static void test_report_surface2(void) {
     CHECK(r.status == 404);
     dav_response_free(&r);
 
-    /* addressbook: members, addressbook-query filters, multiget */
-    CHECK(do_req("MKCOL", "/addr", NULL, &r) == DAV_OK);
+    /* addressbook: members, addressbook-query filters, multiget.
+       Typed MKCOL so the collection carries the VADDRESSBOOK tag
+       (the caps test below keys off it). */
+    const char *mkaddr = "<?xml version=\"1.0\"?><D:mkcol xmlns:D=\"DAV:\" "
+                         "xmlns:CR=\"urn:ietf:params:xml:ns:carddav\"><D:set><D:prop>"
+                         "<D:resourcetype><D:collection/><CR:addressbook/></D:resourcetype>"
+                         "<D:displayname>addr</D:displayname></D:prop></D:set></D:mkcol>";
+    CHECK(do_req("MKCOL", "/addr", mkaddr, &r) == DAV_OK);
     CHECK(r.status == 201);
     dav_response_free(&r);
     const char *vc1 = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:bob-1@test\r\nFN:Bobs Burgers\r\n"
@@ -2645,6 +2651,33 @@ static void test_report_surface2(void) {
     CHECK(body_contains(&r, "Bobs Burgers"));
     CHECK(body_contains(&r, "BEGIN:VCARD"));
     CHECK(body_contains(&r, "200 OK"));
+    dav_response_free(&r);
+
+    /* collection capabilities PROPFIND (DAVx5 shape): the sync
+       token is advertised as {DAV:}sync-token and
+       {calendarserver}getctag, and the size cap in both the
+       CalDAV and CardDAV namespaces */
+    const char *caps = "<?xml version=\"1.0\"?><D:propfind xmlns:D=\"DAV:\" "
+                       "xmlns:CAL=\"urn:ietf:params:xml:ns:caldav\" "
+                       "xmlns:CARD=\"urn:ietf:params:xml:ns:carddav\" "
+                       "xmlns:n0=\"http://calendarserver.org/ns/\"><D:prop>"
+                       "<D:supported-report-set /><D:sync-token />"
+                       "<n0:getctag /><CAL:max-resource-size />"
+                       "<CARD:max-resource-size />"
+                       "<CARD:supported-address-data /></D:prop></D:propfind>";
+    CHECK(do_req_h("PROPFIND", "/addr", caps, hdrs_d0, 1, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(body_contains(&r, "urn:alldav:sync:"));
+    CHECK(body_contains(&r, "10485760"));
+    CHECK(!body_contains(&r, "404"));
+    dav_response_free(&r);
+    /* on the calendar the CardDAV-only supported-address-data
+       correctly lands in the 404 propstat; everything else 200s */
+    CHECK(do_req_h("PROPFIND", "/cal", caps, hdrs_d0, 1, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(body_contains(&r, "urn:alldav:sync:"));
+    CHECK(body_contains(&r, "supported-address-data"));
+    CHECK(body_contains(&r, "404"));
     dav_response_free(&r);
 
     /* calendar-multiget with expand + limit-recurrences */

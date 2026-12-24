@@ -21,6 +21,7 @@
 #define DAV_NS "DAV:"
 #define DAV_NS_CALDAV "urn:ietf:params:xml:ns:caldav"
 #define DAV_NS_CARDDAV "urn:ietf:params:xml:ns:carddav"
+#define DAV_NS_CALSERVER "http://calendarserver.org/ns/"
 #define DAV_MAX_PROPS 512
 #define DAV_MAX_PROP_VALUE (64 * 1024)
 #define DAV_MAX_PATH 4096

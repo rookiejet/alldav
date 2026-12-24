@@ -1122,12 +1122,24 @@ static int collect_live_props(dav_store_t *store, const char *mount, const dav_m
     if ((caldav || carddav) && !files_only) {
         char buf[40];
         snprintf(buf, sizeof(buf), "%llu", (unsigned long long)DAV_CAL_MAX_RESOURCE_SIZE);
+        /* RFC 4791 defines max-resource-size in the CalDAV namespace
+           and RFC 6352 the same-named prop in CardDAV; advertise
+           both spellings so either client's capability probe hits. */
         char *v = ad_xstrdup(buf);
         if (!v || add_live_prop_ns(out, "C:max-resource-size", DAV_NS_CALDAV, "max-resource-size",
                                    v) != 0) {
             free(v);
             dav_collection_info_free(&info);
             return -1;
+        }
+        if (carddav) {
+            v = ad_xstrdup(buf);
+            if (!v || add_live_prop_ns(out, "CR:max-resource-size", DAV_NS_CARDDAV,
+                                       "max-resource-size", v) != 0) {
+                free(v);
+                dav_collection_info_free(&info);
+                return -1;
+            }
         }
         int rkind = is_principal ? 0 : is_calendar ? 1 : is_addressbook ? 2 : 3;
         if (meta->kind == DAV_RES_COLLECTION) {
@@ -1202,6 +1214,15 @@ static int collect_live_props(dav_store_t *store, const char *mount, const dav_m
         store->ops->sync_token_current) {
         char *tok = NULL;
         if (store->ops->sync_token_current(store, meta->path, &tok) == DAV_OK && tok) {
+            /* DAVx5 probes collection sync state as {DAV:}sync-token
+               and {calendarserver}getctag (RFC 6578 / CalDAV ctag);
+               our stored token serves all three names. */
+            char *tok2 = ad_xstrdup(tok);
+            char *tok3 = tok2 ? ad_xstrdup(tok) : NULL;
+            if (tok2 && add_live_prop_ns(out, "D:sync-token", DAV_NS, "sync-token", tok2) != 0)
+                free(tok2);
+            if (tok3 && add_live_prop_ns(out, "CS:getctag", DAV_NS_CALSERVER, "getctag", tok3) != 0)
+                free(tok3);
             if (add_live_prop_ns(out, "D:getctag", DAV_NS, "getctag", tok) != 0)
                 free(tok);
         }
