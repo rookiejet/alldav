@@ -97,6 +97,31 @@ EXPECTED = [
     # decision). Real mp4s make stock agree.
     ("propstat", "clip.mp4",
      "fake-mp4 seed artifact: stock has-preview=false (undecodable), alldav=true by type"),
+    # Stock falls back to the file mtime as
+    # metadata-photos-original_date_time when a photo has no
+    # EXIF (rootpic.jpg seed bytes are not a real JPEG); alldav
+    # does not parse EXIF at all, so the prop 404s there. The iOS
+    # media search tolerates both placements.
+    ("prop-placement", "metadata-photos-original_date_time",
+     "stock synthesizes original_date_time from mtime for EXIF-less photos; alldav has no EXIF reader"),
+    # --- unified search (OCS) provider inventory ---
+    # Stock ships six default providers; alldav implements files
+    # only. The other five search endpoints still answer with
+    # stock-shaped empty results (scenario usearch:known-empty).
+    ("ocs-key", "provider.systemtags", "stock-only unified-search provider (Tags); alldav keeps the empty-result shape only"),
+    ("ocs-key", "provider.circles", "stock-only unified-search provider (Teams); alldav keeps the empty-result shape only"),
+    ("ocs-key", "provider.comments", "stock-only unified-search provider (Comments); alldav keeps the empty-result shape only"),
+    ("ocs-key", "provider.settings_apps", "stock-only unified-search provider (Apps); alldav keeps the empty-result shape only"),
+    ("ocs-key", "provider.settings", "stock-only unified-search provider (Settings); alldav keeps the empty-result shape only"),
+    ("ocs-key", "xml-provider.systemtags", "stock-only unified-search provider (Tags), XML form"),
+    ("ocs-key", "xml-provider.circles", "stock-only unified-search provider (Teams), XML form"),
+    ("ocs-key", "xml-provider.comments", "stock-only unified-search provider (Comments), XML form"),
+    ("ocs-key", "xml-provider.settings_apps", "stock-only unified-search provider (Apps), XML form"),
+    ("ocs-key", "xml-provider.settings", "stock-only unified-search provider (Settings), XML form"),
+    # The files provider filter map: stock advertises the full
+    # filter set; alldav supports term only and says so.
+    ("ocs-key", "provider.files.filters.", "stock files-provider filters beyond term are not implemented; client falls back to term search"),
+    ("ocs-key", "xml-provider.files.filters.", "stock files-provider filters beyond term, XML form"),
 ]
 
 CONTRACT_HEADERS = [
@@ -361,8 +386,273 @@ def scenario_search(label, body, headers=None, path=NC):
                 record(scen, "prop-placement", f"{h} {name[1]} stock@{ca} alldav@{cb}", ca, cb)
 
 
+def _norm_usearch_entry(e, base):
+    """Normalize one unified-search entry: server ids/hosts are
+    volatile; the icon version hash is per-install."""
+    out = dict(e)
+    for k in ("thumbnailUrl", "resourceUrl"):
+        v = out.get(k)
+        if isinstance(v, str):
+            v = v.replace(base, "<base>")
+            v = re.sub(r"(fileId=|/f/)\d+", r"\1<id>", v)
+            out[k] = v
+    attrs = out.get("attributes")
+    if isinstance(attrs, dict) and "fileId" in attrs:
+        attrs = dict(attrs)
+        attrs["fileId"] = "<id>"
+        out["attributes"] = attrs
+    icon = out.get("icon")
+    if isinstance(icon, str):
+        out["icon"] = icon.split("?v=")[0]
+    return out
+
+
+def _flatten_xml_elem(el, prefix, out):
+    kids = list(el)
+    if not kids:
+        out[prefix] = (el.text or "").strip()
+        return
+    seen = {}
+    for k in kids:
+        tag = local(k.tag)
+        n = seen.get(tag, 0)
+        seen[tag] = n + 1
+        seg = tag if n == 0 else f"{tag}[{n}]"
+        _flatten_xml_elem(k, f"{prefix}.{seg}", out)
+
+
+def scenario_unified_search():
+    scen = "usearch"
+    hdrs = {"OCS-APIRequest": "true", "Accept": "application/json"}
+
+    def get(base, path, headers=None, auth=True):
+        return req(base, "GET", path, headers=headers or hdrs, auth=auth)
+
+    def doc(body):
+        try:
+            return json.loads(body)
+        except ValueError:
+            return None
+
+    def meta_of(body):
+        d = doc(body)
+        if not isinstance(d, dict):
+            return None
+        m = d.get("ocs", {}).get("meta", {})
+        return {k: m.get(k) for k in ("status", "statuscode", "message")}
+
+    # --- provider list (JSON): set-compare by id, then per-id ---
+    sa, ha, ba = get(ORACLE, "/ocs/v2.php/search/providers")
+    sb, hb, bb = get(ALLDAV, "/ocs/v2.php/search/providers")
+    compare_status(scen, sa, sb)
+    compare_headers(scen, ha, hb)
+    if meta_of(ba) != meta_of(bb):
+        record(scen, "value", "meta.providers", meta_of(ba), meta_of(bb))
+    da = (doc(ba) or {}).get("ocs", {}).get("data") or []
+    db = (doc(bb) or {}).get("ocs", {}).get("data") or []
+    pa = {p.get("id"): p for p in da if isinstance(p, dict)}
+    pb = {p.get("id"): p for p in db if isinstance(p, dict)}
+    for pid in sorted(set(pa) | set(pb)):
+        if pid not in pb:
+            record(scen, "ocs-key", f"provider.{pid}", "present", "absent")
+            continue
+        if pid not in pa:
+            record(scen, "ocs-key", f"provider.{pid}", "absent", "present")
+            continue
+        fa = flatten_ocs(pa[pid], f"provider.{pid}")
+        fb = flatten_ocs(pb[pid], f"provider.{pid}")
+        for kk in sorted(set(fa) | set(fb)):
+            if fa.get(kk) != fb.get(kk):
+                kind = "value" if kk in fa and kk in fb else "ocs-key"
+                record(scen, kind, kk, fa.get(kk), fb.get(kk))
+    # --- provider list (XML): per-id element compare ---
+    xh = {"OCS-APIRequest": "true"}
+    sa, ha, ba = get(ORACLE, "/ocs/v2.php/search/providers", headers=xh)
+    sb, hb, bb = get(ALLDAV, "/ocs/v2.php/search/providers", headers=xh)
+    compare_status(scen, sa, sb)
+    xa = xb = None
+    try:
+        xa = ET.fromstring(ba)
+        xb = ET.fromstring(bb)
+    except ET.ParseError:
+        pass
+    if xa is None or xb is None:
+        record(scen, "status", "providers XML unparseable on a side",
+               None if xa is None else "ok", None if xb is None else "ok")
+    else:
+        def by_id(root):
+            out = {}
+            data = root.find("data")
+            if data is None:
+                return out
+            for el in data:
+                id_el = el.find("id")
+                if id_el is not None and id_el.text:
+                    out[id_el.text.strip()] = el
+            return out
+        ea, eb = by_id(xa), by_id(xb)
+        for pid in sorted(set(ea) | set(eb)):
+            if pid not in eb:
+                record(scen, "ocs-key", f"xml-provider.{pid}", "present", "absent")
+                continue
+            if pid not in ea:
+                record(scen, "ocs-key", f"xml-provider.{pid}", "absent", "present")
+                continue
+            fa, fb = {}, {}
+            _flatten_xml_elem(ea[pid], f"xml-provider.{pid}", fa)
+            _flatten_xml_elem(eb[pid], f"xml-provider.{pid}", fb)
+            for kk in sorted(set(fa) | set(fb)):
+                if fa.get(kk) != fb.get(kk):
+                    kind = "value" if kk in fa and kk in fb else "ocs-key"
+                    record(scen, kind, kk, fa.get(kk), fb.get(kk))
+
+    # --- files search: entries set-compare on normalized paths ---
+    # Term chosen to hit only the seeded media tree on both sides
+    # (stock carries welcome files alldav lacks; "pic" hits none).
+    def files_search(base, qs):
+        return get(base, f"/ocs/v2.php/search/providers/files/search?{qs}")
+
+    def entries_of(body, base):
+        d = doc(body)
+        if not isinstance(d, dict):
+            return None, None
+        data = d.get("ocs", {}).get("data") or {}
+        if not isinstance(data, dict):
+            return {}, data
+        ents = data.get("entries") or []
+        return {_norm_usearch_entry(e, base).get("attributes", {}).get("path", "?"):
+                _norm_usearch_entry(e, base) for e in ents if isinstance(e, dict)}, data
+
+    def compare_entries(label, qs, auth=True):
+        s2 = f"usearch:{label}"
+        sa, ha, ba = files_search(ORACLE, qs) if auth else get(ORACLE, f"/ocs/v2.php/search/providers/files/search?{qs}", auth=False)
+        sb, hb, bb = files_search(ALLDAV, qs) if auth else get(ALLDAV, f"/ocs/v2.php/search/providers/files/search?{qs}", auth=False)
+        compare_status(s2, sa, sb)
+        if sa != sb:
+            return
+        if not auth:
+            return
+        ea, da2 = entries_of(ba, ORACLE)
+        eb, db2 = entries_of(bb, ALLDAV)
+        if ea is None or eb is None:
+            record(s2, "status", "files-search body not JSON on a side", "ok" if ea is not None else None,
+                   "ok" if eb is not None else None)
+            return
+        ca = da2.get("cursor") if isinstance(da2, dict) else None
+        cb = db2.get("cursor") if isinstance(db2, dict) else None
+        # stock cursors are positional (offset+limit); compare the
+        # echoed isPaginated/name and entry payloads, not the raw
+        # count, which depends on stock-only welcome files never
+        # matching the chosen terms (verified live).
+        for k in ("name", "isPaginated"):
+            va = da2.get(k) if isinstance(da2, dict) else None
+            vb = db2.get(k) if isinstance(db2, dict) else None
+            if va != vb:
+                record(s2, "value", f"data.{k}", va, vb)
+        if ca != cb:
+            record(s2, "value", "data.cursor", ca, cb)
+        for p in sorted(set(ea) | set(eb)):
+            if p not in ea:
+                record(s2, "href-set", f"alldav-only entry {p}", "absent", "present")
+            elif p not in eb:
+                record(s2, "href-set", f"stock-only entry {p}", "present", "absent")
+            elif ea[p] != eb[p]:
+                fa = flatten_ocs(ea[p], "entry")
+                fb = flatten_ocs(eb[p], "entry")
+                for kk in sorted(set(fa) | set(fb)):
+                    if fa.get(kk) != fb.get(kk):
+                        kind = "value" if kk in fa and kk in fb else "ocs-key"
+                        record(s2, kind, f"entry{kk[5:]}", fa.get(kk), fb.get(kk))
+
+    compare_entries("term-pic", "term=pic")
+    compare_entries("term-rootpic", "term=rootpic")
+    compare_entries("term-nomatch", "term=zzzqq")
+    compare_entries("empty-term", "")
+    compare_entries("term-pic-anon", "term=pic", auth=False)
+
+    # Paginated walk (limit=1): entry ORDER differs between the
+    # implementations (stock: internal file order; alldav:
+    # path-sorted) -- clients page by cursor and never assume an
+    # order across pages, so compare the union plus page count.
+    s2 = "usearch:paginate-walk"
+    def walk(base):
+        seen, cursor, pages = {}, 0, 0
+        while pages < 25:
+            _s, _h, body = get(base, f"/ocs/v2.php/search/providers/files/search?term=pic&limit=1&cursor={cursor}")
+            ents, data = entries_of(body, base)
+            if ents is None or not isinstance(data, dict):
+                return None, pages
+            for p, e in ents.items():
+                seen[p] = e
+            pages += 1
+            nxt = data.get("cursor")
+            if not ents or not isinstance(nxt, int) or nxt <= cursor:
+                if not ents:
+                    break
+                return None, pages
+            cursor = nxt
+        return seen, pages
+    wa, pa_ge = walk(ORACLE)
+    wb, pb_ge = walk(ALLDAV)
+    if wa is None or wb is None:
+        record(s2, "status", "paginate walk failed on a side",
+               None if wa is None else "ok", None if wb is None else "ok")
+    else:
+        for p in sorted(set(wa) | set(wb)):
+            if p not in wa:
+                record(s2, "href-set", f"alldav-only entry {p}", "absent", "present")
+            elif p not in wb:
+                record(s2, "href-set", f"stock-only entry {p}", "present", "absent")
+            elif wa[p] != wb[p]:
+                record(s2, "value", f"entry {p}", "differs", "differs")
+        if pa_ge != pb_ge:
+            record(s2, "value", "paginate page count", pa_ge, pb_ge)
+
+    # --- known stock providers: empty-result shapes ---
+    for pid, pname, pag in (("systemtags", "Tags", False), ("circles", "Teams", True),
+                            ("comments", "Comments", False), ("settings_apps", "Apps", False),
+                            ("settings", "Settings", False)):
+        s2 = f"usearch:known-{pid}"
+        path = f"/ocs/v2.php/search/providers/{pid}/search?term=x"
+        sa, ha, ba = get(ORACLE, path)
+        sb, hb, bb = get(ALLDAV, path)
+        compare_status(s2, sa, sb)
+        if sa != sb:
+            continue
+        d_a = (doc(ba) or {}).get("ocs", {}).get("data") or {}
+        d_b = (doc(bb) or {}).get("ocs", {}).get("data") or {}
+        for k in ("name", "isPaginated", "cursor"):
+            if d_a.get(k) != d_b.get(k):
+                record(s2, "value", f"data.{k}", d_a.get(k), d_b.get(k))
+        if d_a.get("entries") != d_b.get("entries"):
+            record(s2, "value", "data.entries", d_a.get("entries"), d_b.get("entries"))
+
+    # --- unknown provider: 500/996 envelope ---
+    s2 = "usearch:unknown-provider"
+    path = "/ocs/v2.php/search/providers/bogus/search?term=x"
+    sa, ha, ba = get(ORACLE, path)
+    sb, hb, bb = get(ALLDAV, path)
+    compare_status(s2, sa, sb)
+    if meta_of(ba) != meta_of(bb):
+        record(s2, "value", "meta.unknown", meta_of(ba), meta_of(bb))
+
+    # --- v1 shape (statuscode 100 + legacy fields) ---
+    s2 = "usearch:v1"
+    sa, ha, ba = get(ORACLE, "/ocs/v1.php/search/providers/files/search?term=rootpic")
+    sb, hb, bb = get(ALLDAV, "/ocs/v1.php/search/providers/files/search?term=rootpic")
+    compare_status(s2, sa, sb)
+    d_a = doc(ba) or {}
+    d_b = doc(bb) or {}
+    ma_ = d_a.get("ocs", {}).get("meta", {})
+    mb_ = d_b.get("ocs", {}).get("meta", {})
+    for k in ("status", "statuscode", "totalitems", "itemsperpage"):
+        if ma_.get(k) != mb_.get(k):
+            record(s2, "value", f"meta.{k}", ma_.get(k), mb_.get(k))
+
+
 def main():
     scenario_discovery()
+    scenario_unified_search()
     full_scope = f"{NC}/files/{USER}"
     mount_rel = f"/files/{USER}"
     scenario_search("arbiter-full-scope", media_body(full_scope))

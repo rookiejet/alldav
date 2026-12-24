@@ -551,27 +551,27 @@ list (gate exclusions included, since they are also targets).
 - **Nextcloud Tier 2** (DESIGN Sec. 10): shipped
   (`oc:favorite` + `filter-files`, bulk upload
   (`POST /remote.php/dav/bulk`, buffered bodies only), comments
-  endpoints, client discovery, trashbin, versions, public
-  links (incl. password-protected links and public
+  endpoints, client discovery, unified search (files provider,
+  filename match, cursor pagination), trashbin, versions,
+  public links (incl. password-protected links and public
   chunking/bulk uploads), and webcal subscriptions.
-- **Nextcloud unified-search providers.** The iOS global/manual
-  search fetches `GET /ocs/v2.php/search/providers` first
-  (NextcloudKit `unifiedSearchProviders`); we 404 it, and the app
-  shows a generic "The file or folder could not be found" banner
-  over otherwise-working DASL results (observed in the iOS
-  client log on redstar 2026-12-23, twice per manual search).
-  Tasks: (1) answer the providers list with the one provider we
-  can honestly back: `files` (`id`, `appId: files`, `name`,
-  `order`, `triggers: [files]`, filters builtin-term; OCS v2
-  envelope, authenticated, same gate as capabilities);
-  (2) implement `GET .../search/providers/files/search?term=&limit=&cursor=`
-  backed by a filename search over the caller's tree (substring
-  match, reuse the SEARCH walk with a `displayname like` WHERE),
-  returning unified-search entries (`{title, subline, icon,
-  link, resourceUrl...}` shape per NKSearchResult) with cursor
-  pagination. Until (2) lands, advertising the provider with an
-  empty-but-well-formed result set still removes the banner;
-  do not advertise providers we cannot answer for.
+- **Nextcloud unified-search providers: shipped (files).**
+  `GET /ocs/v{1,2}.php/search/providers` lists only the `files`
+  provider (stock lists six; the other five - systemtags,
+  circles, comments, settings_apps, settings - are intentionally
+  absent from the list, but their search endpoints answer with
+  stock-shaped empty results so a client that asks anyway gets
+  a well-formed envelope; a genuinely unknown provider id keeps
+  stock's 500/996). `GET .../providers/files/search?term=&limit=&cursor=`
+  is a filename substring search over the caller's tree (dot
+  segments and the virtual inbox/outbox pruned, path-sorted,
+  offset cursor = offset+limit, default limit 5, empty term
+  400s like stock). Remaining gaps, deliberately deferred:
+  the full stock filter map (since/until/person/sizes/mime/
+  type/path/is-favorite/title-only) beyond `term` - the files
+  provider advertises only `term`; theming icon version hashes
+  (`?v=` suffixes) are not reproduced; non-files providers stay
+  empty until their backing features exist.
 - **Full-text (content) search.** Today SEARCH matches store
   metadata and dead props only; there is no content index, so
   "find the document that mentions X" is unanswerable (filename/

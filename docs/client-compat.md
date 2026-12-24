@@ -2,8 +2,8 @@
 
 Status: prototype landed 2026-12-23 (`tests/interop/nextcloud_oracle.py`
 against pinned stock 33.0.10.1, SQLite, PHP built-in server;
-see Sec. 11a for the first-run findings). Real-client captures
-and gate promotion remain open. Target: replace
+see Sec. 11a/11b for the first-run and unified-search findings).
+Real-client captures and gate promotion remain open. Target: replace
 feature-by-feature discovery from production client reports with
 a repeatable compatibility pipeline.
 
@@ -439,10 +439,11 @@ the corresponding runner is implemented.
 5. **Promotions:** replace hand-written SEARCH bodies with captured
    ones; add discovered parser-permissiveness bodies to fuzz seeds;
    decide and implement the `nextcloudcmd` gate-stage policy.
-6. **Expand by contract area:** unified search providers,
-   previews/avatars, sharing/public-link variants, error shapes,
-   and client-version bumps enter through the same diff workflow
-   instead of production bug reports.
+6. **Expand by contract area:** previews/avatars,
+   sharing/public-link variants, error shapes, and
+   client-version bumps enter through the same diff workflow
+   instead of production bug reports. (Unified search entered
+   via Sec. 11b.)
 
 Exit criteria for the tranche: every known production-discovered
 Nextcloud contract gap is either covered by a replay fixture or
@@ -492,7 +493,51 @@ seed; alldav `true` by type -- narrowing is a thumbnails
 phase-4 decision); charset quoting in Content-Type
 (representation normalization).
 
-Not yet covered: real-client captures (Sec. 5), unified-search
-provider endpoints, preview/avatar request shapes, and the
-`nextcloudcmd` gate-stage decision (Sec. 10). The oracle is a
-prototype harness, not a gate stage.
+Not yet covered: real-client captures (Sec. 5), preview/avatar
+request shapes, and the `nextcloudcmd` gate-stage decision
+(Sec. 10). The oracle is a prototype harness, not a gate stage.
+
+## 11b. Unified-search findings (2026-12-23 second run)
+
+Scope added: provider list (JSON + XML), files search
+(entries, cursor pagination), the five known stock providers'
+empty-result shapes, unknown-provider envelope, v1 meta,
+anonymous 401. Runner state: 129 diffs, 0 unclassified.
+
+Implemented from the live stock contract:
+
+- `GET /ocs/v{1,2}.php/search/providers` is **not** behind the
+  OCS-APIRequest gate on stock (anonymous gets 401 from auth,
+  not 412) and **is** authenticated-only: alldav keeps both
+  properties (never joins the anonymous discovery bypass).
+- The list holds six stock providers by default. Alldav
+  advertises only `files` (order 5, `triggers: ["files"]`,
+  filters `{term}`). The other five search endpoints still
+  answer with stock's exact empty shape (name, isPaginated,
+  entries `[]`, cursor `null`; circles is paginated with
+  cursor 5), so a client hard-coding a provider id gets a
+  well-formed envelope instead of a 500. A genuinely unknown
+  id keeps stock's 500 with meta statuscode 996 (message
+  `Internal Server Error\n`).
+- Files search: stock orders by internal file order; alldav
+  returns path-sorted entries. The cursor echoes
+  `offset+limit` on both sides (default limit 5; limit <= 0
+  falls back to 5 on alldav, matching stock's observable
+  behavior with `limit=0`). Ordering across pages is not
+  contractual for clients, so the runner compares the walked
+  union plus page count rather than per-page sets.
+- Stock synthesizes `metadata-photos-original_date_time` from
+  file mtime when a photo has no EXIF (observed on the
+  text-bytes rootpic seed); alldav has no EXIF reader and
+  404s the prop. Classified expected; photo metadata parsing
+  belongs with the thumbnails work.
+
+Classified expected diffs (runner EXPECTED list): the five
+stock-only providers in both JSON and XML lists; the ten
+stock-only files-provider filters beyond `term` (JSON and
+XML); theming icon `?v=` hashes (per-install, stripped by
+normalization); the EXIF-less `original_date_time` placement
+above. Stock's welcome files were removed from the oracle
+seed so SEARCH row sets compare like-for-like (the runner's
+precondition); terms for unified-search scenarios were picked
+to hit only the seeded media tree on both sides.

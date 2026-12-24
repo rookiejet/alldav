@@ -4292,6 +4292,32 @@ int main(void) {
         CHECK(!dav_nextcloud_is_discovery_request("/remote.php/dav/files/alice/", &g_nc));
         CHECK(!dav_nextcloud_is_discovery_request("/", &g_nc));
         CHECK(!dav_nextcloud_is_discovery_request(NULL, &g_nc));
+        /* unified search sits beside discovery but is
+         * authenticated-only (stock 401s anonymous calls):
+         * never in the discovery bypass, pinned or not */
+        CHECK(!dav_nextcloud_is_discovery_request("/ocs/v2.php/search/providers", &g_nc));
+        CHECK(!dav_nextcloud_is_discovery_request("/ocs/v1.php/search/providers", &g_nc));
+        CHECK(!dav_nextcloud_is_discovery_request("/ocs/v2.php/search/providers/files/search",
+                                                  &g_nc));
+        CHECK(!dav_nextcloud_is_discovery_request("/ocs/v2.php/search/providers/files", &g_nc));
+        CHECK(!dav_nextcloud_is_discovery_request("/ocs/v2.php/search/providers/files/search/x",
+                                                  &g_nc));
+        CHECK(!dav_nextcloud_is_discovery_request("/ocs/v2.php/search/", &g_nc));
+        /* the query-stamping probe covers usearch + login flow */
+        CHECK(dav_nextcloud_wants_query("/ocs/v2.php/search/providers", &g_nc));
+        CHECK(dav_nextcloud_wants_query("/ocs/v1.php/search/providers/files/search", &g_nc));
+        CHECK(!dav_nextcloud_wants_query("/ocs/v2.php/search/providers/files", &g_nc));
+        CHECK(!dav_nextcloud_wants_query("/ocs/v2.php/search/providers/", &g_nc));
+        CHECK(!dav_nextcloud_wants_query("/ocs/v2.php/cloud/capabilities", &g_nc));
+        CHECK(!dav_nextcloud_wants_query("/status.php", &g_nc));
+        CHECK(!dav_nextcloud_wants_query(NULL, &g_nc));
+        CHECK(!dav_nextcloud_wants_query("/ocs/v2.php/search/providers", NULL));
+        /* mount-relative spelling (mount + endpoint) */
+        CHECK(dav_nextcloud_wants_query("/remote.php/dav/ocs/v2.php/search/providers", &g_nc));
+        CHECK(dav_nextcloud_wants_query("/remote.php/dav/ocs/v1.php/search/providers/files/search",
+                                        &g_nc));
+        CHECK(!dav_nextcloud_wants_query("/remote.php/dav/ocs/v2.php/cloud/capabilities", &g_nc));
+        CHECK(!dav_nextcloud_wants_query("/remote.php/dav/files/alice/pic.jpg", &g_nc));
         /* cloud/user is post-login identity, not anonymous
          * discovery: with no user pinned in the options it must
          * NOT take the anonymous bypass (the adapters then run
@@ -4579,6 +4605,342 @@ int main(void) {
                 CHECK(contains(&resp, "\"statuscode\":100"));
                 dav_response_free(&resp);
             }
+        }
+        /* unified search (OCS): providers list + files search.
+         * Query params arrive via the internal X-Alldav-Query
+         * header the adapters stamp (see NC_QUERY_HEADER);
+         * nc_req does not stamp it, so dispatch-level requests
+         * below set it directly. */
+        {
+            static const char *const uj[] = {"OCS-APIRequest: true", "Accept: application/json"};
+            static const char *const ux[] = {"OCS-APIRequest: true"};
+            /* providers list, JSON: exactly the files provider */
+            CHECK(nc_req("GET", "/ocs/v2.php/search/providers", NULL, uj, 2, &resp) == DAV_OK);
+            CHECK(resp.status == 200);
+            CHECK(contains(&resp, "\"statuscode\":200"));
+            CHECK(contains(&resp, "\"id\":\"files\""));
+            CHECK(contains(&resp, "\"appId\":\"files\""));
+            CHECK(contains(&resp, "\"name\":\"Files\""));
+            CHECK(contains(&resp, "\"icon\":\"/apps/files/img/app.svg\""));
+            CHECK(contains(&resp, "\"order\":5"));
+            CHECK(contains(&resp, "\"isExternalProvider\":false"));
+            CHECK(contains(&resp, "\"triggers\":[\"files\"]"));
+            CHECK(contains(&resp, "\"filters\":{\"term\":\"string\"}"));
+            CHECK(contains(&resp, "\"inAppSearch\":false"));
+            CHECK(!contains(&resp, "systemtags"));
+            dav_response_free(&resp);
+            /* v1 keeps the 100 meta code + legacy fields */
+            CHECK(nc_req("GET", "/ocs/v1.php/search/providers", NULL, uj, 2, &resp) == DAV_OK);
+            CHECK(resp.status == 200);
+            CHECK(contains(&resp, "\"statuscode\":100"));
+            CHECK(contains(&resp, "\"totalitems\":\"\""));
+            CHECK(contains(&resp, "\"itemsperpage\":\"\""));
+            dav_response_free(&resp);
+            /* XML list */
+            CHECK(nc_req("GET", "/ocs/v2.php/search/providers", NULL, ux, 1, &resp) == DAV_OK);
+            CHECK(resp.status == 200);
+            CHECK(hdr(&resp, "Content-Type") != NULL &&
+                  strstr(hdr(&resp, "Content-Type"), "application/xml") != NULL);
+            CHECK(contains(&resp, "<id>files</id>"));
+            CHECK(contains(&resp, "<order>5</order>"));
+            CHECK(contains(&resp, "<filters><term>string</term></filters>"));
+            dav_response_free(&resp);
+            /* no OCS gate header: stock does not gate this
+             * endpoint either - anonymous still 401s at the
+             * adapter, the handler answers regardless */
+            CHECK(nc_req("GET", "/ocs/v2.php/search/providers", NULL, NULL, 0, &resp) == DAV_OK);
+            CHECK(resp.status == 200);
+            dav_response_free(&resp);
+            /* POST is not a search verb */
+            CHECK(nc_req("POST", "/ocs/v2.php/search/providers", NULL, uj, 2, &resp) == DAV_OK);
+            CHECK(resp.status == 405);
+            CHECK(hdr(&resp, "Allow") != NULL && strstr(hdr(&resp, "Allow"), "GET") != NULL);
+            dav_response_free(&resp);
+            /* HEAD answered like GET */
+            CHECK(nc_req("HEAD", "/ocs/v2.php/search/providers", NULL, uj, 2, &resp) == DAV_OK);
+            CHECK(resp.status == 200);
+            dav_response_free(&resp);
+            /* trailing junk past the provider segment: no route */
+            CHECK(nc_req("GET", "/ocs/v2.php/search/providers/files", NULL, uj, 2, &resp) ==
+                  DAV_ERR_NOSUPP);
+            dav_response_free(&resp);
+            CHECK(nc_req("GET", "/ocs/v2.php/search/providers/files/search/x", NULL, uj, 2,
+                         &resp) == DAV_ERR_NOSUPP);
+            dav_response_free(&resp);
+
+            /* files search via direct dispatch with the stamped
+             * query header. Seed a root-level image and a video
+             * (the shared seed has neither); tolerant of re-runs. */
+            CHECK(nc_req("PUT", "/remote.php/dav/files/alice/rootpic.jpg", "img", NULL, 0, &resp) ==
+                  DAV_OK);
+            CHECK(resp.status == 201 || resp.status == 204);
+            dav_response_free(&resp);
+            CHECK(nc_req("PUT", "/remote.php/dav/files/alice/media/clip.mp4", "vid", NULL, 0,
+                         &resp) == DAV_OK);
+            CHECK(resp.status == 201 || resp.status == 204);
+            dav_response_free(&resp);
+            dav_request_t q;
+            /* no term -> 400 "No valid filters provided" (stock) */
+            dav_request_init(&q);
+            q.method = "GET";
+            q.path = strdup("/ocs/v2.php/search/providers/files/search");
+            CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+            CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+            dav_response_init(&resp);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &g_nc, &resp) == DAV_OK);
+            CHECK(resp.status == 400);
+            CHECK(contains(&resp, "\"statuscode\":400"));
+            CHECK(contains(&resp, "\"data\":\"No valid filters provided\""));
+            dav_response_free(&resp);
+            dav_request_free(&q);
+            /* term=pic: seeded media names hit, path-sorted */
+            dav_request_init(&q);
+            q.method = "GET";
+            q.path = strdup("/ocs/v2.php/search/providers/files/search");
+            CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+            CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+            CHECK(dav_request_set_header(&q, "X-Alldav-Query", "term=pic") == 0);
+            dav_response_init(&resp);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &g_nc, &resp) == DAV_OK);
+            CHECK(resp.status == 200);
+            CHECK(contains(&resp, "\"name\":\"Files\""));
+            CHECK(contains(&resp, "\"isPaginated\":true"));
+            CHECK(contains(&resp, "\"title\":\"pic.jpg\""));
+            CHECK(contains(&resp, "\"subline\":\"in media\""));
+            CHECK(contains(&resp, "\"path\":\"/media/pic.jpg\""));
+            CHECK(contains(&resp, "\"title\":\"pic2.png\""));
+            CHECK(contains(&resp, "\"subline\":\"in media/sub\""));
+            CHECK(contains(&resp, "\"path\":\"/media/sub/pic2.png\""));
+            CHECK(contains(&resp, "\"title\":\"rootpic.jpg\""));
+            CHECK(contains(&resp, "\"subline\":\"\""));
+            CHECK(contains(&resp, "\"path\":\"/rootpic.jpg\""));
+            CHECK(contains(&resp,
+                           "\"icon\":\"/index.php/apps/theming/img/core/filetypes/image.svg\""));
+            CHECK(contains(&resp, "\"rounded\":false"));
+            CHECK(contains(&resp, "/index.php/core/preview?x=32&y=32&fileId="));
+            CHECK(contains(&resp, "/index.php/f/"));
+            CHECK(contains(&resp, "\"cursor\":5"));
+            dav_response_free(&resp);
+            dav_request_free(&q);
+            /* limit=1 pages by cursor (offset+limit) */
+            dav_request_init(&q);
+            q.method = "GET";
+            q.path = strdup("/ocs/v2.php/search/providers/files/search");
+            CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+            CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+            CHECK(dav_request_set_header(&q, "X-Alldav-Query", "term=pic&limit=1") == 0);
+            dav_response_init(&resp);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &g_nc, &resp) == DAV_OK);
+            CHECK(resp.status == 200);
+            CHECK(contains(&resp, "\"path\":\"/media/pic.jpg\""));
+            CHECK(!contains(&resp, "pic2.png"));
+            CHECK(contains(&resp, "\"cursor\":1"));
+            dav_response_free(&resp);
+            dav_request_free(&q);
+            dav_request_init(&q);
+            q.method = "GET";
+            q.path = strdup("/ocs/v2.php/search/providers/files/search");
+            CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+            CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+            CHECK(dav_request_set_header(&q, "X-Alldav-Query", "term=pic&limit=1&cursor=1") == 0);
+            dav_response_init(&resp);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &g_nc, &resp) == DAV_OK);
+            CHECK(contains(&resp, "\"path\":\"/media/sub/pic2.png\""));
+            CHECK(!contains(&resp, "pic.jpg\""));
+            CHECK(contains(&resp, "\"cursor\":2"));
+            dav_response_free(&resp);
+            dav_request_free(&q);
+            /* limit=0 falls back to the default page size */
+            dav_request_init(&q);
+            q.method = "GET";
+            q.path = strdup("/ocs/v2.php/search/providers/files/search");
+            CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+            CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+            CHECK(dav_request_set_header(&q, "X-Alldav-Query", "term=pic&limit=0") == 0);
+            dav_response_init(&resp);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &g_nc, &resp) == DAV_OK);
+            CHECK(contains(&resp, "\"path\":\"/rootpic.jpg\""));
+            CHECK(contains(&resp, "\"cursor\":5"));
+            dav_response_free(&resp);
+            dav_request_free(&q);
+            /* no matches: empty entries, cursor still advances */
+            dav_request_init(&q);
+            q.method = "GET";
+            q.path = strdup("/ocs/v2.php/search/providers/files/search");
+            CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+            CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+            CHECK(dav_request_set_header(&q, "X-Alldav-Query", "term=zzzqq") == 0);
+            dav_response_init(&resp);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &g_nc, &resp) == DAV_OK);
+            CHECK(resp.status == 200);
+            CHECK(contains(&resp, "\"entries\":[]"));
+            CHECK(contains(&resp, "\"cursor\":5"));
+            dav_response_free(&resp);
+            dav_request_free(&q);
+            /* XML form of a files search */
+            dav_request_init(&q);
+            q.method = "GET";
+            q.path = strdup("/ocs/v2.php/search/providers/files/search");
+            CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+            CHECK(dav_request_set_header(&q, "X-Alldav-Query", "term=mp4") == 0);
+            dav_response_init(&resp);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &g_nc, &resp) == DAV_OK);
+            CHECK(resp.status == 200);
+            CHECK(contains(&resp, "<isPaginated>1</isPaginated>"));
+            CHECK(contains(&resp, "<title>clip.mp4</title>"));
+            CHECK(contains(&resp, "<path>/media/clip.mp4</path>"));
+            CHECK(contains(&resp, "filetypes/video.svg"));
+            CHECK(contains(&resp, "<rounded></rounded>"));
+            CHECK(contains(&resp, "<cursor>5</cursor>"));
+            dav_response_free(&resp);
+            dav_request_free(&q);
+            /* known stock providers: stock-shaped empty results */
+            dav_request_init(&q);
+            q.path = strdup("/ocs/v2.php/search/providers/comments/search");
+            q.method = "GET";
+            CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+            CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+            dav_response_init(&resp);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &g_nc, &resp) == DAV_OK);
+            CHECK(resp.status == 200);
+            CHECK(contains(&resp, "\"name\":\"Comments\""));
+            CHECK(contains(&resp, "\"isPaginated\":false"));
+            CHECK(contains(&resp, "\"entries\":[]"));
+            CHECK(contains(&resp, "\"cursor\":null"));
+            dav_response_free(&resp);
+            dav_request_free(&q);
+            dav_request_init(&q);
+            q.path = strdup("/ocs/v2.php/search/providers/circles/search");
+            q.method = "GET";
+            CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+            CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+            dav_response_init(&resp);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &g_nc, &resp) == DAV_OK);
+            CHECK(resp.status == 200);
+            CHECK(contains(&resp, "\"name\":\"Teams\""));
+            CHECK(contains(&resp, "\"isPaginated\":true"));
+            CHECK(contains(&resp, "\"cursor\":5"));
+            dav_response_free(&resp);
+            dav_request_free(&q);
+            /* XML empty-result shapes for known providers */
+            dav_request_init(&q);
+            q.path = strdup("/ocs/v2.php/search/providers/comments/search");
+            q.method = "GET";
+            CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+            dav_response_init(&resp);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &g_nc, &resp) == DAV_OK);
+            CHECK(resp.status == 200);
+            CHECK(contains(&resp, "<name>Comments</name>"));
+            CHECK(contains(&resp, "<isPaginated></isPaginated>"));
+            CHECK(contains(&resp, "<entries></entries>"));
+            CHECK(contains(&resp, "<cursor></cursor>"));
+            dav_response_free(&resp);
+            dav_request_free(&q);
+            dav_request_init(&q);
+            q.path = strdup("/ocs/v2.php/search/providers/circles/search");
+            q.method = "GET";
+            CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+            dav_response_init(&resp);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &g_nc, &resp) == DAV_OK);
+            CHECK(contains(&resp, "<name>Teams</name>"));
+            CHECK(contains(&resp, "<isPaginated>1</isPaginated>"));
+            CHECK(contains(&resp, "<cursor>5</cursor>"));
+            dav_response_free(&resp);
+            dav_request_free(&q);
+            /* XML empty-term envelope */
+            dav_request_init(&q);
+            q.path = strdup("/ocs/v2.php/search/providers/files/search");
+            q.method = "GET";
+            CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+            dav_response_init(&resp);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &g_nc, &resp) == DAV_OK);
+            CHECK(resp.status == 400);
+            CHECK(contains(&resp, "<statuscode>400</statuscode>"));
+            CHECK(contains(&resp, "<data>No valid filters provided</data>"));
+            dav_response_free(&resp);
+            dav_request_free(&q);
+            /* XML unknown-provider envelope */
+            dav_request_init(&q);
+            q.path = strdup("/ocs/v2.php/search/providers/bogus/search");
+            q.method = "GET";
+            CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+            dav_response_init(&resp);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &g_nc, &resp) == DAV_OK);
+            CHECK(resp.status == 500);
+            CHECK(contains(&resp, "<statuscode>996</statuscode>"));
+            CHECK(contains(&resp, "Internal Server Error"));
+            dav_response_free(&resp);
+            dav_request_free(&q);
+            /* icon selection by content type + cursor past the end */
+            CHECK(nc_req("PUT", "/remote.php/dav/files/alice/media/song.mp3", "snd", NULL, 0,
+                         &resp) == DAV_OK);
+            CHECK(resp.status == 201 || resp.status == 204);
+            dav_response_free(&resp);
+            CHECK(nc_req("PUT", "/remote.php/dav/files/alice/media/blob.xyzq", "bin", NULL, 0,
+                         &resp) == DAV_OK);
+            CHECK(resp.status == 201 || resp.status == 204);
+            dav_response_free(&resp);
+            dav_request_init(&q);
+            q.path = strdup("/ocs/v2.php/search/providers/files/search");
+            q.method = "GET";
+            CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+            CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+            CHECK(dav_request_set_header(&q, "X-Alldav-Query", "term=song") == 0);
+            dav_response_init(&resp);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &g_nc, &resp) == DAV_OK);
+            CHECK(contains(&resp, "filetypes/audio.svg"));
+            dav_response_free(&resp);
+            dav_request_free(&q);
+            dav_request_init(&q);
+            q.path = strdup("/ocs/v2.php/search/providers/files/search");
+            q.method = "GET";
+            CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+            CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+            CHECK(dav_request_set_header(&q, "X-Alldav-Query", "term=note") == 0);
+            dav_response_init(&resp);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &g_nc, &resp) == DAV_OK);
+            CHECK(contains(&resp, "\"path\":\"/media/note.txt\""));
+            CHECK(contains(&resp, "filetypes/text.svg"));
+            dav_response_free(&resp);
+            dav_request_free(&q);
+            dav_request_init(&q);
+            q.path = strdup("/ocs/v2.php/search/providers/files/search");
+            q.method = "GET";
+            CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+            CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+            CHECK(dav_request_set_header(&q, "X-Alldav-Query", "term=blob") == 0);
+            dav_response_init(&resp);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &g_nc, &resp) == DAV_OK);
+            CHECK(contains(&resp, "filetypes/application.svg"));
+            dav_response_free(&resp);
+            dav_request_free(&q);
+            dav_request_init(&q);
+            q.path = strdup("/ocs/v2.php/search/providers/files/search");
+            q.method = "GET";
+            CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+            CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+            CHECK(dav_request_set_header(&q, "X-Alldav-Query", "term=pic&cursor=99&limit=5000") ==
+                  0);
+            dav_response_init(&resp);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &g_nc, &resp) == DAV_OK);
+            CHECK(resp.status == 200);
+            CHECK(contains(&resp, "\"entries\":[]"));
+            CHECK(contains(&resp, "\"cursor\":1099"));
+            dav_response_free(&resp);
+            dav_request_free(&q);
+            /* unknown provider: stock 500/996 envelope */
+            dav_request_init(&q);
+            q.path = strdup("/ocs/v2.php/search/providers/bogus/search");
+            q.method = "GET";
+            CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+            CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+            dav_response_init(&resp);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &g_nc, &resp) == DAV_OK);
+            CHECK(resp.status == 500);
+            CHECK(contains(&resp, "\"statuscode\":996"));
+            CHECK(contains(&resp, "Internal Server Error"));
+            dav_response_free(&resp);
+            dav_request_free(&q);
         }
         /* format selection arms: query string fallback (the unit
          * harness passes the full target), non-json Accept falls

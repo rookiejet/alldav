@@ -49,6 +49,10 @@ desktop/Android clients use:
      range + orderby + limit) with oc:/nc: props in the 200
      propstat, nc:upload_time rendering, header pagination
      true->false, empty-result 207, cross-user scope refused.
+     Unified search (OCS): providers list (files only), files
+     filename search with cursor pagination, empty-term 400,
+     known-provider empty shapes, unknown-provider 500/996,
+     anonymous 401.
  14. Per-user files mode (the production default): a second
      adapter run per binary with per_user_files on, two basic-auth
      users, asserting delegate isolation over HTTP, strict
@@ -1152,6 +1156,111 @@ def run_adapter(label, binary, port, workdir):
         st, hd2, body = req(port, "SEARCH", NC, bob, {"Content-Type": "application/xml"})
         check(st in (400, 404) and b"pic.jpg" not in body,
               f"{p} cross-user scope refused without rows (got {st})")
+
+        # --- unified search (OCS): providers list + files search ---
+        uj = {"OCS-APIRequest": "true", "Accept": "application/json"}
+        st, hd2, body = req(port, "GET", "/ocs/v2.php/search/providers", headers=uj)
+        check(st == 200, f"{p} usearch providers -> 200 (got {st})")
+        try:
+            prov = json.loads(body)["ocs"]["data"]
+        except Exception:
+            prov = []
+        check(len(prov) == 1 and prov[0].get("id") == "files",
+              f"{p} usearch lists exactly the files provider (got {prov!r})")
+        check(prov and prov[0].get("filters") == {"term": "string"},
+              f"{p} usearch files provider advertises term filter")
+        check(prov and prov[0].get("triggers") == ["files"],
+              f"{p} usearch files provider triggers")
+        # The matrix adapters run with no credential check
+        # configured, so an anonymous call reaches the handler
+        # (the auth-gated 401 is covered by the oracle run and
+        # the is_discovery_request unit checks: unified search
+        # never joins the anonymous discovery bypass).
+        def _anon(port_, path):
+            import urllib.request as _u
+            import urllib.error as _e
+            r = _u.Request(f"http://127.0.0.1:{port_}{path}", method="GET")
+            try:
+                with _u.urlopen(r, timeout=10) as resp:
+                    return resp.status, resp.read()
+            except _e.HTTPError as e:
+                return e.code, e.read()
+        _st, _body = _anon(port, "/ocs/v2.php/search/providers")
+        check(_st == 200 and b"<id>files</id>" in _body,
+              f"{p} usearch providers answered without OCS gate header (no-auth matrix, XML form)")
+        # files search: filename substring over the seeded tree
+        st, hd2, body = req(port, "GET",
+                            "/ocs/v2.php/search/providers/files/search?term=pic",
+                            headers=uj)
+        check(st == 200, f"{p} usearch files search -> 200 (got {st})")
+        text = body.decode("utf-8", "replace")
+        check('"path":"/media/pic.jpg"' in text, f"{p} usearch entry media/pic.jpg")
+        check('"path":"/media/sub/pic2.png"' in text, f"{p} usearch entry nested pic2.png")
+        check('"subline":"in media"' in text, f"{p} usearch subline names the folder")
+        check('"subline":"in media/sub"' in text, f"{p} usearch nested subline")
+        check('"icon":"/index.php/apps/theming/img/core/filetypes/image.svg"' in text,
+              f"{p} usearch image icon")
+        check('"rounded":false' in text, f"{p} usearch rounded false")
+        check("/index.php/core/preview?x=32&y=32&fileId=" in text,
+              f"{p} usearch thumbnailUrl shape")
+        check("/index.php/f/" in text, f"{p} usearch resourceUrl shape")
+        try:
+            data = json.loads(body)["ocs"]["data"]
+        except Exception:
+            data = {}
+        check(data.get("isPaginated") is True, f"{p} usearch isPaginated true")
+        # pagination: limit=1 + cursor walks the pic hits
+        def _page(qs):
+            _st, _hd, _body = req(port, "GET",
+                                  f"/ocs/v2.php/search/providers/files/search?{qs}",
+                                  headers=uj)
+            try:
+                return json.loads(_body)["ocs"]["data"]
+            except Exception:
+                return {}
+        d1 = _page("term=pic&limit=1")
+        check(len(d1.get("entries") or []) == 1 and d1.get("cursor") == 1,
+              f"{p} usearch page 1 of walk (got {d1.get('cursor')!r})")
+        d2 = _page("term=pic&limit=1&cursor=1")
+        check(len(d2.get("entries") or []) == 1 and d2.get("cursor") == 2,
+              f"{p} usearch page 2 of walk (got {d2.get('cursor')!r})")
+        paths = {(d1.get("entries") or [{}])[0].get("attributes", {}).get("path"),
+                 (d2.get("entries") or [{}])[0].get("attributes", {}).get("path")}
+        check(paths == {"/media/pic.jpg", "/media/sub/pic2.png"},
+              f"{p} usearch walk visits path-sorted entries (got {paths!r})")
+        # XML form mirrors the JSON contract
+        st, hd2, body = req(port, "GET",
+                            "/ocs/v2.php/search/providers/files/search?term=pic",
+                            headers={"OCS-APIRequest": "true"})
+        text = body.decode("utf-8", "replace")
+        check(st == 200 and "<isPaginated>1</isPaginated>" in text,
+              f"{p} usearch XML isPaginated (got {st})")
+        check("<path>/media/pic.jpg</path>" in text, f"{p} usearch XML entry path")
+        check("<rounded></rounded>" in text, f"{p} usearch XML rounded empty element")
+        # no term -> 400 envelope (stock parity)
+        st, hd2, body = req(port, "GET",
+                            "/ocs/v2.php/search/providers/files/search", headers=uj)
+        check(st == 400 and b"No valid filters provided" in body,
+              f"{p} usearch empty term -> 400 (got {st})")
+        # known stock providers answer stock-shaped empty results
+        st, hd2, body = req(port, "GET",
+                            "/ocs/v2.php/search/providers/comments/search?term=x",
+                            headers=uj)
+        text = body.decode("utf-8", "replace")
+        check(st == 200 and '"name":"Comments"' in text and '"cursor":null' in text,
+              f"{p} usearch comments provider empty shape (got {st})")
+        st, hd2, body = req(port, "GET",
+                            "/ocs/v2.php/search/providers/circles/search?term=x",
+                            headers=uj)
+        text = body.decode("utf-8", "replace")
+        check(st == 200 and '"name":"Teams"' in text and '"cursor":5' in text,
+              f"{p} usearch circles provider empty shape (got {st})")
+        # unknown provider -> stock 500/996 envelope
+        st, hd2, body = req(port, "GET",
+                            "/ocs/v2.php/search/providers/bogus/search?term=x",
+                            headers=uj)
+        check(st == 500 and b'"statuscode":996' in body,
+              f"{p} usearch unknown provider -> 500/996 (got {st})")
 
     finally:
         proc.terminate()

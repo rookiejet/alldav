@@ -2394,11 +2394,11 @@ static int dav_on_req(h2o_handler_t *self, h2o_req_t *req) {
         dreq_public_path = strdup(norm);
     /* The query string is stripped above (the path form drops
      * "?..." entirely); the login-flow poll carries its token
-     * there on the iOS client, so stamp it as an internal
-     * header for the library (see NC_QUERY_HEADER). */
+     * there on the iOS client, and unified search carries its
+     * term there too, so stamp it as an internal header for
+     * the library (see NC_QUERY_HEADER). */
     if (g_h2o->nextcloud_enabled && req->query_at != SIZE_MAX && req->path.base &&
-        req->query_at + 1 <= req->path.len &&
-        dav_nextcloud_is_login_flow_request(norm, &g_h2o->nc_options)) {
+        req->query_at + 1 <= req->path.len && dav_nextcloud_wants_query(norm, &g_h2o->nc_options)) {
         char *q = h2o_strdup(&req->pool, req->path.base + req->query_at + 1,
                              req->path.len - req->query_at - 1)
                       .base;

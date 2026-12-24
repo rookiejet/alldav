@@ -1078,7 +1078,14 @@ typedef enum {
      * the body. Method-aware: only SEARCH routes here, so every
      * other method on the bare arbiter keeps its historic
      * behaviour. Never part of the anonymous discovery surface. */
-    NC_ROUTE_SEARCH
+    NC_ROUTE_SEARCH,
+    /* Unified search (OCS): GET /ocs/v{1,2}.php/search/providers
+     * (provider list) and .../providers/{id}/search (results).
+     * Authenticated only - stock answers 401 to anonymous calls,
+     * so these never join the anonymous discovery bypass even
+     * though they match beside the discovery endpoints. */
+    NC_ROUTE_USEARCH_LIST,
+    NC_ROUTE_USEARCH_SEARCH
 } nc_route_t;
 
 typedef struct {
@@ -1099,6 +1106,7 @@ typedef struct {
     char pub_token[129];             /* public route: grant token segment */
     char pub_upload_id[128];         /* pub-uploads route: session id segment */
     char share_id[65];               /* shares route: link id segment ("" on the collection) */
+    char usearch_provider[128];      /* unified-search route: provider id segment */
     char login_token[129];           /* login-flow route: login-token segment ("" on init/poll) */
     bool ocs_v2;                     /* OCS routes: true for /ocs/v2.php spellings */
 } nc_route_info_t;
@@ -1208,6 +1216,47 @@ static nc_route_t nc_discovery_match(const char *root, const char *path, nc_rout
                 ri->route = NC_ROUTE_DISC_USER;
                 ri->ocs_v2 = v2;
                 return NC_ROUTE_DISC_USER;
+            }
+        }
+    }
+    /* Unified search (OCS): /ocs/v{1,2}.php/search/providers
+     * (list) and .../providers/{id}/search (results). Matched
+     * here because they live beside the discovery endpoints at
+     * the root, but they are NOT anonymous discovery - the
+     * caller check in dav_nextcloud_is_discovery_request keeps
+     * them authenticated (stock answers 401 anonymously). The
+     * exact-match table above cannot express the {id} segment,
+     * hence the prefix parse. */
+    {
+        static const char s1[] = "/ocs/v1.php/search/providers";
+        static const char s2[] = "/ocs/v2.php/search/providers";
+        const char *spfx = NULL;
+        bool v2 = false;
+        if (strncmp(rest, s2, sizeof(s2) - 1) == 0) {
+            spfx = s2;
+            v2 = true;
+        } else if (strncmp(rest, s1, sizeof(s1) - 1) == 0) {
+            spfx = s1;
+        }
+        if (spfx) {
+            const char *tail = rest + (sizeof(s2) - 1);
+            if (tail[0] == '\0') {
+                snprintf(ri->mount, sizeof(ri->mount), "%s", path);
+                ri->route = NC_ROUTE_USEARCH_LIST;
+                ri->ocs_v2 = v2;
+                return NC_ROUTE_USEARCH_LIST;
+            }
+            if (tail[0] == '/') {
+                char pid[128];
+                nc_first_segment(tail + 1, pid, sizeof(pid));
+                const char *after = tail + 1 + strlen(pid);
+                if (pid[0] && strcmp(after, "/search") == 0) {
+                    snprintf(ri->mount, sizeof(ri->mount), "%s", path);
+                    snprintf(ri->usearch_provider, sizeof(ri->usearch_provider), "%s", pid);
+                    ri->route = NC_ROUTE_USEARCH_SEARCH;
+                    ri->ocs_v2 = v2;
+                    return NC_ROUTE_USEARCH_SEARCH;
+                }
             }
         }
     }
@@ -4448,6 +4497,12 @@ bool dav_nextcloud_is_discovery_request(const char *path, const dav_nextcloud_op
      * server". A pinned options user keeps the anonymous shape
      * for single-user deployments. */
     if (route == NC_ROUTE_DISC_USER && !(options && options->user && options->user[0]))
+        return false;
+    /* Unified search is authenticated-only (stock 401s anonymous
+     * calls): never part of the anonymous discovery bypass, even
+     * for pinned single-user deployments - the handler answers
+     * from the caller's own store, which needs an identity. */
+    if (route == NC_ROUTE_USEARCH_LIST || route == NC_ROUTE_USEARCH_SEARCH)
         return false;
     return true;
 }
@@ -7879,6 +7934,35 @@ bool dav_nextcloud_is_login_flow_request(const char *path, const dav_nextcloud_o
     return false;
 }
 
+/* Query-stamping probe for the adapters (see the header
+ * declaration): login-flow endpoints plus unified search. */
+bool dav_nextcloud_wants_query(const char *path, const dav_nextcloud_options_t *options) {
+    if (!path || !options)
+        return false;
+    if (dav_nextcloud_is_login_flow_request(path, options))
+        return true;
+    char rootbuf[DAV_MAX_PATH];
+    const char *root = nc_discovery_root(options, rootbuf, sizeof(rootbuf));
+    nc_route_info_t ri;
+    memset(&ri, 0, sizeof(ri));
+    nc_route_t r = nc_discovery_match(root, path, &ri);
+    if (r == NC_ROUTE_USEARCH_LIST || r == NC_ROUTE_USEARCH_SEARCH)
+        return true;
+    const char *mount = options->mount && options->mount[0] ? options->mount : "/remote.php/dav";
+    size_t ml = strlen(mount);
+    while (ml > 0 && mount[ml - 1] == '/')
+        ml--;
+    if (ml > 0 && strncmp(path, mount, ml) == 0 && (path[ml] == '/' || path[ml] == '\0')) {
+        const char *rest = path + ml;
+        if (rest[0] == '\0')
+            rest = "/";
+        memset(&ri, 0, sizeof(ri));
+        r = nc_discovery_match(root, rest, &ri);
+        return r == NC_ROUTE_USEARCH_LIST || r == NC_ROUTE_USEARCH_SEARCH;
+    }
+    return false;
+}
+
 /* OCS meta + data envelope (success). json selects the shape;
  * the caller appends the data document and closes with
  * nc_ocs_close. */
@@ -8303,6 +8387,427 @@ bool dav_nextcloud_is_alias_request(const dav_nextcloud_options_t *options,
     return nc_route_r(options, req, req->path, &ri) == NC_ROUTE_ALIAS;
 }
 
+/* ------------------------------------------------------------------ */
+/* unified search (OCS): providers list + files search                 */
+/* ------------------------------------------------------------------ */
+
+/* Case-insensitive substring test (strcasestr is not declared
+ * under the strict feature macros on every libc). */
+static bool nc_name_contains_ci(const char *haystack, const char *needle) {
+    size_t nl = strlen(needle);
+    if (nl == 0)
+        return true;
+    for (const char *p = haystack; *p; p++) {
+        size_t i = 0;
+        while (i < nl && p[i] && tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i]))
+            i++;
+        if (i == nl)
+            return true;
+    }
+    return false;
+}
+
+typedef struct {
+    char *path; /* store path ("/media/pic.jpg") */
+    char *content_type;
+    bool is_collection;
+} nc_usearch_hit_t;
+
+typedef struct {
+    dav_store_t *store;
+    const char *term;
+    nc_usearch_hit_t *hits;
+    size_t nhits;
+    size_t cap;
+    bool oom;
+} nc_usearch_walk_t;
+
+/* Recursive filename walk for unified search. Pruning mirrors the
+ * SEARCH walk: managed dot segments never surface, and the
+ * virtual inbox/outbox collections at the store root are hidden. */
+static void nc_usearch_walk(nc_usearch_walk_t *w, const char *dir, bool at_root) {
+    if (w->oom)
+        return;
+    dav_meta_t *kids = NULL;
+    size_t nk = 0;
+    if (w->store->ops->list(w->store, dir, &kids, &nk) != DAV_OK)
+        return;
+    for (size_t i = 0; i < nk && !w->oom; i++) {
+        dav_meta_t *m = &kids[i];
+        if (!m->path || m->path[0] != '/')
+            continue;
+        bool dotseg = false;
+        for (const char *p = m->path; *p; p++)
+            if (*p == '/' && p[1] == '.') {
+                dotseg = true;
+                break;
+            }
+        if (dotseg)
+            continue;
+        if (at_root) {
+            const char *seg = m->path + 1;
+            size_t sl = strcspn(seg, "/");
+            if ((sl == 5 && memcmp(seg, "inbox", 5) == 0) ||
+                (sl == 6 && memcmp(seg, "outbox", 6) == 0))
+                continue;
+        }
+        if (m->kind == DAV_RES_COLLECTION)
+            nc_usearch_walk(w, m->path, false);
+        if (w->oom)
+            break;
+        const char *base = strrchr(m->path, '/');
+        base = base ? base + 1 : m->path;
+        if (!nc_name_contains_ci(base, w->term))
+            continue;
+        if (w->nhits >= 100000)
+            continue; /* REPORT_MAX_LIMIT parity bound */
+        if (w->nhits == w->cap) {
+            size_t nc2 = w->cap ? w->cap * 2 : 64;
+            nc_usearch_hit_t *na = realloc(w->hits, nc2 * sizeof(*na));
+            if (!na) {
+                w->oom = true;
+                break;
+            }
+            w->hits = na;
+            w->cap = nc2;
+        }
+        nc_usearch_hit_t *h = &w->hits[w->nhits];
+        h->path = ad_xstrdup(m->path);
+        h->content_type = ad_xstrdup(m->content_type ? m->content_type : "");
+        h->is_collection = m->kind == DAV_RES_COLLECTION;
+        if (!h->path || !h->content_type) {
+            free(h->path);
+            free(h->content_type);
+            w->oom = true;
+            break;
+        }
+        w->nhits++;
+    }
+    for (size_t i = 0; i < nk; i++)
+        dav_meta_free(&kids[i]);
+    free(kids);
+}
+
+static int nc_usearch_hit_cmp(const void *a, const void *b) {
+    return strcmp(((const nc_usearch_hit_t *)a)->path, ((const nc_usearch_hit_t *)b)->path);
+}
+
+/* OCS meta open for unified search: statuscode 200 (v2) or 100
+ * (v1, with the legacy totalitems/itemsperpage fields stock
+ * emits). */
+static void nc_usearch_meta_open(ad_buf_t *b, bool json, const nc_route_info_t *ri) {
+    char code[32];
+    snprintf(code, sizeof(code), "%d", nc_ocs_ok_code(ri));
+    if (json) {
+        (void)ad_buf_append_str(b, "{\"ocs\":{\"meta\":{\"status\":\"ok\",\"statuscode\":");
+        (void)ad_buf_append_str(b, code);
+        (void)ad_buf_append_str(b, ",\"message\":\"OK\"");
+        if (!ri->ocs_v2)
+            (void)ad_buf_append_str(b, ",\"totalitems\":\"\",\"itemsperpage\":\"\"");
+        (void)ad_buf_append_str(b, "},\"data\":");
+    } else {
+        (void)ad_buf_append_str(b, "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+                                   "<ocs><meta><status>ok</status><statuscode>");
+        (void)ad_buf_append_str(b, code);
+        (void)ad_buf_append_str(b, "</statuscode><message>OK</message>");
+        if (!ri->ocs_v2)
+            (void)ad_buf_append_str(b, "<totalitems></totalitems><itemsperpage></itemsperpage>");
+        (void)ad_buf_append_str(b, "</meta><data>");
+    }
+}
+
+/* Icon path for a unified-search entry, by content type (stock
+ * serves theming filetype icons; the version hash stock appends
+ * differs per install and is not reproduced). */
+static const char *nc_usearch_icon(const char *ct) {
+    if (strncmp(ct, "image/", 6) == 0)
+        return "/index.php/apps/theming/img/core/filetypes/image.svg";
+    if (strncmp(ct, "audio/", 6) == 0)
+        return "/index.php/apps/theming/img/core/filetypes/audio.svg";
+    if (strncmp(ct, "video/", 6) == 0)
+        return "/index.php/apps/theming/img/core/filetypes/video.svg";
+    if (strncmp(ct, "text/", 5) == 0)
+        return "/index.php/apps/theming/img/core/filetypes/text.svg";
+    return "/index.php/apps/theming/img/core/filetypes/application.svg";
+}
+
+static dav_err_t nc_handle_unified_search(dav_store_t *store,
+                                          const dav_nextcloud_options_t *options,
+                                          const dav_request_t *req, nc_route_info_t *ri,
+                                          dav_response_t *resp) {
+    const char *method = req->method ? req->method : "";
+    if (strcmp(method, "GET") != 0 && strcmp(method, "HEAD") != 0) {
+        resp->status = 405;
+        dav_response_set_header(resp, "Allow", "GET, HEAD");
+        return DAV_OK;
+    }
+    bool json = nc_request_wants_json(req);
+    ad_buf_t *b = &resp->body;
+
+    if (ri->route == NC_ROUTE_USEARCH_LIST) {
+        resp->status = 200;
+        dav_response_set_header(resp, "Content-Type",
+                                json ? "application/json; charset=utf-8"
+                                     : "application/xml; charset=utf-8");
+        nc_usearch_meta_open(b, json, ri);
+        if (json) {
+            (void)ad_buf_append_str(b,
+                                    "[{\"id\":\"files\",\"appId\":\"files\",\"name\":\"Files\","
+                                    "\"icon\":\"/apps/files/img/app.svg\",\"order\":5,"
+                                    "\"isExternalProvider\":false,\"triggers\":[\"files\"],"
+                                    "\"filters\":{\"term\":\"string\"},\"inAppSearch\":false}]}}");
+        } else {
+            (void)ad_buf_append_str(b,
+                                    "<element><id>files</id><appId>files</appId><name>Files</name>"
+                                    "<icon>/apps/files/img/app.svg</icon><order>5</order>"
+                                    "<isExternalProvider></isExternalProvider>"
+                                    "<triggers><element>files</element></triggers>"
+                                    "<filters><term>string</term></filters>"
+                                    "<inAppSearch></inAppSearch></element></data></ocs>");
+        }
+        return DAV_OK;
+    }
+
+    /* NC_ROUTE_USEARCH_SEARCH */
+    if (strcmp(ri->usearch_provider, "files") != 0) {
+        /* Stock ships five more default providers. None of them
+         * has data on an alldav store, so answer with the exact
+         * empty-result shape stock returns for each (circles is
+         * paginated with a numeric cursor; the rest are not).
+         * A genuinely unknown id keeps the 500/996 envelope
+         * below. */
+        static const struct {
+            const char *id;
+            const char *name;
+            bool paginated;
+        } known[] = {{"systemtags", "Tags", false},
+                     {"circles", "Teams", true},
+                     {"comments", "Comments", false},
+                     {"settings_apps", "Apps", false},
+                     {"settings", "Settings", false}};
+        const char *pname = NULL;
+        bool pag = false;
+        for (size_t i = 0; i < sizeof(known) / sizeof(known[0]); i++) {
+            if (strcmp(ri->usearch_provider, known[i].id) == 0) {
+                pname = known[i].name;
+                pag = known[i].paginated;
+                break;
+            }
+        }
+        if (pname) {
+            resp->status = 200;
+            dav_response_set_header(resp, "Content-Type",
+                                    json ? "application/json; charset=utf-8"
+                                         : "application/xml; charset=utf-8");
+            nc_usearch_meta_open(b, json, ri);
+            if (json) {
+                (void)ad_buf_append_str(b, "{\"name\":\"");
+                (void)nc_json_escape(b, pname);
+                if (pag)
+                    (void)ad_buf_append_str(
+                        b, "\",\"isPaginated\":true,\"entries\":[],\"cursor\":5}}}");
+                else
+                    (void)ad_buf_append_str(
+                        b, "\",\"isPaginated\":false,\"entries\":[],\"cursor\":null}}}");
+            } else {
+                (void)ad_buf_append_str(b, "<name>");
+                (void)nc_xml_text_append(b, pname);
+                (void)ad_buf_append_str(
+                    b,
+                    pag ? "</name><isPaginated>1</isPaginated><entries></entries><cursor>5</cursor>"
+                        : "</name><isPaginated></isPaginated><entries></entries><cursor></cursor>");
+                (void)ad_buf_append_str(b, "</data></ocs>");
+            }
+            return DAV_OK;
+        }
+        /* unknown provider: stock 500/996 envelope */
+        /* stock answers unknown providers with a 500/996 envelope */
+        resp->status = 500;
+        dav_response_set_header(resp, "Content-Type",
+                                json ? "application/json; charset=utf-8"
+                                     : "application/xml; charset=utf-8");
+        if (json) {
+            (void)ad_buf_append_str(b,
+                                    "{\"ocs\":{\"meta\":{\"status\":\"failure\","
+                                    "\"statuscode\":996,\"message\":\"Internal Server Error\\n\"},"
+                                    "\"data\":[]}}");
+        } else {
+            (void)ad_buf_append_str(
+                b, "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+                   "<ocs><meta><status>failure</status><statuscode>996</statuscode>"
+                   "<message>Internal Server Error\n</message></meta><data></data></ocs>");
+        }
+        return DAV_OK;
+    }
+
+    nc_form_field_t *fields = NULL;
+    size_t nfields = 0;
+    const char *qs = dav_request_header(req, NC_QUERY_HEADER);
+    if (qs && qs[0])
+        (void)nc_form_parse(qs, strlen(qs), &fields, &nfields);
+    const char *term = nc_form_get(fields, nfields, "term");
+    if (!term || !term[0]) {
+        resp->status = 400;
+        dav_response_set_header(resp, "Content-Type",
+                                json ? "application/json; charset=utf-8"
+                                     : "application/xml; charset=utf-8");
+        if (json) {
+            (void)ad_buf_append_str(b, "{\"ocs\":{\"meta\":{\"status\":\"failure\","
+                                       "\"statuscode\":400,\"message\":\"\"},"
+                                       "\"data\":\"No valid filters provided\"}}");
+        } else {
+            (void)ad_buf_append_str(
+                b, "<?xml version=\"1.0\" encoding=\"utf-8\"?>"
+                   "<ocs><meta><status>failure</status><statuscode>400</statuscode>"
+                   "<message></message></meta><data>No valid filters provided</data></ocs>");
+        }
+        nc_form_free(fields, nfields);
+        return DAV_OK;
+    }
+    long limit = 5, cursor = 0;
+    const char *lim_s = nc_form_get(fields, nfields, "limit");
+    const char *cur_s = nc_form_get(fields, nfields, "cursor");
+    if (lim_s && lim_s[0]) {
+        char *e = NULL;
+        long v = strtol(lim_s, &e, 10);
+        if (e && e != lim_s && v > 0) {
+            limit = v;
+            if (limit > 1000)
+                limit = 1000;
+        }
+    }
+    if (cur_s && cur_s[0]) {
+        char *e = NULL;
+        long v = strtol(cur_s, &e, 10);
+        if (e && e != cur_s && v >= 0)
+            cursor = v;
+    }
+
+    nc_usearch_walk_t w;
+    memset(&w, 0, sizeof(w));
+    w.store = store;
+    w.term = term;
+    nc_usearch_walk(&w, "/", true);
+    if (w.oom) {
+        for (size_t i = 0; i < w.nhits; i++) {
+            free(w.hits[i].path);
+            free(w.hits[i].content_type);
+        }
+        free(w.hits);
+        nc_form_free(fields, nfields);
+        resp->status = 500;
+        ad_buf_clear(b);
+        return DAV_OK;
+    }
+    if (w.nhits > 1)
+        qsort(w.hits, w.nhits, sizeof(*w.hits), nc_usearch_hit_cmp);
+
+    long start = cursor;
+    if (start > (long)w.nhits)
+        start = (long)w.nhits;
+    long end = start + limit;
+    if (end > (long)w.nhits)
+        end = (long)w.nhits;
+    long next_cursor = cursor + limit;
+
+    char base[DAV_MAX_PATH + 512];
+    nc_login_base_url(req, options, base, sizeof(base));
+    size_t bl = strlen(base);
+    if (bl > 1 && base[bl - 1] == '/')
+        base[bl - 1] = '\0';
+
+    resp->status = 200;
+    dav_response_set_header(resp, "Content-Type",
+                            json ? "application/json; charset=utf-8"
+                                 : "application/xml; charset=utf-8");
+    nc_usearch_meta_open(b, json, ri);
+    if (json) {
+        (void)ad_buf_append_str(b, "{\"name\":\"Files\",\"isPaginated\":true,\"entries\":[");
+    } else {
+        (void)ad_buf_append_str(b, "<name>Files</name><isPaginated>1</isPaginated><entries>");
+    }
+    bool first = true;
+    for (long i = start; i < end; i++) {
+        nc_usearch_hit_t *h = &w.hits[i];
+        const char *slash = strrchr(h->path, '/');
+        const char *name = slash ? slash + 1 : h->path;
+        char parent[DAV_MAX_PATH];
+        if (slash && slash != h->path)
+            snprintf(parent, sizeof(parent), "in %.*s", (int)(slash - h->path - 1), h->path + 1);
+        else
+            parent[0] = '\0';
+        char *fid = nc_ensure_id(store, h->path);
+        const char *icon = h->is_collection
+                               ? "/index.php/apps/theming/img/core/filetypes/folder.svg"
+                               : nc_usearch_icon(h->content_type);
+        if (json) {
+            if (!first)
+                (void)ad_buf_append_str(b, ",");
+            first = false;
+            (void)ad_buf_append_str(b, "{\"thumbnailUrl\":\"");
+            (void)nc_json_escape(b, base);
+            (void)ad_buf_append_str(b, "/index.php/core/preview?x=32&y=32&fileId=");
+            (void)nc_json_escape(b, fid ? fid : "");
+            (void)ad_buf_append_str(b, "\",\"title\":\"");
+            (void)nc_json_escape(b, name);
+            (void)ad_buf_append_str(b, "\",\"subline\":\"");
+            (void)nc_json_escape(b, parent);
+            (void)ad_buf_append_str(b, "\",\"resourceUrl\":\"");
+            (void)nc_json_escape(b, base);
+            (void)ad_buf_append_str(b, "/index.php/f/");
+            (void)nc_json_escape(b, fid ? fid : "");
+            (void)ad_buf_append_str(b, "\",\"icon\":\"");
+            (void)nc_json_escape(b, icon);
+            (void)ad_buf_append_str(b, "\",\"rounded\":false,\"attributes\":{\"fileId\":\"");
+            (void)nc_json_escape(b, fid ? fid : "");
+            (void)ad_buf_append_str(b, "\",\"path\":\"");
+            (void)nc_json_escape(b, h->path);
+            (void)ad_buf_append_str(b, "\"}}");
+        } else {
+            (void)ad_buf_append_str(b, "<element><thumbnailUrl>");
+            (void)nc_xml_text_append(b, base);
+            (void)ad_buf_append_str(b, "/index.php/core/preview?x=32&amp;y=32&amp;fileId=");
+            (void)nc_xml_text_append(b, fid ? fid : "");
+            (void)ad_buf_append_str(b, "</thumbnailUrl><title>");
+            (void)nc_xml_text_append(b, name);
+            (void)ad_buf_append_str(b, "</title><subline>");
+            (void)nc_xml_text_append(b, parent);
+            (void)ad_buf_append_str(b, "</subline><resourceUrl>");
+            (void)nc_xml_text_append(b, base);
+            (void)ad_buf_append_str(b, "/index.php/f/");
+            (void)nc_xml_text_append(b, fid ? fid : "");
+            (void)ad_buf_append_str(b, "</resourceUrl><icon>");
+            (void)nc_xml_text_append(b, icon);
+            (void)ad_buf_append_str(b, "</icon><rounded></rounded><attributes><fileId>");
+            (void)nc_xml_text_append(b, fid ? fid : "");
+            (void)ad_buf_append_str(b, "</fileId><path>");
+            (void)nc_xml_text_append(b, h->path);
+            (void)ad_buf_append_str(b, "</path></attributes></element>");
+        }
+        free(fid);
+    }
+    {
+        char num[32];
+        snprintf(num, sizeof(num), "%ld", next_cursor);
+        if (json) {
+            (void)ad_buf_append_str(b, "],\"cursor\":");
+            (void)ad_buf_append_str(b, num);
+            (void)ad_buf_append_str(b, "}}}");
+        } else {
+            (void)ad_buf_append_str(b, "</entries><cursor>");
+            (void)ad_buf_append_str(b, num);
+            (void)ad_buf_append_str(b, "</cursor></data></ocs>");
+        }
+    }
+    for (size_t i = 0; i < w.nhits; i++) {
+        free(w.hits[i].path);
+        free(w.hits[i].content_type);
+    }
+    free(w.hits);
+    nc_form_free(fields, nfields);
+    return DAV_OK;
+}
+
 dav_err_t dav_nextcloud_dispatch(dav_store_t *store, const dav_request_t *req,
                                  const dav_nextcloud_options_t *options, dav_response_t *resp) {
     if (!store || !req || !req->method || !req->path || !resp)
@@ -8312,6 +8817,9 @@ dav_err_t dav_nextcloud_dispatch(dav_store_t *store, const dav_request_t *req,
         return DAV_ERR_NOSUPP;
 
     const char *method = req->method;
+    if (ri.route == NC_ROUTE_USEARCH_LIST || ri.route == NC_ROUTE_USEARCH_SEARCH) {
+        return nc_handle_unified_search(store, options, req, &ri, resp);
+    }
     if (ri.route == NC_ROUTE_DISC_WELLKNOWN || ri.route == NC_ROUTE_DISC_STATUS ||
         ri.route == NC_ROUTE_DISC_CAPS || ri.route == NC_ROUTE_DISC_USER) {
         return nc_handle_discovery(req, &ri, options, resp);

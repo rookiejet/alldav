@@ -522,8 +522,7 @@ static int handle_conn(int fd) {
             store_path = norm[ml] ? norm + ml : "/";
         req.path = strdup(store_path);
 #ifdef ALLDAV_HAVE_LIBCRYPTO
-        if (g_nextcloud && rawquery[0] &&
-            dav_nextcloud_is_login_flow_request(store_path, &g_nc_options))
+        if (g_nextcloud && rawquery[0] && dav_nextcloud_wants_query(store_path, &g_nc_options))
             dav_request_set_header(&req, "X-Alldav-Query", rawquery);
 #endif
 
