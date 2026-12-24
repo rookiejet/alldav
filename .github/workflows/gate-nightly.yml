@@ -27,6 +27,7 @@ jobs:
             gcc clang cmake pkg-config \
             libical-dev libldap2-dev libssl-dev zlib1g-dev libargon2-dev \
             libneon27-dev libsqlite3-dev poppler-utils \
+            libjpeg-dev libpng-dev libwebp-dev libheif-dev \
             clang-format cppcheck clang-tidy llvm \
             python3 python3-venv
 
