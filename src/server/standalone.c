@@ -358,6 +358,24 @@ static bool standalone_is_principal_path(const char *store_path) {
     return p[0] != '\0' && p[0] != '/';
 }
 
+/* CalDAV/CardDAV discovery at the mount root (mirror of the h2o
+ * adapter): a Depth:0 PROPFIND on "/" and the
+ * /.well-known/caldav|carddav collections belong to the
+ * combined tier in per-user mode. Depth:1 "/" stays a files
+ * listing on the delegate. */
+static bool standalone_is_discovery_request(const dav_request_t *req) {
+    if (!req->method || !req->path)
+        return false;
+    if (strcmp(req->path, "/") == 0) {
+        if (strcmp(req->method, "PROPFIND") != 0)
+            return false;
+        const char *dh = dav_request_header(req, "Depth");
+        return dh && strcmp(dh, "0") == 0;
+    }
+    return strcmp(req->path, "/.well-known/caldav") == 0 ||
+           strcmp(req->path, "/.well-known/carddav") == 0;
+}
+
 static dav_store_t *standalone_store_for_owner(void *ud, const char *owner) {
     (void)ud;
     if (!g_fs_multi || !owner || !owner[0])
@@ -785,7 +803,8 @@ static int handle_conn(int fd) {
              * on the shared/combined store). An unusable principal
              * name fails closed with 403. */
             bool per_user_denied = false;
-            if (g_fs_multi && auth_user[0] && !standalone_is_principal_path(req.path)) {
+            if (g_fs_multi && auth_user[0] && !standalone_is_principal_path(req.path) &&
+                !standalone_is_discovery_request(&req)) {
 #ifdef ALLDAV_HAVE_LIBCRYPTO
                 bool is_alias = g_nextcloud && dav_nextcloud_is_alias_request(&g_nc_options, &req);
 #else

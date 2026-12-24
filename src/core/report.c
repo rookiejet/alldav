@@ -416,7 +416,6 @@ static dav_err_t report_multiget(dav_store_t *store, const dav_request_t *req, d
 static dav_err_t report_principal_search(dav_store_t *store, const dav_request_t *req,
                                          dav_response_t *resp, const char *mount,
                                          const ad_xml_node_t *root) {
-    (void)req;
     if (!((store->caps & DAV_CAP_CALDAV) || (store->caps & DAV_CAP_CARDDAV))) {
         resp->status = 501;
         return DAV_OK;
@@ -514,8 +513,10 @@ static dav_err_t report_principal_search(dav_store_t *store, const dav_request_t
         const char *attrs[] = {"xmlns:D", "DAV:", NULL};
         (void)ad_xmlw_element_open(&w, "D:multistatus", attrs);
     }
+    dav_set_req_principal(req->principal);
     if (dav_collect_props(store, mount, &pm, &all) == 0)
         (void)dav_write_prop_response(&w, mount, &pm, &all, propn, false);
+    dav_set_req_principal(NULL);
     (void)davw_close(&w, "D:multistatus");
     if (ad_xmlw_done(&w) != 0) {
         resp->status = 500;

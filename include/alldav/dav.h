@@ -170,11 +170,26 @@ typedef struct {
      * a single-principal CalDAV store. NULL op = multi-owner /
      * shared store (first-segment quota roots). */
     bool (*single_owner)(dav_store_t *s);
+    /* True when the store is a plain files tree for one owner
+     * (per-user fs delegate): the core must not synthesize
+     * CalDAV principal/home-set props at its root, and CalDAV
+     * discovery props are suppressed. The owner's calendars
+     * live on the routing store's principal namespace instead.
+     * NULL op = CalDAV-capable principal-capable store. */
+    bool (*files_only)(dav_store_t *s);
     /* True when path is a principal root collection (the core
      * synthesizes current-user-principal/home-sets there). NULL
      * op = classic single-principal shape: only "/" qualifies.
      * Routing stores (combined) implement it per delegate. */
     bool (*is_principal_root)(dav_store_t *s, const char *path);
+    /* Routing stores (combined): the public principal path for
+     * uid on this store ("/{prefix}/{uid}" in the canonical
+     * namespace, or the bare "/{uid}" shape), malloc'd, or NULL
+     * when the store has no principal namespace or the uid has no
+     * provisioned principal. Used to synthesize discovery props
+     * (current-user-principal, home-sets) at the routing root
+     * for the authenticated principal. NULL op = no namespace. */
+    char *(*principal_path_for)(dav_store_t *s, const char *uid);
     /* Resolve a calendar-user address (mailto:{uid}@localhost) to
      * the sibling store serving that principal on the same
      * backend root, for local cross-principal scheduling delivery
@@ -290,7 +305,8 @@ dav_store_t *dav_store_open_combined(const char *fs_root, const char *vdir_root,
  * 255-char segment bound; there is no uid->dirname mapping.
  * Delegates are single-owner stores (single_owner op; quota
  * roots at the delegate root) with virtual scheduling
- * collections, and stay owner-less for scheduling synthesis.
+ * collections, files-only for CalDAV discovery (files_only op),
+ * and stay owner-less for scheduling synthesis.
  * This is a registry, not a dispatchable store: dav_dispatch
  * must be given a delegate from dav_fs_multi_for_user, never
  * the registry object itself. */

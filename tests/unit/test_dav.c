@@ -518,6 +518,121 @@ static void test_combined_store(void) {
         CHECK(cs->ops->sync_since(cs, "/hello.txt", NULL, 4, &ch2) != DAV_OK);
         dav_sync_changes_free(&ch2);
     }
+    /* routing-root discovery: a Depth:0 PROPFIND on "/" with the
+     * authenticated principal set synthesizes discovery props
+     * into the principal namespace (current-user-principal,
+     * principal-URL, calendar/addressbook home-sets all point at
+     * /principals/alice/), while a Depth:1 listing of "/" stays
+     * a plain files listing (no typed calendar props on file
+     * folders - the DAVx5 failure this guards against) */
+    {
+        dav_request_t req;
+        dav_response_t resp;
+        const char *disc_body =
+            "<?xml version='1.0' encoding='UTF-8' ?><propfind xmlns=\"DAV:\" "
+            "xmlns:CAL=\"urn:ietf:params:xml:ns:caldav\" "
+            "xmlns:CARD=\"urn:ietf:params:xml:ns:carddav\"><prop><displayname />"
+            "<current-user-principal /><CAL:calendar-home-set /></prop></propfind>";
+        dav_request_init(&req);
+        req.method = "PROPFIND";
+        req.path = strdup("/");
+        req.principal = strdup("alice");
+        req.body = disc_body;
+        req.body_len = strlen(disc_body);
+        req.has_body = true;
+        CHECK(dav_request_set_header(&req, "Depth", "0") == 0);
+        dav_response_init(&resp);
+        CHECK(dav_dispatch(cs, &req, "", &resp) == DAV_OK);
+        CHECK(resp.status == 207);
+        CHECK(body_contains(&resp, "current-user-principal"));
+        CHECK(body_contains(&resp, "/principals/alice/"));
+        CHECK(body_contains(&resp, "calendar-home-set"));
+        dav_response_free(&resp);
+        dav_request_free(&req);
+        /* Depth:1 on the same store+principal: self row still
+         * synthesizes, children are plain files rows */
+        {
+            const char *hdrs[] = {"Depth: 1"};
+            dav_request_init(&req);
+            req.method = "PROPFIND";
+            req.path = strdup("/");
+            req.principal = strdup("alice");
+            for (size_t i = 0; i < 1; i++) {
+                const char *colon = strchr(hdrs[i], ':');
+                char *name = strndup(hdrs[i], (size_t)(colon - hdrs[i]));
+                const char *v = colon + 1;
+                while (*v == ' ')
+                    v++;
+                CHECK(name && dav_request_set_header(&req, name, v) == 0);
+                free(name);
+            }
+            dav_response_init(&resp);
+            CHECK(dav_dispatch(cs, &req, "", &resp) == DAV_OK);
+            CHECK(resp.status == 207);
+            CHECK(body_contains(&resp, "/hello.txt"));
+            CHECK(body_contains(&resp, "current-user-principal"));
+            /* file rows carry no typed-calendar resourcetype
+             * (the self row and the virtual /inbox//outbox rows
+             * legitimately do; scope the check to the file row) */
+            {
+                const char *row = resp.body.data ? strstr(resp.body.data, "/hello.txt") : NULL;
+                CHECK(row != NULL);
+                const char *end = strstr(row, "</D:response>");
+                CHECK(end != NULL);
+                CHECK(strstr(row, "<C:calendar") >= end || strstr(row, "<C:calendar") == NULL);
+            }
+            dav_response_free(&resp);
+            dav_request_free(&req);
+        }
+        /* no principal stamped: classic root behaviour (home = "/") */
+        {
+            dav_request_init(&req);
+            req.method = "PROPFIND";
+            req.path = strdup("/");
+            req.body = disc_body;
+            req.body_len = strlen(disc_body);
+            req.has_body = true;
+            CHECK(dav_request_set_header(&req, "Depth", "0") == 0);
+            dav_response_init(&resp);
+            CHECK(dav_dispatch(cs, &req, "", &resp) == DAV_OK);
+            CHECK(resp.status == 207);
+            CHECK(body_contains(&resp, "<D:href>/</D:href>"));
+            CHECK(!body_contains(&resp, "/principals/alice/"));
+            dav_response_free(&resp);
+            dav_request_free(&req);
+        }
+        /* unprovisioned principal: no namespace home exists, so
+         * the root keeps the classic "/" synthesis */
+        {
+            dav_request_init(&req);
+            req.method = "PROPFIND";
+            req.path = strdup("/");
+            req.principal = strdup("nobody");
+            req.body = disc_body;
+            req.body_len = strlen(disc_body);
+            req.has_body = true;
+            CHECK(dav_request_set_header(&req, "Depth", "0") == 0);
+            dav_response_init(&resp);
+            CHECK(dav_dispatch(cs, &req, "", &resp) == DAV_OK);
+            CHECK(resp.status == 207);
+            CHECK(body_contains(&resp, "<D:href>/</D:href>"));
+            dav_response_free(&resp);
+            dav_request_free(&req);
+        }
+        /* store op: canonical namespace path, bare mode, negatives */
+        {
+            char *pp = NULL;
+            CHECK(cs->ops->principal_path_for != NULL);
+            pp = cs->ops->principal_path_for(cs, "alice");
+            CHECK(pp && strcmp(pp, "/principals/alice") == 0);
+            free(pp);
+            CHECK(cs->ops->principal_path_for(cs, "nobody") == NULL);
+            CHECK(cs->ops->principal_path_for(cs, "") == NULL);
+            CHECK(cs->ops->principal_path_for(cs, "a/b") == NULL);
+            CHECK(cs->ops->principal_path_for(cs, NULL) == NULL);
+            CHECK(cs->ops->principal_path_for(NULL, "alice") == NULL);
+        }
+    }
     /* dispatch sees principal synthesis on the vdir delegate at
      * the canonical path (the bare /alice now serves fs data) */
     dav_store_t *save = g_store;
@@ -625,6 +740,12 @@ static void test_combined_store(void) {
             }
             free(kids);
             CHECK(saw_bare && !saw_canonical);
+        }
+        /* bare mode: the namespace path is the bare /{uid} shape */
+        {
+            char *pp = bs->ops->principal_path_for(bs, "alice");
+            CHECK(pp && strcmp(pp, "/alice") == 0);
+            free(pp);
         }
         dav_store_close(bs);
     }
@@ -5022,6 +5143,68 @@ static void test_fs_multi(void) {
     CHECK(bob->ops->single_owner && bob->ops->single_owner(bob));
     CHECK(alice->ops->owner_id == NULL);
     CHECK(alice->ops->sibling_for_address == NULL);
+    /* files-only delegates: the root carries no CalDAV principal
+     * synthesis (the DAVx5 failure shape: a files tree posing as
+     * a calendar home whose Depth:1 children are file folders) */
+    CHECK(alice->ops->files_only && alice->ops->files_only(alice));
+    CHECK(alice->ops->principal_path_for == NULL);
+    {
+        dav_request_t req;
+        dav_response_t resp;
+        const char *disc_body =
+            "<?xml version='1.0' encoding='UTF-8' ?><propfind xmlns=\"DAV:\" "
+            "xmlns:CAL=\"urn:ietf:params:xml:ns:caldav\"><prop><current-user-principal />"
+            "<CAL:calendar-home-set /><displayname /></prop></propfind>";
+        dav_request_init(&req);
+        req.method = "PROPFIND";
+        req.path = strdup("/");
+        req.principal = strdup("alice");
+        req.body = disc_body;
+        req.body_len = strlen(disc_body);
+        req.has_body = true;
+        CHECK(dav_request_set_header(&req, "Depth", "0") == 0);
+        dav_response_init(&resp);
+        CHECK(dav_dispatch(alice, &req, "", &resp) == DAV_OK);
+        CHECK(resp.status == 207);
+        /* requested discovery props come back in the 404 propstat
+         * (empty elements): no principal href value is synthesized
+         * (the response target href "/" itself always appears) */
+        CHECK(!body_contains(&resp, "current-user-principal><D:href>"));
+        CHECK(!body_contains(&resp, "calendar-home-set><D:href>"));
+        CHECK(!body_contains(&resp, "supported-calendar-component-set"));
+        dav_response_free(&resp);
+        dav_request_free(&req);
+        /* Depth:1 files listing carries no typed calendar props
+         * (seed one file first; the write below is the quota arm) */
+        {
+            char pbuf[1024];
+            snprintf(pbuf, sizeof(pbuf), "%s/alice/seed.txt", parent);
+            FILE *sf = fopen(pbuf, "w");
+            CHECK(sf != NULL);
+            CHECK(fputs("seed", sf) >= 0);
+            fclose(sf);
+        }
+        dav_request_init(&req);
+        req.method = "PROPFIND";
+        req.path = strdup("/");
+        req.principal = strdup("alice");
+        CHECK(dav_request_set_header(&req, "Depth", "1") == 0);
+        dav_response_init(&resp);
+        CHECK(dav_dispatch(alice, &req, "", &resp) == DAV_OK);
+        CHECK(resp.status == 207);
+        CHECK(body_contains(&resp, "seed.txt"));
+        CHECK(!body_contains(&resp, "<C:calendar"));
+        CHECK(!body_contains(&resp, "max-resource-size"));
+        dav_response_free(&resp);
+        dav_request_free(&req);
+        /* remove the seed so the quota arm below sees the
+         * original 10 used bytes */
+        {
+            char pbuf[1024];
+            snprintf(pbuf, sizeof(pbuf), "%s/alice/seed.txt", parent);
+            CHECK(unlink(pbuf) == 0);
+        }
+    }
     /* shared fs store is not single-owner */
     CHECK(g_store->ops->single_owner == NULL || !g_store->ops->single_owner(g_store));
     /* write through alice's delegate: lands under alice/, bob

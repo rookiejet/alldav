@@ -15,6 +15,16 @@
 #include <time.h>
 #include <unistd.h>
 
+/* Authenticated principal of the request currently being
+ * collected (set by the PROPFIND/REPORT handlers from
+ * req->principal before any dav_collect_props_memo call, cleared
+ * on handler exit paths that return early via the fail label).
+ * The collection helpers are per-request single-threaded, so a
+ * thread-local slot is safe. Used only to synthesize routing-root
+ * discovery props (current-user-principal/home-sets pointing at
+ * the principal namespace) on combined stores. */
+static _Thread_local const char *dav_req_principal;
+
 /* ---------------- utilities ---------------- */
 
 static bool addr_is_local(const char *addr, const char *local_addr) {
@@ -906,9 +916,17 @@ static int collect_live_props(dav_store_t *store, const char *mount, const dav_m
                               dav_prop_list_t *out, dav_quota_memo_t *qmemo) {
     const bool caldav = (store->caps & DAV_CAP_CALDAV) != 0;
     const bool carddav = (store->caps & DAV_CAP_CARDDAV) != 0;
+    const bool files_only = store->ops->files_only && store->ops->files_only(store);
+    /* Routing-root discovery: a combined store's "/" is the files
+     * root, not a principal; when the request is authenticated as
+     * a provisioned principal, synthesize discovery props that
+     * point at that principal's namespace home (the vdir tier).
+     * The files delegate serving "/" in per-user mode is
+     * files-only instead (see below), so its root never poses as
+     * a calendar home for a files listing. */
     const bool is_principal =
         caldav && meta->kind == DAV_RES_COLLECTION &&
-        (strcmp(meta->path, "/") == 0 ||
+        ((strcmp(meta->path, "/") == 0 && !files_only) ||
          (store->ops->is_principal_root && store->ops->is_principal_root(store, meta->path)));
     /* backend collection info (tag + flat props), when available */
     dav_collection_info_t info;
@@ -1079,8 +1097,11 @@ static int collect_live_props(dav_store_t *store, const char *mount, const dav_m
         }
     }
     /* remaining backend collection props (calendar-timezone etc.),
-       skipping the displayname handled above */
-    if (have_info) {
+       skipping the displayname handled above. Files-only stores
+       (per-user files delegates) contribute no CalDAV/CardDAV
+       collection props: their tree is plain files, and typed
+       calendar props on folders would mislead discovery. */
+    if (have_info && !files_only) {
         for (size_t i = 0; i < info.props.nprops; i++) {
             dav_prop_t *pi = &info.props.props[i];
             if (strcmp(pi->local, "displayname") == 0 && strcmp(pi->ns_uri, DAV_NS) == 0)
@@ -1098,7 +1119,7 @@ static int collect_live_props(dav_store_t *store, const char *mount, const dav_m
             }
         }
     }
-    if (caldav || carddav) {
+    if ((caldav || carddav) && !files_only) {
         char buf[40];
         snprintf(buf, sizeof(buf), "%llu", (unsigned long long)DAV_CAL_MAX_RESOURCE_SIZE);
         char *v = ad_xstrdup(buf);
@@ -1188,8 +1209,17 @@ static int collect_live_props(dav_store_t *store, const char *mount, const dav_m
     if (is_principal) {
         /* Home is the principal's own path ("/" in the classic
          * single-principal shape; the delegate root's public
-         * path through a routing store). */
-        char *home = dav_href_for(mount, meta->path, true);
+         * path through a routing store). At a routing store's
+         * root, the authenticated principal's namespace path
+         * wins when provisioned: the root itself is the files
+         * tree, and clients must be sent to the vdir home. */
+        char *synth = NULL;
+        if (strcmp(meta->path, "/") == 0 && dav_req_principal && dav_req_principal[0] &&
+            store->ops->principal_path_for &&
+            !(store->ops->is_principal_root && store->ops->is_principal_root(store, meta->path)))
+            synth = store->ops->principal_path_for(store, dav_req_principal);
+        char *home = dav_href_for(mount, synth ? synth : meta->path, true);
+        free(synth);
         if (home) {
             char *v = href_wrap(home);
             if (v &&
@@ -1380,6 +1410,12 @@ int dav_collect_props_memo(dav_store_t *store, const char *mount, const dav_meta
                            dav_prop_list_t *out, dav_quota_memo_t *memo) {
     return collect_props_impl(store, mount, meta, out, memo);
 }
+
+/* Set (or clear, principal NULL) the authenticated principal used
+ * for routing-root discovery synthesis by the collect helpers.
+ * Handlers that know the request principal set it before
+ * collecting; every other caller leaves it NULL. */
+void dav_set_req_principal(const char *principal) { dav_req_principal = principal; }
 
 /* ---------------- XML response helpers ---------------- */
 
@@ -3432,6 +3468,9 @@ static dav_err_t handle_propfind(dav_store_t *store, const dav_request_t *req, c
         const char *attrs[] = {"xmlns:D", "DAV:", NULL};
         (void)ad_xmlw_element_open(&w, "D:multistatus", attrs);
     }
+    /* Self props may synthesize routing-root discovery props for
+     * the authenticated principal (see collect_live_props). */
+    dav_req_principal = req->principal;
     /* self */
     {
         dav_prop_list_t all;
@@ -3441,6 +3480,7 @@ static dav_err_t handle_propfind(dav_store_t *store, const dav_request_t *req, c
                                     propname_only && !allprop) != 0) {
             dav_props_free(&all);
             dav_meta_free(&meta);
+            dav_req_principal = NULL;
             if (has_tree)
                 ad_xml_free(&tree);
             resp->status = 500;
@@ -3449,6 +3489,18 @@ static dav_err_t handle_propfind(dav_store_t *store, const dav_request_t *req, c
         }
         dav_props_free(&all);
     }
+    /* Depth-1 children are listed against the files tree, not the
+     * calendar home: when the self response synthesized a
+     * namespace home (routing store root, authenticated
+     * principal provisioned), a Depth:1 request is a files
+     * listing and must carry plain DAV props for the children -
+     * typed calendar props on file folders would make CalDAV
+     * clients enumerate the files tree as calendars. The
+     * collection-info lookup in collect_live_props gates per
+     * child, so suppress CalDAV synthesis for children here by
+     * clearing the request principal (the self row above already
+     * captured it). */
+    dav_req_principal = NULL;
     if (depth == 1 && meta.kind == DAV_RES_COLLECTION) {
         dav_meta_t *kids = NULL;
         size_t nk = 0;

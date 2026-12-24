@@ -95,6 +95,17 @@ list (gate exclusions included, since they are also targets).
   collided with same-named user folders). The names are reserved
   at the fs root; the collections themselves refuse
   write/move/copy, members flow freely.
+- **Per-user CalDAV discovery (DAVx5).** Fixed 2026-12-24: in
+  per-user + combined mode the files delegate at `/` advertised
+  itself as the calendar home-set, so DAVx5 enumerated the files
+  tree (plain folders, no `<C:calendar/>`) and discovered zero
+  calendars/addressbooks. Per-user delegates are now files-only
+  for discovery (no principal/home-set synthesis, no typed
+  calendar props), adapters route Depth:0 `PROPFIND /` discovery
+  to the combined tier, and the combined root synthesizes
+  `current-user-principal`/home-sets into the caller's vdir
+  namespace (`/principals/{uid}/`) when the principal is
+  provisioned. Depth:1 `/` stays a files listing.
 - ~~**Per-user document root.**~~ **done 2026-12-22**:
   `[storage] per_user_files` (default yes; `no` = shared-root
   opt-out) and `[storage] files_root` serve plain files from

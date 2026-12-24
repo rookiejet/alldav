@@ -53,6 +53,9 @@ typedef struct {
      * op only; uid stays NULL so core owner_id synthesis,
      * displaynames and scheduling delivery are untouched. */
     bool single_owner;
+    /* Per-user fs delegate: plain files tree for CalDAV
+     * discovery purposes (no principal synthesis at "/"). */
+    bool files_only;
     char *uid; /* vdir only */
     ad_vdir_t *vdir;
     /* vdir only: backend root (parent of collection-root/) for
@@ -2369,6 +2372,11 @@ static bool fs_single_owner(dav_store_t *s) {
     return im && im->single_owner;
 }
 
+static bool fs_files_only(dav_store_t *s) {
+    fs_impl_t *im = s ? (fs_impl_t *)s->impl : NULL;
+    return im && im->files_only;
+}
+
 static const dav_store_ops_t fs_ops = {
     .stat = fs_stat,
     .list = fs_list,
@@ -2385,6 +2393,7 @@ static const dav_store_ops_t fs_ops = {
     .collection_info = fs_collection_info,
     .mkcol_ex = fs_mkcol_ex,
     .single_owner = fs_single_owner,
+    .files_only = fs_files_only,
     .close = fs_close,
 };
 
@@ -3900,6 +3909,28 @@ static bool comb_is_principal_root(dav_store_t *s, const char *path) {
     return r;
 }
 
+/* Public principal path for uid in the canonical namespace, or
+ * NULL when uid is not a valid segment or has no provisioned
+ * vdir principal. Existence is checked on disk (no delegate is
+ * opened here, so a stray authenticated name cannot provision a
+ * phantom principal through discovery). */
+static char *comb_principal_path_for(dav_store_t *s, const char *uid) {
+    comb_impl_t *im = s ? (comb_impl_t *)s->impl : NULL;
+    if (!im || !uid || !uid[0] || strlen(uid) >= 256 || !ad_segment_valid(uid, strlen(uid)))
+        return NULL;
+    if (!comb_principal_exists(im, uid))
+        return NULL;
+    char buf[1400];
+    int wn;
+    if (im->principal_prefix_len > 0)
+        wn = snprintf(buf, sizeof(buf), "%s/%s", im->principal_prefix, uid);
+    else
+        wn = snprintf(buf, sizeof(buf), "/%s", uid);
+    if (wn < 0 || (size_t)wn >= sizeof(buf))
+        return NULL;
+    return ad_xstrdup(buf);
+}
+
 static dav_store_t *comb_sibling_for_address(dav_store_t *s, const char *cu_address) {
     comb_impl_t *im = (comb_impl_t *)s->impl;
     char uid[256];
@@ -3963,6 +3994,7 @@ static const dav_store_ops_t comb_ops = {
     .mkcol_ex = comb_mkcol_ex,
     .owner_id = comb_owner_id,
     .is_principal_root = comb_is_principal_root,
+    .principal_path_for = comb_principal_path_for,
     .sibling_for_address = comb_sibling_for_address,
     .close = comb_close,
 };
@@ -4210,6 +4242,7 @@ dav_store_t *dav_fs_multi_for_user(dav_fs_multi_t *m, const char *uid, dav_err_t
     fs_impl_t *im = (fs_impl_t *)ps->impl;
     if (im) {
         im->single_owner = true;
+        im->files_only = true;
         /* Virtual scheduling per user (see dav_store_set_sched_virtual):
          * /inbox and /outbox resolve under this tree's
          * .alldav.d/scheduling, never as user folders. */

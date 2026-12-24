@@ -35,6 +35,10 @@ typedef struct {
 
 int dav_collect_props(dav_store_t *store, const char *mount, const dav_meta_t *meta,
                       dav_prop_list_t *out);
+/* Routing-root discovery synthesis context (dav.c): set the
+ * authenticated principal before collecting principal/discovery
+ * props, clear (NULL) afterwards. */
+void dav_set_req_principal(const char *principal);
 int dav_collect_props_memo(dav_store_t *store, const char *mount, const dav_meta_t *meta,
                            dav_prop_list_t *out, dav_quota_memo_t *memo);
 int dav_write_prop_response(ad_xmlw_t *w, const char *mount, const dav_meta_t *meta,

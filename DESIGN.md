@@ -150,7 +150,14 @@ router.
 Radicale-compatible deployments can mount the context at `/` by
 configuration. Discovery (RFC 6764/5397): well-known → `PROPFIND
 current-user-principal` → principal `PROPFIND calendar-home-set` /
-`addressbook-home-set` → `PROPFIND Depth:1` on the home set.
+`addressbook-home-set` → `PROPFIND Depth:1` on the home set. In
+per-user + combined mode the mount root `/` is the files root,
+not a principal: a Depth:0 `PROPFIND /` carrying the authenticated
+principal synthesizes discovery props pointing at the caller's
+vdir namespace home (`{prefix}/{uid}/`), Depth:1 `/` stays a plain
+files listing, and per-user files delegates advertise no CalDAV
+discovery props at all (files-only stores), so CalDAV clients
+enumerate the vdir home rather than the files tree.
 
 Per-user document roots (`[storage] per_user_files`, default
 yes; `no` = shared root): plain-files requests dispatch to a
@@ -164,7 +171,13 @@ hands core the delegate directly. Canonical principal paths
 and Nextcloud alias routes stay on the combined/vdir store.
 Delegates are single-owner for quota (whole-tree root) but
 owner-less for scheduling synthesis; their scheduling
-collections are virtual per user. The design record is
+collections are virtual per user. Delegates are also files-only
+for CalDAV discovery: they synthesize no principal/home-set
+props at their root and emit no typed calendar props, so a
+files tree can never pose as a calendar home (the caller's
+calendars live in the vdir namespace; root Depth:0 discovery
+routes to the combined store, which synthesizes home-sets into
+that namespace). The design record is
 `docs/per-user-root-design.md`.
 
 Combined serving (`[storage] vdir_root`, production-daemon

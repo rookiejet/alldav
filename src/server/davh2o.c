@@ -1524,10 +1524,31 @@ static bool davh2o_is_principal_path(const char *store_path) {
     return p[0] != '\0' && p[0] != '/';
 }
 
+/* CalDAV/CardDAV discovery at the mount root: a Depth:0 PROPFIND
+ * on "/" (the current-user-principal query every CalDAV client
+ * starts with) and the /.well-known/caldav|carddav collections
+ * belong to the combined tier in per-user mode, where the core
+ * synthesizes home-sets into the caller's vdir principal
+ * namespace. Depth:1 "/" stays a files listing on the delegate,
+ * and the well-known redirect is answered earlier on the loop
+ * thread. */
+static bool davh2o_is_discovery_request(const dav_job_t *job) {
+    if (!job->req.method || !job->req.path)
+        return false;
+    if (strcmp(job->req.path, "/") == 0) {
+        if (strcmp(job->req.method, "PROPFIND") != 0)
+            return false;
+        const char *dh = dav_request_header(&job->req, "Depth");
+        return dh && strcmp(dh, "0") == 0;
+    }
+    return strcmp(job->req.path, "/.well-known/caldav") == 0 ||
+           strcmp(job->req.path, "/.well-known/carddav") == 0;
+}
+
 static dav_store_t *davh2o_store_for_job(dav_job_t *job) {
     if (!g_h2o->fs_multi || !job->principal[0])
         return g_h2o->store;
-    if (davh2o_is_principal_path(job->req.path))
+    if (davh2o_is_principal_path(job->req.path) || davh2o_is_discovery_request(job))
         return g_h2o->store; /* CalDAV/CardDAV tier (combined/vdir) */
     dav_err_t e = DAV_OK;
     dav_store_t *st = dav_fs_multi_for_user(g_h2o->fs_multi, job->principal, &e);
@@ -1643,7 +1664,7 @@ static void job_execute(dav_job_t *job) {
     dav_store_t *dispatch_store = g_h2o->store;
     bool per_user_denied = false;
     if (strcmp(auth_result, "ok") == 0 && g_h2o->fs_multi && job->principal[0] &&
-        !davh2o_is_principal_path(job->req.path)) {
+        !davh2o_is_principal_path(job->req.path) && !davh2o_is_discovery_request(job)) {
         dispatch_store = davh2o_store_for_job(job);
         if (!dispatch_store)
             per_user_denied = true;
