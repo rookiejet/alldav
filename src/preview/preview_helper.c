@@ -216,10 +216,16 @@ static void pv_harden(void) {
      * (300 MiB) plus still-codec working set with headroom.
      * The hard ceiling is 8 GiB so the video arm can raise
      * the soft limit for ffmpeg (HEVC reservations exceed
-     * 1 GiB; see pv_decode_video). */
+     * 1 GiB; see pv_decode_video). Skipped under sanitizers:
+     * ASan/TSan reserve multi-terabyte shadow mappings at
+     * startup, so any cap here makes their allocator fail
+     * with ENOMEM before the first decode (test builds only;
+     * production never links a sanitizer runtime). */
+#if !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
     rl.rlim_cur = (rlim_t)1024 * 1024 * 1024;
     rl.rlim_max = (rlim_t)8 * 1024 * 1024 * 1024;
     (void)setrlimit(RLIMIT_AS, &rl);
+#endif
     /* No file writes of any size: a rogue codec writing a temp
      * file dies on SIGXFSZ instead of persisting anything. The
      * limit is nonzero because some kernels apply RLIMIT_FSIZE
@@ -791,6 +797,7 @@ static int pv_encode_jpeg(const pv_image_t *img, unsigned char **out, size_t *ou
 
 static int pv_decode_any(const unsigned char *in, size_t len, uint64_t max_pixels,
                          pv_image_t *out) {
+    (void)max_pixels; /* unused when no codec is compiled in */
     memset(out, 0, sizeof(*out));
     if (len >= 3 && in[0] == 0xff && in[1] == 0xd8 && in[2] == 0xff) {
 #ifdef ALLDAV_HAVE_LIBJPEG
