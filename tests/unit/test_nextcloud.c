@@ -2420,8 +2420,13 @@ int main(void) {
             if (slack == 0)
                 sx_sweep_all();
             fe = dav_nextcloud_dispatch(g_store, &freq, &g_nc, &fresp);
+            /* 501 is the upload-store-open failure (nc_open_upload_store
+             * NULL under the cap): allocation-driven and clean - the
+             * session survives for the next rung. It joined the
+             * allowed set when the fs etag memo added insert
+             * allocations ahead of the store open. */
             CHECK(fe == DAV_ERR_NOMEM || fresp.status == 201 || fresp.status == 204 ||
-                  fresp.status == 500 || fresp.status == 409);
+                  fresp.status == 500 || fresp.status == 409 || fresp.status == 501);
             sfx_restore_as(&save);
             dav_response_free(&fresp);
             dav_request_free(&freq);

@@ -66,6 +66,23 @@ typedef struct {
     dav_store_t **siblings;
     size_t nsiblings;
     pthread_mutex_t siblings_mu;
+    /* ETag memo: etag_for_stat is a pure function of the stat
+     * tuple (dev, ino, size, mtime sec+nsec), so a direct-mapped
+     * cache keyed by that tuple can never return a wrong etag -
+     * worst case it returns the string hashing would produce.
+     * Listings re-stat the same unchanged files on every sync;
+     * this turns their per-entry SHA-256 into a probe + strdup.
+     * Fixed-size table, overwrite eviction, freed at close. */
+    pthread_mutex_t etag_mu;
+    struct {
+        uint64_t dev;
+        uint64_t ino;
+        uint64_t size;
+        int64_t mtime_sec;
+        int64_t mtime_nsec;
+        char *etag; /* quoted form, owned by the slot */
+        bool used;
+    } etag_cache[1024];
 } fs_impl_t;
 
 static int mkdir_p_global(const char *path) {
@@ -332,7 +349,7 @@ static const char *content_type_for(const char *path) {
     return "application/octet-stream";
 }
 
-static char *etag_for_stat(const struct stat *st) {
+static char *etag_compute(const struct stat *st) {
     char hex[65];
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "%llu-%llu-%llu-%llu", (unsigned long long)st->st_dev,
@@ -348,6 +365,47 @@ static char *etag_for_stat(const struct stat *st) {
     r[65] = '"';
     r[66] = '\0';
     return r;
+}
+
+/* ETag for a stat tuple, memoised per impl (see etag_cache in
+ * fs_impl_t). Returns a fresh allocation on every call. */
+static char *etag_for_stat(fs_impl_t *im, const struct stat *st) {
+    uint64_t dev = (uint64_t)st->st_dev;
+    uint64_t ino = (uint64_t)st->st_ino;
+    uint64_t size = (uint64_t)st->st_size;
+    int64_t msec = (int64_t)st->st_mtim.tv_sec;
+    int64_t mnsec = (int64_t)st->st_mtim.tv_nsec;
+    uint64_t mix = dev * 0x9e3779b97f4a7c15ULL ^ ino * 0xc2b2ae3d27d4eb4fULL ^
+                   (uint64_t)msec * 0x165667919e3779f9ULL;
+    size_t slot = (size_t)(mix & 1023u);
+    pthread_mutex_lock(&im->etag_mu);
+    if (im->etag_cache[slot].used && im->etag_cache[slot].etag && im->etag_cache[slot].dev == dev &&
+        im->etag_cache[slot].ino == ino && im->etag_cache[slot].size == size &&
+        im->etag_cache[slot].mtime_sec == msec && im->etag_cache[slot].mtime_nsec == mnsec) {
+        char *hit = strdup(im->etag_cache[slot].etag);
+        pthread_mutex_unlock(&im->etag_mu);
+        return hit;
+    }
+    pthread_mutex_unlock(&im->etag_mu);
+    char *fresh = etag_compute(st);
+    if (!fresh)
+        return NULL;
+    /* insert only on successful copy: a failed strdup leaves any
+     * previous occupant intact (never a used slot with NULL etag) */
+    char *copy = strdup(fresh);
+    if (copy) {
+        pthread_mutex_lock(&im->etag_mu);
+        free(im->etag_cache[slot].etag);
+        im->etag_cache[slot].etag = copy;
+        im->etag_cache[slot].dev = dev;
+        im->etag_cache[slot].ino = ino;
+        im->etag_cache[slot].size = size;
+        im->etag_cache[slot].mtime_sec = msec;
+        im->etag_cache[slot].mtime_nsec = mnsec;
+        im->etag_cache[slot].used = true;
+        pthread_mutex_unlock(&im->etag_mu);
+    }
+    return fresh;
 }
 
 static dav_err_t fill_meta(fs_impl_t *im, const char *path, dav_meta_t *out) {
@@ -373,7 +431,7 @@ static dav_err_t fill_meta(fs_impl_t *im, const char *path, dav_meta_t *out) {
         out->kind = DAV_RES_COLLECTION;
         out->size = 0;
         out->mtime_ns = (int64_t)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
-        out->etag = etag_for_stat(&st);
+        out->etag = etag_for_stat(im, &st);
         out->content_type = strdup("");
         free_split(segs, copy);
         return DAV_OK;
@@ -440,7 +498,7 @@ static dav_err_t fill_meta(fs_impl_t *im, const char *path, dav_meta_t *out) {
         }
     }
     if (!out->etag)
-        out->etag = etag_for_stat(&st);
+        out->etag = etag_for_stat(im, &st);
     out->content_type = strdup(out->kind == DAV_RES_FILE ? content_type_for(path) : "");
     free_split(segs, copy);
     if (!out->etag || !out->content_type)
@@ -572,7 +630,7 @@ static dav_err_t fs_list(dav_store_t *s, const char *path, dav_meta_t **out, siz
             }
         }
         if (!m.etag)
-            m.etag = etag_for_stat(&st);
+            m.etag = etag_for_stat(im, &st);
         m.content_type = strdup(m.kind == DAV_RES_FILE ? content_type_for(cpath) : "");
         if (!m.etag || !m.content_type) {
             dav_meta_free(&m);
@@ -626,7 +684,7 @@ static dav_err_t fs_list(dav_store_t *s, const char *path, dav_meta_t **out, siz
             m.kind = DAV_RES_COLLECTION;
             m.size = 0;
             m.mtime_ns = (int64_t)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
-            m.etag = etag_for_stat(&st);
+            m.etag = etag_for_stat(im, &st);
             m.content_type = strdup("");
             if (!m.etag || !m.content_type) {
                 dav_meta_free(&m);
@@ -2418,6 +2476,9 @@ static void fs_close(dav_store_t *s) {
     free(im->siblings);
     if (im->vdir_root)
         pthread_mutex_destroy(&im->siblings_mu);
+    for (size_t i = 0; i < sizeof(im->etag_cache) / sizeof(im->etag_cache[0]); i++)
+        free(im->etag_cache[i].etag);
+    pthread_mutex_destroy(&im->etag_mu);
     close(im->root_fd);
     free(im->root);
     free(im->uid);
@@ -3090,6 +3151,7 @@ dav_store_t *dav_store_open_fs(const char *root, dav_err_t *err_out) {
             *err_out = DAV_ERR_NOMEM;
         return NULL;
     }
+    pthread_mutex_init(&im->etag_mu, NULL);
     size_t rl = strlen(root);
     while (rl > 1 && root[rl - 1] == '/')
         rl--;

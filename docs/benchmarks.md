@@ -59,6 +59,20 @@ per-entry etag SHA-256 (inherent), XML serialisation. Next targets
 if Depth:1 matters: batch lock discovery for listings, and a
 sizes-only listing for the quota subtree walk.
 
+Update 2026-12-24 (etag memo): `etag_for_stat` is memoised in
+the fs store keyed by the stat tuple it hashes (dev, ino, size,
+mtime) - a pure function, so hits are exact. A/B re-measure
+(same minute, stash-swapped): propfind_d1 median 2.12/1.93 ms
+baseline vs 1.85/1.93 ms memoised (mins 1.87/1.81 -> 1.75/1.78),
+i.e. roughly +3-8% on Depth:1 and neutral elsewhere. The gprof
+profile had credited SHA-256 with 17-28% of bench time, but
+that is -pg instrumentation overhead on 1.8M tiny calls; the
+real hash cost of a ~50-byte identity string is ~3% of
+Depth:1. Kept for the small consistent win and bounded cost
+(1024 slots, freed at close); not the whale the profile
+suggested. Lesson recorded: rank targets by A/B medians, not
+gprof self-time on call-heavy leaf functions.
+
 Update 2026-12-24 (sizes-only quota walk + lock prune throttle):
 `subtree_bytes` now prefers the store's `tree_bytes` op - an
 fstatat recursion with no etags, sidecars or path strings -
