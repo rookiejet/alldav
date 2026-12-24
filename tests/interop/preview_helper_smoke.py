@@ -220,6 +220,57 @@ HEIC_B64 = (
 # Tiny 64x48 1s H.264 MP4 (moov at end - the pipe pump must
 # stream the whole file before ffmpeg can decode frame 1).
 # Base64-embedded like the still fixtures above.
+# Oriented stills: 64x48 dark frame, white 6x6 block at
+# stored top-left, EXIF orientation tag set (6 = rotate
+# 90 CW: block lands top-right; 3 = 180: bottom-right).
+JPG_ROT6_B64 = (
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/4QAiRXhpZgAATU0AKgAAAAgAAQESAAMAAAABAAYAAAAAAAD/"
+    "2wBDAAIBAQEBAQIBAQECAgICAgQDAgICAgUEBAMEBgUGBgYFBgYGBwkIBgcJBwYGCAsICQoKCgoK"
+    "BggLDAsKDAkKCgr/2wBDAQICAgICAgUDAwUKBwYHCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoK"
+    "CgoKCgoKCgoKCgoKCgoKCgoKCgoKCgr/wAARCAAwAEADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEA"
+    "AAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJx"
+    "FDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNk"
+    "ZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJ"
+    "ytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQF"
+    "BgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMz"
+    "UvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3"
+    "eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna"
+    "4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD0/wD4Lr/8F1/+CVf7ZP8AwSr+Kf7N37N3"
+    "7Uv/AAkfjTxH/Yf9jaL/AMIRrln9o+z65p91N++urKOJNsMEr/M4ztwMsQD/ADsUUUAFFFFABRRR"
+    "QAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQB//2Q=="
+)
+
+JPG_ROT3_B64 = (
+    "/9j/4AAQSkZJRgABAQAAAQABAAD/4QAiRXhpZgAATU0AKgAAAAgAAQESAAMAAAABAAMAAAAAAAD/"
+    "2wBDAAIBAQEBAQIBAQECAgICAgQDAgICAgUEBAMEBgUGBgYFBgYGBwkIBgcJBwYGCAsICQoKCgoK"
+    "BggLDAsKDAkKCgr/2wBDAQICAgICAgUDAwUKBwYHCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoKCgoK"
+    "CgoKCgoKCgoKCgoKCgoKCgoKCgoKCgr/wAARCAAwAEADASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEA"
+    "AAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJx"
+    "FDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNk"
+    "ZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJ"
+    "ytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQF"
+    "BgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMz"
+    "UvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3"
+    "eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna"
+    "4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwD0/wD4Lr/8F1/+CVf7ZP8AwSr+Kf7N37N3"
+    "7Uv/AAkfjTxH/Yf9jaL/AMIRrln9o+z65p91N++urKOJNsMEr/M4ztwMsQD/ADsUUUAFFFFABRRR"
+    "QAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQAUUUUAFFFFABRRRQB//2Q=="
+)
+
+PNG_ROT6_B64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAAEAAAAAwCAIAAAAuKetIAAAAGmVYSWZNTQAqAAAACAABARIAAwAA"
+    "AAEABgAAAAAAANZnS2kAAABeSURBVHic7dGxDcAgAAPBkBL2n5fUqSlOSH8T+OWx937+1lrPPV49"
+    "4FQBWgHamHPqDUeuf6AArQCtAK0ArQCtAK0ArQCtAK0ArQCtAK0ArQCtAK0ArQCtAK0ArQDtA099"
+    "A5v81n9wAAAAAElFTkSuQmCC"
+)
+
+WEBP_ROT6_B64 = (
+    "UklGRogAAABXRUJQVlA4WAoAAAAIAAAAPwAALwAAVlA4IEgAAACQAwCdASpAADAAPhkMhUIhBFUA"
+    "BABhLSAAAh+p6me8xB9Y8zAAAP7//pSRH/8xPT/3uGmB//mJ63/73LPXFmbI1cdNBCAAAABFWElG"
+    "GgAAAE1NACoAAAAIAAEBEgADAAAAAQAGAAAAAAAA"
+)
+
+
 MP4_B64 = (
     "AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAAAAIZnJlZQAAA1RtZGF0AAACoAYF//+c"
     "3EXpvebZSLeWLNgg2SPu73gyNjQgLSBjb3JlIDE2NSAtIEguMjY0L01QRUctNCBBVkMgY29kZWMg"
@@ -295,6 +346,49 @@ def main():
             sz = jpeg_size(out[1:])
             check(sz is not None and sz[0] <= 32 and sz[1] <= 32,
                   f"{label}: fits 32x32 box (got {sz})")
+        # EXIF orientation: the bright block's corner identifies
+        # the applied rotation (stretch mode removes the
+        # resample scaling from the geometry). Fit-mode dims
+        # assert the dimension swap without PIL.
+        def corner_bright(jpeg_bytes):
+            from PIL import Image as _Im
+            import io as _io
+            im = _Im.open(_io.BytesIO(jpeg_bytes)).convert("RGB")
+            W, H = im.size
+
+            def avg(cx, cy):
+                return sum(im.getpixel((cx + dx, cy + dy))[0]
+                           for dx in (-1, 0, 1) for dy in (-1, 0, 1)) // 9
+            vals = {"TL": avg(3, 3), "TR": avg(W - 4, 3),
+                    "BL": avg(3, H - 4), "BR": avg(W - 4, H - 4)}
+            return max(vals, key=vals.get)
+        for label, blob, want in (("jpeg rot6", JPG_ROT6_B64, "TR"),
+                                  ("jpeg rot3", JPG_ROT3_B64, "BR"),
+                                  ("png rot6", PNG_ROT6_B64, "TR"),
+                                  ("webp rot6", WEBP_ROT6_B64, "TR")):
+            data = base64.b64decode(blob)
+            out = run_helper(data, 32, 32, 0)
+            if out[:1] == b"U":
+                check(True, f"{label}: unsupported in this build (answers U)")
+                continue
+            check(out[:1] == b"O", f"{label}: status O (got {out[:1]!r})")
+            if out[:1] != b"O":
+                continue
+            if want == "TR":  # dimension-swapping orientations
+                sz = jpeg_size(out[1:])
+                check(sz == (24, 32), f"{label}: fit dims swapped (got {sz})")
+            if jpg_p is not None:  # PIL available (same gate as fixtures)
+                out2 = run_helper(data, 64, 64, 2)
+                if out2[:1] == b"O":
+                    got = corner_bright(out2[1:])
+                    check(got == want, f"{label}: block at {want} (got {got})")
+            # garbled EXIF degrades to unrotated, never crashes
+            g = bytearray(data)
+            i = g.find(b"Exif")
+            if i >= 0:
+                g[i + 10:i + 12] = b"\xff\xff"  # IFD entry count lie
+                out3 = run_helper(bytes(g), 32, 32, 0)
+                check(out3[:1] == b"O", f"{label}: garbled EXIF still decodes (got {out3[:1]!r})")
         # video posters (kind=1, ffmpeg grandchild inside the
         # helper): decode where an ffmpeg binary is configured,
         # else "U"; garbage/truncated/capped refuse cleanly.

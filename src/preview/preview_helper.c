@@ -248,6 +248,193 @@ static int pv_pixels_ok(uint32_t w, uint32_t h, uint64_t max_pixels) {
     return px <= max_pixels;
 }
 
+/* ---------------------------------------------------------------- */
+/* EXIF orientation (values 1-8): the decoders above never rotate, */
+/* so the orientation tag is applied to the decoded pixels here.  */
+/* HEIF/AVIF is exempt: libheif applies the irot transformation   */
+/* itself by default. Malformed metadata falls back to 1.         */
+/* ---------------------------------------------------------------- */
+
+static uint16_t pv_rd16(const unsigned char *p, bool le) {
+    return le ? (uint16_t)(p[0] | (p[1] << 8)) : (uint16_t)((p[0] << 8) | p[1]);
+}
+
+static uint32_t pv_rd32(const unsigned char *p, bool le) {
+    if (le)
+        return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) |
+               ((uint32_t)p[3] << 24);
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
+}
+
+/* Orientation (tag 0x0112) from a TIFF stream; 1 when absent or
+ * malformed. Every offset is checked against len before use. */
+static int pv_tiff_orientation(const unsigned char *t, size_t len) {
+    if (!t || len < 8)
+        return 1;
+    bool le;
+    if (t[0] == 'I' && t[1] == 'I' && t[2] == 42 && t[3] == 0)
+        le = true;
+    else if (t[0] == 'M' && t[1] == 'M' && t[2] == 0 && t[3] == 42)
+        le = false;
+    else
+        return 1;
+    uint32_t ifd = pv_rd32(t + 4, le);
+    if (ifd > len || len - ifd < 2)
+        return 1;
+    uint32_t count = pv_rd16(t + ifd, le);
+    size_t avail = (len - ifd - 2) / 12;
+    if (count > avail)
+        count = (uint32_t)avail;
+    for (uint32_t i = 0; i < count; i++) {
+        const unsigned char *e = t + ifd + 2 + (size_t)i * 12;
+        if (pv_rd16(e, le) != 0x0112)
+            continue;
+        uint16_t type = pv_rd16(e + 2, le);
+        uint32_t cnt = pv_rd32(e + 4, le);
+        if (cnt == 0)
+            return 1;
+        uint32_t v;
+        if (type == 3)
+            v = pv_rd16(e + 8, le);
+        else if (type == 4)
+            v = pv_rd32(e + 8, le);
+        else
+            return 1;
+        return (v >= 1 && v <= 8) ? (int)v : 1;
+    }
+    return 1;
+}
+
+/* JPEG: first APP1 segment carrying "Exif\0\0". */
+static int pv_jpeg_orientation(const unsigned char *in, size_t len) {
+    size_t pos = 2; /* SOI already sniffed by the dispatcher */
+    while (pos + 4 <= len) {
+        if (in[pos] != 0xff)
+            return 1;
+        unsigned char marker = in[pos + 1];
+        if (marker == 0xda || marker == 0xd9)
+            return 1; /* SOS begins (EXIF stands before it) or EOI */
+        if (marker == 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+            pos += 2; /* standalone markers carry no length */
+            continue;
+        }
+        uint32_t seglen = ((uint32_t)in[pos + 2] << 8) | in[pos + 3];
+        if (seglen < 2 || pos + 2 + (size_t)seglen > len)
+            return 1;
+        if (marker == 0xe1 && seglen >= 8 && memcmp(in + pos + 4, "Exif\0\0", 6) == 0)
+            return pv_tiff_orientation(in + pos + 10, seglen - 8);
+        pos += 2 + seglen;
+    }
+    return 1;
+}
+
+/* PNG: the eXIf chunk holds a raw TIFF stream. */
+static int pv_png_orientation(const unsigned char *in, size_t len) {
+    size_t pos = 8; /* signature already sniffed */
+    while (pos + 8 <= len) {
+        uint32_t clen = pv_rd32(in + pos, false);
+        if (clen > len || pos + 12 + (size_t)clen > len)
+            return 1;
+        if (memcmp(in + pos + 4, "eXIf", 4) == 0)
+            return pv_tiff_orientation(in + pos + 8, clen);
+        pos += 12 + clen;
+    }
+    return 1;
+}
+
+/* WebP: the EXIF chunk holds a TIFF stream (a leading
+ * "Exif\0\0" is tolerated by trying the parser past it). */
+static int pv_webp_orientation(const unsigned char *in, size_t len) {
+    size_t pos = 12; /* RIFF/WEBP already sniffed */
+    while (pos + 8 <= len) {
+        uint32_t clen = pv_rd32(in + pos + 4, true);
+        if (memcmp(in + pos, "EXIF", 4) == 0) {
+            size_t avail = len - (pos + 8);
+            if (clen > avail)
+                clen = (uint32_t)avail;
+            const unsigned char *t = in + pos + 8;
+            if (clen >= 6 && memcmp(t, "Exif\0\0", 6) == 0)
+                return pv_tiff_orientation(t + 6, clen - 6);
+            return pv_tiff_orientation(t, clen);
+        }
+        if (clen > len || pos + 8 + (size_t)clen > len)
+            return 1;
+        pos += 8 + clen + (clen & 1u);
+    }
+    return 1;
+}
+
+/* Container dispatch mirroring pv_decode_any's sniffing. */
+static int pv_image_orientation(const unsigned char *in, size_t len) {
+    if (len >= 3 && in[0] == 0xff && in[1] == 0xd8 && in[2] == 0xff)
+        return pv_jpeg_orientation(in, len);
+    if (len >= 8 && in[0] == 0x89 && memcmp(in + 1, "PNG\r\n\x1a\n", 7) == 0)
+        return pv_png_orientation(in, len);
+    if (len >= 12 && memcmp(in, "RIFF", 4) == 0 && memcmp(in + 8, "WEBP", 4) == 0)
+        return pv_webp_orientation(in, len);
+    return 1; /* HEIF/AVIF: libheif applies irot; unknown: none */
+}
+
+/* Remap decoded pixels to display orientation. o==1 (or junk)
+ * is a no-op; 5-8 swap dimensions. Returns 0 ok, -1 on OOM. */
+static int pv_apply_orientation(pv_image_t *img, int o) {
+    if (o <= 1 || o > 8 || !img->rgb)
+        return 0;
+    uint32_t w = img->w, h = img->h;
+    if (w == 0 || h == 0)
+        return 0;
+    bool swap = o >= 5;
+    uint32_t dw = swap ? h : w, dh = swap ? w : h;
+    unsigned char *dst = malloc((size_t)dw * dh * 3u);
+    if (!dst)
+        return -1;
+    for (uint32_t y = 0; y < dh; y++) {
+        for (uint32_t x = 0; x < dw; x++) {
+            uint32_t sx, sy;
+            switch (o) {
+            case 2:
+                sx = w - 1 - x;
+                sy = y;
+                break;
+            case 3:
+                sx = w - 1 - x;
+                sy = h - 1 - y;
+                break;
+            case 4:
+                sx = x;
+                sy = h - 1 - y;
+                break;
+            case 5:
+                sx = y;
+                sy = x;
+                break;
+            case 6:
+                sx = y;
+                sy = h - 1 - x;
+                break;
+            case 7:
+                sx = w - 1 - y;
+                sy = h - 1 - x;
+                break;
+            default:
+                sx = w - 1 - y;
+                sy = x;
+                break; /* 8 */
+            }
+            const unsigned char *s = img->rgb + ((size_t)sy * w + sx) * 3u;
+            unsigned char *d = dst + ((size_t)y * dw + x) * 3u;
+            d[0] = s[0];
+            d[1] = s[1];
+            d[2] = s[2];
+        }
+    }
+    free(img->rgb);
+    img->rgb = dst;
+    img->w = dw;
+    img->h = dh;
+    return 0;
+}
+
 #ifdef ALLDAV_HAVE_LIBJPEG
 static int pv_decode_jpeg(const unsigned char *in, size_t len, uint64_t max_pixels,
                           pv_image_t *out) {
@@ -1090,6 +1277,9 @@ int main(int argc, char **argv) {
         return 2;
     }
 
+    /* orientation rides the raw bytes (decoders never rotate);
+     * parse before the buffer is released */
+    int orientation = pv_image_orientation(in, (size_t)in_len);
     pv_image_t img;
     int dec = pv_decode_any(in, (size_t)in_len, max_pixels, &img);
     free(in);
@@ -1098,6 +1288,11 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (dec < 0) {
+        (void)pv_reply_one('E', NULL, 0);
+        return 0;
+    }
+    if (pv_apply_orientation(&img, orientation) != 0) {
+        free(img.rgb);
         (void)pv_reply_one('E', NULL, 0);
         return 0;
     }

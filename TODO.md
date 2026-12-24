@@ -650,8 +650,11 @@ list (gate exclusions included, since they are also targets).
   streamed helper-side, one PPM frame back, missing binary
   degrades video only)), cache
   under `.alldav.d/previews/` keyed by content identity,
-  size classes 32..2048. Remaining phases:
-  EXIF orientation; known deviations: always-JPEG output (stock
+  size classes 32..2048. EXIF orientation applied in the
+  helper for JPEG/PNG/WebP (HEIF rides libheif irot, video
+  ffmpeg autorotation). All thumbnails phases shipped;
+  remaining follow-ups are cache eviction and the search-side
+  EXIF parser (docs/search.md Sec. 6.3). Known deviations: always-JPEG output (stock
   preserves the source container), no mime-icon rendering
   for undecodable files or `mimeFallback` (stock answers a
   200 icon / 303 redirect; alldav answers the 404 `[]`).

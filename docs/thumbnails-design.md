@@ -1,12 +1,15 @@
 # Nextcloud previews/thumbnails -- design draft
 
-Status: phases 1-4 implemented (2026-12-23/24). The
+Status: phases 1-5 implemented (2026-12-23/24). The
 `NC_ROUTE_PREVIEW` route, the `alldavd-preview` helper with
-probe-gated JPEG/PNG/WebP/HEIF+AVIF decode and ffmpeg video
+probe-gated JPEG/PNG/WebP/HEIF+AVIF decode, EXIF orientation,
+and ffmpeg video
 posters, the on-disk cache, and the
 `[nextcloud] preview*` config keys are live in both adapters;
 unit, matrix, and stock-oracle coverage landed with them.
-Remaining phases (Sec. 6): EXIF orientation.
+All drafted phases are in; remaining work is the Sec. 9/10
+follow-ups (cache eviction, persistent helper) and the
+search-side EXIF project (docs/search.md Sec. 6.3).
 Target: unblank the iOS/Android media grid and the
 Files thumbnails, which until now showed placeholder tiles.
 `nc:has-preview` has been advertised since `a6416dc` (true for
@@ -334,9 +337,17 @@ requests: ignore (full image), clients do not range previews.
    streamed fd hand-over + poll pump + PPM frame (see the
    Sec. 5.1 implementation note); a missing ffmpeg binary
    degrades video to the placeholder 404 only.
-5. **EXIF orientation** rides the Sec. 6.3 parser work in
-   docs/search.md when it lands; until then sideways photos
-   stay sideways (upstream-parity gap, cosmetic).
+5. **EXIF orientation** (orientation-only subset). Done:
+   the helper parses the orientation tag (JPEG APP1, PNG
+   eXIf, WebP EXIF chunk; one bounds-checked TIFF reader)
+   from the raw bytes and remaps pixels before resampling.
+   HEIF/AVIF needs no tag handling: libheif applies the irot
+   transformation itself by default, and applying the same
+   rotation from the Exif tag would double-rotate.
+   Video relies on ffmpeg's default autorotation. Malformed
+   metadata degrades to orientation 1. The full search-side
+   parser (capture dates, GPS) remains docs/search.md
+   Sec. 6.3, a separate project.
 
 ## 8. Security notes
 
