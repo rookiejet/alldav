@@ -5976,7 +5976,8 @@ int main(void) {
                 char iddir2[DAV_MAX_PATH + 256];
                 snprintf(iddir2, sizeof(iddir2), "%s/.alldav.d/previews/%s", g_dir, tiny_jpg_id);
                 char oldslot[DAV_MAX_PATH + 320];
-                snprintf(oldslot, sizeof(oldslot), "%s/32-%s.jpg", iddir2, oldhash);
+                CHECK(snprintf(oldslot, sizeof(oldslot), "%s/32-%s.jpg", iddir2, oldhash) <
+                      (int)sizeof(oldslot));
                 static const unsigned char planted[] = {0xff, 0xd8, 0xff, 0xd9};
                 int pfd = open(oldslot, O_WRONLY | O_CREAT | O_TRUNC, 0600);
                 CHECK(pfd >= 0);
