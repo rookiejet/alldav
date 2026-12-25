@@ -246,9 +246,12 @@ static void pv_harden(void) {
      * file dies on SIGXFSZ instead of persisting anything. The
      * limit is nonzero because some kernels apply RLIMIT_FSIZE
      * to pipes as well (the protocol channel itself); 1 MiB
-     * bounds file writes without ever tripping the protocol. */
+     * bounds file writes without ever tripping the protocol.
+     * The hard ceiling is the video input cap so the spool
+     * fallback in pv_decode_video can raise the soft limit
+     * for its temp copy (hard limits cannot be raised later). */
     rl.rlim_cur = (rlim_t)1024 * 1024;
-    rl.rlim_max = rl.rlim_cur;
+    rl.rlim_max = (rlim_t)16 * 1024 * 1024 * 1024;
     (void)setrlimit(RLIMIT_FSIZE, &rl);
     /* A handful of fds (the protocol socket plus stdio). */
     rl.rlim_cur = 64;
@@ -938,8 +941,10 @@ static int pv_ppm_header(const unsigned char *b, size_t n, uint32_t *out_w, uint
  * ("partial file" - measured on 5.6 MiB iPhone MOVs, while
  * the same file decodes instantly from a path). The parent
  * hands us a real file fd, so /dev/fd/<n> gives ffmpeg a
- * seekable stream with its own offset; a non-regular source
- * is rejected rather than pumped through a pipe.
+ * seekable stream with its own offset. Where /dev/fd is not
+ * mounted (minimal VMs), the source is spooled to a 0600
+ * temp file and that path is handed over instead. A
+ * non-regular source is rejected.
  *
  * Address space: pv_harden's 1 GiB suits the still-image
  * codecs but starves ffmpeg's HEVC decoder, whose thread
@@ -963,10 +968,77 @@ static int pv_decode_video(uint64_t in_len, uint64_t max_pixels, const char *ffm
         struct stat st;
         if (fstat(PV_SRC_FD, &st) != 0 || !S_ISREG(st.st_mode))
             return -1;
-        /* in_len bounds what the parent promised; a file that
-         * shrank under us just decodes short, a grown one is
-         * still bounded by the parent-side cap */
-        (void)in_len;
+    }
+    /* resolve a seekable path for ffmpeg: /dev/fd/<n> when
+     * the fd filesystem is mounted (jails, most installs),
+     * else a spool temp file holding a copy of the source
+     * (minimal VMs without fdescfs). The spool file is
+     * 0600 from mkstemp, unlinked only after the grandchild
+     * is reaped (ffmpeg opens it by path at exec). */
+    static char fd_path[32];
+    snprintf(fd_path, sizeof(fd_path), "/dev/fd/%d", PV_SRC_FD);
+    char spool_path[64];
+    spool_path[0] = '\0';
+    const char *input_path = NULL;
+    {
+        int probe = open(fd_path, O_RDONLY);
+        if (probe >= 0) {
+            close(probe);
+            input_path = fd_path;
+        }
+    }
+    if (!input_path) {
+        struct rlimit rl;
+        /* the spool can reach the parent-bounded video cap;
+         * FSIZE is raised for the copy only (the grandchild
+         * inherits it - writes stay bounded by in_len) */
+        rl.rlim_cur = rl.rlim_max = (rlim_t)in_len + 4096;
+        (void)setrlimit(RLIMIT_FSIZE, &rl);
+        (void)signal(SIGXFSZ, SIG_IGN); /* EFBIG instead of death */
+        static const char spool_tmpl[] = "/tmp/alldav-pv-XXXXXX";
+        memcpy(spool_path, spool_tmpl, sizeof(spool_tmpl));
+        int sfd = mkstemp(spool_path);
+        if (sfd < 0)
+            return 0; /* no spool possible: unsupported here */
+        {
+            unsigned char buf[65536];
+            uint64_t left = in_len;
+            bool ok = true;
+            while (left > 0) {
+                size_t want = left < sizeof(buf) ? (size_t)left : sizeof(buf);
+                ssize_t r = read(PV_SRC_FD, buf, want);
+                if (r > 0) {
+                    ssize_t off = 0;
+                    while (off < r) {
+                        ssize_t w = write(sfd, buf + off, (size_t)(r - off));
+                        if (w < 0) {
+                            if (errno == EINTR)
+                                continue;
+                            ok = false;
+                            break;
+                        }
+                        off += w;
+                    }
+                    left -= (uint64_t)r;
+                    if (!ok)
+                        break;
+                } else if (r == 0) {
+                    break; /* file shrank under us: decode short */
+                } else if (errno != EINTR) {
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok && lseek(sfd, 0, SEEK_SET) < 0)
+                ok = false;
+            if (!ok) {
+                close(sfd);
+                unlink(spool_path);
+                return -1;
+            }
+        }
+        close(sfd);
+        input_path = spool_path;
     }
     int pout[2] = {-1, -1};
     if (pipe(pout) != 0)
@@ -985,10 +1057,11 @@ static int pv_decode_video(uint64_t in_len, uint64_t max_pixels, const char *ffm
         (void)posix_spawn_file_actions_addclose(&fa, devnull);
         (void)posix_spawn_file_actions_addclose(&fa, PV_FD);
         (void)posix_spawn_file_actions_addclose(&fa, PV_OUT_FD);
-        /* PV_SRC_FD deliberately stays open in the child: it
-         * opens /dev/fd/<n> itself (own offset, seekable) */
-        static char src_path[32];
-        snprintf(src_path, sizeof(src_path), "/dev/fd/%d", PV_SRC_FD);
+        /* PV_SRC_FD deliberately stays open in the child on
+         * the /dev/fd path: ffmpeg opens it itself (own
+         * offset, seekable). On the spool path the child
+         * inherits it harmlessly (closed by exec CLOEXEC? no:
+         * it stays open but unused - harmless either way) */
         char *const ffargv[] = {(char *)ffmpeg_path,
                                 "-hide_banner",
                                 "-loglevel",
@@ -997,7 +1070,7 @@ static int pv_decode_video(uint64_t in_len, uint64_t max_pixels, const char *ffm
                                 "-sn",
                                 "-dn",
                                 "-i",
-                                src_path,
+                                (char *)input_path,
                                 "-map",
                                 "0:v:0",
                                 "-frames:v",
@@ -1015,6 +1088,8 @@ static int pv_decode_video(uint64_t in_len, uint64_t max_pixels, const char *ffm
         if (src != 0) {
             close(pout[0]);
             close(pout[1]);
+            if (spool_path[0])
+                unlink(spool_path);
             return src == ENOENT ? 0 : -1;
         }
         /* read loop: consume the grandchild's PPM stdout on
@@ -1139,6 +1214,8 @@ static int pv_decode_video(uint64_t in_len, uint64_t max_pixels, const char *ffm
         while (waitpid(pid, &wst, 0) < 0 && errno == EINTR)
             ;
         free(hdr_acc);
+        if (spool_path[0])
+            unlink(spool_path); /* grandchild reaped: safe */
         if (got_frame && pixels) {
             out->rgb = pixels;
             out->w = fw;
@@ -1154,6 +1231,8 @@ fail_pipes:
         close(pout[0]);
     if (pout[1] >= 0)
         close(pout[1]);
+    if (spool_path[0])
+        unlink(spool_path);
     return -1;
 }
 
