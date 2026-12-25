@@ -547,6 +547,11 @@ static unsigned char *ix_extract_pdf(const dav_search_config_t *cfg, const unsig
     const char *tool =
         (cfg && cfg->pdftotext && cfg->pdftotext[0]) ? cfg->pdftotext : IX_DEFAULT_PDFTOTEXT;
     int timeout_s = ix_timeout(cfg);
+    /* a pdftotext that exits before draining stdin must not
+     * SIGPIPE the host process: the poll loop treats EPIPE as
+     * "stop feeding" and still collects whatever output came
+     * back. Restore the disposition in the child. */
+    void (*old_pipe)(int) = signal(SIGPIPE, SIG_IGN);
     int pin[2] = {-1, -1}, pout[2] = {-1, -1};
     if (pipe(pin) != 0 || pipe(pout) != 0)
         goto fail;
@@ -566,6 +571,7 @@ static unsigned char *ix_extract_pdf(const dav_search_config_t *cfg, const unsig
         (void)setrlimit(RLIMIT_NOFILE, &rl);
         rl.rlim_cur = rl.rlim_max = 0;
         (void)setrlimit(RLIMIT_CORE, &rl);
+        (void)signal(SIGPIPE, SIG_DFL);
         (void)dup2(pin[0], STDIN_FILENO);
         (void)dup2(pout[1], STDOUT_FILENO);
         int devnull = open("/dev/null", O_RDWR);
@@ -674,6 +680,7 @@ static unsigned char *ix_extract_pdf(const dav_search_config_t *cfg, const unsig
     int wst = 0;
     while (waitpid(pid, &wst, 0) < 0 && errno == EINTR)
         ;
+    (void)signal(SIGPIPE, old_pipe);
     if (bad) {
         free(out);
         return NULL;
@@ -685,6 +692,7 @@ static unsigned char *ix_extract_pdf(const dav_search_config_t *cfg, const unsig
     *outlen = olen;
     return out;
 fail:
+    (void)signal(SIGPIPE, old_pipe);
     if (pin[0] >= 0)
         close(pin[0]);
     if (pin[1] >= 0)
