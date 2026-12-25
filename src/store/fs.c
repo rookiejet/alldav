@@ -16,6 +16,9 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__linux__) && !defined(ALLDAV_NO_STATX)
+#include <sys/syscall.h>
+#endif
 #ifdef ALLDAV_HAVE_FICLONE
 #include <linux/fs.h>
 #include <sys/ioctl.h>
@@ -349,6 +352,81 @@ static const char *content_type_for(const char *path) {
     return "application/octet-stream";
 }
 
+
+/* Birth time (epoch ns, 0 = unknown) for an already-stat'ed
+ * struct stat, by whichever channel the platform offers:
+ * BSD/macOS st_birthtim, Linux statx btime (needs a path or fd,
+ * hence the variants below). fs.c keeps every fill site on the
+ * struct-stat shape, so the Linux path re-stats once. */
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__) || \
+    defined(__DragonFly__)
+static int64_t ctime_from_stat(const struct stat *st) {
+    return (int64_t)st->st_birthtim.tv_sec * 1000000000LL + st->st_birthtim.tv_nsec;
+}
+#elif defined(__linux__) && !defined(ALLDAV_NO_STATX)
+/* statx via the raw syscall: works on glibc and musl alike, and
+ * static linking never drags in a wrapper. STATX_BTIME is bit
+ * 0x800 of the result mask; filesystems without birth time
+ * (some overlay/tmpfs setups) simply never set it. */
+struct alldav_statx_timestamp {
+    int64_t tv_sec;
+    uint32_t tv_nsec;
+    int32_t __reserved;
+};
+struct alldav_statx {
+    uint32_t stx_mask;
+    uint32_t stx_blksize;
+    uint64_t stx_attributes;
+    uint32_t stx_nlink;
+    uint32_t stx_uid;
+    uint32_t stx_gid;
+    uint16_t stx_mode;
+    uint16_t __spare0[1];
+    uint64_t stx_ino;
+    uint64_t stx_size;
+    uint64_t stx_blocks;
+    uint64_t stx_attributes_mask;
+    struct alldav_statx_timestamp stx_atime;
+    struct alldav_statx_timestamp stx_btime;
+    struct alldav_statx_timestamp stx_ctime;
+    struct alldav_statx_timestamp stx_mtime;
+    uint32_t stx_rdev_major;
+    uint32_t stx_rdev_minor;
+    uint32_t stx_dev_major;
+    uint32_t stx_dev_minor;
+    uint64_t stx_mnt_id;
+    uint32_t stx_dio_mem_align;
+    uint32_t stx_dio_offset_align;
+    uint64_t __spare3[12];
+};
+#define ALLDAV_STATX_BTIME 0x00000800u
+
+static int64_t ctime_from_statx(int dirfd, const char *name, bool follow) {
+    struct alldav_statx stx;
+    long rc = syscall(SYS_statx, dirfd, name, follow ? 0 : AT_SYMLINK_NOFOLLOW,
+                      ALLDAV_STATX_BTIME, &stx);
+    if (rc != 0 || !(stx.stx_mask & ALLDAV_STATX_BTIME))
+        return 0;
+    return stx.stx_btime.tv_sec * 1000000000LL + (int64_t)stx.stx_btime.tv_nsec;
+}
+
+/* Linux call sites hold an fd/path and use ctime_from_statx
+ * directly; this shape exists so the non-Linux branches below
+ * compile identically. Kept referenced to stay -Werror clean. */
+static int64_t ctime_from_stat(const struct stat *st) {
+    (void)st;
+    return 0;
+}
+__attribute__((used)) static int64_t alldav_ctime_from_stat_ref(const struct stat *st) {
+    return ctime_from_stat(st);
+}
+#else
+static int64_t ctime_from_stat(const struct stat *st) {
+    (void)st;
+    return 0;
+}
+#endif
+
 static char *etag_compute(const struct stat *st) {
     char hex[65];
     char tmp[256];
@@ -431,6 +509,11 @@ static dav_err_t fill_meta(fs_impl_t *im, const char *path, dav_meta_t *out) {
         out->kind = DAV_RES_COLLECTION;
         out->size = 0;
         out->mtime_ns = (int64_t)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
+#if defined(__linux__) && !defined(ALLDAV_NO_STATX)
+        out->ctime_ns = ctime_from_statx(im->root_fd, "", false);
+#else
+        out->ctime_ns = ctime_from_stat(&st);
+#endif
         out->etag = etag_for_stat(im, &st);
         out->content_type = strdup("");
         free_split(segs, copy);
@@ -444,6 +527,9 @@ static dav_err_t fill_meta(fs_impl_t *im, const char *path, dav_meta_t *out) {
     }
     struct stat st;
     int rc = fstatat(pfd, segs[n - 1], &st, AT_SYMLINK_NOFOLLOW);
+#if defined(__linux__) && !defined(ALLDAV_NO_STATX)
+    int64_t ctime_ns = rc == 0 ? ctime_from_statx(pfd, segs[n - 1], false) : 0;
+#endif
     close(pfd);
     if (rc != 0) {
         int e = errno;
@@ -457,6 +543,11 @@ static dav_err_t fill_meta(fs_impl_t *im, const char *path, dav_meta_t *out) {
     out->kind = S_ISDIR(st.st_mode) ? DAV_RES_COLLECTION : DAV_RES_FILE;
     out->size = (uint64_t)st.st_size;
     out->mtime_ns = (int64_t)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
+#if defined(__linux__) && !defined(ALLDAV_NO_STATX)
+    out->ctime_ns = ctime_ns;
+#else
+    out->ctime_ns = ctime_from_stat(&st);
+#endif
     out->etag = NULL;
     if (im->is_vdir && out->kind == DAV_RES_FILE && n == 2) {
         /* vdir member: content-hash etag (matches libvdir/sync). Files
@@ -602,6 +693,11 @@ static dav_err_t fs_list(dav_store_t *s, const char *path, dav_meta_t **out, siz
         m.kind = S_ISDIR(st.st_mode) ? DAV_RES_COLLECTION : DAV_RES_FILE;
         m.size = (uint64_t)st.st_size;
         m.mtime_ns = (int64_t)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
+#if defined(__linux__) && !defined(ALLDAV_NO_STATX)
+        m.ctime_ns = ctime_from_statx(dir_fd, names[i], false);
+#else
+        m.ctime_ns = ctime_from_stat(&st);
+#endif
         m.etag = NULL;
         if (im->is_vdir && m.kind == DAV_RES_FILE && n == 1 &&
             st.st_size <= (off_t)(64 * 1024 * 1024)) {
@@ -767,6 +863,11 @@ static dav_err_t fs_list(dav_store_t *s, const char *path, dav_meta_t **out, siz
             m.kind = DAV_RES_COLLECTION;
             m.size = 0;
             m.mtime_ns = (int64_t)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
+#if defined(__linux__) && !defined(ALLDAV_NO_STATX)
+            m.ctime_ns = ctime_from_statx(dir_fd, rel, false);
+#else
+            m.ctime_ns = ctime_from_stat(&st);
+#endif
             m.etag = etag_for_stat(im, &st);
             m.content_type = strdup("");
             if (!m.etag || !m.content_type) {
@@ -3723,6 +3824,11 @@ static dav_err_t comb_prefix_meta(comb_impl_t *im, const char *path, dav_meta_t 
     if (wn >= 0 && (size_t)wn < sizeof(croot) && stat(croot, &st) == 0) {
         out->size = (uint64_t)st.st_size;
         out->mtime_ns = (int64_t)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
+#if defined(__linux__) && !defined(ALLDAV_NO_STATX)
+        out->ctime_ns = ctime_from_statx(AT_FDCWD, croot, false);
+#else
+        out->ctime_ns = ctime_from_stat(&st);
+#endif
     }
     return DAV_OK;
 }
@@ -3769,6 +3875,11 @@ static dav_err_t comb_prefix_list(comb_impl_t *im, dav_meta_t **out, size_t *nou
         m.kind = DAV_RES_COLLECTION;
         m.size = (uint64_t)st.st_size;
         m.mtime_ns = (int64_t)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
+#if defined(__linux__) && !defined(ALLDAV_NO_STATX)
+        m.ctime_ns = ctime_from_statx(AT_FDCWD, udir, false);
+#else
+        m.ctime_ns = ctime_from_stat(&st);
+#endif
         m.etag = ad_xstrdup("\"\"");
         m.content_type = ad_xstrdup("");
         if (!m.path || !m.etag || !m.content_type) {
@@ -3985,6 +4096,11 @@ static dav_err_t comb_list(dav_store_t *s, const char *path, dav_meta_t **out, s
         m.kind = DAV_RES_COLLECTION;
         m.size = (uint64_t)st.st_size;
         m.mtime_ns = (int64_t)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
+#if defined(__linux__) && !defined(ALLDAV_NO_STATX)
+        m.ctime_ns = ctime_from_statx(AT_FDCWD, udir, false);
+#else
+        m.ctime_ns = ctime_from_stat(&st);
+#endif
         m.etag = ad_xstrdup("\"\"");
         m.content_type = ad_xstrdup("");
         dav_meta_t *na = realloc(kids, (nk + 1) * sizeof(*na));

@@ -621,7 +621,7 @@ container and virtual scheduling collections, and `.alldav.d`
 never surfaces; `nc:upload_time` emitted from the
 `oc:creationtime` dead prop else mtime, with
 `search_supports_upload_time` honest and
-`search_supports_creation_time` now `false` until a `ctime_ns`
+`search_supports_creation_time` `true` since the `ctime_ns`
 backing lands); bulk
 upload (`POST /remote.php/dav/bulk`, `multipart/related`):
 per-part `X-File-Path` writes with parent auto-creation, quota

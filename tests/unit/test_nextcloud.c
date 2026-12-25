@@ -4547,7 +4547,7 @@ int main(void) {
             CHECK(contains(&resp, "\"chunking\":\"1.0\""));
             CHECK(contains(&resp, "\"bulkupload\":\"1.0\""));
             CHECK(contains(&resp, "\"public_shares_chunking\":true"));
-            CHECK(contains(&resp, "\"search_supports_creation_time\":false"));
+            CHECK(contains(&resp, "\"search_supports_creation_time\":true"));
             CHECK(contains(&resp, "\"search_supports_upload_time\":true"));
             CHECK(contains(&resp, "\"installed\":true"));
             CHECK(hdr(&resp, "Content-Type") != NULL &&

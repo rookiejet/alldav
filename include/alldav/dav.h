@@ -77,6 +77,9 @@ typedef struct {
     dav_res_kind_t kind;
     uint64_t size;
     int64_t mtime_ns;
+    /* Birth/creation time, epoch ns; 0 = platform does not
+     * report it (unknown). Backs D:creationdate. */
+    int64_t ctime_ns;
     char *etag;         /* quoted strong etag */
     char *content_type; /* may be NULL */
     /* Listing-time dead-property annotation: the store's list

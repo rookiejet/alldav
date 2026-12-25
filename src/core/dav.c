@@ -986,6 +986,17 @@ static int collect_live_props(dav_store_t *store, const char *mount, const dav_m
             return -1;
         }
     }
+    /* D:creationdate: only when the store reports a birth time.
+     * Omitted (undefined) otherwise - never fabricated from
+     * mtime (docs/search.md Sec. 6.2). */
+    if (meta->ctime_ns > 0) {
+        char *v = http_date_from_ns(meta->ctime_ns);
+        if (!v || add_live_prop(out, "D:creationdate", "creationdate", v) != 0) {
+            free(v);
+            dav_collection_info_free(&info);
+            return -1;
+        }
+    }
     {
         ad_buf_t b;
         ad_buf_init(&b);

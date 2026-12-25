@@ -322,6 +322,12 @@ static bool sp_prop_epoch(const sp_row_t *row, const sp_def_t *def, int64_t *out
         *out = row->meta.mtime_ns / 1000000000LL;
         return true;
     }
+    if (strcmp(def->ns, DAV_NS) == 0 && strcmp(def->local, "creationdate") == 0) {
+        if (row->meta.ctime_ns <= 0)
+            return false; /* platform reports no birth time */
+        *out = row->meta.ctime_ns / 1000000000LL;
+        return true;
+    }
     const dav_prop_t *p = sp_find_prop(&row->props, def->ns, def->local);
     if (!p || !p->value || !p->value[0])
         return false;
@@ -907,6 +913,7 @@ static void sp_walk(sp_ctx_t *ctx, const char *path, long depth) {
             copy.kind = mm->kind;
             copy.size = mm->size;
             copy.mtime_ns = mm->mtime_ns;
+            copy.ctime_ns = mm->ctime_ns;
             copy.etag = ad_xstrdup(mm->etag ? mm->etag : "\"\"");
             copy.content_type = ad_xstrdup(mm->content_type ? mm->content_type : "");
             if (!copy.path || !copy.etag || !copy.content_type) {

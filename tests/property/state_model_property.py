@@ -555,6 +555,19 @@ def prop_value(row, pfx, local):
         # LIKE on a datetime compares the epoch digit rendering
         return (epoch is not None, epoch,
                 "" if epoch is None else str(epoch))
+    if local == "creationdate":
+        epoch = row.get("creationdate")
+        if epoch is None:
+            return (False, None, None)
+        # LIKE on creationdate matches the collected RFC 7231
+        # text (search.c uses the prop text for every datetime
+        # except getlastmodified, whose text is the epoch digits).
+        from email.utils import format_datetime
+        import datetime as _dt
+        text = format_datetime(
+            _dt.datetime.fromtimestamp(epoch, _dt.timezone.utc),
+            usegmt=True)
+        return (True, epoch, text)
     return (False, None, None)
 
 
@@ -760,6 +773,9 @@ class DavMachine(RuleBasedStateMachine):
         # the server after every successful mutation (the model
         # never trusts the wall clock; see fetch_mtime).
         self.search_props = {}
+        # path -> creationdate epoch seconds (or None when the
+        # server omits the prop: platform reports no birth time).
+        self.search_ctimes = {}
         self.srv = _CURRENT[0]  # bound by check_adapter
         assert self.srv is not None and self.srv.ok, \
             "state-model server did not start"
@@ -824,6 +840,31 @@ class DavMachine(RuleBasedStateMachine):
     def drop_search_mtimes(self, *paths):
         for p in paths:
             self.search_props.pop(p, None)
+
+    def fetch_ctime(self, path):
+        """D:creationdate epoch seconds via PROPFIND Depth:0, or
+        None when the server omits it (platform reports no birth
+        time on this store). Presence must mirror the server:
+        SEARCH sees creationdate iff the store backed it."""
+        st_, body = self.req("PROPFIND", path, b"", {"Depth": "0"})
+        if st_ != 207:
+            return None
+        m = re.search(rb"<D:creationdate>([^<]+)</D:creationdate>", body)
+        if not m:
+            return None
+        try:
+            dt = parsedate_to_datetime(m.group(1).decode())
+        except (TypeError, ValueError):
+            return None
+        return int(dt.timestamp()) if dt else None
+
+    def refresh_search_ctimes(self, *paths):
+        for p in paths:
+            self.search_ctimes[p] = self.fetch_ctime(p)
+
+    def drop_search_ctimes(self, *paths):
+        for p in paths:
+            self.search_ctimes.pop(p, None)
 
     def check_tree(self):
         m = self.model
@@ -915,6 +956,7 @@ class DavMachine(RuleBasedStateMachine):
         if st_ in (201, 204):
             m.apply_mkcol(path)
             self.refresh_search_mtimes(path)
+            self.refresh_search_ctimes(path)
 
     @rule(path=path_strategy(), data=body_strategy(),
           use_token=st.booleans())
@@ -960,6 +1002,7 @@ class DavMachine(RuleBasedStateMachine):
         if st_ in (201, 204):
             m.apply_put(path, data)
             self.refresh_search_mtimes(path)
+            self.refresh_search_ctimes(path)
 
     @rule(path=path_strategy())
     def step_get(self, path):
@@ -1040,6 +1083,7 @@ class DavMachine(RuleBasedStateMachine):
             gone = m.subtree(path)
             m.apply_delete(path)
             self.drop_search_mtimes(*gone)
+            self.drop_search_ctimes(*gone)
 
     @rule(src=path_strategy(), dst=path_strategy(),
           overwrite=st.sampled_from([None, "T", "F"]),
@@ -1097,6 +1141,8 @@ class DavMachine(RuleBasedStateMachine):
             m.apply_copy(src, dst)
             self.drop_search_mtimes(*old_dst)
             self.refresh_search_mtimes(*sorted(m.subtree(dst)))
+            self.drop_search_ctimes(*old_dst)
+            self.refresh_search_ctimes(*sorted(m.subtree(dst)))
 
     @rule(src=path_strategy(), dst=path_strategy(),
           overwrite=st.sampled_from([None, "T", "F"]),
@@ -1178,6 +1224,8 @@ class DavMachine(RuleBasedStateMachine):
             m.apply_move(src, dst)
             self.drop_search_mtimes(*old_src, *old_dst)
             self.refresh_search_mtimes(*sorted(m.subtree(dst)))
+            self.drop_search_ctimes(*old_src, *old_dst)
+            self.refresh_search_ctimes(*sorted(m.subtree(dst)))
 
     @rule(path=lock_path_strategy())
     def step_lock(self, path):
@@ -1220,6 +1268,7 @@ class DavMachine(RuleBasedStateMachine):
             assert tok, f"LOCK {path} gave no token in body"
             m.apply_lock(path, tok, created=(st_ == 201))
             self.refresh_search_mtimes(path)
+            self.refresh_search_ctimes(path)
 
     @rule(path=path_strategy())
     def step_unlock(self, path):
@@ -1233,6 +1282,7 @@ class DavMachine(RuleBasedStateMachine):
             m.apply_unlock(path)
             if was_null:
                 self.drop_search_mtimes(path)
+                self.drop_search_ctimes(path)
         else:
             st_, _ = self.req("UNLOCK", path, None,
                               {"Lock-Token": "<opaquelocktoken:deadbeef>"})
@@ -1324,6 +1374,8 @@ class DavMachine(RuleBasedStateMachine):
             # has a getlastmodified).
             assert row["getlastmodified"] is not None, (
                 f"SEARCH {p}: no mtime read-back recorded")
+            assert p in self.search_ctimes, (
+                f"SEARCH {p}: no creationdate read-back recorded")
             if eval_where(where, row):
                 rows.append(row)
         rows.sort(key=cmp_to_key(
@@ -1379,13 +1431,15 @@ class DavMachine(RuleBasedStateMachine):
                     "displayname": path.rsplit("/", 1)[-1],
                     "getcontenttype": "",
                     "getcontentlength": 0,
-                    "getlastmodified": self.search_props.get(path)}
+                    "getlastmodified": self.search_props.get(path),
+                    "creationdate": self.search_ctimes.get(path)}
         size = 0 if kind == "null" else len(m.files[path])
         return {"path": path, "is_coll": False,
                 "displayname": path.rsplit("/", 1)[-1],
                 "getcontenttype": content_type_for(path),
                 "getcontentlength": size,
-                "getlastmodified": self.search_props.get(path)}
+                "getlastmodified": self.search_props.get(path),
+                "creationdate": self.search_ctimes.get(path)}
 
     @invariant()
     def tree_matches_model(self):

@@ -1188,6 +1188,49 @@ def run_adapter(label, binary, port, workdir):
         check(st == 207, f"{p} last page SEARCH -> 207 (got {st})")
         check(hd2.get("x-nc-paginate") == "false",
               f"{p} last page stops advertising (got {hd2.get('x-nc-paginate')!r})")
+        # D:creationdate (Sec. 6.2): the capability is advertised
+        # true, and the prop is defined exactly where the store
+        # reports a birth time (both matrix stores are fs-backed
+        # under build/, statx btime on Linux, st_birthtim on
+        # BSD). Where absent the server omits it -- never a
+        # fabricated mtime -- so accept either defined-with-a-
+        # date or absent, but creationdate-gte-0 must agree with
+        # the selected form.
+        cd_q = (
+            '<?xml version="1.0"?>'
+            '<D:searchrequest xmlns:D="DAV:">'
+            '<D:basicsearch>'
+            '<D:select><D:prop><D:creationdate/><D:displayname/></D:prop></D:select>'
+            f'<D:from><D:scope><D:href>{scope}</D:href>'
+            '<D:depth>infinity</D:depth></D:scope></D:from>'
+            '</D:basicsearch></D:searchrequest>'
+        ).encode()
+        st, hd2, body = req(port, "SEARCH", NC, cd_q, {"Content-Type": "application/xml"})
+        text_cd = body.decode("utf-8", "replace")
+        check(st == 207, f"{p} creationdate select -> 207 (got {st})")
+        cd_seen = "creationdate" in text_cd and "<D:creationdate>" in text_cd
+        cd_q2 = (
+            '<?xml version="1.0"?>'
+            '<D:searchrequest xmlns:D="DAV:">'
+            '<D:basicsearch>'
+            '<D:select><D:prop><D:displayname/></D:prop></D:select>'
+            f'<D:from><D:scope><D:href>{scope}</D:href>'
+            '<D:depth>infinity</D:depth></D:scope></D:from>'
+            '<D:where><D:gte><D:prop><D:creationdate/></D:prop>'
+            '<D:literal>0</D:literal></D:gte></D:where>'
+            '</D:basicsearch></D:searchrequest>'
+        ).encode()
+        st, hd2, body = req(port, "SEARCH", NC, cd_q2, {"Content-Type": "application/xml"})
+        text_cd2 = body.decode("utf-8", "replace")
+        check(st == 207, f"{p} creationdate gte 0 -> 207 (got {st})")
+        if cd_seen:
+            check("pic.jpg" in text_cd2,
+                  f"{p} defined creationdate admits gte 0")
+            check(prop_text(text_cd, "creationdate") not in (None, ""),
+                  f"{p} creationdate value present when defined")
+        else:
+            check("pic.jpg" not in text_cd2,
+                  f"{p} omitted creationdate never matches gte 0")
         # empty result is a successful empty multistatus, not an error
         empty_q = _media_q(scope).replace(b"image/%", b"audio/%").replace(b"video/%", b"audio/%")
         st, hd2, body = req(port, "SEARCH", NC, empty_q, {"Content-Type": "application/xml"})

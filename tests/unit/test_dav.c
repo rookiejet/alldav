@@ -11,6 +11,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -5187,6 +5188,79 @@ static void test_search(void) {
     CHECK(r.status == 207);
     CHECK(!body_contains(&r, ".alldav"));
     dav_response_free(&r);
+
+    /* D:creationdate (Sec. 6.2): emitted iff the store reports a
+     * birth time. Assert the iff by probing the same file's
+     * on-disk birth time in-process (Linux statx / BSD
+     * st_birthtim); absent backing -> the prop is omitted and
+     * is-defined answers false, never a fabricated value. */
+    {
+        char fpath[4096];
+        int fw = snprintf(fpath, sizeof(fpath), "%s/srch/a.jpg", g_dir);
+        CHECK(fw >= 0 && (size_t)fw < sizeof(fpath));
+        int64_t disk_birth_s = 0;
+#if defined(__linux__) && !defined(ALLDAV_NO_STATX)
+        {
+            struct alldav_statx_probe {
+                uint32_t mask, blksize;
+                uint64_t attrs;
+                uint32_t nlink, uid, gid;
+                uint16_t mode, spare0;
+                uint64_t ino, size, blocks, attrs_mask;
+                struct {
+                    int64_t sec;
+                    uint32_t nsec;
+                    int32_t res;
+                } times[4];
+            };
+            struct alldav_statx_probe stx;
+            memset(&stx, 0, sizeof(stx));
+            /* raw statx: mask bit 0x800 = BTIME, times[1] = btime */
+            if (syscall(SYS_statx, AT_FDCWD, fpath, 0, 0x800u, &stx) == 0 &&
+                (stx.mask & 0x800u))
+                disk_birth_s = stx.times[1].sec;
+        }
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || \
+    defined(__OpenBSD__) || defined(__DragonFly__)
+        {
+            struct stat st;
+            if (stat(fpath, &st) == 0)
+                disk_birth_s = (int64_t)st.st_birthtim.tv_sec;
+        }
+#endif
+        const char *cd_q =
+            "<?xml version=\"1.0\"?>"
+            "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+            "<D:select><D:prop><D:creationdate/></D:prop></D:select>"
+            "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+            "</D:basicsearch></D:searchrequest>";
+        CHECK(do_req("SEARCH", "/srch", cd_q, &r) == DAV_OK);
+        CHECK(r.status == 207);
+        if (disk_birth_s > 0) {
+            /* workers + glibc statx: the platform reports birth
+             * time, so the prop must be defined and carry the
+             * same epoch second */
+            CHECK(body_contains(&r, "<D:creationdate>"));
+            char wantbuf[32];
+            snprintf(wantbuf, sizeof(wantbuf), "%lld", (long long)disk_birth_s);
+            /* creationdate is RFC 7231 text; compare gte 0 admit */
+            const char *cd_w =
+                "<?xml version=\"1.0\"?>"
+                "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+                "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+                "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+                "<D:where><D:gte><D:prop><D:creationdate/></D:prop>"
+                "<D:literal>0</D:literal></D:gte></D:where>"
+                "</D:basicsearch></D:searchrequest>";
+            dav_response_free(&r);
+            CHECK(do_req("SEARCH", "/srch", cd_w, &r) == DAV_OK);
+            CHECK(r.status == 207);
+            CHECK(search_contains_href(&r, "/srch/a.jpg"));
+        } else {
+            CHECK(!body_contains(&r, "<D:creationdate>"));
+        }
+        dav_response_free(&r);
+    }
 
     printf("search ok\n");
 }

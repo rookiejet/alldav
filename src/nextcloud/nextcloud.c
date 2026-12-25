@@ -4262,7 +4262,7 @@ static void nc_discovery_caps_body(ad_buf_t *b, const dav_nextcloud_options_t *o
     nc_json_field(b, "chunking", "\"1.0\"", true);
     nc_json_field(b, "bulkupload", "\"1.0\"", false);
     nc_json_field(b, "public_shares_chunking", "true", false);
-    nc_json_field(b, "search_supports_creation_time", "false", false);
+    nc_json_field(b, "search_supports_creation_time", "true", false);
     nc_json_field(b, "search_supports_upload_time", "true", false);
     (void)ad_buf_append_str(b, "}");  /* dav */
     (void)ad_buf_append_str(b, "}}"); /* capabilities, data */
@@ -4353,7 +4353,7 @@ static void nc_discovery_caps_xml(ad_buf_t *b, const dav_nextcloud_options_t *op
     nc_xml_elem(b, "chunking", "1.0");
     nc_xml_elem(b, "bulkupload", "1.0");
     nc_xml_elem(b, "public_shares_chunking", "true");
-    nc_xml_elem(b, "search_supports_creation_time", "false");
+    nc_xml_elem(b, "search_supports_creation_time", "true");
     nc_xml_elem(b, "search_supports_upload_time", "true");
     (void)ad_buf_append_str(b, "</dav></capabilities></data></ocs>");
 }

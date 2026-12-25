@@ -2,7 +2,7 @@
 
 Status: implemented (core `src/core/search.c`, Nextcloud arbiter/files
 intercept, `nc:upload_time` emission, `search_supports_creation_time`
-now `false` until a creationdate backing lands). This document is the
+`true` since the Sec. 6.2 `creationdate` backing landed). This document is the
 design record; decisions taken during implementation are noted inline
 where they diverge from the draft text (scope-depth honoring, the
 pagination window arithmetic, and the EXIF deferral).
@@ -112,9 +112,9 @@ trap that broke trashbin (404 propstat = blank rows).
   Nextcloud layer adds `oc:size`, `oc:permissions`, `oc:etag`,
   `oc:checksums`, `oc:quota` via `nc_inject_props`
   (`src/nextcloud/nextcloud.c`), called only from
-  `nc_handle_propfind`. `nc:upload_time` / `creationdate` /
-  `nc:metadata-photos-*` are **not** collected today -- see Sec. 6
-  for what each needs.
+  `nc_handle_propfind`. `nc:upload_time` and `creationdate` are
+  collected (Sec. 6.1/6.2); `nc:metadata-photos-*` are **not**
+  collected today -- see Sec. 6 for what each needs.
 - Capabilities already advertise `dav.search_supports_creation_time`
   and `dav.search_supports_upload_time` (`true`) in
   `nc_discovery_caps_body`. Once SEARCH lands these become honest;
@@ -256,11 +256,10 @@ case-sensitive (mimetypes are lowercase; keep strcmp semantics).
 Datetime prop side: `getlastmodified` value in the prop list is
 the RFC 7231 string; for comparison convert from `meta->mtime_ns`
 instead of re-parsing the string (exact, no TZ surprises).
-`creationdate`/`upload_time`: epoch seconds (unknown today -> see
-Sec. 6; treat as undefined until the props exist, which makes
-`search_supports_*` advertising premature -- flip those two
-capability fields to match reality in the same change, or
-implement the props; see open questions).
+`creationdate`: from `meta->ctime_ns` (epoch seconds; undefined
+when the platform reports no birth time -- Sec. 6.2).
+`upload_time`: epoch seconds from the `oc:creationtime` dead prop
+else mtime (Sec. 6.1).
 
 Unknown property in WHERE/orderby -> `400` (upstream throws
 `InvalidArgumentException` -> 400). Unknown operator -> `400`.
@@ -434,36 +433,27 @@ no separate client-CTime column -- `upload_time` *is* the
 server-side upload timestamp, and `X-OC-CTime` is how desktop
 clients supply it. Our dead prop is the right backing store.
 
-### 6.2 `D:creationdate` -- small store change
+### 6.2 `D:creationdate` -- LANDED
 
-Today the name appears only in the PROPPATCH read-only live-prop
-list (`src/core/dav.c`); nothing emits it (PROPFIND puts it in the
-404 propstat).
+`dav_meta_t.ctime_ns` (epoch ns, 0 = unknown) is filled by the
+fs store at every stat/list site in `src/store/fs.c`
+(`st_birthtim` on BSD/macOS; a raw `statx` syscall for btime on
+Linux, mask bit `0x800`). The vdir member struct, the combined
+store's delegated paths (its synthetic principals/container
+entries carry the underlying dir birth time), and test doubles
+leave it 0/undefined. `dav_collect_props` emits
+`D:creationdate` (RFC 7231) next to `getlastmodified` only when
+`ctime_ns > 0`, and `sp_prop_epoch` answers the SEARCH
+`creationdate` def from `meta.ctime_ns` the same way it answers
+`getlastmodified` from `mtime_ns`.
 
-Work:
-
-- Add `int64_t ctime_ns` (epoch ns, 0 = unknown) to `dav_meta_t`
-  (`include/alldav/dav.h`). Touches every backend that fills
-  meta: fs store stat/list sites in `src/store/fs.c`, vdir in
-  `src/store/vdir.c`, combined-store synthetic entries, and any
-  test doubles. Each fill records birth time when the platform
-  reports it (`st_birthtim` on BSD/macOS, `statx` btime on Linux)
-  and leaves 0 otherwise.
-- Emit in `dav_collect_props` next to `getlastmodified`, RFC 7231
-  format, only when `ctime_ns > 0`.
-- Fallback policy when birth time is unavailable: **omit**
-  (undefined). SEARCH comparisons against an omitted prop are
-  false and `is-defined` is false, which is honest; mirroring
-  mtime would fabricate data. (Upstream DB `creation_time` is
-  the insertion time -- for files synced in bulk that is usually
-  close to mtime anyway, but we should not guess per-file.)
-- Deployed storage (FreeBSD/ZFS on redstar) reports birth time,
-  verified; WSL/ext4/tmpfs test trees often do not -- unit tests
-  must not assume presence.
-
-This prop also benefits plain PROPFIND clients (it is a standard
-DAV live prop we currently 404). Independent of SEARCH; can land
-before or after.
+Fallback policy (unchanged from the draft): **omit** when birth
+time is unavailable -- undefined comparisons are false and
+`is-defined` is false, never fabricated from mtime. Production
+storage (FreeBSD/ZFS on redstar) reports btime; some test trees
+do not, so the unit test probes the on-disk birth time
+in-process and asserts the iff (defined-and-equal vs omitted).
+`search_supports_creation_time` is now `true`.
 
 ### 6.3 `nc:metadata-photos-*` (capture date, GPS, live photo) -- the real project
 
@@ -519,9 +509,8 @@ SEARCH v1 ships with undefined semantics for all three
 (comparisons false, `is-defined` false) **except** 6.1, which is
 small enough to ride along. Flip `dav.search_supports_*` to match
 reality per-tranche: `search_supports_upload_time` stays `true`
-once 6.1 lands; `search_supports_creation_time` goes `false`
-until 6.2 lands (it is currently advertised `true` with no prop
-behind it -- fix in the SEARCH change). No capability exists for
+once 6.1 lands; `search_supports_creation_time` went `false`
+until 6.2 landed, and is `true` now. No capability exists for
 metadata-photos; iOS probes it by trying and falling back, which
 undefined semantics already satisfy.
 
@@ -659,10 +648,9 @@ with the deferred surfaces below still open:
      digit rendering.
    - `<D:contains>` is not drawn (FTS5 semantics have their own
      suites).
-2. **Sec. 6.2 `creationdate` backing**: `dav_meta_t.ctime_ns`
-   end to end (fs `st_birthtim` / Linux `statx` btime; omit when
-   unavailable), then flip `search_supports_creation_time` to
-   `true`. Independent of SEARCH; small store change.
+2. **Sec. 6.2 `creationdate` backing** -- LANDED (see Sec. 6.2:
+   `dav_meta_t.ctime_ns` end to end, omit when unavailable,
+   `search_supports_creation_time` now `true`).
 3. **Sec. 6.3 EXIF metadata-photos**: hand-rolled JPEG APP1
    parser first, HEIF second; extract on PUT, persist as dead
    props, invalidate on size+mtime change. Defer until

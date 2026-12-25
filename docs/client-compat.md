@@ -335,8 +335,10 @@ Known inventory starting points:
 - `dav.chunking` and `dav.bulkupload`: supported.
 - `dav.search_supports_upload_time`: true and backed by
   `nc:upload_time`.
-- `dav.search_supports_creation_time`: false until creation-date
-  backing lands; client fallback must remain covered.
+- `dav.search_supports_creation_time`: true since the
+  `D:creationdate` backing (`ctime_ns`) landed; the prop is
+  omitted where the filesystem reports no birth time, and
+  clients must still tolerate its absence per-resource.
 - `files.versioning`: advertised true with the versions surface;
   verify stock/client responses beyond the current matrix checks.
 - `files_sharing.public`: emitted only when public links are
