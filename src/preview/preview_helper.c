@@ -800,10 +800,8 @@ frame_done:
         static const int istart[4] = {0, 4, 2, 1};
         static const int istep[4] = {8, 8, 4, 2};
         for (uint32_t y = 0; y < ih; y++) {
-            uint32_t dy;
-            if (!interlace) {
-                dy = y;
-            } else {
+            uint32_t dy = y;
+            if (interlace) {
                 /* row y in stream order -> display row */
                 uint32_t rows_left = y;
                 dy = 0;
