@@ -693,7 +693,10 @@ static int pv_decode_gif(const unsigned char *in, size_t len, uint64_t max_pixel
     if (npix64 > (uint64_t)SIZE_MAX)
         return -1;
     size_t npix = (size_t)npix64;
-    unsigned char *idx = malloc(npix);
+    /* calloc: any index the stream somehow fails to produce
+     * (frame_done padding paths) reads as palette entry 0
+     * rather than uninitialized heap */
+    unsigned char *idx = calloc(npix, 1);
     if (!idx)
         return -1;
     int rc = -1;
