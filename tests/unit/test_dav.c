@@ -5216,24 +5216,22 @@ static void test_search(void) {
             struct alldav_statx_probe stx;
             memset(&stx, 0, sizeof(stx));
             /* raw statx: mask bit 0x800 = BTIME, times[1] = btime */
-            if (syscall(SYS_statx, AT_FDCWD, fpath, 0, 0x800u, &stx) == 0 &&
-                (stx.mask & 0x800u))
+            if (syscall(SYS_statx, AT_FDCWD, fpath, 0, 0x800u, &stx) == 0 && (stx.mask & 0x800u))
                 disk_birth_s = stx.times[1].sec;
         }
-#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || \
-    defined(__OpenBSD__) || defined(__DragonFly__)
+#elif defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__) || \
+    defined(__DragonFly__)
         {
             struct stat st;
             if (stat(fpath, &st) == 0)
                 disk_birth_s = (int64_t)st.st_birthtim.tv_sec;
         }
 #endif
-        const char *cd_q =
-            "<?xml version=\"1.0\"?>"
-            "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
-            "<D:select><D:prop><D:creationdate/></D:prop></D:select>"
-            "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
-            "</D:basicsearch></D:searchrequest>";
+        const char *cd_q = "<?xml version=\"1.0\"?>"
+                           "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+                           "<D:select><D:prop><D:creationdate/></D:prop></D:select>"
+                           "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+                           "</D:basicsearch></D:searchrequest>";
         CHECK(do_req("SEARCH", "/srch", cd_q, &r) == DAV_OK);
         CHECK(r.status == 207);
         if (disk_birth_s > 0) {
@@ -5244,14 +5242,13 @@ static void test_search(void) {
             char wantbuf[32];
             snprintf(wantbuf, sizeof(wantbuf), "%lld", (long long)disk_birth_s);
             /* creationdate is RFC 7231 text; compare gte 0 admit */
-            const char *cd_w =
-                "<?xml version=\"1.0\"?>"
-                "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
-                "<D:select><D:prop><D:displayname/></D:prop></D:select>"
-                "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
-                "<D:where><D:gte><D:prop><D:creationdate/></D:prop>"
-                "<D:literal>0</D:literal></D:gte></D:where>"
-                "</D:basicsearch></D:searchrequest>";
+            const char *cd_w = "<?xml version=\"1.0\"?>"
+                               "<D:searchrequest xmlns:D=\"DAV:\"><D:basicsearch>"
+                               "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+                               "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+                               "<D:where><D:gte><D:prop><D:creationdate/></D:prop>"
+                               "<D:literal>0</D:literal></D:gte></D:where>"
+                               "</D:basicsearch></D:searchrequest>";
             dav_response_free(&r);
             CHECK(do_req("SEARCH", "/srch", cd_w, &r) == DAV_OK);
             CHECK(r.status == 207);

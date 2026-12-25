@@ -352,13 +352,12 @@ static const char *content_type_for(const char *path) {
     return "application/octet-stream";
 }
 
-
 /* Birth time (epoch ns, 0 = unknown) for an already-stat'ed
  * struct stat, by whichever channel the platform offers:
  * BSD/macOS st_birthtim, Linux statx btime (needs a path or fd,
  * hence the variants below). fs.c keeps every fill site on the
  * struct-stat shape, so the Linux path re-stats once. */
-#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__) || \
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__) ||   \
     defined(__DragonFly__)
 static int64_t ctime_from_stat(const struct stat *st) {
     return (int64_t)st->st_birthtim.tv_sec * 1000000000LL + st->st_birthtim.tv_nsec;
@@ -403,8 +402,8 @@ struct alldav_statx {
 
 static int64_t ctime_from_statx(int dirfd, const char *name, bool follow) {
     struct alldav_statx stx;
-    long rc = syscall(SYS_statx, dirfd, name, follow ? 0 : AT_SYMLINK_NOFOLLOW,
-                      ALLDAV_STATX_BTIME, &stx);
+    long rc =
+        syscall(SYS_statx, dirfd, name, follow ? 0 : AT_SYMLINK_NOFOLLOW, ALLDAV_STATX_BTIME, &stx);
     if (rc != 0 || !(stx.stx_mask & ALLDAV_STATX_BTIME))
         return 0;
     return stx.stx_btime.tv_sec * 1000000000LL + (int64_t)stx.stx_btime.tv_nsec;
