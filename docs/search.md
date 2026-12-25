@@ -670,7 +670,7 @@ removing the dispatch branches restores today's 405.
 (`creationdate` 6.2 and EXIF 6.3 are separate follow-up tranches,
 not part of this effort sketch.)
 
-## 11. Full-text content search (FTS5, Phase A)
+## 11. Full-text content search (FTS5, Phases A and B)
 
 `<D:contains>phrase</D:contains>` in a DASL where-clause matches
 files whose extracted text contains the phrase. Backing store:
@@ -684,16 +684,33 @@ index is advisory: a stale row simply misses, never errors.
 Extraction: plain-text-ish extensions are read in-process
 (bounded, NUL-sniffed, sanitized); PDF goes to a `pdftotext`
 subprocess under rlimits with output caps and a kill timeout.
-Everything fails soft - indexing problems never fail a DAV
-operation, and a build without libsqlite3 answers contains
-with no matches. Matching is a quoted FTS5 phrase under the
-porter unicode61 tokenizer, so terms stem (`foxes` finds
-`fox`); that is documented behavior, exposed as-is. The
-predicate matches files only and composes with the other
-DASL operators (AND/NOT verified in tests).
+Phase B added two in-process extractors: `.doc` (OLE) documents
+via a bounded strings pass (printable ASCII runs and UTF-16LE
+runs, space-joined - crude by design, "find the document that
+mentions X", not faithful text), and MP3 metadata (ID3v2
+TIT2/TPE1/TALB/TYER/TPE2/TCOM/TCON frames across encodings
+0-3 plus the ID3v1 trailer with genre names; a tag-less file
+indexes nothing). Everything fails soft - indexing problems
+never fail a DAV operation, and a build without libsqlite3
+answers contains with no matches. Matching is a quoted FTS5
+phrase under the porter unicode61 tokenizer, so terms stem
+(`foxes` finds `fox`); that is documented behavior, exposed
+as-is. The predicate matches files only and composes with the
+other DASL operators (AND/NOT verified in tests).
 
 Configuration is the `[search]` section (`enabled`,
 `pdftotext`, `max_extract_bytes`, `max_text_bytes`,
-`extract_timeout_seconds`; see docs/configuration.md). Remaining
-for later phases: unified-search `files` provider content terms
-with ranked excerpts, and `.doc`/media-metadata extractors.
+`extract_timeout_seconds`; see docs/configuration.md).
+
+Phase B also surfaced the index to the Nextcloud unified-search
+`files` provider: after the (unchanged) filename hits, content
+matches are appended in bm25 order, deduped by path against the
+name hits, each carrying a snippet excerpt (single-line,
+whitespace-collapsed, capped at 240 bytes with a UTF-8-safe
+cut and trailing ellipsis) shown as the entry subline in place
+of the usual "in <folder>" text. Rows whose file has vanished
+since indexing are dropped by a stat check, so stale content
+never renders. A query term is whitespace-tokenized into
+quoted phrases joined by AND (same stemming as contains);
+filenames still rank first, exactly as pinned by the existing
+provider tests.

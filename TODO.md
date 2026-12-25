@@ -595,12 +595,19 @@ list (gate exclusions included, since they are also targets).
   `alldav-admin search-index rebuild|status --root DIR` for
   reconciliation. The index is advisory: rows are keyed by
   (path, size, mtime_ns), stale rows simply miss, rebuild
-  converges. Remaining: unified-search `files` provider
-  content terms + ranked excerpts, `.doc`/media-metadata
-  extractors, and - only once this proves out in production -
-  revisiting SQLite for dead-props storage (today:
-  `.alldav.props` sidecar JSON per directory, DESIGN Sec.
-  7). Engine survey 2026-12-23 (licenses verified upstream;
+  converges. **Phase B landed 2026-12-25**: ranked query API
+  (`dav_search_index_query`, bm25 + snippet excerpts capped at
+  240 bytes UTF-8-safe); the unified-search `files` provider
+  appends content matches after filename hits, deduped by path,
+  excerpt in the subline, stale rows stat-dropped; `.doc`
+  strings extractor and MP3 ID3v2/ID3v1 metadata extractor.
+  One real bug found and fixed in passing: a contains() cursor
+  left holding a row pinned its connection's WAL read snapshot,
+  hiding later-indexed rows from query() on the same connection
+  (both paths now reset their statements). Remaining: - only
+  once this proves out in production - revisiting SQLite for
+  dead-props storage (today: `.alldav.props` sidecar JSON per
+  directory, DESIGN Sec. 7). Engine survey 2026-12-23 (licenses verified upstream;
   package/toolchain availability is not a criterion -- needed
   packages and toolchains can be installed or built):
   - **SQLite FTS5 -- SELECTED 2026-12-23** (public domain;
@@ -628,7 +635,7 @@ list (gate exclusions included, since they are also targets).
     query is the worst fit operationally of the list.
   Query surface: DASL contains-style match confined to the
   caller's tree (landed); ranked excerpts on the
-  unified-search `files` provider (remaining, above).
+  unified-search `files` provider (landed Phase B).
   Walk-and-grep per query is rejected at production tree sizes.
 - **Nextcloud previews/thumbnails.** `nc:has-preview` is
   advertised true for image/video/audio files (2026-12-23,

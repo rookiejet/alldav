@@ -1237,6 +1237,28 @@ def run_adapter(label, binary, port, workdir):
                   "contains answered empty (shape checked)")
             check(not hrefs, f"{p} contains unavailable -> no rows (got {hrefs!r})")
 
+        # unified search content term: "databases" appears only
+        # in fox.txt content (no filename contains it). With the
+        # index, the files provider surfaces fox.txt with the
+        # match excerpt as subline; without, no entry (shape ok).
+        st, hd2, body = req(port, "GET",
+                            "/ocs/v2.php/search/providers/files/search?term=databases",
+                            headers={"OCS-APIRequest": "true", "Accept": "application/json"})
+        check(st == 200, f"{p} usearch content term -> 200 (got {st})")
+        try:
+            cdata = json.loads(body)["ocs"]["data"]
+            centries = cdata.get("entries") or []
+        except Exception:
+            centries = []
+        cpaths = [e.get("attributes", {}).get("path") for e in centries]
+        if f"/media/fox.txt" in cpaths:
+            fentry = next(e for e in centries
+                          if e.get("attributes", {}).get("path") == "/media/fox.txt")
+            check("databases" in (fentry.get("subline") or ""),
+                  f"{p} usearch content hit carries excerpt subline")
+        else:
+            check(not cpaths, f"{p} usearch content unavailable -> no rows (got {cpaths!r})")
+
         # --- unified search (OCS): providers list + files search ---
         uj = {"OCS-APIRequest": "true", "Accept": "application/json"}
         st, hd2, body = req(port, "GET", "/ocs/v2.php/search/providers", headers=uj)

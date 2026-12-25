@@ -4883,6 +4883,95 @@ int main(void) {
             CHECK(contains(&resp, "\"cursor\":5"));
             dav_response_free(&resp);
             dav_request_free(&q);
+#ifdef ALLDAV_HAVE_SQLITE3
+            /* content matches (FTS5): a term only in file
+             * content surfaces the file with a snippet subline;
+             * a name+content double match dedupes to one entry */
+            {
+                dav_search_config_t scfg2 = {true, NULL, 16LL << 20, 1LL << 20, 10};
+                dav_store_set_search_config(g_store, &scfg2);
+                CHECK(nc_req("PUT", "/remote.php/dav/files/alice/media/notes.txt",
+                             "the zebrafinch sings at dawn", NULL, 0, &resp) == DAV_OK);
+                CHECK(resp.status == 201 || resp.status == 204);
+                dav_response_free(&resp);
+                /* content-only term */
+                dav_request_init(&q);
+                q.method = "GET";
+                q.path = strdup("/ocs/v2.php/search/providers/files/search");
+                CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+                CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+                CHECK(dav_request_set_header(&q, "X-Alldav-Query", "term=zebrafinch") == 0);
+                dav_response_init(&resp);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &g_nc, &resp) == DAV_OK);
+                CHECK(resp.status == 200);
+                CHECK(contains(&resp, "\"title\":\"notes.txt\""));
+                CHECK(contains(&resp, "\"path\":\"/media/notes.txt\""));
+                CHECK(contains(&resp, "\"subline\":\"the zebrafinch sings at dawn\""));
+                dav_response_free(&resp);
+                dav_request_free(&q);
+                /* name AND content match: pic.jpg x3 entries would
+                 * duplicate pic files if content also matched;
+                 * term=pic content: no seeded text has "pic", but
+                 * notes.txt now has zebra only - assert the three
+                 * name hits did not grow */
+                CHECK(nc_req("PUT", "/remote.php/dav/files/alice/picstory.txt",
+                             "a pic story about zebrafinch", NULL, 0, &resp) == DAV_OK);
+                CHECK(resp.status == 201 || resp.status == 204);
+                dav_response_free(&resp);
+                dav_request_init(&q);
+                q.method = "GET";
+                q.path = strdup("/ocs/v2.php/search/providers/files/search");
+                CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+                CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+                CHECK(dav_request_set_header(&q, "X-Alldav-Query", "term=pic") == 0);
+                dav_response_init(&resp);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &g_nc, &resp) == DAV_OK);
+                CHECK(contains(&resp, "\"path\":\"/picstory.txt\""));
+                CHECK(contains(&resp, "\"title\":\"picstory.txt\""));
+                /* name hits keep the "in <folder>" subline even
+                 * though picstory also content-matches now */
+                CHECK(!contains(&resp, "\"subline\":\"a pic story"));
+                dav_response_free(&resp);
+                dav_request_free(&q);
+                /* XML form of a content hit carries the excerpt */
+                dav_request_init(&q);
+                q.method = "GET";
+                q.path = strdup("/ocs/v2.php/search/providers/files/search");
+                CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+                CHECK(dav_request_set_header(&q, "X-Alldav-Query", "term=zebrafinch") == 0);
+                dav_response_init(&resp);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &g_nc, &resp) == DAV_OK);
+                CHECK(resp.status == 200);
+                CHECK(contains(&resp, "<path>/media/notes.txt</path>"));
+                CHECK(contains(&resp, "<subline>the zebrafinch sings at dawn</subline>"));
+                dav_response_free(&resp);
+                dav_request_free(&q);
+                /* stale content row: file unlinked behind the
+                 * store's back - the hit must drop, not render */
+                CHECK(nc_req("PUT", "/remote.php/dav/files/alice/media/ghost.txt",
+                             "ghostword content here", NULL, 0, &resp) == DAV_OK);
+                CHECK(resp.status == 201 || resp.status == 204);
+                dav_response_free(&resp);
+                {
+                    char gp[DAV_MAX_PATH + 64];
+                    snprintf(gp, sizeof(gp), "%s/media/ghost.txt", g_dir);
+                    CHECK(unlink(gp) == 0);
+                }
+                dav_request_init(&q);
+                q.method = "GET";
+                q.path = strdup("/ocs/v2.php/search/providers/files/search");
+                CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+                CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+                CHECK(dav_request_set_header(&q, "X-Alldav-Query", "term=ghostword") == 0);
+                dav_response_init(&resp);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &g_nc, &resp) == DAV_OK);
+                CHECK(resp.status == 200);
+                CHECK(!contains(&resp, "ghost.txt"));
+                dav_response_free(&resp);
+                dav_request_free(&q);
+                dav_store_set_search_config(g_store, &(dav_search_config_t){0});
+            }
+#endif
             /* XML form of a files search */
             dav_request_init(&q);
             q.method = "GET";

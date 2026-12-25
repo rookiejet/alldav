@@ -18,9 +18,11 @@
  * (docs/thumbnails-design.md Sec. 5.1): plain text is read
  * in-process (bounded, sanitized - no parser), PDFs go to a
  * pdftotext subprocess with rlimits, output caps and a kill
- * timeout. Tokenization is FTS5 porter/unicode61; a quoted
- * phrase MATCH therefore stems, which the DASL contains
- * surface documents rather than hides.
+ * timeout, .doc files contribute printable-string runs, and
+ * MP3s contribute their ID3v2/ID3v1 tag text. Tokenization
+ * is FTS5 porter/unicode61; a quoted phrase MATCH therefore
+ * stems, which the DASL contains surface documents rather
+ * than hides.
  */
 #include "../core/internal.h"
 #include "alldav/dav.h"
@@ -192,6 +194,308 @@ static char *ix_sanitize(const unsigned char *in, size_t len, size_t *outlen) {
         if (c < 0x20 && c != '\t' && c != '\n' && c != '\r')
             continue;
         out[n++] = (char)c;
+    }
+    out[n] = '\0';
+    if (outlen)
+        *outlen = n;
+    return out;
+}
+
+/* Printable-ASCII test for the strings extractors. */
+static bool ix_is_print(unsigned char c) { return c >= 0x20 && c <= 0x7e; }
+
+/* Strings extraction for binary documents (.doc OLE): collect
+ * runs of >=4 printable ASCII bytes and >=4 printable
+ * UTF-16LE pairs, space-joined. Crude by design - the goal is
+ * "find the document that mentions X", not faithful text.
+ * Output is bounded by cap; the input is read under the
+ * caller's max_extract bound. Returns malloc'd text or NULL. */
+static unsigned char *ix_extract_strings(const unsigned char *in, size_t len, int64_t cap,
+                                         size_t *outlen) {
+    size_t ocap = cap > 0 ? (size_t)cap : 0;
+    unsigned char *out = malloc(ocap + 1);
+    if (!out)
+        return NULL;
+    size_t n = 0;
+    size_t i = 0;
+    while (i < len && n < ocap) {
+        /* ASCII run */
+        size_t j = i;
+        while (j < len && ix_is_print(in[j]))
+            j++;
+        if (j - i >= 4) {
+            if (n && out[n - 1] != ' ')
+                out[n++] = ' ';
+            for (size_t k = i; k < j && n < ocap; k++)
+                out[n++] = in[k];
+            i = j;
+            continue;
+        }
+        /* UTF-16LE run: printable low byte, zero high byte */
+        size_t units = 0;
+        j = i;
+        while (j + 1 < len && in[j + 1] == 0 && ix_is_print(in[j])) {
+            units++;
+            j += 2;
+        }
+        if (units >= 4) {
+            if (n && out[n - 1] != ' ')
+                out[n++] = ' ';
+            for (size_t k = i; k < j && n < ocap; k += 2)
+                out[n++] = in[k];
+            i = j;
+            continue;
+        }
+        i++;
+    }
+    out[n] = '\0';
+    if (outlen)
+        *outlen = n;
+    return out;
+}
+
+/* Append s (bounded) to an extraction buffer with a joining
+ * space. Returns the new length. */
+static size_t ix_append_text(unsigned char *out, size_t ocap, size_t n, const char *s) {
+    if (!s || !s[0])
+        return n;
+    if (n && out[n - 1] != ' ' && n < ocap)
+        out[n++] = ' ';
+    while (*s && n < ocap)
+        out[n++] = (unsigned char)*s++;
+    return n;
+}
+
+/* ID3v1 genre names (the standard 0-147 subset is enough for
+ * search text; unknown codes add nothing). */
+static const char *ix_genre_name(unsigned int g) {
+    static const char *const genres[] = {"Blues",
+                                         "Classic Rock",
+                                         "Country",
+                                         "Dance",
+                                         "Disco",
+                                         "Funk",
+                                         "Grunge",
+                                         "Hip-Hop",
+                                         "Jazz",
+                                         "Metal",
+                                         "New Age",
+                                         "Oldies",
+                                         "Other",
+                                         "Pop",
+                                         "R&B",
+                                         "Rap",
+                                         "Reggae",
+                                         "Rock",
+                                         "Techno",
+                                         "Industrial",
+                                         "Alternative",
+                                         "Ska",
+                                         "Death Metal",
+                                         "Pranks",
+                                         "Soundtrack",
+                                         "Euro-Techno",
+                                         "Ambient",
+                                         "Trip-Hop",
+                                         "Vocal",
+                                         "Jazz+Funk",
+                                         "Fusion",
+                                         "Trance",
+                                         "Classical",
+                                         "Instrumental",
+                                         "Acid",
+                                         "House",
+                                         "Game",
+                                         "Sound Clip",
+                                         "Gospel",
+                                         "Noise",
+                                         "AlternRock",
+                                         "Bass",
+                                         "Soul",
+                                         "Punk",
+                                         "Space",
+                                         "Meditative",
+                                         "Instrumental Pop",
+                                         "Instrumental Rock",
+                                         "Ethnic",
+                                         "Gothic",
+                                         "Darkwave",
+                                         "Techno-Industrial",
+                                         "Electronic",
+                                         "Pop-Folk",
+                                         "Eurodance",
+                                         "Dream",
+                                         "Southern Rock",
+                                         "Comedy",
+                                         "Cult",
+                                         "Gangsta",
+                                         "Top 40",
+                                         "Christian Rap",
+                                         "Pop/Funk",
+                                         "Jungle",
+                                         "Native American",
+                                         "Cabaret",
+                                         "New Wave",
+                                         "Psychic",
+                                         "Rave",
+                                         "Showtunes",
+                                         "Trailer",
+                                         "Lo-Fi",
+                                         "Tribal",
+                                         "Acid Punk",
+                                         "Acid Jazz",
+                                         "Polka",
+                                         "Retro",
+                                         "Musical",
+                                         "Rock & Roll",
+                                         "Hard Rock"};
+    return g < sizeof(genres) / sizeof(genres[0]) ? genres[g] : "";
+}
+
+/* Copy a fixed-width ID3v1 field (space/NUL trimmed) into s. */
+static void ix_id3v1_field(const unsigned char *p, size_t len, char *dst, size_t cap) {
+    size_t n = 0;
+    while (n < len && p[n] && n + 1 < cap)
+        dst[n] = (char)p[n], n++;
+    dst[n] = '\0';
+    while (n > 0 && dst[n - 1] == ' ')
+        dst[--n] = '\0';
+}
+
+/* Decode one ID3v2 text frame body to UTF-8-ish bytes in dst
+ * (bounded). Encodings: 0=latin1 (bytes pass through; >=0x80
+ * kept as-is for the tokenizer), 1=UTF-16 with BOM,
+ * 2=UTF-16BE, 3=UTF-8. Returns bytes written. */
+static size_t ix_id3_text(const unsigned char *p, size_t len, char *dst, size_t cap) {
+    if (len == 0 || cap == 0)
+        return 0;
+    unsigned enc = p[0];
+    p++;
+    len--;
+    size_t n = 0;
+    if (enc == 1 || enc == 2) {
+        bool be = enc == 2;
+        size_t i = 0;
+        if (enc == 1) {
+            if (len >= 2 && p[0] == 0xFF && p[1] == 0xFE)
+                i = 2;
+            else if (len >= 2 && p[0] == 0xFE && p[1] == 0xFF) {
+                be = true;
+                i = 2;
+            }
+        }
+        while (i + 1 < len) {
+            unsigned int u =
+                be ? ((unsigned)p[i] << 8) | p[i + 1] : ((unsigned)p[i + 1] << 8) | p[i];
+            i += 2;
+            if (u == 0)
+                break;
+            if (u < 0x80) {
+                if (n + 1 < cap)
+                    dst[n++] = (char)u;
+            } else if (u < 0x800) {
+                if (n + 1 < cap) {
+                    dst[n++] = (char)(0xC0 | (u >> 6));
+                    if (n < cap)
+                        dst[n++] = (char)(0x80 | (u & 0x3F));
+                }
+            } else if (n + 2 < cap) {
+                dst[n++] = (char)(0xE0 | (u >> 12));
+                dst[n++] = (char)(0x80 | ((u >> 6) & 0x3F));
+                dst[n++] = (char)(0x80 | (u & 0x3F));
+            }
+        }
+    } else {
+        /* 0 latin1 / 3 utf-8: copy printable bytes, stop at NUL */
+        for (size_t i = 0; i < len && p[i]; i++) {
+            unsigned char c = p[i];
+            if (c < 0x20)
+                continue;
+            if (n + 1 < cap)
+                dst[n++] = (char)c;
+        }
+    }
+    dst[n] = '\0';
+    while (n > 0 && (dst[n - 1] == ' ' || dst[n - 1] == '\t'))
+        dst[--n] = '\0';
+    return n;
+}
+
+/* Audio metadata text (MP3): ID3v2 frames TIT2/TPE1/TALB/TYER
+ * plus the ID3v1 trailer (title/artist/album/year/comment/
+ * genre). Bounded by cap. Returns malloc'd text or NULL when
+ * the file carries no tags. */
+static unsigned char *ix_extract_id3(const unsigned char *in, size_t len, int64_t cap,
+                                     size_t *outlen) {
+    size_t ocap = cap > 0 ? (size_t)cap : 0;
+    unsigned char *out = malloc(ocap + 1);
+    if (!out)
+        return NULL;
+    size_t n = 0;
+    out[ocap] = '\0';
+    /* ID3v2 header */
+    if (len >= 10 && memcmp(in, "ID3", 3) == 0) {
+        unsigned vmaj = in[3];
+        size_t tag_size = ((size_t)(in[6] & 0x7F) << 21) | ((size_t)(in[7] & 0x7F) << 14) |
+                          ((size_t)(in[8] & 0x7F) << 7) | (size_t)(in[9] & 0x7F);
+        size_t pos = 10;
+        size_t end = pos + tag_size;
+        if (end > len)
+            end = len;
+        if ((in[5] & 0x40) != 0 && vmaj >= 3 && pos + 4 <= end) {
+            /* extended header: 4-byte size (v2.3: excluding the
+             * size field itself; v2.4: including it) */
+            size_t eh = ((size_t)in[pos] << 24) | ((size_t)in[pos + 1] << 16) |
+                        ((size_t)in[pos + 2] << 8) | in[pos + 3];
+            pos += vmaj >= 4 ? eh : eh + 4;
+            if (pos > end)
+                pos = end;
+        }
+        while (pos + 10 <= end) {
+            char id[5];
+            memcpy(id, in + pos, 4);
+            id[4] = '\0';
+            size_t fsz;
+            if (vmaj >= 4) {
+                fsz = ((size_t)(in[pos + 4] & 0x7F) << 21) | ((size_t)(in[pos + 5] & 0x7F) << 14) |
+                      ((size_t)(in[pos + 6] & 0x7F) << 7) | (size_t)(in[pos + 7] & 0x7F);
+            } else {
+                fsz = ((size_t)in[pos + 4] << 24) | ((size_t)in[pos + 5] << 16) |
+                      ((size_t)in[pos + 6] << 8) | in[pos + 7];
+            }
+            pos += 10;
+            if (fsz > end - pos)
+                fsz = end - pos;
+            if (fsz > 0 &&
+                (strcmp(id, "TIT2") == 0 || strcmp(id, "TPE1") == 0 || strcmp(id, "TALB") == 0 ||
+                 strcmp(id, "TYER") == 0 || strcmp(id, "TPE2") == 0 || strcmp(id, "TCOM") == 0 ||
+                 strcmp(id, "TCON") == 0)) {
+                char tmp[1024];
+                ix_id3_text(in + pos, fsz, tmp, sizeof(tmp));
+                n = ix_append_text(out, ocap, n, tmp);
+            }
+            pos += fsz;
+        }
+    }
+    /* ID3v1 trailer */
+    if (len >= 128 && memcmp(in + len - 128, "TAG", 3) == 0) {
+        const unsigned char *t = in + len - 128;
+        char field[64];
+        ix_id3v1_field(t + 3, 30, field, sizeof(field));
+        n = ix_append_text(out, ocap, n, field);
+        ix_id3v1_field(t + 33, 30, field, sizeof(field));
+        n = ix_append_text(out, ocap, n, field);
+        ix_id3v1_field(t + 63, 30, field, sizeof(field));
+        n = ix_append_text(out, ocap, n, field);
+        ix_id3v1_field(t + 93, 4, field, sizeof(field));
+        n = ix_append_text(out, ocap, n, field);
+        ix_id3v1_field(t + 97, 28, field, sizeof(field));
+        n = ix_append_text(out, ocap, n, field);
+        n = ix_append_text(out, ocap, n, ix_genre_name(t[127]));
+    }
+    if (n == 0) {
+        free(out);
+        return NULL;
     }
     out[n] = '\0';
     if (outlen)
@@ -412,10 +716,20 @@ static int ix_index_one(dav_store_t *s, sqlite3 *db, const char *path) {
     size_t textlen = 0;
     if (s->ops->stat(s, path, &m) != DAV_OK || m.kind != DAV_RES_FILE)
         goto out;
-    if ((int64_t)m.size > max_extract && !ix_ext_is(path, "pdf"))
+    /* extractor classes: pdf (subprocess), doc (strings),
+     * mp3 (ID3 tags), text (in-process). PDFs are exempt from
+     * the raw-size cap (only their extracted text is bounded);
+     * the others read under max_extract like text. */
+    enum { IXK_TEXT, IXK_PDF, IXK_DOC, IXK_MP3 } kind = IXK_TEXT;
+    if (ix_ext_is(path, "pdf"))
+        kind = IXK_PDF;
+    else if (ix_ext_is(path, "doc"))
+        kind = IXK_DOC;
+    else if (ix_ext_is(path, "mp3"))
+        kind = IXK_MP3;
+    else if (!ix_is_text_path(path))
         goto out;
-    bool is_pdf = ix_ext_is(path, "pdf");
-    if (!is_pdf && !ix_is_text_path(path))
+    if ((int64_t)m.size > max_extract && kind != IXK_PDF)
         goto out;
     /* already current? */
     {
@@ -439,8 +753,14 @@ static int ix_index_one(dav_store_t *s, sqlite3 *db, const char *path) {
             goto out;
         unsigned char *ex = NULL;
         size_t exlen = 0;
-        if (is_pdf) {
+        if (kind == IXK_PDF) {
             ex = ix_extract_pdf(cfg, raw, rawlen, max_text, &exlen);
+            free(raw);
+        } else if (kind == IXK_DOC) {
+            ex = ix_extract_strings(raw, rawlen, max_text, &exlen);
+            free(raw);
+        } else if (kind == IXK_MP3) {
+            ex = ix_extract_id3(raw, rawlen, max_text, &exlen);
             free(raw);
         } else if (!ix_looks_binary(raw, rawlen)) {
             ex = raw;
@@ -634,6 +954,12 @@ int dav_search_index_contains(dav_search_index_t *ix, const char *path, const ch
     sqlite3_bind_text(ix->stmt_contains, 1, q, -1, SQLITE_TRANSIENT);
     sqlite3_bind_text(ix->stmt_contains, 2, path, -1, SQLITE_TRANSIENT);
     int rc = sqlite3_step(ix->stmt_contains);
+    /* close the read cursor now: a statement left holding a
+     * row pins a WAL read snapshot, and a later query() on this
+     * connection would read that stale snapshot */
+    int rc2 = sqlite3_step(ix->stmt_contains);
+    (void)rc2;
+    sqlite3_reset(ix->stmt_contains);
     free(q);
     return rc == SQLITE_ROW ? 1 : 0;
 #else
@@ -642,6 +968,193 @@ int dav_search_index_contains(dav_search_index_t *ix, const char *path, const ch
     (void)phrase;
     return -1;
 #endif
+}
+
+#ifdef ALLDAV_HAVE_SQLITE3
+/* Build the FTS5 MATCH expression for a free-text term:
+ * whitespace-separated tokens become quoted phrases joined by
+ * AND (embedded quotes doubled, like contains()). Returns a
+ * malloc'd string or NULL when the term has no tokens. */
+static char *ix_build_match(const char *term) {
+    size_t cap = 64, n = 0;
+    char *q = malloc(cap);
+    if (!q)
+        return NULL;
+    bool any = false;
+    const char *p = term;
+    while (*p) {
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')
+            p++;
+        if (!*p)
+            break;
+        const char *tok = p;
+        while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r')
+            p++;
+        size_t tl = (size_t)(p - tok);
+        size_t need = tl * 2 + 8;
+        if (n + need > cap) {
+            size_t ncap = cap;
+            while (ncap < n + need)
+                ncap *= 2;
+            char *nq = realloc(q, ncap);
+            if (!nq) {
+                free(q);
+                return NULL;
+            }
+            q = nq;
+            cap = ncap;
+        }
+        if (any) {
+            memcpy(q + n, " AND ", 5);
+            n += 5;
+        }
+        q[n++] = '"';
+        for (size_t i = 0; i < tl; i++) {
+            if (tok[i] == '"')
+                q[n++] = '"';
+            q[n++] = tok[i];
+        }
+        q[n++] = '"';
+        any = true;
+    }
+    if (!any) {
+        free(q);
+        return NULL;
+    }
+    q[n] = '\0';
+    return q;
+}
+
+/* Collapse a raw snippet to a single-line excerpt: runs of
+ * whitespace become one space, ends trimmed, capped at 240
+ * bytes with a UTF-8-safe backoff and a trailing ellipsis
+ * when cut (snippet() already marks fragment joins). */
+static char *ix_excerpt_clean(const char *in) {
+    size_t len = strlen(in);
+    char *out = malloc(len + 1);
+    if (!out)
+        return NULL;
+    size_t n = 0;
+    bool pending_space = false;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)in[i];
+        if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+            pending_space = n > 0;
+            continue;
+        }
+        if (pending_space && n > 0)
+            out[n++] = ' ';
+        pending_space = false;
+        out[n++] = (char)c;
+    }
+    out[n] = '\0';
+    if (n > 240) {
+        size_t cut = 237;
+        /* back off to a UTF-8 leading byte boundary */
+        while (cut > 0 && (out[cut] & 0xC0) == 0x80)
+            cut--;
+        /* prefer a word boundary when one is near */
+        size_t sp = cut;
+        while (sp > 120 && out[sp] != ' ')
+            sp--;
+        if (sp > 120)
+            cut = sp;
+        out[cut] = '\0';
+        strcat(out, "...");
+    }
+    return out;
+}
+
+#endif /* ALLDAV_HAVE_SQLITE3 (query builders) */
+
+int dav_search_index_query(dav_search_index_t *ix, const char *term, long limit,
+                           dav_search_hit_t **hits_out, size_t *nhits_out) {
+    if (hits_out)
+        *hits_out = NULL;
+    if (nhits_out)
+        *nhits_out = 0;
+#ifdef ALLDAV_HAVE_SQLITE3
+    if (!ix || !ix->db || !term || !term[0] || limit <= 0)
+        return ix ? 0 : -1;
+    char *q = ix_build_match(term);
+    if (!q)
+        return 0; /* no tokens: no hits */
+    /* any sibling stmt_contains cursor still holding a row
+     * would pin this connection's read snapshot; contains()
+     * resets its statement, but be defensive here too */
+    if (ix->stmt_contains)
+        sqlite3_reset(ix->stmt_contains);
+    sqlite3_stmt *st = NULL;
+    int rc = -1;
+    dav_search_hit_t *hits = NULL;
+    size_t nh = 0, cap = 0;
+    if (sqlite3_prepare_v2(ix->db,
+                           "SELECT path, snippet(fts, 3, '', '', ' ... ', 20), bm25(fts) FROM fts "
+                           "WHERE fts MATCH ?1 ORDER BY bm25(fts) LIMIT ?2",
+                           -1, &st, NULL) != SQLITE_OK)
+        goto out;
+    sqlite3_bind_text(st, 1, q, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(st, 2, (sqlite3_int64)limit);
+    while (sqlite3_step(st) == SQLITE_ROW) {
+        const unsigned char *path = sqlite3_column_text(st, 0);
+        const unsigned char *snip = sqlite3_column_text(st, 1);
+        if (!path)
+            continue;
+        if (nh == cap) {
+            size_t ncap = cap ? cap * 2 : 16;
+            dav_search_hit_t *nhits = realloc(hits, ncap * sizeof(*nhits));
+            if (!nhits)
+                goto out;
+            hits = nhits;
+            cap = ncap;
+        }
+        /* plain malloc copy: dav_search_hits_free uses free()
+         * (sqlite3_mprintf memory would need sqlite3_free) */
+        {
+            size_t pl = strlen((const char *)path);
+            hits[nh].path = malloc(pl + 1);
+            if (hits[nh].path)
+                memcpy(hits[nh].path, path, pl + 1);
+        }
+        hits[nh].excerpt = ix_excerpt_clean(snip ? (const char *)snip : "");
+        hits[nh].score = sqlite3_column_double(st, 2);
+        if (!hits[nh].path || !hits[nh].excerpt) {
+            free(hits[nh].path);
+            free(hits[nh].excerpt);
+            goto out;
+        }
+        nh++;
+    }
+    if (hits_out)
+        *hits_out = hits;
+    else
+        dav_search_hits_free(hits, nh);
+    if (nhits_out)
+        *nhits_out = nh;
+    rc = 0;
+out:
+    if (rc != 0)
+        dav_search_hits_free(hits, nh);
+    if (st)
+        sqlite3_finalize(st);
+    free(q);
+    return rc;
+#else
+    (void)ix;
+    (void)term;
+    (void)limit;
+    return -1;
+#endif
+}
+
+void dav_search_hits_free(dav_search_hit_t *hits, size_t nhits) {
+    if (!hits)
+        return;
+    for (size_t i = 0; i < nhits; i++) {
+        free(hits[i].path);
+        free(hits[i].excerpt);
+    }
+    free(hits);
 }
 
 /* ---------------- rebuild (admin) ---------------- */

@@ -396,6 +396,21 @@ void dav_search_index_close(dav_search_index_t *ix);
 /* 1 when the indexed content of path contains the phrase, 0
  * when not (or not indexed), -1 on error/unavailable. */
 int dav_search_index_contains(dav_search_index_t *ix, const char *path, const char *phrase);
+/* One ranked content-search hit (dav_search_index_query). */
+typedef struct {
+    char *path;    /* store path */
+    char *excerpt; /* whitespace-collapsed snippet around the match */
+    double score;  /* FTS5 bm25 (lower is better) */
+} dav_search_hit_t;
+/* Free-text content query: whitespace-separated tokens are
+ * ANDed quoted phrases (porter-stemmed like contains()).
+ * Returns up to limit hits ordered by bm25 (best first) in a
+ * malloc'd array (free with dav_search_hits_free). Returns 0
+ * with *hits_out == NULL when nothing matches, -1 on
+ * error/unavailable. */
+int dav_search_index_query(dav_search_index_t *ix, const char *term, long limit,
+                           dav_search_hit_t **hits_out, size_t *nhits_out);
+void dav_search_hits_free(dav_search_hit_t *hits, size_t nhits);
 bool dav_store_is_managed_name(const char *name);
 
 /* Normalise a raw request-target path (percent-encoded, still encoded)

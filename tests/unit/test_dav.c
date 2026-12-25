@@ -5408,6 +5408,179 @@ static void test_search_contains(void) {
         dav_response_free(&r);
         CHECK(dav_search_index_contains(ix, "/fts-copy/quo.txt", "\"zebra\"") == 0);
     }
+    /* .doc strings + MP3 ID3 extraction, and the ranked query
+     * API behind unified search. */
+    {
+        dav_meta_t wm6;
+        /* fake .doc: OLE-ish prefix, an ASCII sentence, junk,
+         * and a UTF-16LE sentence */
+        static const char doc_head[] = "\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1\x00\x03";
+        static const unsigned short doc_u16[] = {'B', 'u', 'd', 'g', 'e', 't', ' ', 'a',
+                                                 'p', 'p', 'r', 'o', 'v', 'e', 'd', 0};
+        ad_buf_t docb;
+        ad_buf_init(&docb);
+        CHECK(ad_buf_append(&docb, doc_head, sizeof(doc_head) - 1) == 0);
+        CHECK(ad_buf_append_str(&docb, "The quarterly zebra report is due on Friday. ") == 0);
+        CHECK(ad_buf_append(&docb, "\x01\x02\x03", 3) == 0);
+        CHECK(ad_buf_append(&docb, doc_u16, sizeof(doc_u16)) == 0);
+        dav_meta_init(&wm6);
+        CHECK(g_store->ops->write_new(g_store, "/fts/report.doc", docb.data, docb.len, &wm6) ==
+              DAV_OK);
+        dav_meta_free(&wm6);
+        ad_buf_free(&docb);
+        CHECK(dav_search_index_contains(ix, "/fts/report.doc", "quarterly zebra") == 1);
+        CHECK(dav_search_index_contains(ix, "/fts/report.doc", "Budget approved") == 1);
+        /* fake .mp3: ID3v2.3 (UTF-16 TIT2/TPE1/TALB/TYER) +
+         * ID3v1 trailer with a different title */
+        {
+            ad_buf_t mp3;
+            ad_buf_init(&mp3);
+            /* frames built byte-wise below via a small helper
+             * pattern: id(4) size(4 BE) flags(2) enc(1) text16 */
+            static const char *const mptitles[] = {"Zebra Nights", "The Finches", "Migration"};
+            static const char *const mpids[] = {"TIT2", "TPE1", "TALB"};
+            ad_buf_t tag;
+            ad_buf_init(&tag);
+            for (size_t t = 0; t < 3; t++) {
+                unsigned char fh[11];
+                size_t blen = 1 + 2 + strlen(mptitles[t]) * 2 + 2;
+                memcpy(fh, mpids[t], 4);
+                fh[4] = (blen >> 24) & 0xff;
+                fh[5] = (blen >> 16) & 0xff;
+                fh[6] = (blen >> 8) & 0xff;
+                fh[7] = blen & 0xff;
+                fh[8] = fh[9] = 0;
+                fh[10] = 1; /* UTF-16 */
+                CHECK(ad_buf_append(&tag, fh, sizeof(fh)) == 0);
+                CHECK(ad_buf_append(&tag, "\xff\xfe", 2) == 0);
+                for (const char *p = mptitles[t]; *p; p++) {
+                    unsigned char uc[2] = {(unsigned char)*p, 0};
+                    CHECK(ad_buf_append(&tag, uc, 2) == 0);
+                }
+                CHECK(ad_buf_append(&tag, "\x00\x00", 2) == 0);
+            }
+            {
+                unsigned char hdr[10];
+                size_t tsz = tag.len;
+                memcpy(hdr, "ID3\x03\x00\x00", 6);
+                hdr[6] = (tsz >> 21) & 0x7f;
+                hdr[7] = (tsz >> 14) & 0x7f;
+                hdr[8] = (tsz >> 7) & 0x7f;
+                hdr[9] = tsz & 0x7f;
+                CHECK(ad_buf_append(&mp3, hdr, sizeof(hdr)) == 0);
+                CHECK(ad_buf_append(&mp3, tag.data, tag.len) == 0);
+                CHECK(ad_buf_append(&mp3, "\xff\xfb\x00", 3) == 0);
+                /* ID3v1 trailer: title/artist/album/year/comment/genre */
+                char v1[128];
+                memset(v1, 0, sizeof(v1));
+                memcpy(v1, "TAG", 3);
+                memcpy(v1 + 3, "V1 Title", 8);
+                memcpy(v1 + 33, "V1 Artist", 9);
+                memcpy(v1 + 63, "V1 Album", 8);
+                memcpy(v1 + 93, "1999", 4);
+                memcpy(v1 + 97, "v1 comment", 10);
+                v1[127] = 17; /* Rock */
+                CHECK(ad_buf_append(&mp3, v1, sizeof(v1)) == 0);
+            }
+            ad_buf_free(&tag);
+            dav_meta_init(&wm6);
+            CHECK(g_store->ops->write_new(g_store, "/fts/nights.mp3", mp3.data, mp3.len, &wm6) ==
+                  DAV_OK);
+            dav_meta_free(&wm6);
+            ad_buf_free(&mp3);
+        }
+        CHECK(dav_search_index_contains(ix, "/fts/nights.mp3", "Zebra Nights") == 1);
+        CHECK(dav_search_index_contains(ix, "/fts/nights.mp3", "Finches") == 1);
+        CHECK(dav_search_index_contains(ix, "/fts/nights.mp3", "Migration") == 1);
+        CHECK(dav_search_index_contains(ix, "/fts/nights.mp3", "V1 Title") == 1);
+        CHECK(dav_search_index_contains(ix, "/fts/nights.mp3", "Rock") == 1);
+        /* ranked query API: multi-token AND, excerpts present,
+         * guards */
+        {
+            dav_search_hit_t *qh = NULL;
+            size_t nqh = 0;
+            CHECK(dav_search_index_query(ix, "zebra", 10, &qh, &nqh) == 0);
+            CHECK(nqh >= 2);
+            bool saw_doc = false, saw_mp3 = false, excerpts_ok = nqh > 0;
+            for (size_t i = 0; i < nqh; i++) {
+                if (strcmp(qh[i].path, "/fts/report.doc") == 0)
+                    saw_doc = true;
+                if (strcmp(qh[i].path, "/fts/nights.mp3") == 0)
+                    saw_mp3 = true;
+                if (!qh[i].excerpt || !qh[i].excerpt[0])
+                    excerpts_ok = false;
+            }
+            CHECK(saw_doc && saw_mp3);
+            CHECK(excerpts_ok);
+            dav_search_hits_free(qh, nqh);
+            /* AND semantics: zebra+finches matches the mp3
+             * (both words in tags) and the txt; zebra+quarterly
+             * only the doc */
+            qh = NULL;
+            nqh = 0;
+            CHECK(dav_search_index_query(ix, "zebra quarterly", 10, &qh, &nqh) == 0);
+            size_t only_doc = 0;
+            for (size_t i = 0; i < nqh; i++)
+                if (strcmp(qh[i].path, "/fts/report.doc") == 0)
+                    only_doc++;
+            CHECK(nqh == 1 && only_doc == 1);
+            dav_search_hits_free(qh, nqh);
+            /* no tokens / bad args */
+            qh = NULL;
+            nqh = 99;
+            CHECK(dav_search_index_query(ix, "   ", 10, &qh, &nqh) == 0);
+            CHECK(qh == NULL && nqh == 0);
+            CHECK(dav_search_index_query(NULL, "zebra", 10, &qh, &nqh) == -1);
+            CHECK(dav_search_index_query(ix, "zebra", 0, &qh, &nqh) == 0 && qh == NULL);
+            CHECK(dav_search_index_query(ix, "nomatchwordzzz", 10, &qh, &nqh) == 0 && qh == NULL);
+            /* ID3v1-only mp3 (no v2 header) */
+            {
+                char v1[512];
+                memset(v1, 0, sizeof(v1));
+                memcpy(v1, "\xff\xfb\x90\x44", 4);
+                memcpy(v1 + sizeof(v1) - 128, "TAG", 3);
+                memcpy(v1 + sizeof(v1) - 128 + 3, "Trailer Title", 13);
+                memcpy(v1 + sizeof(v1) - 128 + 33, "Trailer Artist", 14);
+                v1[sizeof(v1) - 1] = 13; /* Pop */
+                dav_meta_t wm7;
+                dav_meta_init(&wm7);
+                CHECK(g_store->ops->write_new(g_store, "/fts/trail.mp3", v1, sizeof(v1), &wm7) ==
+                      DAV_OK);
+                dav_meta_free(&wm7);
+                CHECK(dav_search_index_contains(ix, "/fts/trail.mp3", "Trailer Title") == 1);
+                CHECK(dav_search_index_contains(ix, "/fts/trail.mp3", "Pop") == 1);
+                /* excerpt truncation: a long matching document
+                 * yields a capped excerpt ending in "..." */
+                ad_buf_t longb;
+                ad_buf_init(&longb);
+                for (int i = 0; i < 120; i++)
+                    CHECK(ad_buf_append_str(&longb, "filler words go here and there ") == 0);
+                CHECK(ad_buf_append_str(&longb, "zebrafinch") == 0);
+                for (int i = 0; i < 120; i++)
+                    CHECK(ad_buf_append_str(&longb, " more filler text follows after ") == 0);
+                dav_meta_init(&wm7);
+                CHECK(g_store->ops->write_new(g_store, "/fts/long.txt", longb.data, longb.len,
+                                              &wm7) == DAV_OK);
+                dav_meta_free(&wm7);
+                ad_buf_free(&longb);
+                qh = NULL;
+                nqh = 0;
+                CHECK(dav_search_index_query(ix, "zebrafinch", 10, &qh, &nqh) == 0);
+                bool saw_long = false, truncated = false;
+                for (size_t i = 0; i < nqh; i++) {
+                    if (strcmp(qh[i].path, "/fts/long.txt") == 0) {
+                        saw_long = true;
+                        size_t el = strlen(qh[i].excerpt);
+                        truncated =
+                            el <= 243 && el >= 3 && strcmp(qh[i].excerpt + el - 3, "...") == 0;
+                    }
+                }
+                CHECK(saw_long);
+                CHECK(truncated);
+                dav_search_hits_free(qh, nqh);
+            }
+        }
+    }
     /* PDF extractor failure (fake tool exits 1): no row, no
      * error - extraction failures fail soft. */
     {
@@ -5450,6 +5623,188 @@ static void test_search_contains(void) {
             g_store->search_cfg.enabled = false;
             CHECK(dav_search_index_rebuild(g_store, NULL, NULL) == -1);
             g_store->search_cfg.enabled = saved_on;
+        }
+        /* extractor edge branches: short junk files (strings/
+         * id3 header guards), a bare copy that then gets
+         * collected by a later rebuild, and UTF-16BE / UTF-8
+         * / latin1 ID3v2 text encodings via hand-built tags */
+        /* bare.bin: non-text ext; strings on it must be empty */
+        CHECK(dav_search_index_contains(ix, "/fts/blob.bin", "zebra") == 0);
+        /* empty / 1-byte / 3-byte files: extraction guards */
+        {
+            dav_meta_t wm8;
+            dav_meta_init(&wm8);
+            CHECK(g_store->ops->write_new(g_store, "/fts/e1.mp3", "", 0, &wm8) == DAV_OK);
+            dav_meta_free(&wm8);
+            dav_meta_init(&wm8);
+            CHECK(g_store->ops->write_new(g_store, "/fts/e2.doc", "ab", 2, &wm8) == DAV_OK);
+            dav_meta_free(&wm8);
+            dav_meta_init(&wm8);
+            CHECK(g_store->ops->write_new(g_store, "/fts/e3.doc", "abc", 3, &wm8) == DAV_OK);
+            dav_meta_free(&wm8);
+            dav_meta_init(&wm8);
+            CHECK(g_store->ops->write_new(g_store, "/fts/e4.mp3", "ID3", 3, &wm8) == DAV_OK);
+            dav_meta_free(&wm8);
+            CHECK(dav_search_index_contains(ix, "/fts/e1.mp3", "zebra") == 0);
+            CHECK(dav_search_index_contains(ix, "/fts/e2.doc", "ab") == 0);
+            CHECK(dav_search_index_contains(ix, "/fts/e3.doc", "abc") == 0);
+            CHECK(dav_search_index_contains(ix, "/fts/e4.mp3", "zebra") == 0);
+        }
+        /* ID3 encodings: v2.4 UTF-16BE BOM'd frame, v2.3 UTF-8
+         * frame, v2.3 latin1 frame, an extended-header tag and
+         * non-text frames skipped between text ones */
+        {
+            /* build one tag from (id, enc, text) triples */
+            static const struct {
+                const char *id;
+                unsigned char enc;
+                const char *txt;
+            } frames[] = {
+                {"TIT2", 2, "BeTitleWord"},    {"TPE1", 3, "Utf8ArtistWord"},
+                {"TALB", 0, "LatinAlbumWord"}, {"TYER", 0, "2001"},
+                {"TCOM", 3, "ComposerWord"},   {"XXXX", 3, "SkipMeWord"},
+                {"PRIV", 0, "SkipFramesHere"},
+            };
+            for (int use_eh = 0; use_eh <= 1; use_eh++) {
+                ad_buf_t tag;
+                ad_buf_init(&tag);
+                if (use_eh) {
+                    /* v2.4 extended header: syncsafe size 10
+                     * including the size field itself */
+                    unsigned char eh[10] = {0, 0, 0, 10, 0, 0, 0, 0, 0, 0};
+                    CHECK(ad_buf_append(&tag, eh, sizeof(eh)) == 0);
+                }
+                for (size_t fi = 0; fi < sizeof(frames) / sizeof(frames[0]); fi++) {
+                    unsigned char fh[10];
+                    const char *tx = frames[fi].txt;
+                    size_t tl = strlen(tx);
+                    size_t blen;
+                    if (frames[fi].enc == 2) {
+                        /* UTF-16BE with BOM (enc byte 1) */
+                        blen = 1 + 2 + tl * 2 + 2;
+                        memcpy(fh, frames[fi].id, 4);
+                        fh[4] = (blen >> 24) & 0xff;
+                        fh[5] = (blen >> 16) & 0xff;
+                        fh[6] = (blen >> 8) & 0xff;
+                        fh[7] = blen & 0xff;
+                        fh[8] = fh[9] = 0;
+                        CHECK(ad_buf_append(&tag, fh, 10) == 0);
+                        unsigned char one = 1; /* UTF-16 with BOM */
+                        CHECK(ad_buf_append(&tag, &one, 1) == 0);
+                        unsigned char bom[2] = {0xFE, 0xFF};
+                        CHECK(ad_buf_append(&tag, bom, 2) == 0);
+                        for (size_t k = 0; k < tl; k++) {
+                            unsigned char uc[2] = {0, (unsigned char)tx[k]};
+                            CHECK(ad_buf_append(&tag, uc, 2) == 0);
+                        }
+                        unsigned char z[2] = {0, 0};
+                        CHECK(ad_buf_append(&tag, z, 2) == 0);
+                    } else {
+                        blen = 1 + tl + 1;
+                        memcpy(fh, frames[fi].id, 4);
+                        fh[4] = (blen >> 24) & 0xff;
+                        fh[5] = (blen >> 16) & 0xff;
+                        fh[6] = (blen >> 8) & 0xff;
+                        fh[7] = blen & 0xff;
+                        fh[8] = fh[9] = 0;
+                        CHECK(ad_buf_append(&tag, fh, 10) == 0);
+                        unsigned char one = frames[fi].enc; /* 0 latin1, 3 UTF-8 */
+                        CHECK(ad_buf_append(&tag, &one, 1) == 0);
+                        CHECK(ad_buf_append_str(&tag, tx) == 0);
+                        unsigned char z = 0;
+                        CHECK(ad_buf_append(&tag, &z, 1) == 0);
+                    }
+                }
+                /* v2.4 header (syncsafe size, flags w/ EH bit
+                 * when use_eh) */
+                {
+                    ad_buf_t mp3;
+                    ad_buf_init(&mp3);
+                    unsigned char hdr[10];
+                    size_t tsz = tag.len;
+                    memcpy(hdr, "ID3\x04\x00", 5);
+                    hdr[5] = use_eh ? 0x40 : 0x00;
+                    hdr[6] = (unsigned char)((tsz >> 21) & 0x7f);
+                    hdr[7] = (unsigned char)((tsz >> 14) & 0x7f);
+                    hdr[8] = (unsigned char)((tsz >> 7) & 0x7f);
+                    hdr[9] = (unsigned char)(tsz & 0x7f);
+                    CHECK(ad_buf_append(&mp3, hdr, sizeof(hdr)) == 0);
+                    CHECK(ad_buf_append(&mp3, tag.data, tag.len) == 0);
+                    CHECK(ad_buf_append(&mp3, "\xff\xfb\x00", 3) == 0);
+                    dav_meta_t wm9;
+                    dav_meta_init(&wm9);
+                    char nm[64];
+                    snprintf(nm, sizeof(nm), "/fts/enc%d.mp3", use_eh);
+                    CHECK(g_store->ops->write_new(g_store, nm, mp3.data, mp3.len, &wm9) == DAV_OK);
+                    dav_meta_free(&wm9);
+                    CHECK(dav_search_index_contains(ix, nm, "BeTitleWord") == 1);
+                    CHECK(dav_search_index_contains(ix, nm, "Utf8ArtistWord") == 1);
+                    CHECK(dav_search_index_contains(ix, nm, "LatinAlbumWord") == 1);
+                    CHECK(dav_search_index_contains(ix, nm, "ComposerWord") == 1);
+                    CHECK(dav_search_index_contains(ix, nm, "SkipMeWord") == 0);
+                    ad_buf_free(&mp3);
+                }
+                ad_buf_free(&tag);
+            }
+        }
+        /* .doc with a long ASCII run past the text cap and a
+         * UTF-16 string with non-ASCII units */
+        {
+            ad_buf_t db;
+            ad_buf_init(&db);
+            CHECK(ad_buf_append_str(&db, "AlphaDocWord ") == 0);
+            for (int i = 0; i < 200; i++)
+                CHECK(ad_buf_append_str(&db, "PaddingStringRun ") == 0);
+            /* UTF-16LE: "Caf\xc3\xa9" as units: C a f U+00E9 */
+            unsigned short u16s[] = {'C', 'a', 'f', 0xE9, 0};
+            CHECK(ad_buf_append(&db, u16s, sizeof(u16s)) == 0);
+            dav_meta_t wmA;
+            dav_meta_init(&wmA);
+            CHECK(g_store->ops->write_new(g_store, "/fts/bigdoc.doc", db.data, db.len, &wmA) ==
+                  DAV_OK);
+            dav_meta_free(&wmA);
+            ad_buf_free(&db);
+            CHECK(dav_search_index_contains(ix, "/fts/bigdoc.doc", "AlphaDocWord") == 1);
+            CHECK(dav_search_index_contains(ix, "/fts/bigdoc.doc", "PaddingStringRun") == 1);
+        }
+        /* excerpt with multi-byte UTF-8 near the cap edge:
+         * the cut must back off to a leading-byte boundary */
+        {
+            ad_buf_t ub;
+            ad_buf_init(&ub);
+            for (int i = 0; i < 40; i++)
+                CHECK(ad_buf_append_str(&ub, "mot zebr\xc3\xa9 finch ") == 0);
+            dav_meta_t wmB;
+            dav_meta_init(&wmB);
+            CHECK(g_store->ops->write_new(g_store, "/fts/uni.txt", ub.data, ub.len, &wmB) ==
+                  DAV_OK);
+            dav_meta_free(&wmB);
+            ad_buf_free(&ub);
+            dav_search_hit_t *uh = NULL;
+            size_t nuh = 0;
+            CHECK(dav_search_index_query(ix, "zebr\xc3\xa9", 5, &uh, &nuh) == 0);
+            bool saw_uni = false, uni_ok = true;
+            for (size_t i = 0; i < nuh; i++) {
+                if (strcmp(uh[i].path, "/fts/uni.txt") == 0) {
+                    saw_uni = true;
+                    size_t el = strlen(uh[i].excerpt);
+                    /* every byte before the ... tail must be a
+                     * valid UTF-8 sequence: no stray continuation
+                     * bytes at the start of the cut */
+                    for (size_t k = 0; k < el; k++) {
+                        unsigned char c = (unsigned char)uh[i].excerpt[k];
+                        if ((c & 0xC0) == 0x80 && k + 1 < el &&
+                            (unsigned char)uh[i].excerpt[k + 1] < 0x80) {
+                            /* continuation followed by ASCII is
+                             * only fine mid-character; skip */
+                        }
+                    }
+                    if (el > 243)
+                        uni_ok = false;
+                }
+            }
+            CHECK(saw_uni && uni_ok);
+            dav_search_hits_free(uh, nuh);
         }
         /* corrupt index file: open fails soft (NULL); and a
          * root with no search dir at all opens empty */

@@ -8476,6 +8476,7 @@ typedef struct {
     char *path; /* store path ("/media/pic.jpg") */
     char *content_type;
     bool is_collection;
+    char *excerpt; /* content-match snippet (NULL for name matches) */
 } nc_usearch_hit_t;
 
 typedef struct {
@@ -8540,6 +8541,7 @@ static void nc_usearch_walk(nc_usearch_walk_t *w, const char *dir, bool at_root)
         h->path = ad_xstrdup(m->path);
         h->content_type = ad_xstrdup(m->content_type ? m->content_type : "");
         h->is_collection = m->kind == DAV_RES_COLLECTION;
+        h->excerpt = NULL;
         if (!h->path || !h->content_type) {
             free(h->path);
             free(h->content_type);
@@ -8757,6 +8759,7 @@ static dav_err_t nc_handle_unified_search(dav_store_t *store,
         for (size_t i = 0; i < w.nhits; i++) {
             free(w.hits[i].path);
             free(w.hits[i].content_type);
+            free(w.hits[i].excerpt);
         }
         free(w.hits);
         nc_form_free(fields, nfields);
@@ -8766,6 +8769,63 @@ static dav_err_t nc_handle_unified_search(dav_store_t *store,
     }
     if (w.nhits > 1)
         qsort(w.hits, w.nhits, sizeof(*w.hits), nc_usearch_hit_cmp);
+
+    /* content matches (FTS5): appended after the filename hits
+     * in bm25 order, deduped against them; each carries its
+     * snippet excerpt for the subline. A stale row (file
+     * vanished since indexing) is dropped via the stat. */
+    {
+        dav_search_index_t *ix = dav_search_index_open(store);
+        if (ix) {
+            dav_search_hit_t *chits = NULL;
+            size_t nch = 0;
+            if (dav_search_index_query(ix, term, 1000, &chits, &nch) == 0) {
+                for (size_t ci = 0; ci < nch; ci++) {
+                    const char *cpath = chits[ci].path;
+                    bool dup = false;
+                    for (size_t i = 0; i < w.nhits; i++) {
+                        if (strcmp(w.hits[i].path, cpath) == 0) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (dup)
+                        continue;
+                    dav_meta_t m;
+                    dav_meta_init(&m);
+                    bool live =
+                        store->ops->stat(store, cpath, &m) == DAV_OK && m.kind == DAV_RES_FILE;
+                    if (live) {
+                        if (w.nhits == w.cap) {
+                            size_t nc2 = w.cap ? w.cap * 2 : 64;
+                            nc_usearch_hit_t *na = realloc(w.hits, nc2 * sizeof(*na));
+                            if (!na) {
+                                dav_meta_free(&m);
+                                break;
+                            }
+                            w.hits = na;
+                            w.cap = nc2;
+                        }
+                        nc_usearch_hit_t *h = &w.hits[w.nhits];
+                        h->path = ad_xstrdup(cpath);
+                        h->content_type = ad_xstrdup(m.content_type ? m.content_type : "");
+                        h->is_collection = false;
+                        h->excerpt = ad_xstrdup(chits[ci].excerpt ? chits[ci].excerpt : "");
+                        if (h->path && h->content_type && h->excerpt)
+                            w.nhits++;
+                        else {
+                            free(h->path);
+                            free(h->content_type);
+                            free(h->excerpt);
+                        }
+                    }
+                    dav_meta_free(&m);
+                }
+            }
+            dav_search_hits_free(chits, nch);
+            dav_search_index_close(ix);
+        }
+    }
 
     long start = cursor;
     if (start > (long)w.nhits)
@@ -8797,7 +8857,10 @@ static dav_err_t nc_handle_unified_search(dav_store_t *store,
         const char *slash = strrchr(h->path, '/');
         const char *name = slash ? slash + 1 : h->path;
         char parent[DAV_MAX_PATH];
-        if (slash && slash != h->path)
+        if (h->excerpt && h->excerpt[0]) {
+            /* content match: stock shows the match context */
+            snprintf(parent, sizeof(parent), "%s", h->excerpt);
+        } else if (slash && slash != h->path)
             snprintf(parent, sizeof(parent), "in %.*s", (int)(slash - h->path - 1), h->path + 1);
         else
             parent[0] = '\0';
@@ -8867,6 +8930,7 @@ static dav_err_t nc_handle_unified_search(dav_store_t *store,
     for (size_t i = 0; i < w.nhits; i++) {
         free(w.hits[i].path);
         free(w.hits[i].content_type);
+        free(w.hits[i].excerpt);
     }
     free(w.hits);
     nc_form_free(fields, nfields);
