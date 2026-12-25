@@ -268,6 +268,17 @@ PNG_ROT6_B64 = (
     "A5v81n9wAAAAAElFTkSuQmCC"
 )
 
+# 40x24 two-frame animated WebP (frame 1 solid red): the still
+# decoder rejects ANIM files; the demux first-frame path must
+# poster frame 1. Only decodable when libwebpdemux is probed in.
+ANIM_WEBP_B64 = (
+    "UklGRuwAAABXRUJQVlA4WAoAAAACAAAAJwAAFwAAQU5JTQYAAAAAAAAAAABBTk1GXgAAAAAAAAAA"
+    "ACcAABcAAGQAAAJWUDggRgAAAJADAJ0BKigAGAA+bTaXSKQjIiElaACADYlnAND6gAKnDIMXDAAA"
+    "/vA4Q/62kzQpkP/9pZ/9Sz/6ln+PL/URqRv+Lx/vgABBTk1GWgAAAAAAAAAAACcAABcAAGQAAABW"
+    "UDggQgAAANQCAJ0BKigAGAA+bS6RSIJWAADYlnANDM7FXdsvwQAA/vY/3//aWf/9pZ//2ln+PL9V"
+    "U9fjd/yX1Qz/1lPj22gAAA=="
+)
+
 # 32x32 GIF, 2-color pseudo-random pattern (seed 7): exercises
 # LZW growth across many codes; decoded first frame only.
 GIF_B64 = (
@@ -415,6 +426,20 @@ def main():
             if out2[:1] == b"O":
                 sz2 = jpeg_size(out2[1:])
                 check(sz2 == (32, 32), f"{label}: cover-crop exactly 32x32 (got {sz2})")
+        # animated WebP: still decoder rejects ANIM; the demux
+        # first-frame path decodes where libwebpdemux is probed
+        # in. Without demux the still path answers E on ANIM
+        # input - accept either, but never a crash/hang.
+        data = base64.b64decode(ANIM_WEBP_B64)
+        out = run_helper(data, 32, 32, 0)
+        if out[:1] == b"O":
+            check(is_jpeg(out[1:]), "anim-webp: JPEG magic + EOI")
+            sz = jpeg_size(out[1:])
+            check(sz is not None and sz[0] <= 32 and sz[1] <= 32,
+                  f"anim-webp: fits 32x32 box (got {sz})")
+        else:
+            check(out[:1] in (b"E", b"U"),
+                  f"anim-webp: no demux in this build (got {out[:1]!r})")
         # libheif-backed formats (HEIF/HEIC via HEVC, AVIF via AV1):
         # decode to JPEG where the library is probed in, else "U".
         for label, blob in (("avif", AVIF_B64), ("heic", HEIC_B64)):

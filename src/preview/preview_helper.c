@@ -67,6 +67,9 @@ extern char **environ;
 #ifdef ALLDAV_HAVE_LIBWEBP
 #include <webp/decode.h>
 #endif
+#ifdef ALLDAV_HAVE_LIBWEBPDEMUX
+#include <webp/demux.h>
+#endif
 #ifdef ALLDAV_HAVE_LIBHEIF
 /* Umbrella header location varies: Linux ships <heif/heif.h>,
  * the FreeBSD port ships <libheif/heif.h>. */
@@ -596,6 +599,54 @@ static int pv_decode_png(const unsigned char *in, size_t len, uint64_t max_pixel
 #ifdef ALLDAV_HAVE_LIBWEBP
 static int pv_decode_webp(const unsigned char *in, size_t len, uint64_t max_pixels,
                           pv_image_t *out) {
+#ifdef ALLDAV_HAVE_LIBWEBPDEMUX
+    /* Animated WebP: the still decoder rejects ANIM files, and
+     * Discord-style emotes are commonly animated. Decode the
+     * first frame through the demuxer (composited full-canvas
+     * RGBA; the anim decoder supports no plain-RGB mode) when
+     * demux is probed in. Still images fall through to the
+     * plain decode below. */
+    {
+        WebPData data = {in, len};
+        WebPAnimDecoderOptions opts;
+        WebPAnimDecoderOptionsInit(&opts);
+        opts.color_mode = MODE_RGBA;
+        WebPAnimDecoder *dec = WebPAnimDecoderNew(&data, &opts);
+        if (dec) {
+            WebPAnimInfo info;
+            int done = 0;
+            if (WebPAnimDecoderGetInfo(dec, &info) && info.canvas_width > 0 &&
+                info.canvas_height > 0) {
+                if (!pv_pixels_ok((uint32_t)info.canvas_width, (uint32_t)info.canvas_height,
+                                  max_pixels)) {
+                    WebPAnimDecoderDelete(dec);
+                    return -1;
+                }
+                uint8_t *buf = NULL;
+                int timestamp = 0;
+                if (WebPAnimDecoderGetNext(dec, &buf, &timestamp)) {
+                    size_t npix8 = (size_t)info.canvas_width * (size_t)info.canvas_height;
+                    size_t need8 = npix8 * 3u;
+                    unsigned char *rgb = malloc(need8 ? need8 : 1);
+                    if (rgb) {
+                        for (size_t i = 0; i < npix8; i++) {
+                            rgb[i * 3 + 0] = buf[i * 4 + 0];
+                            rgb[i * 3 + 1] = buf[i * 4 + 1];
+                            rgb[i * 3 + 2] = buf[i * 4 + 2];
+                        }
+                        out->rgb = rgb;
+                        out->w = (uint32_t)info.canvas_width;
+                        out->h = (uint32_t)info.canvas_height;
+                        done = 1;
+                    }
+                }
+            }
+            WebPAnimDecoderDelete(dec);
+            if (done)
+                return 0;
+        }
+    }
+#endif
     int w = 0, h = 0;
     if (!WebPGetInfo(in, len, &w, &h) || w <= 0 || h <= 0)
         return -1;
