@@ -394,15 +394,14 @@ list (gate exclusions included, since they are also targets).
 - **Property/HTTP follow-ups after the 2026-12-22 review**
   (SEARCH `ab815ce`, per-user roots `ab8ef47`): the state model
   still runs shared-root only (`per_user_files = no` in the
-  fixture) and does not model SEARCH, REPORT, or per-user
-  delegate selection. Next increments, in order: (1) a SEARCH
-  property against the model tree (drawn WHERE/ORDER BY/LIMIT
-  over a drawn tree, row set + ordering + pagination headers
-  asserted) - the evaluator's null/type rules and pagination
-  arithmetic are the highest-risk untested-by-model surface;
-  (2) a per-user state-model variant (two principals, delegate
-  isolation + strict files/{user} binding as gcross checks);
-  (3) C-level path-normalization round-trips (above). Known
+  fixture) and does not model REPORT or per-user delegate
+  selection. Next increments, in order: (2) a per-user
+  state-model variant (two principals, delegate isolation +
+  strict files/{user} binding as gcross checks); (3) C-level
+  path-normalization round-trips (above). Increment (1), the
+  SEARCH property against the model tree (drawn WHERE/ORDER
+  BY/LIMIT over the drawn tree, row set + ordering + pagination
+  asserted), **shipped** -- see `docs/search.md` Sec. 9a. Known
   gate flake: nc-matrix occasionally dies with
   ConnectionResetError under load (3 green reruns after the
   2026-12-22 failure); consider a one-retry on connection reset

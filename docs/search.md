@@ -635,13 +635,30 @@ Recorded during the 2026-12-22 test review; tracked in
 `TODO.md` under "Property/HTTP follow-ups". SEARCH v1 shipped
 with the deferred surfaces below still open:
 
-1. **Model-based SEARCH property** (next testing increment):
-   drawn WHERE (operators, literals incl. epoch/bool spellings,
-   LIKE patterns)/ORDER BY/LIMIT queries over a drawn tree,
-   asserting the row set, ordering (incl. null-position rules
-   and the href tiebreak), and `X-NC-Paginate*` window arithmetic
-   against a Python model. Highest-risk untested-by-model
-   surface: typed-literal coercion and pagination slicing.
+1. **Model-based SEARCH property** -- SHIPPED (state-model
+   harness, `tests/property/state_model_property.py`, core
+   entry only): drawn WHERE/ORDER BY/LIMIT queries over the
+   drawn tree, row set + ordering + pagination headers asserted
+   against a Python model of `search.c`. Notes:
+   - candidates are strict descendants of the scope within the
+     scope depth: collections included (empty contenttype,
+     contentlength "0"), lock-nulls as empty files.
+   - `getlastmodified` is read back per mutation via PROPFIND
+     (the server compares at second granularity, so the
+     read-back second is exact); the model never trusts the
+     wall clock.
+   - oc:/nc: props are undefined on the core entry (no
+     Nextcloud injection in the fixture), exercising undefined
+     semantics: comparisons false, is-defined false, NOT
+     inverting, ORDER BY null position with the href tiebreak.
+     The injected-prop path on the Nextcloud entry stays with
+     the nc-matrix arbiter cases.
+   - typed-literal coercion mirrors `search.c` exactly,
+     including unparseable numeric/datetime/bool literals
+     coercing to 0 and LIKE on datetimes matching the epoch
+     digit rendering.
+   - `<D:contains>` is not drawn (FTS5 semantics have their own
+     suites).
 2. **Sec. 6.2 `creationdate` backing**: `dav_meta_t.ctime_ns`
    end to end (fs `st_birthtim` / Linux `statx` btime; omit when
    unavailable), then flip `search_supports_creation_time` to

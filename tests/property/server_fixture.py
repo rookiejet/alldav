@@ -186,8 +186,8 @@ class Server:
                 pass
             self._conn = None
 
-    def request(self, method, path, body=None, headers=None, framing="cl",
-                idempotent_put=False):
+    def request(self, method, path, body=None, headers=None, framing="cl", want_headers=False,
+                idempotent_put=False, fresh_conn=False):
         """(status, data); status -1 when the connection died.
 
         GET/HEAD always retry once on a fresh connection (stale
@@ -200,11 +200,33 @@ class Server:
         PUT integrity, never sets the flag and keeps its own
         no-retry copy). The flag means "this exact request is
         safe to re-send once after a pre-response death"."""
+        if fresh_conn:
+            # One-off connection closed after the response: used
+            # where pooled-connection header reads proved flaky
+            # under churn (SEARCH pagination headers, state model).
+            c = http.client.HTTPConnection("127.0.0.1", self.port,
+                                           timeout=60)
+            try:
+                c.request(method, path, body=body, headers=headers or {})
+                r = c.getresponse()
+                data = r.read()
+                if want_headers:
+                    return r.status, data, {k.lower(): v
+                                             for k, v in r.getheaders()}
+                return r.status, data
+            except (ConnectionResetError, BrokenPipeError,
+                    http.client.RemoteDisconnected,
+                    http.client.BadStatusLine, ConnectionRefusedError,
+                    OSError):
+                return (-1, b"", {}) if want_headers else (-1, b"")
+            finally:
+                c.close()
         attempts = 3 if (method in ("GET", "HEAD", "PROPFIND")
                          or idempotent_put) else 1
         for attempt in range(attempts):
             try:
-                return self._once(method, path, body, headers, framing)
+                return self._once(method, path, body, headers, framing,
+                                    want_headers)
             except (ConnectionResetError, BrokenPipeError,
                     http.client.RemoteDisconnected,
                     http.client.BadStatusLine, ConnectionRefusedError):
@@ -216,7 +238,8 @@ class Server:
                 return -1, b""
         return -1, b""
 
-    def _once(self, method, path, body, headers, framing):
+    def _once(self, method, path, body, headers, framing,
+                want_headers=False):
         c = self._get_conn()
         if framing == "cl":
             c.request(method, path, body=body, headers=headers or {})
@@ -238,7 +261,10 @@ class Server:
         else:
             raise ValueError(framing)
         r = c.getresponse()
-        return r.status, r.read()
+        data = r.read()
+        if want_headers:
+            return r.status, data, {k.lower(): v for k, v in r.getheaders()}
+        return r.status, data
 
     def raw_put(self, path, body, write_sizes, pause=0.0):
         """Raw-socket PUT with drawn write fragmentation. Returns
