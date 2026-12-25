@@ -5278,12 +5278,35 @@ int main(void) {
             dav_response_free(&resp);
             dav_request_free(&q);
 
+            /* zero dimensions: clients sizing a cell before
+             * layout send x=0/y=0 (the iOS Details placeholder);
+             * stock 400s and the client then never recovers, so
+             * we serve the 32x32 default instead. With the
+             * helper present this is a real decode; without it
+             * the miss path 404s - either way never 400. */
             dav_request_init(&q);
             q.method = "GET";
             q.path = strdup("/index.php/core/preview");
             {
                 char qq[128];
-                snprintf(qq, sizeof(qq), "fileId=%s&x=0&y=32", tiny_jpg_id);
+                snprintf(qq, sizeof(qq), "fileId=%s&x=0&y=0", tiny_jpg_id);
+                CHECK(dav_request_set_header(&q, "X-Alldav-Query", qq) == 0);
+            }
+            dav_response_init(&resp);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &pv, &resp) == DAV_OK);
+            CHECK(resp.status != 400);
+            if (helper_present)
+                CHECK(resp.status == 200);
+            dav_response_free(&resp);
+            dav_request_free(&q);
+
+            /* below -1 keeps the stock 400 */
+            dav_request_init(&q);
+            q.method = "GET";
+            q.path = strdup("/index.php/core/preview");
+            {
+                char qq[128];
+                snprintf(qq, sizeof(qq), "fileId=%s&x=-2&y=32", tiny_jpg_id);
                 CHECK(dav_request_set_header(&q, "X-Alldav-Query", qq) == 0);
             }
             dav_response_init(&resp);
@@ -5932,6 +5955,59 @@ int main(void) {
                 dav_response_free(&resp);
                 dav_request_free(&q);
                 CHECK(unlink(slot) == 0);
+            }
+            /* stale-generation cache entry: a file planted
+             * under the pre-orientation key (generation 1:
+             * sha256("mtime:size") without the generation
+             * prefix) must be ignored - the current key
+             * (generation 2) misses and decodes fresh. Plant
+             * a tiny valid JPEG under the old name; if the
+             * handler read it, the ETag would match those
+             * exact bytes. */
+            if (helper_present) {
+                dav_meta_t tm;
+                dav_meta_init(&tm);
+                CHECK(g_store->ops->stat(g_store, "/tiny.jpg", &tm) == DAV_OK);
+                char oldkey[96], oldhash[65];
+                snprintf(oldkey, sizeof(oldkey), "%lld:%llu", (long long)tm.mtime_ns,
+                         (unsigned long long)tm.size);
+                ad_sha256_hex(oldkey, strlen(oldkey), oldhash);
+                dav_meta_free(&tm);
+                char iddir2[DAV_MAX_PATH + 256];
+                snprintf(iddir2, sizeof(iddir2), "%s/.alldav.d/previews/%s", g_dir, tiny_jpg_id);
+                char oldslot[DAV_MAX_PATH + 320];
+                snprintf(oldslot, sizeof(oldslot), "%s/32-%s.jpg", iddir2, oldhash);
+                static const unsigned char planted[] = {0xff, 0xd8, 0xff, 0xd9};
+                int pfd = open(oldslot, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+                CHECK(pfd >= 0);
+                if (pfd >= 0) {
+                    CHECK(write(pfd, planted, sizeof(planted)) == (ssize_t)sizeof(planted));
+                    close(pfd);
+                }
+                /* warm the current-generation slot first is not
+                 * needed: a hit on the planted file would return
+                 * its 4 bytes and the planted ETag; a correct
+                 * miss decodes a real preview instead */
+                char phex[65];
+                ad_sha256_hex(planted, sizeof(planted), phex);
+                char petag[80];
+                snprintf(petag, sizeof(petag), "\"%s\"", phex);
+                dav_request_init(&q);
+                q.method = "GET";
+                q.path = strdup("/index.php/core/preview");
+                {
+                    char qq[160];
+                    snprintf(qq, sizeof(qq), "fileId=%s&x=32&y=32&a=1", tiny_jpg_id);
+                    CHECK(dav_request_set_header(&q, "X-Alldav-Query", qq) == 0);
+                }
+                dav_response_init(&resp);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &pv, &resp) == DAV_OK);
+                CHECK(resp.status == 200);
+                const char *et = hdr(&resp, "ETag");
+                CHECK(et != NULL && strcmp(et, petag) != 0);
+                dav_response_free(&resp);
+                dav_request_free(&q);
+                CHECK(unlink(oldslot) == 0);
             }
             /* unknown id after the tree is populated: the walk
              * runs to completion (dot-segments and root skips

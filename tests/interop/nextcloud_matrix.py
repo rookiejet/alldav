@@ -1443,8 +1443,14 @@ def run_adapter(label, binary, port, workdir):
         st, hd2, body = req(port, "GET", "/index.php/core/preview?x=32&y=32")
         check(st == 400 and body.strip() == b"[]",
               f"{p} preview missing fileId -> 400 [] (got {st})")
-        st, hd2, body = req(port, "GET", f"/index.php/core/preview?fileId={pfid}&x=0&y=32")
-        check(st == 400, f"{p} preview x=0 -> 400 (got {st})")
+        # zero dimensions: clients sizing a cell before layout
+        # send x=0/y=0 (iOS Details placeholder); serve the 32
+        # default instead of the stock 400 the client cannot
+        # recover from. Below -1 keeps the stock 400.
+        st, hd2, body = req(port, "GET", f"/index.php/core/preview?fileId={pfid}&x=0&y=0")
+        check(st != 400, f"{p} preview x=0/y=0 tolerated (got {st})")
+        st, hd2, body = req(port, "GET", f"/index.php/core/preview?fileId={pfid}&x=-2&y=32")
+        check(st == 400, f"{p} preview x=-2 -> 400 (got {st})")
         st, hd2, body = req(port, "POST", "/index.php/core/preview")
         check(st == 405, f"{p} preview POST -> 405 (got {st})")
         # non-image target: 404 (alldav does not render mime icons)

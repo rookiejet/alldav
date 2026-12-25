@@ -9403,8 +9403,14 @@ static dav_err_t nc_handle_preview(dav_store_t *store, const dav_nextcloud_optio
     if (qs && qs[0])
         (void)nc_form_parse(qs, strlen(qs), &fields, &nfields);
 
-    /* dimensions: stock defaults 32x32; 0 rejects with 400;
-     * -1 means "use the original" (we clamp to the top class) */
+    /* dimensions: stock defaults 32x32; -1 means "use the
+     * original" (we clamp to the top class). A zero dimension
+     * arrives from clients sizing a thumbnail cell before
+     * layout (the iOS viewer's Details placeholder does this);
+     * stock answers 400 there, but the client then never
+     * recovers its preview and the Details action hangs, so
+     * treat 0 as the stock default instead. Values below -1
+     * keep the stock 400. */
     long x = 32, y = 32;
     const char *xs = nc_form_get(fields, nfields, "x");
     const char *ys = nc_form_get(fields, nfields, "y");
@@ -9417,11 +9423,15 @@ static dav_err_t nc_handle_preview(dav_store_t *store, const dav_nextcloud_optio
         long v = strtol(ys, &endp, 10);
         y = (endp && *endp == '\0') ? v : 32;
     }
-    if (x == 0 || y == 0 || x < -1 || y < -1) {
+    if (x < -1 || y < -1) {
         nc_preview_error(resp, 400);
         nc_form_free(fields, nfields);
         return DAV_OK;
     }
+    if (x == 0)
+        x = 32;
+    if (y == 0)
+        y = 32;
     if (x < 0)
         x = 2048;
     if (y < 0)
@@ -9546,14 +9556,20 @@ static dav_err_t nc_handle_preview(dav_store_t *store, const dav_nextcloud_optio
 
     /* cache key: content identity (mtime_ns, size) inside the
      * caller's store root; a NULL root (non-fs store) simply
-     * disables caching */
+     * disables caching. The leading generation number versions
+     * the pixel transform itself: entries rendered before a
+     * transform change (e.g. EXIF orientation handling added in
+     * generation 2) must never be served again, and keying on
+     * content alone would resurrect them indefinitely. Bump the
+     * generation whenever decode/rotate/resample semantics
+     * change. */
     const char *root = nc_store_root(store);
     char cache_file[DAV_MAX_PATH + 256];
     cache_file[0] = '\0';
     char src_hash[65];
     {
         char keybuf[96];
-        snprintf(keybuf, sizeof(keybuf), "%lld:%llu", (long long)src_mtime_ns,
+        snprintf(keybuf, sizeof(keybuf), "2:%lld:%llu", (long long)src_mtime_ns,
                  (unsigned long long)src_size);
         ad_sha256_hex(keybuf, strlen(keybuf), src_hash);
     }
