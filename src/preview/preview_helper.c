@@ -7,12 +7,14 @@
  *                     kind 0/absent (image): in_len bytes of
  *                     source image on fd 3, then pipe close.
  *                     kind 1 (video): nothing more on fd 3; the
- *                     source video is the open file on fd 5 and
- *                     in_len is its full size. The helper pumps
- *                     it into an ffmpeg grandchild's stdin and
- *                     reads one PPM frame back (Sec. 5.1 video
- *                     shape: the decoder is always a child
- *                     process, here nested one level deeper).
+ *                     source video is the open (seekable) file
+ *                     on fd 5 and in_len is its full size. The
+ *                     helper hands ffmpeg a /dev/fd/5 path (the
+ *                     mov demuxer needs a seekable input for
+ *                     moov-at-end files) and reads one PPM frame
+ *                     back (Sec. 5.1 video shape: the decoder is
+ *                     always a child process, here nested one
+ *                     level deeper).
  *   helper -> parent: one status byte ('O' ok, 'U' unsupported
  *                     format, 'E' decode error) followed on 'O'
  *                     by JPEG bytes until EOF; helper exits 0.
@@ -49,6 +51,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -918,15 +921,25 @@ static int pv_ppm_header(const unsigned char *b, size_t n, uint32_t *out_w, uint
     return 1;
 }
 
-/* Kind 1 (video): pump the source file on PV_SRC_FD into an
- * ffmpeg grandchild, read back its first video frame as PPM,
- * hand the pixels to the shared resample/encode path. Returns
- * 1 on success (out filled), 0 when ffmpeg cannot be spawned at
- * all (missing binary: unsupported), -1 on decode failure. The
- * grandchild inherits this helper's rlimits; its stdin/stdout
- * are pipes, stderr goes to /dev/null, and it inherits no
- * protocol fd. Pixel cap is checked on the PPM header before
- * the (potentially large) pixel payload is accepted.
+/* Kind 1 (video): hand the source file on PV_SRC_FD to an
+ * ffmpeg grandchild as a seekable /dev/fd path, read back its
+ * first video frame as PPM, hand the pixels to the shared
+ * resample/encode path. Returns 1 on success (out filled), 0
+ * when ffmpeg cannot be spawned at all (missing binary:
+ * unsupported), -1 on decode failure. The grandchild
+ * inherits this helper's rlimits; its stdin/stderr are
+ * /dev/null, stdout is a pipe, and it inherits no protocol
+ * fd. Pixel cap is checked on the PPM header before the
+ * (potentially large) pixel payload is accepted.
+ *
+ * The input MUST be seekable: phone MOV/MP4 files carry the
+ * moov atom at the end, and ffmpeg's mov demuxer fails on a
+ * non-seekable pipe once the file outgrows its buffering
+ * ("partial file" - measured on 5.6 MiB iPhone MOVs, while
+ * the same file decodes instantly from a path). The parent
+ * hands us a real file fd, so /dev/fd/<n> gives ffmpeg a
+ * seekable stream with its own offset; a non-regular source
+ * is rejected rather than pumped through a pipe.
  *
  * Address space: pv_harden's 1 GiB suits the still-image
  * codecs but starves ffmpeg's HEVC decoder, whose thread
@@ -944,8 +957,19 @@ static int pv_decode_video(uint64_t in_len, uint64_t max_pixels, const char *ffm
             (void)setrlimit(RLIMIT_AS, &rl);
         }
     }
-    int pin[2] = {-1, -1}, pout[2] = {-1, -1};
-    if (pipe(pin) != 0 || pipe(pout) != 0)
+    /* the source must be a seekable regular file (see the
+     * comment above); anything else is a decode failure */
+    {
+        struct stat st;
+        if (fstat(PV_SRC_FD, &st) != 0 || !S_ISREG(st.st_mode))
+            return -1;
+        /* in_len bounds what the parent promised; a file that
+         * shrank under us just decodes short, a grown one is
+         * still bounded by the parent-side cap */
+        (void)in_len;
+    }
+    int pout[2] = {-1, -1};
+    if (pipe(pout) != 0)
         goto fail_pipes;
     int devnull = open("/dev/null", O_RDWR);
     if (devnull < 0)
@@ -953,17 +977,18 @@ static int pv_decode_video(uint64_t in_len, uint64_t max_pixels, const char *ffm
     {
         posix_spawn_file_actions_t fa;
         posix_spawn_file_actions_init(&fa);
-        (void)posix_spawn_file_actions_adddup2(&fa, pin[0], STDIN_FILENO);
+        (void)posix_spawn_file_actions_adddup2(&fa, devnull, STDIN_FILENO);
         (void)posix_spawn_file_actions_adddup2(&fa, pout[1], STDOUT_FILENO);
         (void)posix_spawn_file_actions_adddup2(&fa, devnull, STDERR_FILENO);
-        (void)posix_spawn_file_actions_addclose(&fa, pin[0]);
-        (void)posix_spawn_file_actions_addclose(&fa, pin[1]);
         (void)posix_spawn_file_actions_addclose(&fa, pout[0]);
         (void)posix_spawn_file_actions_addclose(&fa, pout[1]);
         (void)posix_spawn_file_actions_addclose(&fa, devnull);
         (void)posix_spawn_file_actions_addclose(&fa, PV_FD);
         (void)posix_spawn_file_actions_addclose(&fa, PV_OUT_FD);
-        (void)posix_spawn_file_actions_addclose(&fa, PV_SRC_FD);
+        /* PV_SRC_FD deliberately stays open in the child: it
+         * opens /dev/fd/<n> itself (own offset, seekable) */
+        static char src_path[32];
+        snprintf(src_path, sizeof(src_path), "/dev/fd/%d", PV_SRC_FD);
         char *const ffargv[] = {(char *)ffmpeg_path,
                                 "-hide_banner",
                                 "-loglevel",
@@ -972,7 +997,7 @@ static int pv_decode_video(uint64_t in_len, uint64_t max_pixels, const char *ffm
                                 "-sn",
                                 "-dn",
                                 "-i",
-                                "pipe:0",
+                                src_path,
                                 "-map",
                                 "0:v:0",
                                 "-frames:v",
@@ -988,65 +1013,32 @@ static int pv_decode_video(uint64_t in_len, uint64_t max_pixels, const char *ffm
         posix_spawn_file_actions_destroy(&fa);
         (void)close(devnull);
         if (src != 0) {
-            close(pin[0]);
-            close(pin[1]);
             close(pout[0]);
             close(pout[1]);
             return src == ENOENT ? 0 : -1;
         }
-        /* pump loop: helper writes happen on pin[1], reads on
-         * pout[0]; both ends nonblocking under poll() */
-        close(pin[0]);
+        /* read loop: consume the grandchild's PPM stdout on
+         * pout[0] (nonblocking under poll) until the first
+         * frame is complete or the pipe closes */
         close(pout[1]);
-        int wfd = pin[1], rfd = pout[0];
-        int fl = fcntl(wfd, F_GETFL, 0);
-        if (fl >= 0)
-            (void)fcntl(wfd, F_SETFL, fl | O_NONBLOCK);
-        fl = fcntl(rfd, F_GETFL, 0);
+        int rfd = pout[0];
+        int fl = fcntl(rfd, F_GETFL, 0);
         if (fl >= 0)
             (void)fcntl(rfd, F_SETFL, fl | O_NONBLOCK);
-        fl = fcntl(PV_SRC_FD, F_GETFL, 0);
-        if (fl >= 0)
-            (void)fcntl(PV_SRC_FD, F_SETFL, fl | O_NONBLOCK);
 
-        /* chunk stages source bytes awaiting ffmpeg's stdin;
-         * rdbuf is the stdout readscratch - the two must never
-         * alias, or a stdout read clobbers staged input */
-        unsigned char chunk[65536];
         unsigned char rdbuf[65536];
-        size_t chunk_len = 0, chunk_off = 0;
-        uint64_t src_read = 0;
-        /* src_eof: no further source reads (EOF, in_len reached,
-         * or ffmpeg stopped accepting input); a staged chunk is
-         * still flushed before wfd closes */
-        bool src_eof = false, have_header = false, got_frame = false, ff_eof = false;
+        bool have_header = false, got_frame = false, ff_eof = false;
         unsigned char *hdr_acc = NULL;
         size_t hdr_len = 0, hdr_cap = 0;
         unsigned char *pixels = NULL;
         size_t pixels_len = 0, pixels_need = 0;
         uint32_t fw = 0, fh = 0;
         while (!got_frame && !ff_eof) {
-            struct pollfd pfds[2];
-            int nf = 0, wi = -1, ri = -1;
-            if (wfd >= 0 && chunk_off < chunk_len) {
-                wi = nf;
-                pfds[nf].fd = wfd;
-                pfds[nf].events = POLLOUT;
-                pfds[nf].revents = 0;
-                nf++;
-            } else if (wfd >= 0 && !src_eof) {
-                wi = nf;
-                pfds[nf].fd = PV_SRC_FD;
-                pfds[nf].events = POLLIN;
-                pfds[nf].revents = 0;
-                nf++;
-            }
-            ri = nf;
-            pfds[nf].fd = rfd;
-            pfds[nf].events = POLLIN;
-            pfds[nf].revents = 0;
-            nf++;
-            int pr = poll(pfds, (nfds_t)nf, 500);
+            struct pollfd pfd;
+            pfd.fd = rfd;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            int pr = poll(&pfd, 1, 500);
             if (pr < 0) {
                 if (errno == EINTR)
                     continue;
@@ -1055,7 +1047,7 @@ static int pv_decode_video(uint64_t in_len, uint64_t max_pixels, const char *ffm
             if (pr == 0)
                 continue; /* parent timeout / alarm bounds the stall */
             bool bad = false;
-            if (ri < nf && (pfds[ri].revents & (POLLIN | POLLHUP | POLLERR))) {
+            if (pfd.revents & (POLLIN | POLLHUP | POLLERR)) {
                 ssize_t r = read(rfd, rdbuf, sizeof(rdbuf));
                 if (r == 0 || (r < 0 && errno != EINTR && errno != EAGAIN)) {
                     ff_eof = true;
@@ -1137,52 +1129,7 @@ static int pv_decode_video(uint64_t in_len, uint64_t max_pixels, const char *ffm
             }
             if (bad)
                 break;
-            if (!got_frame && wi >= 0 && nf > wi &&
-                (pfds[wi].revents & (POLLIN | POLLOUT | POLLHUP | POLLERR))) {
-                if (chunk_off < chunk_len) {
-                    ssize_t w = write(wfd, chunk + chunk_off, chunk_len - chunk_off);
-                    if (w > 0) {
-                        chunk_off += (size_t)w;
-                        if (chunk_off >= chunk_len) {
-                            chunk_len = chunk_off = 0;
-                            if (src_eof && wfd >= 0) {
-                                close(wfd); /* EOF for ffmpeg */
-                                wfd = -1;
-                            }
-                        }
-                    } else if (w < 0 && errno != EINTR && errno != EAGAIN) {
-                        src_eof = true; /* EPIPE: ffmpeg stopped reading */
-                        chunk_len = chunk_off = 0;
-                        close(wfd);
-                        wfd = -1;
-                    }
-                } else if (!src_eof) {
-                    /* read the next chunk (bounded by in_len) */
-                    uint64_t remain = in_len - src_read;
-                    size_t want = remain < sizeof(chunk) ? (size_t)remain : sizeof(chunk);
-                    if (want == 0) {
-                        src_eof = true;
-                        close(wfd);
-                        wfd = -1;
-                    } else {
-                        ssize_t r = read(PV_SRC_FD, chunk, want);
-                        if (r > 0) {
-                            chunk_len = (size_t)r;
-                            chunk_off = 0;
-                            src_read += (uint64_t)r;
-                            if (src_read >= in_len)
-                                src_eof = true;
-                        } else if (r == 0 || (errno != EINTR && errno != EAGAIN)) {
-                            src_eof = true;
-                            close(wfd);
-                            wfd = -1;
-                        }
-                    }
-                }
-            }
         }
-        if (wfd >= 0)
-            close(wfd);
         close(rfd);
         /* deterministic cleanup: the grandchild either exited
          * on its own (frame complete / EOF) or is killed here;
@@ -1203,10 +1150,6 @@ static int pv_decode_video(uint64_t in_len, uint64_t max_pixels, const char *ffm
     }
 
 fail_pipes:
-    if (pin[0] >= 0)
-        close(pin[0]);
-    if (pin[1] >= 0)
-        close(pin[1]);
     if (pout[0] >= 0)
         close(pout[0]);
     if (pout[1] >= 0)

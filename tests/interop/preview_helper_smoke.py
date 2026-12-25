@@ -26,25 +26,27 @@ def check(cond, msg):
 
 def run_helper_video(payload, ffmpeg, w=32, h=32, mode=0, max_pixels=100000000):
     # kind=1 protocol: header line only on fd 3 (with the kind
-    # field), source file open on fd 5, ffmpeg path in argv[1];
-    # the helper pumps fd 5 into its ffmpeg grandchild itself.
+    # field), source file open on fd 5, ffmpeg path in argv[1].
+    # The source rides a real (seekable) temp file, mirroring
+    # the daemon: the helper hands ffmpeg /dev/fd/5, which a
+    # pipe would defeat for moov-at-end containers.
     in_r, in_w = os.pipe()
     out_r, out_w = os.pipe()
-    src_r, src_w = os.pipe()
-    os.write(src_w, payload)
-    os.close(src_w)
+    src_fd, src_path = tempfile.mkstemp(prefix="pvsrc-", dir="/tmp")
+    os.write(src_fd, payload)
+    os.lseek(src_fd, 0, os.SEEK_SET)
 
     def preexec():
         os.dup2(in_r, 3)
         os.dup2(out_w, 4)
-        os.dup2(src_r, 5)
+        os.dup2(src_fd, 5)
 
     proc = subprocess.Popen([HELPER, ffmpeg], stdin=subprocess.DEVNULL,
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                             pass_fds=(3, 4, 5), preexec_fn=preexec)
     os.close(in_r)
     os.close(out_w)
-    os.close(src_r)
+    os.close(src_fd)
     hdr = f"ALLDAV-PV1 {w} {h} {mode} {max_pixels} {len(payload)} 1\n".encode()
     os.write(in_w, hdr)
     os.close(in_w)
@@ -74,9 +76,11 @@ def run_helper_video(payload, ffmpeg, w=32, h=32, mode=0, max_pixels=100000000):
     else:
         proc.kill()
         check(False, "video helper answered within timeout")
+        os.unlink(src_path)
         return b"?"
     os.close(out_r)
     proc.wait(timeout=10)
+    os.unlink(src_path)
     return out
 
 
@@ -483,6 +487,27 @@ def main():
             check(out[:1] in (b"E", b"U"), f"mp4 truncated: refused cleanly (got {out[:1]!r})")
             out = run_helper_video(mp4, ffmpeg, 32, 32, 0, max_pixels=1000)
             check(out[:1] == b"E", f"mp4 pixel cap: refused (got {out[:1]!r})")
+            # moov-at-end regression: phone MOV/MP4 files put the
+            # moov atom last; ffmpeg needs a seekable input for
+            # those once the file outgrows pipe buffering (the
+            # helper used to pump through stdin and failed with
+            # "partial file" on multi-MiB iPhone MOVs). Generate
+            # a several-MiB moov-at-end MP4 (no +faststart) and
+            # require a poster.
+            gen = subprocess.run(
+                [ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                 "-f", "lavfi", "-i", "testsrc2=s=640x480:r=10:d=12",
+                 "-c:v", "libx264", "-preset", "veryfast", "-b:v", "8M",
+                 "-pix_fmt", "yuv420p", "-g", "30", "/tmp/pv-moovend.mp4"],
+                capture_output=True)
+            if gen.returncode == 0 and os.path.getsize("/tmp/pv-moovend.mp4") > 2 * 1024 * 1024:
+                big = open("/tmp/pv-moovend.mp4", "rb").read()
+                out = run_helper_video(big, ffmpeg, 32, 32, 0)
+                check(out[:1] == b"O",
+                      f"mp4 moov-at-end multi-MiB: status O (got {out[:1]!r})")
+                os.unlink("/tmp/pv-moovend.mp4")
+            else:
+                print("NOTE moov-at-end fixture generation skipped")
         else:
             print("NOTE no ffmpeg on PATH: mp4 decode cases skipped")
         out = run_helper_video(mp4, "/nonexistent/ffmpeg", 32, 32, 0)
