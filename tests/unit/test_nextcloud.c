@@ -68,6 +68,7 @@ static const dav_nextcloud_options_t g_nc = {"/remote.php/dav",
                                              0,
                                              0,
                                              NULL,
+                                             0,
                                              0};
 
 #if defined(__GLIBC__) && !defined(SFX_SANITIZED)
@@ -287,7 +288,7 @@ static dav_err_t nc_req_pu(const char *method, const char *path, const char *bod
     }
     dav_nextcloud_options_t pu = {
         "/remote.php/dav",  NULL, 0,     NULL, NULL, NULL, NULL, NULL, NULL, NULL, true,
-        pu_store_for_owner, NULL, false, NULL, 0,    0,    0,    NULL, 0};
+        pu_store_for_owner, NULL, false, NULL, 0,    0,    0,    NULL, 0,    0};
     dav_response_init(resp);
     dav_err_t e = dav_nextcloud_dispatch(g_store, &req, &pu, resp);
     if (resp->file_fd >= 0 && resp->file_len > 0) {
@@ -384,7 +385,7 @@ int main(void) {
             rq.principal = strdup("puowner");
             dav_nextcloud_options_t puopts = {
                 "/remote.php/dav",  NULL, 0,     NULL, NULL, NULL, NULL, NULL, NULL, NULL, true,
-                pu_store_for_owner, NULL, false, NULL, 0,    0,    0,    NULL, 0};
+                pu_store_for_owner, NULL, false, NULL, 0,    0,    0,    NULL, 0,    0};
             dav_response_init(&resp);
             CHECK(dav_nextcloud_dispatch(g_pu_store, &rq, &puopts, &resp) == DAV_OK);
             CHECK(resp.status == 207);
@@ -537,7 +538,7 @@ int main(void) {
             req.principal = strdup("puowner");
             dav_nextcloud_options_t puopts = {
                 "/remote.php/dav",  NULL, 0,     NULL, NULL, NULL, NULL, NULL, NULL, NULL, true,
-                pu_store_for_owner, NULL, false, NULL, 0,    0,    0,    NULL, 0};
+                pu_store_for_owner, NULL, false, NULL, 0,    0,    0,    NULL, 0,    0};
             CHECK(dav_nextcloud_is_alias_request(&puopts, &req) == true);
             CHECK(dav_nextcloud_is_request(&puopts, &req) == true);
             dav_request_free(&req);
@@ -570,7 +571,7 @@ int main(void) {
             dav_response_init(&resp);
             dav_nextcloud_options_t puopts = {
                 "/remote.php/dav",  NULL, 0,     NULL, NULL, ldir, NULL, NULL, NULL, NULL, true,
-                pu_store_for_owner, NULL, false, NULL, 0,    0,    0,    NULL, 0};
+                pu_store_for_owner, NULL, false, NULL, 0,    0,    0,    NULL, 0,    0};
             CHECK(dav_nextcloud_dispatch(g_store, &req, &puopts, &resp) == DAV_OK);
             CHECK(resp.status == 200);
             dav_response_free(&resp);
@@ -1254,6 +1255,7 @@ int main(void) {
                                              0,
                                              0,
                                              NULL,
+                                             0,
                                              0};
         CHECK(dav_nextcloud_sweep_uploads(g_store, &ncdefault) == 1);
         /* aged session gone (PROPFIND on the uploads area), fresh kept */
@@ -1287,6 +1289,7 @@ int main(void) {
                                               0,
                                               0,
                                               NULL,
+                                              0,
                                               0};
         snprintf(pathbuf, sizeof(pathbuf), "%s/.alldav.d/uploads/alice/fresh1", g_dir);
         CHECK(utime(pathbuf, &oldt) == 0);
@@ -1385,6 +1388,7 @@ int main(void) {
                                             0,
                                             0,
                                             NULL,
+                                            0,
                                             0};
             dav_request_t req;
             dav_request_init(&req);
@@ -1672,7 +1676,7 @@ int main(void) {
         {
             const dav_nextcloud_options_t defopt = {NULL, NULL, 0,    NULL,  NULL, NULL, NULL,
                                                     NULL, NULL, NULL, false, NULL, NULL, false,
-                                                    NULL, 0,    0,    0,     NULL, 0};
+                                                    NULL, 0,    0,    0,     NULL, 0,    0};
             dav_request_t rq;
             dav_request_init(&rq);
             rq.method = "GET";
@@ -1700,6 +1704,7 @@ int main(void) {
                                                    0,
                                                    0,
                                                    NULL,
+                                                   0,
                                                    0};
             dav_request_t rq;
             dav_request_init(&rq);
@@ -1717,7 +1722,7 @@ int main(void) {
             bigmount[sizeof(bigmount) - 1] = '\0';
             const dav_nextcloud_options_t bigopt = {bigmount, NULL, 0,    NULL,  NULL, NULL, NULL,
                                                     NULL,     NULL, NULL, false, NULL, NULL, false,
-                                                    NULL,     0,    0,    0,     NULL, 0};
+                                                    NULL,     0,    0,    0,     NULL, 0,    0};
             snprintf(bigpath, sizeof(bigpath), "%s/principals/users/alice/x", bigmount);
             dav_request_t rq;
             dav_request_init(&rq);
@@ -1958,6 +1963,7 @@ int main(void) {
                                                0,
                                                0,
                                                NULL,
+                                               0,
                                                0};
         CHECK(dav_nextcloud_sweep_uploads(g_store, &shopt) == 0);
         CHECK(access(sess, F_OK) == 0);
@@ -2228,6 +2234,7 @@ int main(void) {
                                               0,
                                               0,
                                               NULL,
+                                              0,
                                               0};
         /* layout <root>/.alldav.d/uploads/{user}/{session} */
         char cmd[1024];
@@ -3237,8 +3244,8 @@ int main(void) {
                 longmount[moff] = '\0';
             }
             const dav_nextcloud_options_t longopts = {
-                longmount, "alice", 0,    NULL,  NULL, NULL, NULL, NULL, NULL, NULL,
-                false,     NULL,    NULL, false, NULL, 0,    0,    0,    NULL, 0};
+                longmount, "alice", 0,     NULL, NULL, NULL, NULL, NULL, NULL, NULL, false,
+                NULL,      NULL,    false, NULL, 0,    0,    0,    NULL, 0,    0};
             static char bigdest[3 * DAV_MAX_PATH];
             char seg[256];
             memset(seg, 'a', sizeof(seg) - 2);
@@ -3294,6 +3301,7 @@ int main(void) {
                                                        0,
                                                        0,
                                                        NULL,
+                                                       0,
                                                        0};
         const char *cmnt = "/remote.php/dav/comments/files/42";
         const char *json_ct[] = {"Content-Type: application/json"};
@@ -4136,6 +4144,7 @@ int main(void) {
                                                                0,
                                                                0,
                                                                NULL,
+                                                               0,
                                                                0};
                 dav_request_t areq;
                 dav_request_init(&areq);
@@ -4441,6 +4450,7 @@ int main(void) {
                                                  0,
                                                  0,
                                                  NULL,
+                                                 0,
                                                  0};
             CHECK(dav_nextcloud_is_discovery_request("/nextcloud/status.php", &sub));
             CHECK(!dav_nextcloud_is_discovery_request("/status.php", &sub));
@@ -4463,6 +4473,7 @@ int main(void) {
                                                  0,
                                                  0,
                                                  NULL,
+                                                 0,
                                                  0};
             CHECK(dav_nextcloud_is_discovery_request("/nc/status.php", &exp));
             CHECK(!dav_nextcloud_is_discovery_request("/status.php", &exp));
@@ -4641,6 +4652,7 @@ int main(void) {
                                                         0,
                                                         0,
                                                         NULL,
+                                                        0,
                                                         0};
                 dav_request_t q;
                 dav_request_init(&q);
@@ -6010,6 +6022,111 @@ int main(void) {
                 dav_request_free(&q);
                 CHECK(unlink(oldslot) == 0);
             }
+            /* cache eviction: with a tiny budget, publishing a
+             * fresh entry evicts the oldest entries (by mtime)
+             * across file ids, never the just-published entry
+             * and never .lock files. Plant two old junk entries
+             * under a fake id dir, then decode tiny.jpg fresh
+             * under a 1-byte budget: the junk must go, the new
+             * entry and its .lock must stay. */
+            if (helper_present) {
+                char iddir3[DAV_MAX_PATH + 256];
+                snprintf(iddir3, sizeof(iddir3), "%s/.alldav.d/previews/evictme", g_dir);
+                CHECK(mkdir(g_dir, 0700) == 0 || errno == EEXIST);
+                {
+                    char p1[DAV_MAX_PATH + 128];
+                    char p2[DAV_MAX_PATH + 200];
+                    snprintf(p1, sizeof(p1), "%s/.alldav.d", g_dir);
+                    snprintf(p2, sizeof(p2), "%s/.alldav.d/previews", g_dir);
+                    CHECK(mkdir(p1, 0700) == 0 || errno == EEXIST);
+                    CHECK(mkdir(p2, 0700) == 0 || errno == EEXIST);
+                }
+                CHECK(mkdir(iddir3, 0700) == 0);
+                char junk1[DAV_MAX_PATH + 320], junk2[DAV_MAX_PATH + 320],
+                    junklock[DAV_MAX_PATH + 320];
+                CHECK(snprintf(junk1, sizeof(junk1), "%s/32-aaaa.jpg", iddir3) <
+                      (int)sizeof(junk1));
+                CHECK(snprintf(junk2, sizeof(junk2), "%s/32-bbbb.jpg", iddir3) <
+                      (int)sizeof(junk2));
+                CHECK(snprintf(junklock, sizeof(junklock), "%s/.lock", iddir3) <
+                      (int)sizeof(junklock));
+                {
+                    static const unsigned char planted[] = {0xff, 0xd8, 0xff, 0xd9};
+                    int jfd = open(junk1, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+                    CHECK(jfd >= 0);
+                    CHECK(write(jfd, planted, sizeof(planted)) == (ssize_t)sizeof(planted));
+                    close(jfd);
+                    jfd = open(junk2, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+                    CHECK(jfd >= 0);
+                    CHECK(write(jfd, planted, sizeof(planted)) == (ssize_t)sizeof(planted));
+                    close(jfd);
+                    jfd = open(junklock, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+                    CHECK(jfd >= 0);
+                    close(jfd);
+                    struct utimbuf old_t = {1000000000, 1000000000};
+                    CHECK(utime(junk1, &old_t) == 0);
+                    CHECK(utime(junk2, &old_t) == 0);
+                }
+                /* a fresh source file so the publish path runs
+                 * (tiny.jpg's slot is already warm and a hit
+                 * never evicts) */
+                dav_meta_t wm2;
+                dav_meta_init(&wm2);
+                CHECK(g_store->ops->write_new(g_store, "/evict.jpg", (const char *)tiny_jpg,
+                                              sizeof(tiny_jpg), &wm2) == DAV_OK);
+                dav_meta_free(&wm2);
+                char evict_id[32] = {0};
+                CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/evict.jpg", NULL, NULL, 0,
+                             &resp) == DAV_OK);
+                {
+                    const char *idpos = strstr(resp.body.data ? resp.body.data : "", "fileid>");
+                    CHECK(idpos != NULL);
+                    if (idpos) {
+                        const char *gt = strchr(idpos, '>');
+                        CHECK(gt && sscanf(gt + 1, "%31[^<]", evict_id) == 1);
+                    }
+                }
+                dav_response_free(&resp);
+                CHECK(evict_id[0] != '\0');
+                dav_nextcloud_options_t pv_small = pv;
+                pv_small.preview_cache_max_bytes = 1; /* forces eviction */
+                dav_request_init(&q);
+                q.method = "GET";
+                q.path = strdup("/index.php/core/preview");
+                {
+                    char qq[160];
+                    snprintf(qq, sizeof(qq), "fileId=%s&x=32&y=32&a=1", evict_id);
+                    CHECK(dav_request_set_header(&q, "X-Alldav-Query", qq) == 0);
+                }
+                dav_response_init(&resp);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &pv_small, &resp) == DAV_OK);
+                CHECK(resp.status == 200);
+                dav_response_free(&resp);
+                dav_request_free(&q);
+                /* junk entries evicted, lock untouched, and the
+                 * just-published entry survives despite the
+                 * 1-byte budget */
+                CHECK(access(junk1, F_OK) != 0);
+                CHECK(access(junk2, F_OK) != 0);
+                CHECK(access(junklock, F_OK) == 0);
+                {
+                    char eiddir[DAV_MAX_PATH + 256];
+                    snprintf(eiddir, sizeof(eiddir), "%s/.alldav.d/previews/%s", g_dir, evict_id);
+                    DIR *ed = opendir(eiddir);
+                    CHECK(ed != NULL);
+                    int found_jpg = 0;
+                    struct dirent *ee;
+                    while ((ee = readdir(ed)) != NULL) {
+                        size_t el = strlen(ee->d_name);
+                        if (el > 4 && strcmp(ee->d_name + el - 4, ".jpg") == 0)
+                            found_jpg++;
+                    }
+                    closedir(ed);
+                    CHECK(found_jpg == 1);
+                    CHECK(unlink(junklock) == 0);
+                    CHECK(rmdir(iddir3) == 0);
+                }
+            }
             /* unknown id after the tree is populated: the walk
              * runs to completion (dot-segments and root skips
              * included) before answering 404 */
@@ -6310,6 +6427,7 @@ int main(void) {
                                                    0,
                                                    0,
                                                    NULL,
+                                                   0,
                                                    0};
             dav_request_t q;
             dav_request_init(&q);
@@ -6328,7 +6446,7 @@ int main(void) {
         {
             const dav_nextcloud_options_t davm = {"/dav", "alice", 0,    NULL,  NULL, NULL, NULL,
                                                   NULL,   NULL,    NULL, false, NULL, NULL, false,
-                                                  NULL,   0,       0,    0,     NULL, 0};
+                                                  NULL,   0,       0,    0,     NULL, 0,    0};
             CHECK(dav_nextcloud_is_discovery_request("/status.php", &davm));
             const dav_nextcloud_options_t slashm = {"/remote.php/dav/",
                                                     "alice",
@@ -6349,6 +6467,7 @@ int main(void) {
                                                     0,
                                                     0,
                                                     NULL,
+                                                    0,
                                                     0};
             CHECK(dav_nextcloud_is_discovery_request("/status.php", &slashm));
         }
@@ -6373,6 +6492,7 @@ int main(void) {
                                                    0,
                                                    0,
                                                    NULL,
+                                                   0,
                                                    0};
             dav_request_t q;
             dav_request_init(&q);
@@ -6417,6 +6537,7 @@ int main(void) {
                                                  0,
                                                  0,
                                                  NULL,
+                                                 0,
                                                  0};
             dav_request_t q;
             dav_request_init(&q);
@@ -8920,6 +9041,7 @@ int main(void) {
                                               0,
                                               0,
                                               NULL,
+                                              0,
                                               0};
         const char *M = "GET";
         dav_request_t q;
@@ -9329,6 +9451,7 @@ int main(void) {
                                                   0,
                                                   0,
                                                   NULL,
+                                                  0,
                                                   0};
             CHECK(!dav_nextcloud_is_public_request(u, &nopt));
         }
@@ -9959,6 +10082,7 @@ int main(void) {
                                                        0,
                                                        0,
                                                        NULL,
+                                                       0,
                                                        0};
             dav_nc_public_link_t bob_l;
             CHECK(dav_nextcloud_public_add(pdir, "bob", "/pubfile.txt", "r", 0, NULL, NULL,

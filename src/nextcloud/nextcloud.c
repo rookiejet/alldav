@@ -29,6 +29,7 @@
 #include "alldav/xml.h"
 
 #include <ctype.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -8982,6 +8983,102 @@ static int nc_preview_class_of(long want) {
     return 2048;
 }
 
+/* One cache entry found by the eviction scan. */
+typedef struct {
+    char *path;    /* full path of the entry file */
+    int64_t mtime; /* epoch seconds (st_mtime) */
+    int64_t size;
+} nc_cache_entry_t;
+
+static int nc_cache_entry_cmp(const void *a, const void *b) {
+    const nc_cache_entry_t *ea = a, *eb = b;
+    if (ea->mtime != eb->mtime)
+        return ea->mtime < eb->mtime ? -1 : 1;
+    return strcmp(ea->path, eb->path);
+}
+
+/* Evict oldest preview-cache entries until the total fits the
+ * budget. Scans {root}/.alldav.d/previews/{id}/CLASS-HASH.jpg (the
+ * class-hash entry files; .lock and temp files are ignored and
+ * never touched). The entry just published (keep_path) is
+ * exempt even when it is the oldest, so a single oversized
+ * entry cannot be evicted under its own request; with the
+ * budget at 0 eviction is disabled. Returns the number of
+ * entries evicted. Best-effort: scan failures just skip. */
+static long nc_preview_cache_evict(const dav_nextcloud_options_t *options, const char *root,
+                                   const char *keep_path) {
+    int64_t budget = options ? options->preview_cache_max_bytes : 0;
+    if (budget == 0)
+        return 0; /* disabled */
+    if (budget < 0)
+        budget = 1LL << 30; /* <= 0 selects the 1 GiB default */
+    char base[DAV_MAX_PATH + 64];
+    if (snprintf(base, sizeof(base), "%s/.alldav.d/previews", root) >= (int)sizeof(base))
+        return 0;
+    DIR *ddd = opendir(base);
+    if (!ddd)
+        return 0;
+    nc_cache_entry_t *ents = NULL;
+    size_t nent = 0, capent = 0;
+    int64_t total = 0;
+    struct dirent *de;
+    while ((de = readdir(ddd)) != NULL) {
+        if (de->d_name[0] == '.')
+            continue;
+        char iddir[DAV_MAX_PATH + 96];
+        if (snprintf(iddir, sizeof(iddir), "%s/%s", base, de->d_name) >= (int)sizeof(iddir))
+            continue;
+        DIR *idd = opendir(iddir);
+        if (!idd)
+            continue;
+        struct dirent *ie;
+        while ((ie = readdir(idd)) != NULL) {
+            size_t nl = strlen(ie->d_name);
+            if (nl < 4 || strcmp(ie->d_name + nl - 4, ".jpg") != 0)
+                continue;
+            char full[DAV_MAX_PATH + 160];
+            if (snprintf(full, sizeof(full), "%s/%s", iddir, ie->d_name) >= (int)sizeof(full))
+                continue;
+            struct stat st;
+            if (stat(full, &st) != 0 || !S_ISREG(st.st_mode))
+                continue;
+            if (nent == capent) {
+                size_t ncap = capent ? capent * 2 : 256;
+                nc_cache_entry_t *ne = realloc(ents, ncap * sizeof(*ne));
+                if (!ne)
+                    break;
+                ents = ne;
+                capent = ncap;
+            }
+            ents[nent].path = strdup(full);
+            if (!ents[nent].path)
+                break;
+            ents[nent].mtime = (int64_t)st.st_mtime;
+            ents[nent].size = (int64_t)st.st_size;
+            total += ents[nent].size;
+            nent++;
+        }
+        closedir(idd);
+    }
+    closedir(ddd);
+    long evicted = 0;
+    if (total > budget && nent > 1) {
+        qsort(ents, nent, sizeof(*ents), nc_cache_entry_cmp);
+        for (size_t i = 0; i < nent && total > budget; i++) {
+            if (keep_path && strcmp(ents[i].path, keep_path) == 0)
+                continue;
+            if (unlink(ents[i].path) == 0) {
+                total -= ents[i].size;
+                evicted++;
+            }
+        }
+    }
+    for (size_t i = 0; i < nent; i++)
+        free(ents[i].path);
+    free(ents);
+    return evicted;
+}
+
 /* Depth-first walk resolving a persisted oc:id to a store path.
  * Compares stored ids only (never mints): a preview for a file
  * nobody has listed yet 404s until a listing mints it, which is
@@ -9692,6 +9789,11 @@ static dav_err_t nc_handle_preview(dav_store_t *store, const dav_nextcloud_optio
                      * just re-decodes next time) */
                     if (!ok || rename(tmpl, cache_file) != 0)
                         unlink(tmpl);
+                    else
+                        /* bound the cache: evict oldest entries
+                         * (never the one just published) until
+                         * the budget fits again */
+                        (void)nc_preview_cache_evict(options, root, cache_file);
                 }
             }
         }

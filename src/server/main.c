@@ -342,6 +342,7 @@ int main(int argc, char **argv) {
     opts.nc_options.preview_max_pixels = v.nextcloud_preview_max_pixels;
     opts.nc_options.preview_ffmpeg = v.nextcloud_preview_ffmpeg;
     opts.nc_options.preview_max_video_input_bytes = v.nextcloud_preview_max_video_input_bytes;
+    opts.nc_options.preview_cache_max_bytes = v.nextcloud_preview_cache_max_bytes;
 #else
     if (v.nextcloud_enabled) {
         fprintf(stderr, "alldavd: [nextcloud] enabled but built without libnextcloud\n");

@@ -196,7 +196,11 @@ static int search_index_main(int argc, char **argv, int i) {
             fprintf(stderr, "alldav-admin: search index unavailable on %s (disabled or no FTS5)\n",
                     root);
         } else {
+            bool okf = false;
+            long free_pages = dav_search_index_freelist_pages(store, &okf);
             printf("documents: %ld\n", n);
+            if (okf)
+                printf("freelist_pages: %ld\n", free_pages);
             rc = 0;
         }
     }

@@ -125,6 +125,9 @@ typedef struct {
     long nextcloud_preview_max_video_input_bytes; /* [nextcloud]
                                                      preview_max_video_input_bytes,
                                                      default 4 GiB */
+    long nextcloud_preview_cache_max_bytes;       /* [nextcloud]
+                                                     preview_cache_max_bytes,
+                                                     default 1 GiB; 0 = unbounded */
     const char *dav_mount;                        /* [dav] mount, default "" */
     long max_body_bytes;                          /* [limits] max_body_bytes, default 16 MiB */
     long quota_bytes;                    /* [limits] quota_bytes per owner; 0 = unlimited */

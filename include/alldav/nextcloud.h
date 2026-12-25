@@ -131,6 +131,11 @@ typedef struct {
      * memory: the opened source fd is handed to the helper,
      * which pumps it into ffmpeg's stdin.) */
     int64_t preview_max_video_input_bytes;
+    /* Preview cache budget in bytes per store root; <= 0
+     * selects the 1 GiB default. After each cache publish the
+     * oldest entries (by mtime, across all file ids) are
+     * evicted until the total fits; 0 disables eviction. */
+    int64_t preview_cache_max_bytes;
 } dav_nextcloud_options_t;
 
 bool dav_nextcloud_chunk_name(const char *name, long *out);

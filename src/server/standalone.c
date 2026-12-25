@@ -99,6 +99,7 @@ static dav_nextcloud_options_t g_nc_options = {"/remote.php/dav",
                                                0,
                                                0,
                                                NULL,
+                                               0,
                                                0};
 
 static int g_debug;

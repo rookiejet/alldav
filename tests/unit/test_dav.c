@@ -5271,6 +5271,14 @@ static void test_search_contains(void) {
     dav_response_free(&r);
     CHECK(dav_search_index_contains(ix, "/fts/dog.txt", "databases") == 0);
     CHECK(dav_search_index_count(g_store, &ok) == 1 && ok);
+    /* freelist diagnostic: readable after writes/deletes, and a
+     * NULL store is a clean miss */
+    {
+        bool okf = false;
+        long fl = dav_search_index_freelist_pages(g_store, &okf);
+        CHECK(okf && fl >= 0);
+        CHECK(dav_search_index_freelist_pages(NULL, NULL) == 0);
+    }
     /* move maintenance through the ops directly (deterministic;
      * the HTTP MOVE path lands in the same fs op) */
     {

@@ -388,6 +388,11 @@ int dav_search_index_rebuild(dav_store_t *s, long *n_indexed, long *n_removed);
 /* Number of indexed documents (0 when unavailable; *ok tells
  * whether the index exists at all). */
 long dav_search_index_count(dav_store_t *s, bool *ok);
+/* Freelist pages in the index database (0 when unavailable;
+ * *ok tells whether the index exists at all). Diagnostic for
+ * fragmentation; pages are reused in place, so a nonzero
+ * value is headroom, not waste. */
+long dav_search_index_freelist_pages(dav_store_t *s, bool *ok);
 /* Query handle for the store's index (see search_index.c).
  * Opened per search; NULL when unavailable on this store. */
 typedef struct dav_search_index dav_search_index_t;

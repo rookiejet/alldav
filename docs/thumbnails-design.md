@@ -313,10 +313,14 @@ defaults:
 - `preview_ffmpeg` (path to the ffmpeg executable the helper
   spawns for video posters; default `/usr/local/bin/ffmpeg`).
 - `preview_max_pixels` (default 100000000).
-- `preview_cache_max_bytes` (default 0 = unbounded; eviction
-  is a later tranche -- cache files are keyed by content
-  identity, so unbounded growth is bounded by library size in
-  the worst case; operator can delete `.alldav.d/previews/`).
+- `preview_cache_max_bytes` (default 1073741824 = 1 GiB per
+  store root; 0 = unbounded). After each cache publish the
+  oldest entries across all file ids are evicted until the
+  total fits the budget; the just-published entry is exempt.
+  Cache files are keyed by content identity plus a transform
+  generation, so stale generations are abandoned rather than
+  returned. The operator can also delete `.alldav.d/previews/`
+  wholesale - misses simply re-decode.
 
 Header-passthrough: `If-None-Match` against the source etag
 answers 304 before any decode (NK sends it routinely). Range

@@ -1229,6 +1229,32 @@ long dav_search_index_count(dav_store_t *s, bool *ok) {
 #endif
 }
 
+long dav_search_index_freelist_pages(dav_store_t *s, bool *ok) {
+    if (ok)
+        *ok = false;
+#ifdef ALLDAV_HAVE_SQLITE3
+    if (!ix_enabled(s))
+        return 0;
+    sqlite3 *db = ix_connect(s, false);
+    if (!db)
+        return 0;
+    long n = -1;
+    sqlite3_stmt *st = NULL;
+    if (sqlite3_prepare_v2(db, "PRAGMA freelist_count", -1, &st, NULL) == SQLITE_OK) {
+        if (sqlite3_step(st) == SQLITE_ROW)
+            n = (long)sqlite3_column_int64(st, 0);
+        sqlite3_finalize(st);
+    }
+    sqlite3_close(db);
+    if (n >= 0 && ok)
+        *ok = true;
+    return n < 0 ? 0 : n;
+#else
+    (void)s;
+    return 0;
+#endif
+}
+
 int dav_search_index_rebuild(dav_store_t *s, long *n_indexed, long *n_removed) {
 #ifdef ALLDAV_HAVE_SQLITE3
     if (!ix_enabled(s) || !s)
@@ -1278,6 +1304,9 @@ int dav_search_index_rebuild(dav_store_t *s, long *n_indexed, long *n_removed) {
         free(dbpaths[i]);
     }
     free(dbpaths);
+    /* merge FTS5 segments and drop deleted-row tombstones left
+     * by the prune above; online and cheap at this scale */
+    (void)ix_exec(db, "INSERT INTO fts(fts) VALUES('optimize')");
     sqlite3_close(db);
     if (n_indexed)
         *n_indexed = idx;

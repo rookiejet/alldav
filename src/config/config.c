@@ -100,6 +100,7 @@ static const cfg_key_spec_t SCHEMA[] = {
     {S_NEXTCLOUD, "preview_max_pixels", CT_LONG, 0, (1L << 31), "100000000", false},
     {S_NEXTCLOUD, "preview_ffmpeg", CT_STRING, 0, 0, "/usr/local/bin/ffmpeg", false},
     {S_NEXTCLOUD, "preview_max_video_input_bytes", CT_LONG, 0, (1L << 40), "4294967296", false},
+    {S_NEXTCLOUD, "preview_cache_max_bytes", CT_LONG, 0, (1L << 40), "1073741824", false},
     /* [search] full-text index (src/core/search_index.c) */
     {S_SEARCH, "enabled", CT_BOOL, 0, 0, "yes", false},
     {S_SEARCH, "pdftotext", CT_STRING, 0, 0, "/usr/local/bin/pdftotext", false},
@@ -274,6 +275,8 @@ void ad_config_view(const ad_config_t *cfg, ad_config_view_t *view) {
     view->nextcloud_preview_ffmpeg = ad_config_get(cfg, S_NEXTCLOUD, "preview_ffmpeg");
     view->nextcloud_preview_max_video_input_bytes =
         ad_config_get_long(cfg, S_NEXTCLOUD, "preview_max_video_input_bytes", 1L << 32);
+    view->nextcloud_preview_cache_max_bytes =
+        ad_config_get_long(cfg, S_NEXTCLOUD, "preview_cache_max_bytes", 1L << 30);
     view->search_enabled = ad_config_get_bool(cfg, S_SEARCH, "enabled", true);
     view->search_pdftotext = ad_config_get(cfg, S_SEARCH, "pdftotext");
     view->search_max_extract_bytes =

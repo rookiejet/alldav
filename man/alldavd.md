@@ -109,7 +109,9 @@ Sections: `[server]`, `[tls]`, `[auth_ldap]`,
   `alldavd-preview` helper (sibling of the daemon binary, or
   `preview_helper`); `preview_timeout_seconds` (10),
   `preview_max_input_bytes` (64 MiB), and `preview_max_pixels`
-  (100 MP) bound the work.
+  (100 MP) bound the work; `preview_cache_max_bytes` (1 GiB)
+  bounds the on-disk preview cache per store root, evicting
+  oldest entries first (0 = unbounded).
 
 # ENVIRONMENT
 
