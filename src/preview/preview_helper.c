@@ -610,6 +610,237 @@ static int pv_decode_webp(const unsigned char *in, size_t len, uint64_t max_pixe
 }
 #endif
 
+/* GIF: hand-rolled first-frame decoder (docs/thumbnails-design.md:
+ * no permissive lib chosen; a bounded LZW reader is small and
+ * fuzzable, and needs no probe). Parses the header, global
+ * color table, and the first image descriptor only (extensions
+ * skipped; animation/disposal ignored - thumbnails want the
+ * first frame). All reads are bounds-checked against len; the
+ * pixel cap is enforced from the descriptor before decoding.
+ * Out-of-palette indices or a truncated stream are decode
+ * failures, never reads past the input or the output. */
+static int pv_decode_gif(const unsigned char *in, size_t len, uint64_t max_pixels,
+                         pv_image_t *out) {
+    if (len < 13 || (memcmp(in, "GIF87a", 6) != 0 && memcmp(in, "GIF89a", 6) != 0))
+        return -1;
+    const unsigned char *gct = NULL;
+    size_t gct_colors = 0;
+    size_t pos = 13;
+    if (in[10] & 0x80) {
+        gct_colors = (size_t)1 << ((in[10] & 0x07) + 1);
+        gct = in + pos;
+        pos += gct_colors * 3;
+        if (pos > len)
+            return -1;
+    }
+    /* walk blocks to the first image descriptor */
+    const unsigned char *pal = NULL;
+    size_t pal_colors = 0;
+    uint32_t iw = 0, ih = 0;
+    bool interlace = false;
+    int min_code = 0;
+    size_t data_pos = 0;
+    for (;;) {
+        if (pos >= len)
+            return -1;
+        unsigned char block = in[pos++];
+        if (block == 0x21) { /* extension: label + sub-blocks */
+            if (pos >= len)
+                return -1;
+            pos++; /* label */
+            for (;;) {
+                if (pos >= len)
+                    return -1;
+                size_t nb = in[pos++];
+                if (nb == 0)
+                    break;
+                pos += nb;
+                if (pos > len)
+                    return -1;
+            }
+        } else if (block == 0x2c) { /* image descriptor */
+            if (pos + 9 > len)
+                return -1;
+            iw = (uint32_t)in[pos + 4] | ((uint32_t)in[pos + 5] << 8);
+            ih = (uint32_t)in[pos + 6] | ((uint32_t)in[pos + 7] << 8);
+            unsigned char packed = in[pos + 8];
+            pos += 9;
+            pal = gct;
+            pal_colors = gct_colors;
+            if (packed & 0x80) {
+                pal_colors = (size_t)1 << ((packed & 0x07) + 1);
+                pal = in + pos;
+                pos += pal_colors * 3;
+                if (pos > len)
+                    return -1;
+            }
+            interlace = (packed & 0x40) != 0;
+            if (!pal || iw == 0 || ih == 0 || !pv_pixels_ok(iw, ih, max_pixels))
+                return -1;
+            if (pos >= len)
+                return -1;
+            min_code = in[pos++];
+            if (min_code < 2 || min_code > 8)
+                return -1;
+            data_pos = pos;
+            break;
+        } else {
+            return -1; /* trailer (0x3b) before any image, or junk */
+        }
+    }
+    /* LZW-decode the sub-block stream into indices. */
+    uint64_t npix64 = (uint64_t)iw * ih;
+    if (npix64 > (uint64_t)SIZE_MAX)
+        return -1;
+    size_t npix = (size_t)npix64;
+    unsigned char *idx = malloc(npix);
+    if (!idx)
+        return -1;
+    int rc = -1;
+    /* dictionary: prefix code (-1 for roots), suffix byte */
+    int16_t prefix[4096];
+    unsigned char suffix[4096];
+    unsigned char stack[4096];
+    const int clear = 1 << min_code;
+    const int eoi = clear + 1;
+    int width = min_code + 1;
+    int next_code = eoi + 1;
+    int prev_code = -1;
+    size_t produced = 0;
+    unsigned int bitbuf = 0;
+    int bitcnt = 0;
+    size_t seg_left = 0; /* payload bytes left in current sub-block */
+    for (;;) {
+        /* pull the next code (LSB-first bit order) */
+        while (bitcnt < width) {
+            if (seg_left == 0) {
+                if (data_pos >= len)
+                    goto done; /* truncated stream */
+                seg_left = in[data_pos++];
+                if (seg_left == 0)
+                    goto done; /* block terminator before frame end */
+            }
+            if (data_pos >= len)
+                goto done; /* sub-block claims bytes past the input */
+            bitbuf |= (unsigned int)in[data_pos++] << bitcnt;
+            bitcnt += 8;
+            seg_left--;
+        }
+        int code = (int)(bitbuf & ((1u << width) - 1));
+        bitbuf >>= width;
+        bitcnt -= width;
+        if (code == clear) {
+            width = min_code + 1;
+            next_code = eoi + 1;
+            prev_code = -1;
+            continue;
+        }
+        if (code == eoi)
+            break;
+        if (prev_code < 0) {
+            /* first code after a clear: must be a root literal,
+             * emitted alone, no dictionary entry yet */
+            if (code >= clear)
+                goto done;
+            if (produced >= npix)
+                goto frame_done;
+            idx[produced++] = (unsigned char)code;
+            prev_code = code;
+            continue;
+        }
+        if (code > next_code)
+            goto done; /* corrupt stream */
+        /* expand code into stack (reversed). KwKwK: code ==
+         * next_code names the entry this very step adds:
+         * prev_string + first_char(prev_string), modeled by
+         * pushing a placeholder patched with its first byte. */
+        int sp = 0;
+        int c = (code == next_code) ? prev_code : code;
+        if (code == next_code)
+            stack[sp++] = 0;
+        int first_char = -1;
+        for (;;) {
+            if (c < clear) {
+                first_char = c;
+                break;
+            }
+            if (c >= next_code || sp >= (int)sizeof(stack))
+                goto done;
+            stack[sp++] = suffix[c];
+            c = prefix[c];
+        }
+        stack[sp++] = (unsigned char)first_char;
+        if (code == next_code)
+            stack[0] = (unsigned char)first_char;
+        /* dictionary: prev_string + first_char(current string) */
+        if (next_code < 4096) {
+            prefix[next_code] = (int16_t)prev_code;
+            suffix[next_code] = (unsigned char)first_char;
+            next_code++;
+            if (next_code == (1 << width) && width < 12)
+                width++;
+        }
+        /* emit reversed */
+        while (sp > 0) {
+            if (produced >= npix)
+                goto frame_done; /* frame complete; ignore padding */
+            idx[produced++] = stack[--sp];
+        }
+        prev_code = code;
+        if (produced >= npix)
+            break;
+    }
+frame_done:
+    if (produced != npix)
+        goto done;
+    {
+        unsigned char *rgb = malloc(npix * 3);
+        if (!rgb)
+            goto done;
+        static const int istart[4] = {0, 4, 2, 1};
+        static const int istep[4] = {8, 8, 4, 2};
+        for (uint32_t y = 0; y < ih; y++) {
+            uint32_t dy;
+            if (!interlace) {
+                dy = y;
+            } else {
+                /* row y in stream order -> display row */
+                uint32_t rows_left = y;
+                dy = 0;
+                for (int p = 0; p < 4; p++) {
+                    uint32_t cnt = 0;
+                    for (uint32_t r = (uint32_t)istart[p]; r < ih; r += (uint32_t)istep[p])
+                        cnt++;
+                    if (rows_left < cnt) {
+                        dy = (uint32_t)istart[p] + rows_left * (uint32_t)istep[p];
+                        break;
+                    }
+                    rows_left -= cnt;
+                }
+            }
+            const unsigned char *srow = idx + (size_t)y * iw;
+            unsigned char *drow = rgb + (size_t)dy * iw * 3;
+            for (uint32_t x = 0; x < iw; x++) {
+                unsigned int pi = srow[x];
+                if (pi >= pal_colors) {
+                    free(rgb);
+                    goto done;
+                }
+                drow[x * 3 + 0] = pal[pi * 3 + 0];
+                drow[x * 3 + 1] = pal[pi * 3 + 1];
+                drow[x * 3 + 2] = pal[pi * 3 + 2];
+            }
+        }
+        out->rgb = rgb;
+        out->w = iw;
+        out->h = ih;
+        rc = 0;
+    }
+done:
+    free(idx);
+    return rc;
+}
+
 #ifdef ALLDAV_HAVE_LIBHEIF
 /* HEIF/HEIC (HEVC items) and AVIF (AV1 items) through libheif:
  * the reader parses the container, the primary image handle
@@ -839,6 +1070,8 @@ static int pv_decode_any(const unsigned char *in, size_t len, uint64_t max_pixel
         return 0;
 #endif
     }
+    if (len >= 6 && memcmp(in, "GIF8", 4) == 0)
+        return pv_decode_gif(in, len, max_pixels, out) == 0 ? 1 : -1;
     /* ISOBMFF: size(4) "ftyp" major-brand(4) - HEIF-image and AVIF
      * brands route to libheif (one API decodes both; which
      * decoder plugs in is libheif's linkage). */
@@ -857,7 +1090,7 @@ static int pv_decode_any(const unsigned char *in, size_t len, uint64_t max_pixel
         }
         return 0; /* some other ISOBMFF flavour: unsupported */
     }
-    return 0; /* unknown format: unsupported (GIF/TIFF/SVG deferred) */
+    return 0; /* unknown format: unsupported (TIFF/SVG deferred) */
 }
 
 /* ---------------------------------------------------------------- */

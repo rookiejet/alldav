@@ -202,11 +202,10 @@ signalled ISPE size), and rows are stride-copied. Both
 fixtures are embedded in the helper smoke test; builds
 without libheif answer "unsupported" and the route 404s.
 
-GIF: no permissive lib chosen yet. Options: (a) hand-roll a minimal
-GIF decoder (LZW; first frame only; ~300 lines, fuzzable),
-(b) skip GIF in v1 (animated GIFs are rare in photo libraries;
-they still open full-size from the Files tab). Recommend (b)
-for v1, (a) as a small follow-up if wanted.
+GIF: hand-rolled first-frame decoder landed 2026-12-24 in the
+helper (bounded LZW reader, extensions skipped, interlace
+handled; animated GIFs poster their first frame). Always
+built - no probe, no new dependency.
 
 TIFF/SVG/RAW: skip in v1 (no libs; SVG adds an XML-parsing
 attack surface we do not want). `forceIcon=1` requests: upstream

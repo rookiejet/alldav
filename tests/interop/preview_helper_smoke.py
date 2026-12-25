@@ -268,6 +268,16 @@ PNG_ROT6_B64 = (
     "A5v81n9wAAAAAElFTkSuQmCC"
 )
 
+# 32x32 GIF, 2-color pseudo-random pattern (seed 7): exercises
+# LZW growth across many codes; decoded first frame only.
+GIF_B64 = (
+    "R0lGODdhIAAgAIEAAAAAAP///wAAAAAAACwAAAAAIAAgAEAI5QADABAIYGDBggEIGjyocCBBgQob"
+    "Lkx4cCJCiBQxXkxI0aBGjhUdWuTYEaFIhx0/Zmz4MGRElA9XLjSJMeXFijJR6gRJkyRDmz1nMjwZ"
+    "cyjJojA1WtS5kydNjy1Vfmwq0SZIoBBP7jQZEurKrBNlRlS69ebNqT7Dgo2J9SxXqE+ZGjVrluVR"
+    "uzyzpvxa0iXRvWnlRtU7VKREuH6f5s3olWvUsD+tvtXbdyZjw5DTriX70zLYpjglO/VJWjBf0pVr"
+    "VlXb9TDZ12sxE8UZuTPhljBzhw4MuDRtzmUxj0WN9bNxrUYTBgQAOw=="
+)
+
 WEBP_ROT6_B64 = (
     "UklGRogAAABXRUJQVlA4WAoAAAAIAAAAPwAALwAAVlA4IEgAAACQAwCdASpAADAAPhkMhUIhBFUA"
     "BABhLSAAAh+p6me8xB9Y8zAAAP7//pSRH/8xPT/3uGmB//mJ63/73LPXFmbI1cdNBCAAAABFWElG"
@@ -512,9 +522,21 @@ def main():
             print("NOTE no ffmpeg on PATH: mp4 decode cases skipped")
         out = run_helper_video(mp4, "/nonexistent/ffmpeg", 32, 32, 0)
         check(out[:1] == b"U", f"mp4 no ffmpeg binary: unsupported (got {out[:1]!r})")
-        # unsupported format answers U, garbage answers E or U but never crashes/hangs
+        # GIF: hand-rolled first-frame decoder (always built);
+        # valid GIF decodes, garbage-headed/truncated refuse.
+        gif = base64.b64decode(GIF_B64)
+        out = run_helper(gif, 32, 32, 0)
+        check(out[:1] == b"O", f"gif: status O (got {out[:1]!r})")
+        if out[:1] == b"O":
+            check(is_jpeg(out[1:]), "gif: JPEG magic + EOI")
+            sz = jpeg_size(out[1:])
+            check(sz is not None and sz[0] <= 32 and sz[1] <= 32,
+                  f"gif: fits 32x32 box (got {sz})")
         out = run_helper(b"GIF89a" + b"\x00" * 64, 32, 32, 0)
-        check(out[:1] in (b"U", b"E"), f"gif: refused cleanly (got {out[:1]!r})")
+        check(out[:1] in (b"U", b"E"), f"gif garbage: refused cleanly (got {out[:1]!r})")
+        out = run_helper(gif[:40], 32, 32, 0)
+        check(out[:1] in (b"U", b"E"), f"gif truncated: refused cleanly (got {out[:1]!r})")
+        # unsupported format answers U, garbage answers E or U but never crashes/hangs
         out = run_helper(b"not an image at all", 32, 32, 0)
         check(out[:1] in (b"U", b"E"), f"garbage: refused cleanly (got {out[:1]!r})")
         # truncated jpeg answers E (decoder failure), not a crash
