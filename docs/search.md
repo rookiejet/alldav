@@ -464,13 +464,24 @@ Status: **capture date landed 2026-12-25; GPS + stock fallback
 chain + live-photo wire contract landed 2026-12-26** against
 the stock oracle (docs/client-compat.md Sec. 11e): all three
 props now match stock 33.0.10.1 byte-for-byte on real JPEGs.
-HEIF extraction is a second parser of comparable size and
-stays open.
+**HEIF/AVIF extraction landed 2026-12-26 as a deliberate
+divergence**: stock's PHP exif reader returns `false` for
+HEIF containers (verified live against the pinned oracle
+with a libheif-valid HEIC carrying an Exif item), so stock
+HEIC files take the filename/mtime fallback with no GPS;
+alldav parses the ISOBMFF Exif item and emits the real
+capture stamp and coordinates instead (step 1, HEIF half).
 
-1. **Parser (landed, JPEG half).** Hand-rolled, no new
+1. **Parser (landed, JPEG + HEIF halves).** Hand-rolled, no new
    dependency: `ad_exif_parse_jpeg()` in `src/util/exif.c`
    (alldav-util) reads the first APP1 `Exif` segment, TIFF LE/BE,
-   IFD0 + one-level ExifIFD/GPSIFD. It returns the capture epoch
+   IFD0 + one-level ExifIFD/GPSIFD. `ad_exif_parse_heif()`
+   walks the ISOBMFF box tree instead (ftyp brand gate over
+   the HEIF/AVIF family, `meta` -> `iinf` infe with
+   item_type `Exif` -> `iloc` first same-file extent; the
+   payload's writer-specific prefix bytes before the TIFF
+   magic are skipped by a bounded 16-byte scan) and feeds the
+   identical TIFF core. It returns the capture epoch
    (`DateTimeOriginal` 0x9003, falling back to IFD0 `DateTime`
    0x0132 when a well-formed DTO is absent -- cameras routinely
    leave zeroed placeholder DTO values while IFD0 is real; only
@@ -487,7 +498,7 @@ stays open.
    bounds-checked, entry counts are clamped to the buffer,
    sub-IFD chains are one level, and malformed input yields
    absent fields, never fabricated ones. Unit fixtures
-   (LE+BE, fallback, S/W, altitude) live in
+   (LE+BE, fallback, S/W, altitude, HEIF) live in
    `tests/unit/test_util.c`; `fuzz-exif` replays
    `tests/fuzz/corpus/exif/`.
 2. **Where computed (landed for the date).** Extraction happens
@@ -501,7 +512,9 @@ stays open.
    `nc:metadata-photos-original_date_time` dead prop (bare epoch
    seconds, the shape iOS sends/compares), so core collect
    merges it into PROPFIND and SEARCH with no further work.
-   The lazy extract reads only the file head (64 KiB cap).
+   The lazy extract reads only the file head (64 KiB cap,
+   1 MiB for HEIF-family files, whose box index can sit
+   deeper; PUT parses the in-hand body under the same caps).
 3. **Invalidation/MOVE/COPY (landed).** PUT overwrite always
    refreshes the pair (value cleared when the new bytes carry no
    capture stamp). The stamp makes out-of-band rewrites
@@ -551,9 +564,10 @@ stays open.
    outside the iOS media contract.
 
 Capture-date media search now works end to end (the matrix
-asserts a `gte`/`lte` window on the bare-epoch prop over HTTP).
-HEIF captures still fall back to modification-date search
-client-side, which remains correct behavior.
+asserts a `gte`/`lte` window on the bare-epoch prop over HTTP,
+for JPEG and HEIF alike). HEIF files whose Exif extent lies
+outside the 1 MiB head window still take the fallback chain,
+matching stock there too.
 
 ### Sequencing
 
@@ -709,8 +723,9 @@ with the deferred surfaces below still open:
    2026-12-25; GPS emission, the filename/mtime fallback chain,
    and the live-photo wire contract LANDED 2026-12-26 (see
    Sec. 6.3 steps 4-6; oracle-verified formats in
-   docs/client-compat.md Sec. 11e). HEIF extraction remains
-   open; iOS fall-back to modification date covers it.
+   docs/client-compat.md Sec. 11e). HEIF/AVIF extraction LANDED
+   2026-12-26 as a deliberate divergence (stock extracts no
+   HEIF EXIF; Sec. 6.3 status).
 
 ## 10. Effort sketch
 

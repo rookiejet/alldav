@@ -1004,6 +1004,680 @@ static void test_exif(void) {
     printf("exif ok\n");
 }
 
+/* HEIF fixture: the preview smoke test's minimal HEIC sample with
+ * an Exif metadata item (item 2) spliced in by box surgery --
+ * iloc extended, infe added, 4-byte offset prefix + the LE seed
+ * TIFF (same payload as seed-le-exif: DTO 2023:07:15 13:59:47,
+ * GPS 48/12/30 N, 2/21/7.5 E, orientation 6). Validated against
+ * libheif 1.23.7 (primary image decodes; Exif block reads back).
+ * Tracked copy: tests/fuzz/corpus/exif/seed-heic-exif. */
+static const unsigned char heif_fixture[] = {
+    0x00, 0x00, 0x00, 0x1c, 0x66, 0x74, 0x79, 0x70, 0x68, 0x65, 0x69, 0x63, 0x00, 0x00, 0x00, 0x00,
+    0x6d, 0x69, 0x66, 0x31, 0x68, 0x65, 0x69, 0x63, 0x6d, 0x69, 0x61, 0x66, 0x00, 0x00, 0x01, 0xa4,
+    0x6d, 0x65, 0x74, 0x61, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x21, 0x68, 0x64, 0x6c, 0x72,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x70, 0x69, 0x63, 0x74, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x34, 0x69, 0x6c, 0x6f,
+    0x63, 0x00, 0x00, 0x00, 0x00, 0x44, 0x40, 0x00, 0x02, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0xc8, 0x00, 0x00, 0x01, 0xa8, 0x00, 0x02, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x03, 0x70, 0x00, 0x00, 0x01, 0x06, 0x00, 0x00, 0x00,
+    0x38, 0x69, 0x69, 0x6e, 0x66, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x15, 0x69,
+    0x6e, 0x66, 0x65, 0x02, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x68, 0x76, 0x63, 0x31, 0x00,
+    0x00, 0x00, 0x00, 0x15, 0x69, 0x6e, 0x66, 0x65, 0x02, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00,
+    0x45, 0x78, 0x69, 0x66, 0x00, 0x00, 0x00, 0x00, 0x0e, 0x70, 0x69, 0x74, 0x6d, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0xfd, 0x69, 0x70, 0x72, 0x70, 0x00, 0x00, 0x00, 0xdd, 0x69,
+    0x70, 0x63, 0x6f, 0x00, 0x00, 0x00, 0x76, 0x68, 0x76, 0x63, 0x43, 0x01, 0x03, 0x70, 0x00, 0x00,
+    0x00, 0x90, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1e, 0xf0, 0x00, 0xfc, 0xfd, 0xf8, 0xf8, 0x00, 0x00,
+    0x0f, 0x03, 0x60, 0x00, 0x01, 0x00, 0x18, 0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x03, 0x70, 0x00,
+    0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x1e, 0xba, 0x02, 0x40, 0x61,
+    0x00, 0x01, 0x00, 0x2a, 0x42, 0x01, 0x01, 0x03, 0x70, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00,
+    0x03, 0x00, 0x00, 0x03, 0x00, 0x1e, 0xa0, 0x20, 0x81, 0x05, 0x96, 0xea, 0xe4, 0xa6, 0xb9, 0xb8,
+    0x08, 0x68, 0x30, 0x20, 0x00, 0x00, 0x03, 0x03, 0x20, 0x00, 0x00, 0x03, 0x00, 0x21, 0x62, 0x00,
+    0x01, 0x00, 0x06, 0x44, 0x01, 0xc1, 0x73, 0xc0, 0x89, 0x00, 0x00, 0x00, 0x13, 0x63, 0x6f, 0x6c,
+    0x72, 0x6e, 0x63, 0x6c, 0x78, 0x00, 0x01, 0x00, 0x0d, 0x00, 0x06, 0x80, 0x00, 0x00, 0x00, 0x14,
+    0x69, 0x73, 0x70, 0x65, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x40,
+    0x00, 0x00, 0x00, 0x28, 0x63, 0x6c, 0x61, 0x70, 0x00, 0x00, 0x00, 0x40, 0x00, 0x00, 0x00, 0x01,
+    0x00, 0x00, 0x00, 0x30, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02,
+    0xff, 0xff, 0xff, 0xf0, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x10, 0x70, 0x69, 0x78, 0x69,
+    0x00, 0x00, 0x00, 0x00, 0x03, 0x08, 0x08, 0x08, 0x00, 0x00, 0x00, 0x18, 0x69, 0x70, 0x6d, 0x61,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x05, 0x81, 0x02, 0x03, 0x05, 0x84,
+    0x00, 0x00, 0x01, 0xb0, 0x6d, 0x64, 0x61, 0x74, 0x00, 0x00, 0x01, 0xa4, 0x28, 0x01, 0xaf, 0x05,
+    0xb8, 0xe3, 0x35, 0x32, 0x89, 0xdf, 0x15, 0xbc, 0x10, 0xd9, 0x8a, 0xb8, 0x52, 0xfe, 0x4e, 0xda,
+    0x14, 0x71, 0xfe, 0xb0, 0xa8, 0x96, 0xda, 0xe1, 0x00, 0x2d, 0xf0, 0x5f, 0x0f, 0x13, 0x98, 0xae,
+    0x43, 0x77, 0xc9, 0x7d, 0x42, 0x13, 0x1b, 0xfc, 0xc6, 0x8c, 0xbe, 0xf9, 0x74, 0x2e, 0xf3, 0xe3,
+    0xfd, 0x5c, 0xff, 0xa6, 0x10, 0x2c, 0xdd, 0x39, 0xff, 0xf4, 0xb8, 0xe7, 0x95, 0x64, 0x4e, 0x4f,
+    0x88, 0xef, 0x31, 0x7a, 0x76, 0x0f, 0x43, 0xfc, 0x39, 0xd0, 0xd1, 0x5f, 0xe4, 0xa9, 0xfa, 0xf2,
+    0xd3, 0x41, 0xa1, 0x10, 0x86, 0x15, 0x90, 0x24, 0xcc, 0xbc, 0x69, 0x3e, 0x35, 0x36, 0x32, 0xc6,
+    0xb8, 0xc4, 0xfe, 0x8c, 0x34, 0x75, 0x19, 0xc6, 0x08, 0xa4, 0x84, 0xba, 0x67, 0xd6, 0x43, 0xce,
+    0xea, 0xb1, 0xfb, 0x6a, 0x36, 0x69, 0x7c, 0xb5, 0x10, 0xe5, 0xa6, 0x04, 0xfd, 0x5e, 0x15, 0xbf,
+    0xd7, 0x8e, 0x7f, 0xf7, 0xff, 0x51, 0x57, 0x55, 0x6c, 0x28, 0x31, 0x02, 0x78, 0x13, 0x7d, 0x08,
+    0x34, 0xda, 0xac, 0x95, 0x0b, 0x73, 0x0d, 0x92, 0xc4, 0xd0, 0x93, 0x8d, 0xca, 0x17, 0x31, 0xb4,
+    0xf1, 0xea, 0xa4, 0x71, 0x2d, 0x15, 0x77, 0x04, 0x0c, 0x06, 0x5f, 0x50, 0x67, 0x10, 0x7f, 0x07,
+    0x61, 0xbf, 0x1c, 0xff, 0xec, 0xbc, 0x3e, 0xd5, 0xc4, 0x93, 0xa2, 0x5e, 0x3b, 0x1d, 0xe3, 0xd9,
+    0xc2, 0xed, 0xd7, 0xec, 0xfd, 0xf2, 0x2d, 0x54, 0xd9, 0x41, 0x21, 0x8d, 0x38, 0xf1, 0xb7, 0x0c,
+    0x17, 0xaa, 0xe8, 0x15, 0x72, 0xca, 0xd4, 0xbc, 0xe3, 0x5d, 0xef, 0x38, 0x1a, 0xa0, 0x53, 0x2e,
+    0x2b, 0x77, 0x28, 0x3b, 0xd3, 0x29, 0xfa, 0x22, 0x73, 0x5b, 0x7a, 0xa4, 0x9a, 0xee, 0xec, 0x06,
+    0x38, 0xe5, 0x54, 0x66, 0x8a, 0x41, 0xd1, 0xfc, 0x7e, 0xf0, 0x7e, 0xf5, 0x1f, 0x73, 0x4d, 0x85,
+    0x6c, 0x24, 0xfb, 0x61, 0x28, 0x4c, 0xda, 0x9a, 0x68, 0xc6, 0x00, 0xdb, 0xaa, 0xb8, 0xae, 0xc3,
+    0x02, 0x65, 0x89, 0x47, 0xaf, 0xf9, 0x6c, 0x4e, 0x8c, 0xba, 0x6a, 0xa1, 0x54, 0x8d, 0x7e, 0x86,
+    0xf1, 0xe5, 0x78, 0x58, 0x8e, 0x7a, 0xb8, 0x2a, 0x45, 0x16, 0x21, 0x31, 0x5a, 0xff, 0x43, 0x41,
+    0x48, 0x83, 0x40, 0xed, 0x97, 0xa3, 0xb3, 0xe0, 0xa2, 0x39, 0x23, 0xf3, 0x82, 0x5a, 0x1a, 0xc5,
+    0x20, 0x40, 0xe8, 0x47, 0xb1, 0x2e, 0xe2, 0x57, 0xac, 0x5e, 0xdf, 0x87, 0x64, 0x78, 0xcc, 0xcc,
+    0x9c, 0xfb, 0xa0, 0xa1, 0x90, 0xd7, 0x8b, 0x8b, 0x49, 0x61, 0x9e, 0x00, 0x0e, 0xab, 0x5b, 0x49,
+    0x55, 0xf5, 0xf7, 0xfb, 0x75, 0x4c, 0xfe, 0xdf, 0xf6, 0xc1, 0x5a, 0x49, 0xa0, 0xf1, 0x3d, 0x39,
+    0x51, 0xbd, 0xca, 0x16, 0x22, 0x1a, 0x00, 0x05, 0xdf, 0xb2, 0xfa, 0xbf, 0x8d, 0x6c, 0x25, 0x70,
+    0x8d, 0x69, 0xf2, 0xe4, 0xf5, 0xd7, 0x2e, 0xd4, 0x65, 0x46, 0xe3, 0xe8, 0x36, 0x3e, 0x63, 0x8f,
+    0xed, 0xd4, 0xb7, 0xde, 0x73, 0xf3, 0x5b, 0xb4, 0x32, 0x7c, 0xcd, 0xc9, 0x42, 0xa3, 0xd9, 0x5f,
+    0x00, 0x00, 0x00, 0x00, 0x49, 0x49, 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00, 0x04, 0x00, 0x12, 0x01,
+    0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x32, 0x01, 0x02, 0x00, 0x14, 0x00,
+    0x00, 0x00, 0xb2, 0x00, 0x00, 0x00, 0x69, 0x87, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3e, 0x00,
+    0x00, 0x00, 0x25, 0x88, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00, 0x5c, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x02, 0x00, 0x03, 0x90, 0x02, 0x00, 0x14, 0x00, 0x00, 0x00, 0x92, 0x00, 0x00, 0x00,
+    0x11, 0x90, 0x02, 0x00, 0x08, 0x00, 0x00, 0x00, 0xa6, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x04, 0x00, 0x01, 0x00, 0x02, 0x00, 0x02, 0x00, 0x00, 0x00, 0x4e, 0x00, 0x00, 0x00, 0x02, 0x00,
+    0x05, 0x00, 0x03, 0x00, 0x00, 0x00, 0xd2, 0x00, 0x00, 0x00, 0x03, 0x00, 0x02, 0x00, 0x02, 0x00,
+    0x00, 0x00, 0x45, 0x00, 0x00, 0x00, 0x04, 0x00, 0x05, 0x00, 0x03, 0x00, 0x00, 0x00, 0xea, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x32, 0x30, 0x32, 0x33, 0x3a, 0x30, 0x37, 0x3a, 0x31, 0x35,
+    0x20, 0x31, 0x33, 0x3a, 0x35, 0x39, 0x3a, 0x34, 0x37, 0x00, 0x2b, 0x30, 0x32, 0x3a, 0x30, 0x30,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x32, 0x30, 0x30, 0x31, 0x3a, 0x30, 0x32, 0x3a, 0x30, 0x33,
+    0x20, 0x30, 0x34, 0x3a, 0x30, 0x35, 0x3a, 0x30, 0x36, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x30, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x0c, 0x00,
+    0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0xb8, 0x0b, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00, 0x02, 0x00,
+    0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x15, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0xee, 0x02,
+    0x00, 0x00, 0x64, 0x00, 0x00, 0x00,
+};
+
+static void test_exif_heif(void) {
+    ad_exif_t ex;
+    CHECK(ad_exif_parse_heif(heif_fixture, sizeof(heif_fixture), &ex) == 0);
+    CHECK(ex.has_original && ex.original_epoch == 1689429587LL);
+    CHECK(ex.has_gps);
+    CHECK(near(ex.latitude, 48.0 + 12.0 / 60.0 + 30.0 / 3600.0));
+    CHECK(near(ex.longitude, 2.0 + 21.0 / 60.0 + 7.5 / 3600.0));
+    CHECK(ex.orientation == 6);
+    /* JPEG parser refuses the container, HEIF parser refuses JPEG */
+    CHECK(ad_exif_parse_jpeg(heif_fixture, sizeof(heif_fixture), &ex) == -1);
+    {
+        unsigned char jpg[1024];
+        size_t n = build_exif_fixture(true, "2023:07:15 13:59:47", "+02:00", "2001:02:03 04:05:06",
+                                      6, false, jpg, sizeof(jpg));
+        CHECK(n > 0);
+        CHECK(ad_exif_parse_heif(jpg, n, &ex) == -1);
+        CHECK(ad_exif_parse_heif(NULL, n, &ex) == -1);
+        CHECK(ad_exif_parse_heif(jpg, n, NULL) == -1);
+    }
+    /* truncations at every structural boundary read absent */
+    static const size_t cuts[] = {0, 8, 28, 40, 73, 107, 142, 200, 409, 600, 880, 1000};
+    for (size_t i = 0; i < sizeof(cuts) / sizeof(cuts[0]); i++) {
+        if (cuts[i] < sizeof(heif_fixture))
+            CHECK(ad_exif_parse_heif(heif_fixture, cuts[i], &ex) == -1);
+    }
+    {
+        unsigned char mut[sizeof(heif_fixture)];
+        /* brand gate: mp4 major brand */
+        memcpy(mut, heif_fixture, sizeof(mut));
+        memcpy(mut + 8, "mp42", 4);
+        memcpy(mut + 16, "mp42", 4);
+        memcpy(mut + 20, "isom", 4);
+        CHECK(ad_exif_parse_heif(mut, sizeof(mut), &ex) == -1);
+        /* Exif item renamed to XMP: no Exif item resolves */
+        memcpy(mut, heif_fixture, sizeof(mut));
+        unsigned char *xp = NULL;
+        for (size_t k = 0; k + 4 <= sizeof(mut); k++) {
+            if (memcmp(mut + k, "Exif", 4) == 0) {
+                xp = mut + k;
+                break;
+            }
+        }
+        CHECK(xp != NULL);
+        memcpy(xp, "XMP ", 4);
+        CHECK(ad_exif_parse_heif(mut, sizeof(mut), &ex) == -1);
+        /* iloc extent pushed beyond the buffer: absent, not clamped.
+         * The fixture's Exif extent offset (880 = 0x00000370) sits
+         * in item 2's iloc entry; flip its top byte. */
+        memcpy(mut, heif_fixture, sizeof(mut));
+        {
+            bool flipped = false;
+            for (size_t k = 0; k + 4 <= 200 && k + 4 <= sizeof(mut); k++) {
+                if (mut[k] == 0x00 && mut[k + 1] == 0x00 && mut[k + 2] == 0x03 &&
+                    mut[k + 3] == 0x70) {
+                    mut[k] ^= 0xff;
+                    flipped = true;
+                    break;
+                }
+            }
+            CHECK(flipped);
+        }
+        CHECK(ad_exif_parse_heif(mut, sizeof(mut), &ex) == -1);
+        /* meta box type corrupted: no meta found, absent */
+        memcpy(mut, heif_fixture, sizeof(mut));
+        memcpy(mut + 32, "xxxx", 4);
+        CHECK(ad_exif_parse_heif(mut, sizeof(mut), &ex) == -1);
+    }
+    printf("exif heif ok\n");
+}
+
+/* Minimal ISOBMFF builder for HEIF parser branch coverage: every
+ * version/knob the walker distinguishes (infe v2/v3, iinf v0/v1,
+ * iloc v0/v1/v2 incl. construction_method + extent_index,
+ * largesize meta, size-0 and truncated boxes). TIFF payload is
+ * sliced from the JPEG builder's output so both parsers share
+ * one TIFF source of truth. */
+typedef struct {
+    unsigned char b[16384];
+    size_t n;
+} hx_t;
+
+static void hx_bytes(hx_t *h, const void *p, size_t n) {
+    memcpy(h->b + h->n, p, n);
+    h->n += n;
+}
+static void hx_u32(hx_t *h, uint32_t v) {
+    unsigned char t[4] = {(unsigned char)(v >> 24), (unsigned char)(v >> 16),
+                          (unsigned char)(v >> 8), (unsigned char)v};
+    hx_bytes(h, t, 4);
+}
+static void hx_u16(hx_t *h, uint16_t v) {
+    unsigned char t[2] = {(unsigned char)(v >> 8), (unsigned char)v};
+    hx_bytes(h, t, 2);
+}
+static void hx_tag(hx_t *h, const char *t) { hx_bytes(h, t, 4); }
+/* box with size32 patched by the caller at `at` (current length) */
+static size_t hx_box_begin(hx_t *h, const char *type, bool largesize) {
+    size_t at = h->n;
+    if (largesize) {
+        hx_u32(h, 1);
+        hx_tag(h, type);
+        hx_u32(h, 0);
+        hx_u32(h, 0); /* largesize placeholder */
+    } else {
+        hx_u32(h, 0);
+        hx_tag(h, type);
+    }
+    return at;
+}
+static void hx_box_end(hx_t *h, size_t at, bool largesize) {
+    uint64_t sz = h->n - at;
+    if (largesize) {
+        for (int i = 0; i < 8; i++)
+            h->b[at + 8 + (size_t)i] = (unsigned char)(sz >> (56 - 8 * i));
+    } else {
+        h->b[at] = (unsigned char)(sz >> 24);
+        h->b[at + 1] = (unsigned char)(sz >> 16);
+        h->b[at + 2] = (unsigned char)(sz >> 8);
+        h->b[at + 3] = (unsigned char)sz;
+    }
+}
+
+/* TIFF payload from the JPEG builder (APP1 slice). */
+static size_t hx_tiff(unsigned char *out, size_t cap) {
+    unsigned char jpg[1024];
+    size_t n = build_exif_fixture(true, "2023:07:15 13:59:47", "+02:00", "2001:02:03 04:05:06", 6,
+                                  false, jpg, sizeof(jpg));
+    CHECK(n > 12);
+    uint32_t seglen = ((uint32_t)jpg[4] << 8) | jpg[5];
+    CHECK(seglen >= 8 && 12 + (seglen - 8) <= n && seglen - 8 <= cap);
+    memcpy(out, jpg + 12, seglen - 8);
+    return seglen - 8;
+}
+
+typedef struct {
+    unsigned iloc_ver;     /* 0,1,2 */
+    unsigned infe_ver;     /* 2,3 */
+    unsigned iinf_ver;     /* 0,1 */
+    unsigned isz;          /* iloc extent_index size (v1 only matters) */
+    bool meta_large;       /* largesize meta box */
+    bool exif_prefix8;     /* 8-byte TIFF prefix (libheif shape) vs none */
+    bool include_exif;     /* iloc carries the Exif item */
+    bool mdat_first;       /* mdat before meta: walker must refuse */
+    uint16_t exif_dri;     /* data_reference_index for the Exif item */
+    bool no_tiff_magic;    /* payload is zeroes (no TIFF header) */
+    bool short_first_infe; /* first infe ends before its type field */
+    size_t iloc_cap;       /* emit only this many iloc body bytes (0 = full) */
+} hx_cfg_t;
+
+/* Assemble a minimal HEIF: ftyp, [free], meta{iloc,iinf}, mdat,
+ * exif payload. Returns total length. */
+static size_t hx_build(hx_t *h, const hx_cfg_t *cfg) {
+    static const unsigned char img[16] = {0};
+    unsigned char tiff[512];
+    size_t tiff_len = hx_tiff(tiff, sizeof(tiff));
+    unsigned char payload[600];
+    size_t pay_len = 0;
+    if (!cfg->no_tiff_magic) {
+        if (cfg->exif_prefix8) {
+            memset(payload, 0, 8);
+            pay_len = 8;
+        }
+        memcpy(payload + pay_len, tiff, tiff_len);
+        pay_len += tiff_len;
+    } else {
+        memset(payload, 0, sizeof(payload));
+        pay_len = 64;
+    }
+    memset(h, 0, sizeof(*h));
+    /* ftyp: major heic, minor 0, compat mif1+heic */
+    size_t ftyp_at = hx_box_begin(h, "ftyp", false);
+    hx_tag(h, "heic");
+    hx_u32(h, 0);
+    hx_tag(h, "mif1");
+    hx_tag(h, "heic");
+    hx_box_end(h, ftyp_at, false);
+    if (cfg->mdat_first) {
+        size_t mdat_at = hx_box_begin(h, "mdat", false);
+        hx_bytes(h, img, sizeof(img));
+        hx_box_end(h, mdat_at, false);
+    }
+    /* meta children sizes are field-width-fixed, so iloc can be
+     * emitted with placeholder offsets and patched afterwards */
+    size_t meta_at = hx_box_begin(h, "meta", cfg->meta_large);
+    hx_u32(h, 0); /* fullbox */
+    /* iloc payload is assembled in a scratch buffer first so
+     * iloc_cap can truncate it mid-structure (the box size then
+     * honestly ends where the bytes end, and the following iinf
+     * box still parses -- the shape a bounds check must survive) */
+    hx_t ih;
+    memset(&ih, 0, sizeof(ih));
+    {
+        unsigned char vf[4] = {(unsigned char)cfg->iloc_ver, 0, 0, 0};
+        hx_bytes(&ih, vf, 4);
+    }
+    {
+        unsigned char szb[2] = {(unsigned char)((4 << 4) | 4),
+                                (unsigned char)((4 << 4) | (cfg->isz & 15))};
+        hx_bytes(&ih, szb, 2);
+    }
+    uint32_t nitems = cfg->include_exif ? 2 : 1;
+    if (cfg->iloc_ver < 2)
+        hx_u16(&ih, (uint16_t)nitems);
+    else
+        hx_u32(&ih, nitems);
+    size_t ent1_off_at = 0, ent2_off_at = 0;
+    for (uint32_t it = 0; it < nitems; it++) {
+        uint32_t iid = it + 1;
+        if (cfg->iloc_ver < 2)
+            hx_u16(&ih, (uint16_t)iid);
+        else
+            hx_u32(&ih, iid);
+        if (cfg->iloc_ver == 1)
+            hx_u16(&ih, 0); /* construction_method */
+        hx_u16(&ih, (it == 1) ? cfg->exif_dri : 0);
+        hx_u32(&ih, 0); /* base_offset */
+        hx_u16(&ih, 1); /* extent_count */
+        if (cfg->iloc_ver == 1 && cfg->isz)
+            hx_bytes(&ih, img, cfg->isz); /* extent_index */
+        size_t *slot = (it == 0) ? &ent1_off_at : &ent2_off_at;
+        *slot = ih.n;
+        hx_u32(&ih, 0); /* extent_offset placeholder */
+        hx_u32(&ih, (it == 1) ? (uint32_t)pay_len : (uint32_t)sizeof(img));
+    }
+    {
+        size_t emit = ih.n;
+        if (cfg->iloc_cap && cfg->iloc_cap < emit)
+            emit = cfg->iloc_cap;
+        size_t iloc_at = hx_box_begin(h, "iloc", false);
+        hx_bytes(h, ih.b, emit);
+        hx_box_end(h, iloc_at, false);
+        /* translate patch slots into h coordinates (only slots
+         * that survive truncation get patched below) */
+        size_t iloc_body_at = iloc_at + 8;
+        ent1_off_at = ent1_off_at < emit ? iloc_body_at + ent1_off_at : (size_t)-1;
+        ent2_off_at = ent2_off_at < emit ? iloc_body_at + ent2_off_at : (size_t)-1;
+    }
+    /* iinf */
+    size_t iinf_at = hx_box_begin(h, "iinf", false);
+    {
+        unsigned char vf[4] = {(unsigned char)cfg->iinf_ver, 0, 0, 0};
+        hx_bytes(h, vf, 4);
+    }
+    if (cfg->iinf_ver == 0)
+        hx_u16(h, (uint16_t)nitems);
+    else
+        hx_u32(h, nitems);
+    for (uint32_t it = 0; it < nitems; it++) {
+        size_t infe_at = hx_box_begin(h, "infe", false);
+        unsigned char vf[4] = {(unsigned char)cfg->infe_ver, 0, 0, 0};
+        hx_bytes(h, vf, 4);
+        uint32_t iid = it + 1;
+        if (cfg->infe_ver == 2)
+            hx_u16(h, (uint16_t)iid);
+        else
+            hx_u32(h, iid);
+        if (it == 0 && cfg->short_first_infe) {
+            hx_box_end(h, infe_at, false);
+            continue;
+        }
+        hx_u16(h, 0); /* protection */
+        hx_tag(h, it == 1 ? "Exif" : "hvc1");
+        hx_bytes(h, "", 1); /* item_name NUL */
+        hx_box_end(h, infe_at, false);
+    }
+    hx_box_end(h, iinf_at, false);
+    hx_box_end(h, meta_at, cfg->meta_large);
+    if (!cfg->mdat_first) {
+        size_t mdat_at = hx_box_begin(h, "mdat", false);
+        hx_bytes(h, img, sizeof(img));
+        hx_box_end(h, mdat_at, false);
+    }
+    size_t img_off = ent1_off_at ? 0 : 0;
+    (void)img_off;
+    /* patch extent offsets: image payload follows its mdat header;
+     * find mdat payload start by scanning for our zero run is
+     * fragile -- instead record it during assembly */
+    /* (offsets patched by caller-visible slots below) */
+    size_t exif_off = h->n;
+    /* image extent = the 16 zero bytes after the (single) mdat header:
+     * locate via stored slot math: re-scan boxes cheaply */
+    {
+        size_t pos = 0;
+        size_t mdat_body = 0;
+        while (pos + 8 <= h->n) {
+            uint32_t sz = ((uint32_t)h->b[pos] << 24) | ((uint32_t)h->b[pos + 1] << 16) |
+                          ((uint32_t)h->b[pos + 2] << 8) | h->b[pos + 3];
+            size_t hdr = 8;
+            if (sz == 1) {
+                uint64_t s64 = 0;
+                for (int i = 0; i < 8; i++)
+                    s64 = (s64 << 8) | h->b[pos + 8 + (size_t)i];
+                sz = (uint32_t)s64;
+                hdr = 16;
+            }
+            if (memcmp(h->b + pos + 4, "mdat", 4) == 0) {
+                mdat_body = pos + hdr;
+                break;
+            }
+            if (sz == 0)
+                break;
+            pos += sz;
+        }
+        CHECK(mdat_body != 0);
+        if (ent1_off_at != (size_t)-1) {
+            h->b[ent1_off_at] = (unsigned char)(mdat_body >> 24);
+            h->b[ent1_off_at + 1] = (unsigned char)(mdat_body >> 16);
+            h->b[ent1_off_at + 2] = (unsigned char)(mdat_body >> 8);
+            h->b[ent1_off_at + 3] = (unsigned char)mdat_body;
+        }
+    }
+    if (cfg->include_exif && ent2_off_at != (size_t)-1) {
+        h->b[ent2_off_at] = (unsigned char)(exif_off >> 24);
+        h->b[ent2_off_at + 1] = (unsigned char)(exif_off >> 16);
+        h->b[ent2_off_at + 2] = (unsigned char)(exif_off >> 8);
+        h->b[ent2_off_at + 3] = (unsigned char)exif_off;
+    }
+    hx_bytes(h, payload, pay_len);
+    return h->n;
+}
+
+static void test_exif_heif_variants(void) {
+    static hx_t h;
+    ad_exif_t ex;
+    hx_cfg_t base = {0, 2, 0, 0, false, false, true, false, 0, false, false, 0};
+    size_t n;
+
+    /* baseline v0/v2/v0, no prefix */
+    n = hx_build(&h, &base);
+    CHECK(ad_exif_parse_heif(h.b, n, &ex) == 0);
+    CHECK(ex.has_original && ex.original_epoch == 1689429587LL && ex.has_gps);
+
+    /* iloc v1 + construction_method + extent_index(2) */
+    {
+        hx_cfg_t c = base;
+        c.iloc_ver = 1;
+        c.isz = 2;
+        n = hx_build(&h, &c);
+        CHECK(ad_exif_parse_heif(h.b, n, &ex) == 0 && ex.has_gps);
+    }
+    /* iloc v2 + infe v3 + iinf v1 (32-bit counts/IDs) */
+    {
+        hx_cfg_t c = base;
+        c.iloc_ver = 2;
+        c.infe_ver = 3;
+        c.iinf_ver = 1;
+        n = hx_build(&h, &c);
+        CHECK(ad_exif_parse_heif(h.b, n, &ex) == 0 && ex.has_gps);
+    }
+    /* largesize meta box */
+    {
+        hx_cfg_t c = base;
+        c.meta_large = true;
+        c.exif_prefix8 = true;
+        n = hx_build(&h, &c);
+        CHECK(ad_exif_parse_heif(h.b, n, &ex) == 0 && ex.has_gps);
+    }
+    /* no Exif item in iloc */
+    {
+        hx_cfg_t c = base;
+        c.include_exif = false;
+        n = hx_build(&h, &c);
+        CHECK(ad_exif_parse_heif(h.b, n, &ex) == -1);
+    }
+    /* data_reference_index != 0: absent, never followed */
+    {
+        hx_cfg_t c = base;
+        c.exif_dri = 1;
+        n = hx_build(&h, &c);
+        CHECK(ad_exif_parse_heif(h.b, n, &ex) == -1);
+    }
+    /* payload without TIFF magic */
+    {
+        hx_cfg_t c = base;
+        c.no_tiff_magic = true;
+        n = hx_build(&h, &c);
+        CHECK(ad_exif_parse_heif(h.b, n, &ex) == -1);
+    }
+    /* mdat before meta: refused */
+    {
+        hx_cfg_t c = base;
+        c.mdat_first = true;
+        n = hx_build(&h, &c);
+        CHECK(ad_exif_parse_heif(h.b, n, &ex) == -1);
+    }
+    /* truncations inside iloc/iinf structures */
+    n = hx_build(&h, &base);
+    {
+        static const size_t cuts[] = {30, 60, 90, 120, 150, 180, 210, 240};
+        for (size_t i = 0; i < sizeof(cuts) / sizeof(cuts[0]); i++)
+            if (cuts[i] < n)
+                CHECK(ad_exif_parse_heif(h.b, cuts[i], &ex) == -1);
+    }
+    /* iloc version 3 byte: rejected */
+    {
+        unsigned char mut[16384];
+        size_t m = hx_build(&h, &base);
+        memcpy(mut, h.b, m);
+        /* iloc version byte follows "iloc" tag */
+        unsigned char *ip = NULL;
+        for (size_t k = 0; k + 4 <= m; k++)
+            if (memcmp(mut + k, "iloc", 4) == 0) {
+                ip = mut + k;
+                break;
+            }
+        CHECK(ip != NULL);
+        ip[4] = 3;
+        CHECK(ad_exif_parse_heif(mut, m, &ex) == -1);
+    }
+    /* ftyp size==0 (to EOF): meta never reached */
+    {
+        unsigned char mut[16384];
+        size_t m = hx_build(&h, &base);
+        memcpy(mut, h.b, m);
+        memset(mut, 0, 4);
+        CHECK(ad_exif_parse_heif(mut, m, &ex) == -1);
+    }
+    /* jpeg entry NULL-out guard */
+    {
+        unsigned char jpg[1024];
+        size_t jn = build_exif_fixture(true, "2023:07:15 13:59:47", "+02:00", "2001:02:03 04:05:06",
+                                       6, false, jpg, sizeof(jpg));
+        CHECK(ad_exif_parse_jpeg(jpg, jn, NULL) == -1);
+    }
+    printf("exif heif variants ok\n");
+}
+
+/* Bounds-branch coverage for the ISOBMFF walker: shrink boxes by
+ * their size fields (the walk clamps to parent extents, so a
+ * lying size, not file truncation, reaches the inner bounds
+ * checks) and corrupt version/identity fields. */
+static unsigned char *hx_find(unsigned char *buf, size_t n, const char *tag, size_t from) {
+    for (size_t k = from; k + 4 <= n; k++)
+        if (memcmp(buf + k, tag, 4) == 0)
+            return buf + k;
+    return NULL;
+}
+
+static void hx_set_box_size(unsigned char *tagp, uint32_t size) {
+    unsigned char *sz = tagp - 4;
+    sz[0] = (unsigned char)(size >> 24);
+    sz[1] = (unsigned char)(size >> 16);
+    sz[2] = (unsigned char)(size >> 8);
+    sz[3] = (unsigned char)size;
+}
+
+static void test_exif_heif_bounds(void) {
+    static hx_t h;
+    static unsigned char mut[16384];
+    ad_exif_t ex;
+    hx_cfg_t base = {0, 2, 0, 0, false, false, true, false, 0, false, false, 0};
+    size_t n = hx_build(&h, &base);
+    CHECK(ad_exif_parse_heif(h.b, n, &ex) == 0);
+
+    /* iloc body walked at every truncation width (v0): the box
+     * honestly ends mid-structure and iinf still follows, so
+     * each bounds check inside the iloc walk is what fires */
+    {
+        static const size_t caps[] = {2, 4, 6, 9, 11, 13, 15, 17, 20, 25};
+        for (size_t i = 0; i < sizeof(caps) / sizeof(caps[0]); i++) {
+            hx_cfg_t c = base;
+            c.iloc_cap = caps[i];
+            size_t m = hx_build(&h, &c);
+            CHECK(ad_exif_parse_heif(h.b, m, &ex) == -1);
+        }
+    }
+    /* iloc v2 truncated count/iid reads */
+    {
+        static const size_t caps[] = {8, 12};
+        for (size_t i = 0; i < sizeof(caps) / sizeof(caps[0]); i++) {
+            hx_cfg_t c = base;
+            c.iloc_ver = 2;
+            c.iloc_cap = caps[i];
+            size_t m = hx_build(&h, &c);
+            CHECK(ad_exif_parse_heif(h.b, m, &ex) == -1);
+        }
+    }
+    /* iloc v1 truncated construction_method + extent_index */
+    {
+        static const size_t caps[] = {11, 21};
+        for (size_t i = 0; i < sizeof(caps) / sizeof(caps[0]); i++) {
+            hx_cfg_t c = base;
+            c.iloc_ver = 1;
+            c.isz = 2;
+            c.iloc_cap = caps[i];
+            size_t m = hx_build(&h, &c);
+            CHECK(ad_exif_parse_heif(h.b, m, &ex) == -1);
+        }
+    }
+    /* iinf body/count bounds (v0 and v1 counts) */
+    {
+        unsigned char *tagp = hx_find(h.b, n, "iinf", 0);
+        CHECK(tagp != NULL);
+        static const uint32_t sizes[] = {10, 13};
+        for (size_t i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+            memcpy(mut, h.b, n);
+            hx_set_box_size(tagp + (mut - h.b), sizes[i]);
+            CHECK(ad_exif_parse_heif(mut, n, &ex) == -1);
+        }
+        hx_cfg_t c = base;
+        c.iinf_ver = 1;
+        size_t m = hx_build(&h, &c);
+        tagp = hx_find(h.b, m, "iinf", 0);
+        CHECK(tagp != NULL);
+        memcpy(mut, h.b, m);
+        hx_set_box_size(tagp + (mut - h.b), 14); /* body=6: flags + 2 of 4 count bytes */
+        CHECK(ad_exif_parse_heif(mut, m, &ex) == -1);
+    }
+    /* iinf entry_count lied (3 > present 2) with the Exif infe
+     * renamed away: the walk exhausts boxes and ends quietly */
+    {
+        n = hx_build(&h, &base);
+        unsigned char *tagp = hx_find(h.b, n, "iinf", 0);
+        CHECK(tagp != NULL);
+        memcpy(mut, h.b, n);
+        /* count16 sits after fullbox flags at tag+4+4 */
+        mut[(tagp - h.b) + 9] = 3;
+        unsigned char *xp = hx_find(mut, n, "Exif", 0);
+        CHECK(xp != NULL);
+        memcpy(xp, "XMP ", 4);
+        CHECK(ad_exif_parse_heif(mut, n, &ex) == -1);
+    }
+    /* first infe renamed (skipped, second found) and version-9 infe */
+    {
+        n = hx_build(&h, &base);
+        unsigned char *tagp = hx_find(h.b, n, "infe", 0);
+        CHECK(tagp != NULL);
+        memcpy(mut, h.b, n);
+        memcpy(tagp + (mut - h.b), "xxxx", 4);
+        CHECK(ad_exif_parse_heif(mut, n, &ex) == 0 && ex.has_gps);
+        memcpy(mut, h.b, n);
+        /* infe version byte is the first body byte */
+        mut[(tagp - h.b) + 4] = 9;
+        CHECK(ad_exif_parse_heif(mut, n, &ex) == 0 && ex.has_gps);
+    }
+    /* first infe well-formed but too short to carry its type
+     * field: skipped by the bounds check, second found */
+    {
+        hx_cfg_t c = base;
+        c.short_first_infe = true;
+        size_t m = hx_build(&h, &c);
+        CHECK(ad_exif_parse_heif(h.b, m, &ex) == 0 && ex.has_gps);
+    }
+    /* iloc item id no longer matches the infe Exif id */
+    {
+        n = hx_build(&h, &base);
+        unsigned char *tagp = hx_find(h.b, n, "iloc", 0);
+        CHECK(tagp != NULL);
+        memcpy(mut, h.b, n);
+        /* v0 item2 iid at body+8+18: tag is body-4; iid2 at tag+4+8+18+1 */
+        mut[(tagp - h.b) + 4 + 8 + 18 + 1] = 9;
+        CHECK(ad_exif_parse_heif(mut, n, &ex) == -1);
+    }
+    /* meta box shrunk below its fullbox header */
+    {
+        unsigned char *tagp = hx_find(h.b, n, "meta", 0);
+        CHECK(tagp != NULL);
+        memcpy(mut, h.b, n);
+        hx_set_box_size(tagp + (mut - h.b), 10);
+        CHECK(ad_exif_parse_heif(mut, n, &ex) == -1);
+    }
+    /* largesize meta truncated inside its 16-byte header */
+    {
+        hx_cfg_t c = base;
+        c.meta_large = true;
+        size_t m = hx_build(&h, &c);
+        size_t ftyp_end = 24;
+        CHECK(m > ftyp_end + 12);
+        CHECK(ad_exif_parse_heif(h.b, ftyp_end + 12, &ex) == -1);
+    }
+    /* Exif extent length shrunk to 6: TIFF magic inside, stream
+     * too short for the TIFF guard */
+    {
+        n = hx_build(&h, &base);
+        unsigned char *tagp = hx_find(h.b, n, "iloc", 0);
+        CHECK(tagp != NULL);
+        memcpy(mut, h.b, n);
+        /* item2 extent_length (v0, 4-byte) ends the iloc box:
+         * last 4 bytes before box end */
+        uint32_t boxsize = ((uint32_t)mut[(tagp - h.b) - 4] << 24) |
+                           ((uint32_t)mut[(tagp - h.b) - 3] << 16) |
+                           ((uint32_t)mut[(tagp - h.b) - 2] << 8) | mut[(tagp - h.b) - 1];
+        unsigned char *lenp = mut + (tagp - h.b) + 4 + (boxsize - 8) - 4;
+        lenp[0] = 0;
+        lenp[1] = 0;
+        lenp[2] = 0;
+        lenp[3] = 6;
+        CHECK(ad_exif_parse_heif(mut, n, &ex) == -1);
+    }
+    printf("exif heif bounds ok\n");
+}
+
 /* ad_file_owner_capture/restore: existing file keeps its owner;
  * a new path adopts the parent directory's owner; degenerate
  * inputs capture nothing and restore is a no-op. (The cross-user
@@ -1088,6 +1762,9 @@ int main(void) {
     test_buf_faults();
     test_path_limits();
     test_file_owner();
+    test_exif_heif();
+    test_exif_heif_variants();
+    test_exif_heif_bounds();
     printf("test_util: all ok\n");
     return 0;
 }

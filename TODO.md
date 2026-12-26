@@ -679,7 +679,10 @@ list (gate exclusions included, since they are also targets).
   the filename/mtime capture-date fallback chain, and the
   live-photo client-written dead-prop echo shipped 2026-12-26
   (oracle-pinned formats, docs/client-compat.md Sec. 11e;
-  live-photo pairing lifecycle sync stays a known gap). Known
+  live-photo pairing lifecycle sync stays a known gap).
+  HEIF/AVIF EXIF extraction shipped 2026-12-26 as a deliberate
+  divergence (stock's PHP exif reader cannot parse HEIF
+  containers at all; docs/search.md Sec. 6.3). Known
   deviations: always-JPEG output (stock
   preserves the source container), no mime-icon rendering
   for undecodable files or `mimeFallback` (stock answers a

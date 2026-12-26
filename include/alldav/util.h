@@ -101,9 +101,10 @@ bool ad_segment_valid(const char *seg, size_t len);
  */
 const char *ad_path_basename(const char *path, size_t *len);
 
-/* --- JPEG EXIF (capture date, GPS, orientation) --- */
+/* --- JPEG/HEIF EXIF (capture date, GPS, orientation) --- */
 
-/* Fields extracted from a JPEG APP1 Exif segment. `original_epoch`
+/* Fields extracted from a JPEG APP1 or HEIF Exif item segment.
+ * `original_epoch`
  * is DateTimeOriginal (EXIF 0x9003, falling back to IFD0 DateTime
  * 0x0132) read as UTC wall clock; OffsetTimeOriginal (0x9011) is
  * not applied, matching stock Nextcloud (see src/util/exif.c).
@@ -132,6 +133,22 @@ typedef struct {
  * -1 when there is no usable EXIF segment. No allocation.
  */
 int ad_exif_parse_jpeg(const unsigned char *in, size_t len, ad_exif_t *out);
+
+/*
+ * Extract the same fields from the Exif metadata item of a
+ * HEIF/AVIF (ISOBMFF) file: ftyp brand gate (HEIF/AVIF family),
+ * then meta/iinf (item_type "Exif") + iloc (first same-file
+ * extent) resolution to a TIFF stream parsed exactly as the
+ * JPEG path parses it. Unlike stock -- whose PHP exif reader
+ * returns false for HEIF containers, leaving HEIC files to the
+ * filename/mtime fallback -- this deliberately extracts real
+ * capture data from HEIF (docs/client-compat.md Sec. 11e).
+ * Same total/bounds discipline as the JPEG reader: every read
+ * is checked against the caller's buffer, malformed structure
+ * yields -1 (fields absent), never a fabricated value. Extents
+ * outside the caller's buffer read as absent. No allocation.
+ */
+int ad_exif_parse_heif(const unsigned char *in, size_t len, ad_exif_t *out);
 
 /* Hex helpers for etags/tokens. */
 int ad_hex_encode(const unsigned char *in, size_t len, char *out, size_t outcap);

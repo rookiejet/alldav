@@ -1300,6 +1300,25 @@ def run_adapter(label, binary, port, workdir):
               or "<latitude>48.208333333333</latitude><longitude>2.3520833333333</longitude>"
               in text_ex,
               f"{p} EXIF GPS dead prop on PROPFIND")
+        # HEIF extraction (deliberate divergence from stock, whose
+        # PHP exif reader returns false for HEIF containers): the
+        # tracked corpus HEIC carries the same TIFF payload, so
+        # the same stamp + GPS must land, and the capture-window
+        # SEARCH below must find the .heic row too.
+        heic_path = os.path.join(ROOT, "tests", "fuzz", "corpus", "exif", "seed-heic-exif")
+        with open(heic_path, "rb") as fh:
+            exif_heic = fh.read()
+        st, hd2, _ = req(port, "PUT", f"{NC}/files/{USER}/media/capture.heic", exif_heic)
+        check(st in (201, 204), f"{p} PUT capture.heic -> 201/204 (got {st})")
+        st, hd2, body = req(port, "PROPFIND", f"{NC}/files/{USER}/media/capture.heic",
+                            headers={"Depth": "0"})
+        text_ex = body.decode("utf-8", "replace")
+        check(prop_text(text_ex, "metadata-photos-original_date_time") == "1689429587",
+              f"{p} HEIF original_date_time on PROPFIND "
+              f"(got {prop_text(text_ex, 'original_date_time')!r})")
+        check("<latitude>48.208333333333</latitude><longitude>2.3520833333333</longitude>"
+              in text_ex,
+              f"{p} HEIF GPS dead prop on PROPFIND")
 
         def _capture_q(lo, hi):
             return (
@@ -1323,6 +1342,8 @@ def run_adapter(label, binary, port, workdir):
                             {"Content-Type": "application/xml"})
         check(st == 207 and b"capture.jpg" in body,
               f"{p} capture-date SEARCH matches EXIF stamp (got {st})")
+        check(st == 207 and b"capture.heic" in body,
+              f"{p} capture-date SEARCH matches HEIF stamp (got {st})")
         st, hd2, body = req(port, "SEARCH", NC, _capture_q(1700000000, 1800000000),
                             {"Content-Type": "application/xml"})
         check(st == 207 and b"capture.jpg" not in body,

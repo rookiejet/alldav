@@ -784,3 +784,19 @@ options user). The shares route now joins unified search in
 the authenticated-only carve-outs (stock 401s anonymous calls
 there too); pinned by unit predicate checks and per-user
 matrix checks (anon 401, authed 200) on both adapters.
+
+Postscript 2 (same day): HEIF capture metadata. Stock's
+`ExifMetadataProvider` routes every non-WebP image (HEIC
+included; `image/heic` is in `IMAGE_MIMES`) through PHP
+`exif_read_data`, which returns `false` for HEIF containers:
+verified live against the pinned oracle (PHP 8.4.23) with a
+libheif-valid HEIC carrying a proper Exif item (filename,
+stream, and sections forms all false; JPEG control parses).
+Stock HEIC files therefore take the filename -> mtime
+fallback and never get GPS or a photos-exif array. Alldav
+deliberately diverges: `ad_exif_parse_heif()` walks the
+ISOBMFF item index and parses the Exif item, so HEIC/AVIF
+files get true capture stamps and GPS (docs/search.md
+Sec. 6.3). The differential oracle would classify the
+resulting value diffs on HEIC seeds; its tracked seed set
+carries no HEIC file, so no EXPECTED entry exists yet.

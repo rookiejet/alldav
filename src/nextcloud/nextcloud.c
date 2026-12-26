@@ -398,8 +398,9 @@ static char *nc_get_checksum(dav_store_t *store, const char *path) {
     return v;
 }
 
-/* EXIF capture metadata (docs/search.md Sec. 6.3): on PUT of a JPEG
- * the capture stamp is extracted once and persisted as the
+/* EXIF capture metadata (docs/search.md Sec. 6.3): on PUT of a
+ * JPEG (or HEIF/AVIF file) the capture stamp is extracted once
+ * and persisted as the
  * nc:metadata-photos-original_date_time dead prop (bare epoch
  * seconds, the shape the iOS media search compares against), so
  * PROPFIND/SEARCH collect never opens the file. Invalidation: a
@@ -407,9 +408,12 @@ static char *nc_get_checksum(dav_store_t *store, const char *path) {
  * detect an out-of-band rewrite (same-filesystem edit bypassing
  * PUT) and re-extract lazily. GPS coordinates persist alongside
  * as the nc:metadata-photos-gps dead prop (raw XML fragment,
- * stock wire shape). Live-photo pairing stays a client-written
- * dead prop (nc:metadata-files-live-photo), echoed verbatim by
- * core dead-prop handling; stock synthesises no pairing. */
+ * stock wire shape). HEIF extraction deliberately diverges from
+ * stock, whose PHP exif reader cannot parse HEIF containers at
+ * all (see src/util/exif.c). Live-photo pairing stays a
+ * client-written dead prop (nc:metadata-files-live-photo),
+ * echoed verbatim by core dead-prop handling; stock
+ * synthesises no pairing. */
 #define NC_EXIF_ORIG_QNAME "nc:metadata-photos-original_date_time"
 #define NC_GPS_QNAME "nc:metadata-photos-gps"
 #define NC_EXIF_STAMP_NS "urn:alldav:internal"
@@ -490,6 +494,43 @@ static bool nc_is_jpeg_head(const unsigned char *p, size_t n) {
     return n >= 4 && p[0] == 0xff && p[1] == 0xd8 && p[2] == 0xff && (p[3] & 0xf0) == 0xe0;
 }
 
+/* HEIF/AVIF-family content types carrying an ISOBMFF Exif item
+ * (the brand family the preview helper routes to libheif).
+ * Stock extracts nothing from these -- its PHP exif reader
+ * returns false for HEIF containers -- so parsing them here is
+ * a deliberate divergence (see src/util/exif.c). */
+static bool nc_is_heif_content_type(const char *ct) {
+    return ct && (strcmp(ct, "image/heic") == 0 || strcmp(ct, "image/heif") == 0 ||
+                  strcmp(ct, "image/avif") == 0);
+}
+
+static bool nc_is_heif_head(const unsigned char *p, size_t n) {
+    static const char *const brands[] = {"heic", "heix", "hevc", "hevx", "heim", "heis",
+                                         "hevm", "hevs", "mif1", "mif2", "avif", "avis"};
+    if (n < 12 || memcmp(p + 4, "ftyp", 4) != 0)
+        return false;
+    for (size_t i = 0; i < sizeof(brands) / sizeof(brands[0]); i++)
+        if (memcmp(p + 8, brands[i], 4) == 0)
+            return true;
+    return false;
+}
+
+/* Dispatch by container magic; -1 when neither parses. */
+static int nc_exif_parse_any(const unsigned char *p, size_t n, ad_exif_t *ex) {
+    if (nc_is_jpeg_head(p, n))
+        return ad_exif_parse_jpeg(p, n, ex);
+    if (nc_is_heif_head(p, n))
+        return ad_exif_parse_heif(p, n, ex);
+    return -1;
+}
+
+/* Lazy-read window for HEIF heads: the meta box sits near the
+ * front of phone files, but iloc extents can point deeper than
+ * the JPEG 64 KiB window; 1 MiB covers the container index and
+ * the Exif item on real-world files. Extents beyond the window
+ * read as absent (fallback then applies). */
+#define NC_EXIF_HEIF_HEAD_MAX (1u << 20)
+
 /* (Re)extract capture metadata for path from its head bytes and
  * persist value + stamp dead props. Returns 1 when a capture
  * stamp is now persisted (*epoch_out set), 0 when the file has no
@@ -507,12 +548,30 @@ static int nc_exif_extract_and_store(dav_store_t *store, const char *path, const
         gpsbuf[0] = '\0';
     if (!(store->caps & DAV_CAP_DEAD_PROPS) || !store->ops->props_set || !store->ops->open_read)
         return -1;
-    unsigned char head[65536];
+    /* HEIF containers get the wider head window (see
+     * NC_EXIF_HEIF_HEAD_MAX); everything else keeps the stack
+     * 64 KiB. The content-type picks the window before any byte
+     * is read; the magic check below still decides parseability. */
+    bool heif_ct = nc_is_heif_content_type(meta->content_type);
+    unsigned char stack_head[65536];
+    unsigned char *head = stack_head;
+    size_t head_cap = sizeof(stack_head);
+    if (heif_ct) {
+        head = malloc(NC_EXIF_HEIF_HEAD_MAX);
+        if (!head)
+            return -1;
+        head_cap = NC_EXIF_HEIF_HEAD_MAX;
+    }
     size_t n = 0;
-    if (nc_read_head(store, path, head, sizeof(head), &n) != 0)
+    if (nc_read_head(store, path, head, head_cap, &n) != 0) {
+        if (heif_ct)
+            free(head);
         return -1;
-    if (!nc_is_jpeg_head(head, n)) {
-        /* Readable, but definitively not a JPEG: the previous
+    }
+    bool is_jpeg = nc_is_jpeg_head(head, n);
+    bool is_heif = nc_is_heif_head(head, n);
+    if (!is_jpeg && !is_heif) {
+        /* Readable, but definitively not JPEG/HEIF: the previous
          * contents are gone, so clear rather than serve stale. */
         char stamp[64];
         snprintf(stamp, sizeof(stamp), "%llu:%lld", (unsigned long long)meta->size,
@@ -523,11 +582,23 @@ static int nc_exif_extract_and_store(dav_store_t *store, const char *path, const
                                     "metadata-photos-gps", NULL);
         (void)store->ops->props_set(store, path, "ad:exif-stamp", NC_EXIF_STAMP_NS,
                                     NC_EXIF_STAMP_LOCAL, stamp);
+        if (heif_ct)
+            free(head);
         return 0;
     }
     ad_exif_t ex;
-    if (ad_exif_parse_jpeg(head, n, &ex) != 0)
-        return -1;
+    memset(&ex, 0, sizeof(ex)); /* parsers zero it too; belt and braces
+                                   for the HEIF-failure fall-through below */
+    int prc = nc_exif_parse_any(head, n, &ex);
+    if (heif_ct)
+        free(head);
+    if (prc != 0 && is_jpeg)
+        return -1; /* JPEG parse failure: retry next collect, as before */
+    /* HEIF parse failure inside the window is definitive for
+     * this identity (no Exif item, or its extent lies beyond
+     * the window): fall through with the zeroed record so the
+     * cleared pair + stamp are stored and collect does not
+     * re-walk the container per request. */
     char stamp[64];
     snprintf(stamp, sizeof(stamp), "%llu:%lld", (unsigned long long)meta->size,
              (long long)meta->mtime_ns);
@@ -572,17 +643,20 @@ static void nc_exif_on_put(dav_store_t *store, const char *path, const void *dat
         dav_meta_free(&m);
         return;
     }
-    size_t head = len < 65536 ? len : 65536;
+    /* HEIF payloads get the wider parse window (the PUT body is
+     * already in hand; the cap only bounds the box walk). */
+    size_t head_cap =
+        nc_is_heif_head((const unsigned char *)data, len) ? NC_EXIF_HEIF_HEAD_MAX : 65536;
+    size_t head = len < head_cap ? len : head_cap;
     ad_exif_t ex;
     char vb[32];
     char gv[256];
     const char *val = NULL;
     const char *gpsval = NULL;
-    /* Non-JPEG payloads leave both NULL: the props_set below clears
+    /* Non-JPEG/HEIF payloads leave both NULL: the props_set below clears
      * any stamp from the previous contents (PUT is an invalidation
      * point, and the identity stamp is refreshed either way). */
-    if (nc_is_jpeg_head((const unsigned char *)data, len) &&
-        ad_exif_parse_jpeg((const unsigned char *)data, head, &ex) == 0) {
+    if (nc_exif_parse_any((const unsigned char *)data, head, &ex) == 0) {
         if (ex.has_original) {
             snprintf(vb, sizeof(vb), "%lld", (long long)ex.original_epoch);
             val = vb;
@@ -845,7 +919,8 @@ static int nc_inject_props(dav_store_t *store, dav_store_t *upload_store, const 
      * predates the feature, or the sidecar was created by another
      * path): extract lazily, mirroring oc:id minting. */
     if (store_path && meta->kind == DAV_RES_FILE && meta->content_type &&
-        strcmp(meta->content_type, "image/jpeg") == 0) {
+        (strcmp(meta->content_type, "image/jpeg") == 0 ||
+         nc_is_heif_content_type(meta->content_type))) {
         dav_prop_t *st = nc_find_prop(all, NC_EXIF_STAMP_NS, NC_EXIF_STAMP_LOCAL);
         char want[64];
         snprintf(want, sizeof(want), "%llu:%lld", (unsigned long long)meta->size,

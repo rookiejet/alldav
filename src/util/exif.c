@@ -1,7 +1,12 @@
-/* Minimal JPEG EXIF reader for Nextcloud photo metadata.
+/* Minimal JPEG/HEIF EXIF reader for Nextcloud photo metadata.
  *
- * Parses the first APP1 segment carrying "Exif\0\0" and, inside
- * its TIFF stream, the tags the files layer needs:
+ * JPEG: parses the first APP1 segment carrying "Exif\0\0".
+ * HEIF/AVIF: walks the ISOBMFF box tree (ftyp brand gate, meta,
+ * iinf infe item_type "Exif", iloc extent) to the Exif item
+ * payload -- a deliberate divergence from stock 33, whose PHP
+ * exif reader returns false for HEIF containers (verified
+ * against the pinned oracle; docs/client-compat.md Sec. 11e).
+ * Inside its TIFF stream, the tags the files layer needs:
  *   0x9003 DateTimeOriginal (ExifIFD, ASCII "YYYY:MM:DD HH:MM:SS")
  *   0x0132 DateTime (IFD0 fallback for the capture stamp)
  *   GPSLatitudeRef/GPSLatitude, GPSLongitudeRef/GPSLongitude
@@ -349,38 +354,10 @@ static double ex_dms_to_degrees(const uint32_t num[3], const uint32_t den[3]) {
     return d + m / 60.0 + s / 3600.0;
 }
 
-int ad_exif_parse_jpeg(const unsigned char *in, size_t len, ad_exif_t *out) {
-    if (!out)
-        return -1;
-    memset(out, 0, sizeof(*out));
-    if (!in || len < 4 || in[0] != 0xff || in[1] != 0xd8)
-        return -1;
-
-    /* Walk JPEG segments to the first APP1 "Exif\0\0". */
-    const unsigned char *tiff = NULL;
-    size_t tiff_len = 0;
-    size_t pos = 2;
-    while (pos + 4 <= len) {
-        if (in[pos] != 0xff)
-            return -1;
-        unsigned char marker = in[pos + 1];
-        if (marker == 0xda || marker == 0xd9)
-            break;
-        if (marker == 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
-            pos += 2;
-            continue;
-        }
-        /* pos + 4 <= len is the loop guard */
-        uint32_t seglen = ((uint32_t)in[pos + 2] << 8) | (uint32_t)in[pos + 3];
-        if (seglen < 2 || (size_t)seglen > len - pos - 2)
-            return -1;
-        if (marker == 0xe1 && seglen >= 8 && memcmp(in + pos + 4, "Exif\0\0", 6) == 0) {
-            tiff = in + pos + 10;
-            tiff_len = seglen - 8;
-            break;
-        }
-        pos += 2 + (size_t)seglen;
-    }
+/* Parse one TIFF stream (JPEG APP1 payload or HEIF Exif item
+ * payload) into *out. `out` is zeroed by the caller-facing
+ * entry points before delegation. */
+static int ex_parse_tiff(const unsigned char *tiff, size_t tiff_len, ad_exif_t *out) {
     if (!tiff || tiff_len < 8)
         return -1;
 
@@ -428,4 +405,327 @@ int ad_exif_parse_jpeg(const unsigned char *in, size_t len, ad_exif_t *out) {
         out->has_altitude = true;
     }
     return 0;
+}
+
+int ad_exif_parse_jpeg(const unsigned char *in, size_t len, ad_exif_t *out) {
+    if (!out)
+        return -1;
+    memset(out, 0, sizeof(*out));
+    if (!in || len < 4 || in[0] != 0xff || in[1] != 0xd8)
+        return -1;
+
+    /* Walk JPEG segments to the first APP1 "Exif\0\0". */
+    const unsigned char *tiff = NULL;
+    size_t tiff_len = 0;
+    size_t pos = 2;
+    while (pos + 4 <= len) {
+        if (in[pos] != 0xff)
+            return -1;
+        unsigned char marker = in[pos + 1];
+        if (marker == 0xda || marker == 0xd9)
+            break;
+        if (marker == 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
+            pos += 2;
+            continue;
+        }
+        /* pos + 4 <= len is the loop guard */
+        uint32_t seglen = ((uint32_t)in[pos + 2] << 8) | (uint32_t)in[pos + 3];
+        if (seglen < 2 || (size_t)seglen > len - pos - 2)
+            return -1;
+        if (marker == 0xe1 && seglen >= 8 && memcmp(in + pos + 4, "Exif\0\0", 6) == 0) {
+            tiff = in + pos + 10;
+            tiff_len = seglen - 8;
+            break;
+        }
+        pos += 2 + (size_t)seglen;
+    }
+    if (!tiff || tiff_len < 8)
+        return -1;
+    return ex_parse_tiff(tiff, tiff_len, out);
+}
+
+/* ------------------------------------------------------------------ */
+/* HEIF/AVIF (ISOBMFF) container walk                                 */
+/* ------------------------------------------------------------------ */
+
+/* One box header decoded from the buffer. `end` is clamped to the
+ * parent extent; a zero size field means "to parent end". */
+typedef struct {
+    char type[5];
+    size_t start; /* box start (size field) */
+    size_t body;  /* payload start (past size+type[+largesize]) */
+    size_t end;   /* box end, exclusive, clamped to parent */
+} ex_box_t;
+
+static bool ex_box_next(const unsigned char *in, size_t len, size_t parent_end, size_t *pos_io,
+                        ex_box_t *out) {
+    size_t pos = *pos_io;
+    if (pos > parent_end || parent_end > len || parent_end - pos < 8)
+        return false;
+    uint32_t size32 = ((uint32_t)in[pos] << 24) | ((uint32_t)in[pos + 1] << 16) |
+                      ((uint32_t)in[pos + 2] << 8) | (uint32_t)in[pos + 3];
+    memcpy(out->type, in + pos + 4, 4);
+    out->type[4] = '\0';
+    out->start = pos;
+    size_t hdr = 8;
+    uint64_t size = size32;
+    if (size32 == 1) {
+        if (parent_end - pos < 16)
+            return false;
+        size = 0;
+        for (int i = 0; i < 8; i++)
+            size = (size << 8) | in[pos + 8 + (size_t)i];
+        hdr = 16;
+    } else if (size32 == 0) {
+        size = parent_end - pos;
+    }
+    if (size < hdr || size > (uint64_t)(parent_end - pos))
+        return false;
+    out->body = pos + hdr;
+    out->end = pos + (size_t)size;
+    *pos_io = out->end;
+    return true;
+}
+
+static uint16_t ex_be16(const unsigned char *p) {
+    return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
+}
+
+static uint32_t ex_be32(const unsigned char *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static uint64_t ex_be_bytes(const unsigned char *p, size_t n) {
+    uint64_t v = 0;
+    for (size_t i = 0; i < n; i++)
+        v = (v << 8) | p[i];
+    return v;
+}
+
+/* Brand check for the ftyp box at offset 0: major brand or any
+ * compatible brand in the HEIF/AVIF family (the same set the
+ * preview helper routes to libheif). */
+static bool ex_heif_brand(const unsigned char *p) {
+    static const char *const brands[] = {"heic", "heix", "hevc", "hevx", "heim", "heis",
+                                         "hevm", "hevs", "mif1", "mif2", "avif", "avis"};
+    for (size_t i = 0; i < sizeof(brands) / sizeof(brands[0]); i++)
+        if (memcmp(p, brands[i], 4) == 0)
+            return true;
+    return false;
+}
+
+typedef struct {
+    uint32_t item_id;
+    bool found;
+} ex_exif_item_t;
+
+/* iinf-style item_info walk: find the item_ID whose infe declares
+ * item_type "Exif". Versions 2 (16-bit IDs) and 3 (32-bit IDs)
+ * carry the type at a fixed offset; v0/v1 layouts vary and are
+ * not attempted (absent, never guessed). */
+static void ex_scan_infe(const unsigned char *in, size_t len, const ex_box_t *iinf,
+                         ex_exif_item_t *hit) {
+    if (hit->found || iinf->end - iinf->body < 4)
+        return;
+    unsigned ver = in[iinf->body];
+    size_t p = iinf->body + 4;
+    uint64_t count;
+    if (ver == 0) {
+        if (iinf->end - p < 2)
+            return;
+        count = ex_be16(in + p);
+        p += 2;
+    } else {
+        if (iinf->end - p < 4)
+            return;
+        count = ex_be32(in + p);
+        p += 4;
+    }
+    size_t pos = p;
+    ex_box_t b;
+    for (uint64_t i = 0; i < count; i++) {
+        if (!ex_box_next(in, len, iinf->end, &pos, &b))
+            return;
+        if (strcmp(b.type, "infe") != 0 || b.end - b.body < 4)
+            continue;
+        unsigned iver = in[b.body];
+        if (iver != 2 && iver != 3)
+            continue;
+        /* v2: item_ID u16 @+4, protection u16 @+6, type @+8.
+         * v3: item_ID u32 @+4, protection u16 @+8, type @+10. */
+        size_t toff = b.body + (iver == 2 ? 8 : 10);
+        if (b.end - toff < 4 || memcmp(in + toff, "Exif", 4) != 0)
+            continue;
+        hit->item_id = iver == 2 ? ex_be16(in + b.body + 4) : ex_be32(in + b.body + 4);
+        hit->found = true;
+        return;
+    }
+}
+
+/* iloc walk: resolve the extent list of one item (same-file
+ * extents only; data_reference_index != 0 reads absent). The
+ * first extent wins -- Exif items are single-extent in practice,
+ * and a multi-extent payload split across the buffer edge is
+ * not reassembled (absent, never partial). */
+static bool ex_scan_iloc(const unsigned char *in, size_t len, const ex_box_t *iloc,
+                         uint32_t want_id, size_t *extent_off, size_t *extent_len) {
+    if (iloc->end - iloc->body < 4)
+        return false;
+    unsigned ver = in[iloc->body];
+    if (ver > 2)
+        return false;
+    size_t p = iloc->body + 4;
+    if (iloc->end - p < 2)
+        return false;
+    unsigned osz = in[p] >> 4, lsz = in[p] & 15, bsz = in[p + 1] >> 4, isz = in[p + 1] & 15;
+    p += 2;
+    uint64_t count;
+    if (ver < 2) {
+        if (iloc->end - p < 2)
+            return false;
+        count = ex_be16(in + p);
+        p += 2;
+    } else {
+        if (iloc->end - p < 4)
+            return false;
+        count = ex_be32(in + p);
+        p += 4;
+    }
+    for (uint64_t i = 0; i < count; i++) {
+        uint32_t iid;
+        if (ver < 2) {
+            if (iloc->end - p < 2)
+                return false;
+            iid = ex_be16(in + p);
+            p += 2;
+        } else {
+            if (iloc->end - p < 4)
+                return false;
+            iid = ex_be32(in + p);
+            p += 4;
+        }
+        if (ver == 1) {
+            if (iloc->end - p < 2)
+                return false;
+            p += 2; /* construction_method: only 0 (file) supported below */
+        }
+        if (iloc->end - p < 2)
+            return false;
+        uint16_t dri = ex_be16(in + p);
+        p += 2;
+        if (iloc->end - p < bsz)
+            return false;
+        uint64_t base = bsz ? ex_be_bytes(in + p, bsz) : 0;
+        p += bsz;
+        if (iloc->end - p < 2)
+            return false;
+        uint32_t ecnt = ex_be16(in + p);
+        p += 2;
+        bool mine = iid == want_id;
+        for (uint32_t e = 0; e < ecnt; e++) {
+            if (ver == 1 && isz) {
+                if (iloc->end - p < isz)
+                    return false;
+                p += isz; /* extent_index: ignored, files are linear */
+            }
+            if (iloc->end - p < (size_t)osz + lsz)
+                return false;
+            uint64_t off = (osz ? ex_be_bytes(in + p, osz) : 0) + base;
+            p += osz;
+            uint64_t elen = lsz ? ex_be_bytes(in + p, lsz) : 0;
+            p += lsz;
+            if (mine && e == 0 && dri == 0 && off <= (uint64_t)len && elen <= (uint64_t)len &&
+                off + elen <= (uint64_t)len) {
+                *extent_off = (size_t)off;
+                *extent_len = (size_t)elen;
+                return elen > 0;
+            }
+            if (mine)
+                return false; /* first extent unusable: absent */
+        }
+    }
+    return false;
+}
+
+int ad_exif_parse_heif(const unsigned char *in, size_t len, ad_exif_t *out) {
+    if (!out)
+        return -1;
+    memset(out, 0, sizeof(*out));
+    if (!in || len < 12)
+        return -1;
+
+    /* ftyp must be the first box; brand gate keeps random
+     * ISOBMFF (mp4 &c.) out of the HEIF path. */
+    size_t pos = 0;
+    ex_box_t ftyp;
+    if (!ex_box_next(in, len, len, &pos, &ftyp) || strcmp(ftyp.type, "ftyp") != 0 ||
+        ftyp.end - ftyp.body < 4)
+        return -1;
+    /* major brand (body+0) or any compatible brand must be in
+     * the HEIF/AVIF family */
+    bool compat = false;
+    for (size_t q = ftyp.body; q + 4 <= ftyp.end; q += 4) {
+        if (ex_heif_brand(in + q)) {
+            compat = true;
+            break;
+        }
+    }
+    if (!compat)
+        return -1;
+
+    /* walk top-level boxes to meta */
+    ex_box_t meta;
+    bool have_meta = false;
+    pos = ftyp.end;
+    ex_box_t top;
+    while (ex_box_next(in, len, len, &pos, &top)) {
+        if (strcmp(top.type, "meta") == 0) {
+            meta = top;
+            have_meta = true;
+            break;
+        }
+        if (strcmp(top.type, "mdat") == 0)
+            break; /* metadata index precedes payload in HEIF files */
+    }
+    if (!have_meta)
+        return -1;
+
+    /* meta is a FullBox: children start past version/flags */
+    if (meta.end - meta.body < 4)
+        return -1;
+    size_t mpos = meta.body + 4;
+    ex_box_t child;
+    ex_exif_item_t hit;
+    memset(&hit, 0, sizeof(hit));
+    const ex_box_t *iloc_box = NULL;
+    ex_box_t iloc_copy;
+    while (ex_box_next(in, len, meta.end, &mpos, &child)) {
+        if (strcmp(child.type, "iinf") == 0)
+            ex_scan_infe(in, len, &child, &hit);
+        else if (strcmp(child.type, "iloc") == 0 && !iloc_box) {
+            iloc_copy = child;
+            iloc_box = &iloc_copy;
+        }
+        if (hit.found && iloc_box)
+            break;
+    }
+    if (!hit.found || !iloc_box)
+        return -1;
+    size_t eoff = 0, elen = 0;
+    if (!ex_scan_iloc(in, len, iloc_box, hit.item_id, &eoff, &elen))
+        return -1;
+
+    /* The Exif payload opens with writer-specific prefix bytes
+     * (a u32 offset field, sometimes doubled) before the TIFF
+     * header; scan the first 16 bytes for the magic instead of
+     * assuming one writer's layout, then parse strictly. */
+    size_t scan = elen < 16 ? elen : 16;
+    for (size_t k = 0; k < scan; k++) {
+        const unsigned char *cand = in + eoff + k;
+        size_t clen = elen - k;
+        if (clen >= 4 && ((cand[0] == 'I' && cand[1] == 'I' && cand[2] == 42 && cand[3] == 0) ||
+                          (cand[0] == 'M' && cand[1] == 'M' && cand[2] == 0 && cand[3] == 42)))
+            return ex_parse_tiff(cand, clen, out);
+    }
+    return -1;
 }
