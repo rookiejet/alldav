@@ -29,6 +29,25 @@ const char *ad_buf_cstr(ad_buf_t *b);
 void ad_buf_clear(ad_buf_t *b);
 void ad_buf_detach(ad_buf_t *b, char **out, size_t *len);
 
+/* Ownership preservation for atomic store rewrites (temp +
+ * rename): capture the destination file's uid/gid before the
+ * rename replaces it -- or, for a not-yet-created file, the
+ * parent directory's -- then restore it on the new file. A
+ * privileged writer (alldav-admin running as root) rewriting a
+ * daemon-owned store would otherwise flip the file to root
+ * ownership and lock the daemon out (this broke login-flow v2
+ * grants and app-password auth in production); an unprivileged
+ * writer already owns its files, so restore is a no-op there.
+ * Both calls are best-effort and never fail the save. */
+typedef struct {
+    unsigned int uid;
+    unsigned int gid;
+    bool have;
+} ad_file_owner_t;
+
+void ad_file_owner_capture(const char *path, ad_file_owner_t *out);
+void ad_file_owner_restore(const char *path, const ad_file_owner_t *keep);
+
 /* --- SHA-256 (public-domain style implementation, FIPS 180-4) --- */
 typedef struct {
     uint32_t state[8];

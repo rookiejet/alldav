@@ -4,6 +4,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
 
 char *ad_xstrdup(const char *s) { return s ? strdup(s) : NULL; }
 
@@ -102,4 +105,40 @@ const char *ad_buf_cstr(ad_buf_t *b) {
         return NULL;
     b->data[b->len] = '\0';
     return b->data;
+}
+
+void ad_file_owner_capture(const char *path, ad_file_owner_t *out) {
+    struct stat st;
+    memset(out, 0, sizeof(*out));
+    if (!path || !path[0])
+        return;
+    if (stat(path, &st) == 0) {
+        out->uid = (unsigned int)st.st_uid;
+        out->gid = (unsigned int)st.st_gid;
+        out->have = true;
+        return;
+    }
+    /* New file: adopt the parent directory's owner, so a
+     * privileged first writer still leaves a daemon-readable
+     * file in a daemon-owned store directory. */
+    const char *slash = strrchr(path, '/');
+    char *parent = NULL;
+    if (!slash)
+        parent = ad_xstrdup(".");
+    else if (slash == path)
+        parent = ad_xstrdup("/");
+    else
+        parent = ad_xstrndup(path, (size_t)(slash - path));
+    if (parent && stat(parent, &st) == 0) {
+        out->uid = (unsigned int)st.st_uid;
+        out->gid = (unsigned int)st.st_gid;
+        out->have = true;
+    }
+    free(parent);
+}
+
+void ad_file_owner_restore(const char *path, const ad_file_owner_t *keep) {
+    if (!path || !keep || !keep->have)
+        return;
+    (void)chown(path, (uid_t)keep->uid, (gid_t)keep->gid);
 }

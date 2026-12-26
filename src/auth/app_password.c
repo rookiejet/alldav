@@ -252,7 +252,12 @@ static int load_entries(const char *path, entry_t **out, size_t *nout) {
 }
 
 static int save_entries(const char *path, const entry_t *e, size_t n) {
-    /* atomic rewrite via temp file in the same directory, 0600 */
+    /* atomic rewrite via temp file in the same directory, 0600;
+     * preserve the previous owner's uid/gid across the rename so
+     * a root-run admin rewrite cannot lock the daemon out of its
+     * own credential store */
+    ad_file_owner_t keep;
+    ad_file_owner_capture(path, &keep);
     char tmp[1024];
     if (snprintf(tmp, sizeof(tmp), "%s.tmp%ld", path, (long)getpid()) >= (int)sizeof(tmp))
         return -1;
@@ -288,6 +293,7 @@ static int save_entries(const char *path, const entry_t *e, size_t n) {
     }
     /* ensure final mode is exactly 0600 regardless of umask history */
     (void)chmod(path, 0600);
+    ad_file_owner_restore(path, &keep);
     return 0;
 }
 

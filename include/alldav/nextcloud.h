@@ -136,6 +136,18 @@ typedef struct {
      * oldest entries (by mtime, across all file ids) are
      * evicted until the total fits; 0 disables eviction. */
     int64_t preview_cache_max_bytes;
+    /* Optional diagnostic sink for nextcloud-layer failures
+     * that would otherwise surface only as a bare 5xx with no
+     * explanation in the server log (login-flow grant store
+     * failures are the motivating case: an unreadable
+     * app-password store turned every browser grant into a
+     * silent 500). The library formats one bounded,
+     * credential-free message per failure and calls this;
+     * NULL = silent (the default for embedders without a log
+     * sink). Adapters wire it to their leveled log at warn
+     * severity. */
+    void (*diag)(void *ud, const char *msg);
+    void *diag_ud;
 } dav_nextcloud_options_t;
 
 bool dav_nextcloud_chunk_name(const char *name, long *out);

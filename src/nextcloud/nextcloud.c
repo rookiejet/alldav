@@ -36,6 +36,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <spawn.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -58,6 +59,23 @@ extern char **environ;
 /* ------------------------------------------------------------------ */
 /* small helpers                                                       */
 /* ------------------------------------------------------------------ */
+
+/* One bounded diagnostic line through the options diag sink
+ * (NULL sink = silent). Messages must never carry credentials,
+ * tokens, or bodies -- callers pass store paths, principals,
+ * and error codes only. */
+static void nc_diag(const dav_nextcloud_options_t *options, const char *fmt, ...)
+    __attribute__((format(printf, 2, 3)));
+static void nc_diag(const dav_nextcloud_options_t *options, const char *fmt, ...) {
+    if (!options || !options->diag)
+        return;
+    char msg[640];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(msg, sizeof(msg), fmt, ap);
+    va_end(ap);
+    options->diag(options->diag_ud, msg);
+}
 
 static int starts_with(const char *s, const char *pfx) {
     size_t n = strlen(pfx);
@@ -8203,6 +8221,10 @@ static dav_err_t nc_handle_login_flow(const dav_nextcloud_options_t *options,
         int rc = dav_nextcloud_login_flow_create(dir, ua ? ua : "", now, NC_LOGIN_FLOW_TTL_SECONDS,
                                                  &rec, &poll_token, &login_token);
         if (rc != DAV_NC_FLOW_OK || !poll_token || !login_token) {
+            nc_diag(options,
+                    "login-flow: init failed rc=%d store=%s (check the store directory "
+                    "exists and is writable by the daemon user)",
+                    rc, dir ? dir : "(unset)");
             dav_nextcloud_login_flow_free(&rec);
             free(poll_token);
             free(login_token);
@@ -8313,6 +8335,11 @@ static dav_err_t nc_handle_login_flow(const dav_nextcloud_options_t *options,
         return DAV_OK;
     }
     if (!options->app_password_dir || !options->app_password_dir[0] || !options->auth_verify) {
+        nc_diag(options,
+                "login-flow: grant refused 501: app-password store or auth verifier "
+                "not configured (app_password_dir %s, auth_verify %s)",
+                options->app_password_dir && options->app_password_dir[0] ? "set" : "unset",
+                options->auth_verify ? "set" : "unset");
         resp->status = 501;
         return DAV_OK;
     }
@@ -8360,6 +8387,7 @@ static dav_err_t nc_handle_login_flow(const dav_nextcloud_options_t *options,
 #ifdef ALLDAV_HAVE_ARGON2
     char app_pass[44];
     if (ad_app_password_generate(app_pass, sizeof(app_pass)) != AD_AUTH_OK) {
+        nc_diag(options, "login-flow: grant failed: app-password generation failed");
         resp->status = 500;
         return DAV_OK;
     }
@@ -8368,6 +8396,16 @@ static dav_err_t nc_handle_login_flow(const dav_nextcloud_options_t *options,
                                            NC_LOGIN_FLOW_LABEL, app_pass, &id_out);
     free(id_out);
     if (ae != AD_AUTH_OK) {
+        /* The classic silent-500: the credential store is not
+         * writable/readable by the daemon user (e.g. the store
+         * file flipped to root ownership by a root-run
+         * alldav-admin rewrite). Name the step and the store so
+         * the access log's bare 500 is explainable. */
+        nc_diag(options,
+                "login-flow: grant failed: cannot mint app password for principal=%s "
+                "store=%s err=%d (check the store directory/file ownership and "
+                "permissions for the daemon user)",
+                principal, options->app_password_dir, (int)ae);
         memset(app_pass, 0, sizeof(app_pass));
         resp->status = 500;
         return DAV_OK;
@@ -8376,6 +8414,11 @@ static dav_err_t nc_handle_login_flow(const dav_nextcloud_options_t *options,
     int grc = dav_nextcloud_login_flow_grant(dir, ri->login_token, now, base, principal, app_pass);
     memset(app_pass, 0, sizeof(app_pass));
     if (grc != DAV_NC_FLOW_OK) {
+        if (grc != DAV_NC_FLOW_ERR_NOTFOUND)
+            nc_diag(options,
+                    "login-flow: grant failed: cannot record the grant rc=%d store=%s "
+                    "principal=%s (check the login-flow store ownership and permissions)",
+                    grc, dir ? dir : "(unset)", principal);
         resp->status = grc == DAV_NC_FLOW_ERR_NOTFOUND ? 404 : 500;
         return DAV_OK;
     }

@@ -756,3 +756,19 @@ Residual: the activity tab and its API remain unimplemented
 sharing tab's every sub-flow matches stock is covered only
 to the extent the matrix public-links section exercises it,
 not by a device capture.
+
+Postscript (same day): iOS sign-in then broke in the wild --
+the browser grant POST answered a bare 500 because a root-run
+`alldav-admin` rewrite had flipped the app-password store file
+to root-owned 0600, unreadable by the daemon, so the grant's
+mint step failed silently. Two durable fixes landed with it:
+the store saves (app-password, public-links, login-flow)
+preserve the previous file's ownership across the atomic
+rename (new files adopt the store directory's owner), via
+`ad_file_owner_capture/restore` in alldav-util; and the
+nextcloud layer gained an optional `diag` sink
+(`dav_nextcloud_options_t.diag`, wired by both adapters to the
+warn log / stderr) through which grant-store failures now
+name the failing step. Regression: unit test drives an
+unreadable store through the grant handler and asserts the
+500 plus a credential-free diagnostic.

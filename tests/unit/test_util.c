@@ -1,9 +1,12 @@
 #define _POSIX_C_SOURCE 200809L
 #include "alldav/util.h"
 #include <assert.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 /* Always-on check: assert() vanishes under NDEBUG (RelWithDebInfo), and
    these tests call the API inside the predicate, so CHECK must evaluate. */
@@ -1001,6 +1004,74 @@ static void test_exif(void) {
     printf("exif ok\n");
 }
 
+/* ad_file_owner_capture/restore: existing file keeps its owner;
+ * a new path adopts the parent directory's owner; degenerate
+ * inputs capture nothing and restore is a no-op. (The cross-user
+ * case -- root writer, daemon-owned file -- cannot be staged
+ * unprivileged; what is pinned here is the capture/restore
+ * mechanics the production incident traced to: a root-run
+ * alldav-admin rewrite flipped the app-password store to
+ * root-owned 0600 and the daemon's login-flow grant then 500ed
+ * on the unreadable store.) */
+static void test_file_owner(void) {
+    char dir[] = "/tmp/alldav-owner-testXXXXXX";
+    CHECK(mkdtemp(dir) != NULL);
+    char path[512];
+    struct stat st;
+
+    /* existing file: capture reads the file's own owner */
+    snprintf(path, sizeof(path), "%s/store", dir);
+    int fd = open(path, O_WRONLY | O_CREAT, 0600);
+    CHECK(fd >= 0);
+    CHECK(close(fd) == 0);
+    CHECK(stat(path, &st) == 0);
+    ad_file_owner_t keep;
+    ad_file_owner_capture(path, &keep);
+    CHECK(keep.have && keep.uid == (unsigned int)st.st_uid && keep.gid == (unsigned int)st.st_gid);
+    /* restore after an atomic-rewrite-shaped replacement keeps it */
+    char tmp[512];
+    snprintf(tmp, sizeof(tmp), "%s/store.tmp", dir);
+    fd = open(tmp, O_WRONLY | O_CREAT, 0600);
+    CHECK(fd >= 0);
+    CHECK(close(fd) == 0);
+    CHECK(rename(tmp, path) == 0);
+    ad_file_owner_restore(path, &keep);
+    CHECK(stat(path, &st) == 0);
+    CHECK(st.st_uid == (uid_t)keep.uid && st.st_gid == (gid_t)keep.gid);
+
+    /* new file: capture falls back to the parent directory */
+    snprintf(path, sizeof(path), "%s/newfile", dir);
+    CHECK(stat(dir, &st) == 0);
+    ad_file_owner_capture(path, &keep);
+    CHECK(keep.have && keep.uid == (unsigned int)st.st_uid && keep.gid == (unsigned int)st.st_gid);
+
+    /* bare filename: parent is "." */
+    ad_file_owner_capture("no-such-file-alldav-owner-test", &keep);
+    CHECK(keep.have);
+    CHECK(stat(".", &st) == 0);
+    CHECK(keep.uid == (unsigned int)st.st_uid);
+
+    /* root-level path: parent is "/" */
+    ad_file_owner_capture("/no-such-file-alldav-owner-test", &keep);
+    CHECK(keep.have);
+    CHECK(stat("/", &st) == 0);
+    CHECK(keep.uid == (unsigned int)st.st_uid);
+
+    /* degenerate inputs */
+    ad_file_owner_capture(NULL, &keep);
+    CHECK(!keep.have);
+    ad_file_owner_capture("", &keep);
+    CHECK(!keep.have);
+    ad_file_owner_restore(NULL, &keep);
+    ad_file_owner_restore(path, NULL);
+    ad_file_owner_restore(path, &keep); /* have=false: no-op, no crash */
+
+    snprintf(path, sizeof(path), "%s/store", dir);
+    unlink(path);
+    rmdir(dir);
+    printf("file-owner ok\n");
+}
+
 int main(void) {
     test_exif();
     test_sha256();
@@ -1016,6 +1087,7 @@ int main(void) {
     test_buf_edges();
     test_buf_faults();
     test_path_limits();
+    test_file_owner();
     printf("test_util: all ok\n");
     return 0;
 }

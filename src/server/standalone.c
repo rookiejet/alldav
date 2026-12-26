@@ -100,7 +100,9 @@ static dav_nextcloud_options_t g_nc_options = {"/remote.php/dav",
                                                0,
                                                NULL,
                                                0,
-                                               0};
+                                               0,
+                                               NULL,
+                                               NULL};
 
 static int g_debug;
 /* Debug logging (ALLDAV_DEBUG=1): mirror of the h2o adapter's
@@ -402,6 +404,14 @@ static bool basic_enabled(void) {
 }
 
 #ifdef ALLDAV_HAVE_LIBCRYPTO
+/* nextcloud-layer diagnostic sink (options.diag): stderr,
+ * matching the standalone adapter's other startup diagnostics */
+static void standalone_nc_diag(void *ud, const char *msg) {
+    (void)ud;
+    if (msg && msg[0])
+        fprintf(stderr, "nextcloud: %s\n", msg);
+}
+
 /* Login-flow grant verification for the standalone adapter: the
  * browser form's user/password against the same test stub as
  * basic_ok_user (ALLDAV_BASIC_USER/PASS, or any ALLDAV_UIDS
@@ -1028,6 +1038,7 @@ int main(int argc, char **argv) {
             g_nc_options.auth_verify = standalone_verify_login_flow;
             g_nc_options.auth_verify_ud = NULL;
         }
+        g_nc_options.diag = standalone_nc_diag;
         if (g_nextcloud)
             fprintf(stderr, "alldavd-standalone nextcloud=on user=%s\n",
                     g_nc_options.user ? g_nc_options.user : "(any)");

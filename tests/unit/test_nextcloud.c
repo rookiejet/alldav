@@ -69,7 +69,9 @@ static const dav_nextcloud_options_t g_nc = {"/remote.php/dav",
                                              0,
                                              NULL,
                                              0,
-                                             0};
+                                             0,
+                                             NULL,
+                                             NULL};
 
 #if defined(__GLIBC__) && !defined(SFX_SANITIZED)
 /* Fault injection under an RLIMIT_AS cap: trim the arena, read the
@@ -242,6 +244,18 @@ static dav_err_t nc_test_stat_fail_one(dav_store_t *s, const char *path, dav_met
 
 /* Test auth_verify for the login-flow fixture: alice/hunter2 only,
  * canonical principal "alice". */
+/* Diagnostic-sink capture for the login-flow failure logging
+ * tests: records every message the library emits via
+ * options.diag so a test can assert the failure was explained
+ * (and that no credential ever rides along). */
+static char nc_test_diag_buf[1024];
+static int nc_test_diag_count;
+static void nc_test_diag_sink(void *ud, const char *msg) {
+    (void)ud;
+    nc_test_diag_count++;
+    snprintf(nc_test_diag_buf, sizeof(nc_test_diag_buf), "%s", msg ? msg : "");
+}
+
 static bool nc_test_auth_verify(void *ud, const char *user, const char *password,
                                 char *principal_out, size_t principal_outsz) {
     (void)ud;
@@ -320,9 +334,29 @@ static dav_err_t nc_req_pu(const char *method, const char *path, const char *bod
         req.body_len = strlen(body);
         req.has_body = true;
     }
-    dav_nextcloud_options_t pu = {
-        "/remote.php/dav",  NULL, 0,     NULL, NULL, NULL, NULL, NULL, NULL, NULL, true,
-        pu_store_for_owner, NULL, false, NULL, 0,    0,    0,    NULL, 0,    0};
+    dav_nextcloud_options_t pu = {"/remote.php/dav",
+                                  NULL,
+                                  0,
+                                  NULL,
+                                  NULL,
+                                  NULL,
+                                  NULL,
+                                  NULL,
+                                  NULL,
+                                  NULL,
+                                  true,
+                                  pu_store_for_owner,
+                                  NULL,
+                                  false,
+                                  NULL,
+                                  0,
+                                  0,
+                                  0,
+                                  NULL,
+                                  0,
+                                  0,
+                                  NULL,
+                                  NULL};
     dav_response_init(resp);
     dav_err_t e = dav_nextcloud_dispatch(g_store, &req, &pu, resp);
     if (resp->file_fd >= 0 && resp->file_len > 0) {
@@ -417,9 +451,29 @@ int main(void) {
             rq.body_len = strlen(pu_q);
             rq.has_body = true;
             rq.principal = strdup("puowner");
-            dav_nextcloud_options_t puopts = {
-                "/remote.php/dav",  NULL, 0,     NULL, NULL, NULL, NULL, NULL, NULL, NULL, true,
-                pu_store_for_owner, NULL, false, NULL, 0,    0,    0,    NULL, 0,    0};
+            dav_nextcloud_options_t puopts = {"/remote.php/dav",
+                                              NULL,
+                                              0,
+                                              NULL,
+                                              NULL,
+                                              NULL,
+                                              NULL,
+                                              NULL,
+                                              NULL,
+                                              NULL,
+                                              true,
+                                              pu_store_for_owner,
+                                              NULL,
+                                              false,
+                                              NULL,
+                                              0,
+                                              0,
+                                              0,
+                                              NULL,
+                                              0,
+                                              0,
+                                              NULL,
+                                              NULL};
             dav_response_init(&resp);
             CHECK(dav_nextcloud_dispatch(g_pu_store, &rq, &puopts, &resp) == DAV_OK);
             CHECK(resp.status == 207);
@@ -570,9 +624,29 @@ int main(void) {
             req.method = "PROPFIND";
             req.path = strdup("/remote.php/dav/calendars/puowner/cal/");
             req.principal = strdup("puowner");
-            dav_nextcloud_options_t puopts = {
-                "/remote.php/dav",  NULL, 0,     NULL, NULL, NULL, NULL, NULL, NULL, NULL, true,
-                pu_store_for_owner, NULL, false, NULL, 0,    0,    0,    NULL, 0,    0};
+            dav_nextcloud_options_t puopts = {"/remote.php/dav",
+                                              NULL,
+                                              0,
+                                              NULL,
+                                              NULL,
+                                              NULL,
+                                              NULL,
+                                              NULL,
+                                              NULL,
+                                              NULL,
+                                              true,
+                                              pu_store_for_owner,
+                                              NULL,
+                                              false,
+                                              NULL,
+                                              0,
+                                              0,
+                                              0,
+                                              NULL,
+                                              0,
+                                              0,
+                                              NULL,
+                                              NULL};
             CHECK(dav_nextcloud_is_alias_request(&puopts, &req) == true);
             CHECK(dav_nextcloud_is_request(&puopts, &req) == true);
             dav_request_free(&req);
@@ -603,9 +677,29 @@ int main(void) {
             snprintf(pbuf, sizeof(pbuf), "/public.php/dav/files/%s", tokbuf);
             req.path = strdup(pbuf);
             dav_response_init(&resp);
-            dav_nextcloud_options_t puopts = {
-                "/remote.php/dav",  NULL, 0,     NULL, NULL, ldir, NULL, NULL, NULL, NULL, true,
-                pu_store_for_owner, NULL, false, NULL, 0,    0,    0,    NULL, 0,    0};
+            dav_nextcloud_options_t puopts = {"/remote.php/dav",
+                                              NULL,
+                                              0,
+                                              NULL,
+                                              NULL,
+                                              ldir,
+                                              NULL,
+                                              NULL,
+                                              NULL,
+                                              NULL,
+                                              true,
+                                              pu_store_for_owner,
+                                              NULL,
+                                              false,
+                                              NULL,
+                                              0,
+                                              0,
+                                              0,
+                                              NULL,
+                                              0,
+                                              0,
+                                              NULL,
+                                              NULL};
             CHECK(dav_nextcloud_dispatch(g_store, &req, &puopts, &resp) == DAV_OK);
             CHECK(resp.status == 200);
             dav_response_free(&resp);
@@ -1820,7 +1914,9 @@ int main(void) {
                                              0,
                                              NULL,
                                              0,
-                                             0};
+                                             0,
+                                             NULL,
+                                             NULL};
         CHECK(dav_nextcloud_sweep_uploads(g_store, &ncdefault) == 1);
         /* aged session gone (PROPFIND on the uploads area), fresh kept */
         const char *h0[] = {"Depth: 0"};
@@ -1854,7 +1950,9 @@ int main(void) {
                                               0,
                                               NULL,
                                               0,
-                                              0};
+                                              0,
+                                              NULL,
+                                              NULL};
         snprintf(pathbuf, sizeof(pathbuf), "%s/.alldav.d/uploads/alice/fresh1", g_dir);
         CHECK(utime(pathbuf, &oldt) == 0);
         CHECK(dav_nextcloud_sweep_uploads(g_store, &ncdisabled) == 0);
@@ -1953,7 +2051,9 @@ int main(void) {
                                             0,
                                             NULL,
                                             0,
-                                            0};
+                                            0,
+                                            NULL,
+                                            NULL};
             dav_request_t req;
             dav_request_init(&req);
             req.method = "GET";
@@ -2238,9 +2338,9 @@ int main(void) {
         /* options with NULL mount falls back to the default mount;
            a trailing-slash mount is trimmed */
         {
-            const dav_nextcloud_options_t defopt = {NULL, NULL, 0,    NULL,  NULL, NULL, NULL,
-                                                    NULL, NULL, NULL, false, NULL, NULL, false,
-                                                    NULL, 0,    0,    0,     NULL, 0,    0};
+            const dav_nextcloud_options_t defopt = {
+                NULL, NULL,  0,    NULL, NULL, NULL, NULL, NULL, NULL, NULL, false, NULL,
+                NULL, false, NULL, 0,    0,    0,    NULL, 0,    0,    NULL, NULL};
             dav_request_t rq;
             dav_request_init(&rq);
             rq.method = "GET";
@@ -2269,7 +2369,9 @@ int main(void) {
                                                    0,
                                                    NULL,
                                                    0,
-                                                   0};
+                                                   0,
+                                                   NULL,
+                                                   NULL};
             dav_request_t rq;
             dav_request_init(&rq);
             rq.method = "GET";
@@ -2284,9 +2386,9 @@ int main(void) {
             memset(bigmount, 'm', sizeof(bigmount) - 1);
             bigmount[0] = '/';
             bigmount[sizeof(bigmount) - 1] = '\0';
-            const dav_nextcloud_options_t bigopt = {bigmount, NULL, 0,    NULL,  NULL, NULL, NULL,
-                                                    NULL,     NULL, NULL, false, NULL, NULL, false,
-                                                    NULL,     0,    0,    0,     NULL, 0,    0};
+            const dav_nextcloud_options_t bigopt = {
+                bigmount, NULL,  0,    NULL, NULL, NULL, NULL, NULL, NULL, NULL, false, NULL,
+                NULL,     false, NULL, 0,    0,    0,    NULL, 0,    0,    NULL, NULL};
             snprintf(bigpath, sizeof(bigpath), "%s/principals/users/alice/x", bigmount);
             dav_request_t rq;
             dav_request_init(&rq);
@@ -2528,7 +2630,9 @@ int main(void) {
                                                0,
                                                NULL,
                                                0,
-                                               0};
+                                               0,
+                                               NULL,
+                                               NULL};
         CHECK(dav_nextcloud_sweep_uploads(g_store, &shopt) == 0);
         CHECK(access(sess, F_OK) == 0);
         /* age the nested chunk too: now the session is swept */
@@ -2799,7 +2903,9 @@ int main(void) {
                                               0,
                                               NULL,
                                               0,
-                                              0};
+                                              0,
+                                              NULL,
+                                              NULL};
         /* layout <root>/.alldav.d/uploads/{user}/{session} */
         char cmd[1024];
         snprintf(cmd, sizeof(cmd), "mkdir -p %s/.alldav.d/uploads/alice/goodsess", dir2);
@@ -3808,8 +3914,8 @@ int main(void) {
                 longmount[moff] = '\0';
             }
             const dav_nextcloud_options_t longopts = {
-                longmount, "alice", 0,     NULL, NULL, NULL, NULL, NULL, NULL, NULL, false,
-                NULL,      NULL,    false, NULL, 0,    0,    0,    NULL, 0,    0};
+                longmount, "alice", 0,    NULL, NULL, NULL, NULL, NULL, NULL, NULL, false, NULL,
+                NULL,      false,   NULL, 0,    0,    0,    NULL, 0,    0,    NULL, NULL};
             static char bigdest[3 * DAV_MAX_PATH];
             char seg[256];
             memset(seg, 'a', sizeof(seg) - 2);
@@ -3866,7 +3972,9 @@ int main(void) {
                                                        0,
                                                        NULL,
                                                        0,
-                                                       0};
+                                                       0,
+                                                       NULL,
+                                                       NULL};
         const char *cmnt = "/remote.php/dav/comments/files/42";
         const char *json_ct[] = {"Content-Type: application/json"};
         const char *post1 = "{\"actorType\":\"users\",\"verb\":\"comment\","
@@ -4709,7 +4817,9 @@ int main(void) {
                                                                0,
                                                                NULL,
                                                                0,
-                                                               0};
+                                                               0,
+                                                               NULL,
+                                                               NULL};
                 dav_request_t areq;
                 dav_request_init(&areq);
                 areq.method = "POST";
@@ -5015,7 +5125,9 @@ int main(void) {
                                                  0,
                                                  NULL,
                                                  0,
-                                                 0};
+                                                 0,
+                                                 NULL,
+                                                 NULL};
             CHECK(dav_nextcloud_is_discovery_request("/nextcloud/status.php", &sub));
             CHECK(!dav_nextcloud_is_discovery_request("/status.php", &sub));
             const dav_nextcloud_options_t exp = {"/remote.php/dav",
@@ -5038,7 +5150,9 @@ int main(void) {
                                                  0,
                                                  NULL,
                                                  0,
-                                                 0};
+                                                 0,
+                                                 NULL,
+                                                 NULL};
             CHECK(dav_nextcloud_is_discovery_request("/nc/status.php", &exp));
             CHECK(!dav_nextcloud_is_discovery_request("/status.php", &exp));
         }
@@ -5251,7 +5365,9 @@ int main(void) {
                                                         0,
                                                         NULL,
                                                         0,
-                                                        0};
+                                                        0,
+                                                        NULL,
+                                                        NULL};
                 dav_request_t q;
                 dav_request_init(&q);
                 q.method = "GET";
@@ -7026,7 +7142,9 @@ int main(void) {
                                                    0,
                                                    NULL,
                                                    0,
-                                                   0};
+                                                   0,
+                                                   NULL,
+                                                   NULL};
             dav_request_t q;
             dav_request_init(&q);
             q.method = "GET";
@@ -7042,9 +7160,9 @@ int main(void) {
         /* "/dav"-suffixed mount root derivation + trailing-slash
          * mount trimming */
         {
-            const dav_nextcloud_options_t davm = {"/dav", "alice", 0,    NULL,  NULL, NULL, NULL,
-                                                  NULL,   NULL,    NULL, false, NULL, NULL, false,
-                                                  NULL,   0,       0,    0,     NULL, 0,    0};
+            const dav_nextcloud_options_t davm = {
+                "/dav", "alice", 0,    NULL, NULL, NULL, NULL, NULL, NULL, NULL, false, NULL,
+                NULL,   false,   NULL, 0,    0,    0,    NULL, 0,    0,    NULL, NULL};
             CHECK(dav_nextcloud_is_discovery_request("/status.php", &davm));
             const dav_nextcloud_options_t slashm = {"/remote.php/dav/",
                                                     "alice",
@@ -7066,7 +7184,9 @@ int main(void) {
                                                     0,
                                                     NULL,
                                                     0,
-                                                    0};
+                                                    0,
+                                                    NULL,
+                                                    NULL};
             CHECK(dav_nextcloud_is_discovery_request("/status.php", &slashm));
         }
         /* productname from options (escaping) */
@@ -7091,7 +7211,9 @@ int main(void) {
                                                    0,
                                                    NULL,
                                                    0,
-                                                   0};
+                                                   0,
+                                                   NULL,
+                                                   NULL};
             dav_request_t q;
             dav_request_init(&q);
             q.method = "GET";
@@ -7136,7 +7258,9 @@ int main(void) {
                                                  0,
                                                  NULL,
                                                  0,
-                                                 0};
+                                                 0,
+                                                 NULL,
+                                                 NULL};
             dav_request_t q;
             dav_request_init(&q);
             q.method = "GET";
@@ -9640,7 +9764,9 @@ int main(void) {
                                               0,
                                               NULL,
                                               0,
-                                              0};
+                                              0,
+                                              NULL,
+                                              NULL};
         const char *M = "GET";
         dav_request_t q;
         dav_response_t pr;
@@ -10050,7 +10176,9 @@ int main(void) {
                                                   0,
                                                   NULL,
                                                   0,
-                                                  0};
+                                                  0,
+                                                  NULL,
+                                                  NULL};
             CHECK(!dav_nextcloud_is_public_request(u, &nopt));
         }
 
@@ -10682,7 +10810,9 @@ int main(void) {
                                                        0,
                                                        NULL,
                                                        0,
-                                                       0};
+                                                       0,
+                                                       NULL,
+                                                       NULL};
             dav_nc_public_link_t bob_l;
             CHECK(dav_nextcloud_public_add(pdir, "bob", "/pubfile.txt", "r", 0, NULL, NULL,
                                            &bob_l) == DAV_NC_PUB_OK);
@@ -12090,6 +12220,113 @@ int main(void) {
             CHECK(nents == 1);
             CHECK(ents[0].label && strcmp(ents[0].label, "nextcloud-login-flow") == 0);
             ad_app_password_entries_free(ents, nents);
+        }
+
+        /* grant failures are explained on the diag sink: an
+         * unreadable app-password store (the production incident:
+         * the store file flipped to root-owned 0600 by a
+         * root-run admin rewrite, every grant 500ed silently)
+         * must produce a named-step diagnostic, and must never
+         * carry the submitted password. A healthy grant stays
+         * silent. */
+        {
+            lf_opt.diag = nc_test_diag_sink;
+            lf_opt.diag_ud = NULL;
+            nc_test_diag_count = 0;
+            nc_test_diag_buf[0] = '\0';
+            /* fresh flow, healthy store -> grant 200, no diag */
+            char tok2[256];
+            tok2[0] = '\0';
+            dav_request_init(&q);
+            q.method = "POST";
+            q.path = strdup(init_path);
+            dav_response_init(&pr);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &lf_opt, &pr) == DAV_OK);
+            CHECK(pr.status == 200);
+            {
+                const char *lt = pr.body.data ? strstr(pr.body.data, "/flow/") : NULL;
+                CHECK(lt != NULL);
+                if (lt) {
+                    lt += strlen("/flow/");
+                    size_t ll = 0;
+                    while (lt[ll] && lt[ll] != '"' && ll < sizeof(tok2) - 1) {
+                        tok2[ll] = lt[ll];
+                        ll++;
+                    }
+                    tok2[ll] = '\0';
+                }
+                CHECK(tok2[0] != '\0');
+            }
+            dav_response_free(&pr);
+            dav_request_free(&q);
+            {
+                char u[700], body[256];
+                snprintf(u, sizeof(u), "/index.php/login/v2/flow/%s/grant", tok2);
+                snprintf(body, sizeof(body), "user=alice&password=hunter2");
+                dav_request_init(&q);
+                q.method = "POST";
+                q.path = strdup(u);
+                q.body = body;
+                q.body_len = strlen(body);
+                q.has_body = true;
+                dav_response_init(&pr);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &lf_opt, &pr) == DAV_OK);
+                CHECK(pr.status == 200);
+                dav_response_free(&pr);
+                dav_request_free(&q);
+            }
+            CHECK(nc_test_diag_count == 0);
+            /* store file unreadable -> grant 500 + named diagnostic */
+            char storef[640];
+            snprintf(storef, sizeof(storef), "%s/alice.app_password", apdir);
+            CHECK(chmod(storef, 0000) == 0);
+            tok2[0] = '\0';
+            dav_request_init(&q);
+            q.method = "POST";
+            q.path = strdup(init_path);
+            dav_response_init(&pr);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &lf_opt, &pr) == DAV_OK);
+            CHECK(pr.status == 200);
+            {
+                const char *lt = pr.body.data ? strstr(pr.body.data, "/flow/") : NULL;
+                CHECK(lt != NULL);
+                if (lt) {
+                    lt += strlen("/flow/");
+                    size_t ll = 0;
+                    while (lt[ll] && lt[ll] != '"' && ll < sizeof(tok2) - 1) {
+                        tok2[ll] = lt[ll];
+                        ll++;
+                    }
+                    tok2[ll] = '\0';
+                }
+                CHECK(tok2[0] != '\0');
+            }
+            dav_response_free(&pr);
+            dav_request_free(&q);
+            {
+                char u[700], body[256];
+                snprintf(u, sizeof(u), "/index.php/login/v2/flow/%s/grant", tok2);
+                snprintf(body, sizeof(body), "user=alice&password=hunter2");
+                dav_request_init(&q);
+                q.method = "POST";
+                q.path = strdup(u);
+                q.body = body;
+                q.body_len = strlen(body);
+                q.has_body = true;
+                dav_response_init(&pr);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &lf_opt, &pr) == DAV_OK);
+                CHECK(pr.status == 500);
+                dav_response_free(&pr);
+                dav_request_free(&q);
+            }
+            CHECK(nc_test_diag_count == 1);
+            CHECK(strstr(nc_test_diag_buf, "login-flow: grant failed: cannot mint app password") !=
+                  NULL);
+            CHECK(strstr(nc_test_diag_buf, "principal=alice") != NULL);
+            /* the submitted password never rides a diagnostic */
+            CHECK(strstr(nc_test_diag_buf, "hunter2") == NULL);
+            CHECK(chmod(storef, 0600) == 0);
+            lf_opt.diag = NULL;
         }
 
         /* second poll -> 404 (consumed exactly once) */

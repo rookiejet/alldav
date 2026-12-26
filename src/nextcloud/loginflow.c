@@ -235,6 +235,10 @@ static int nclf_parse(char *line, dav_nc_login_flow_t *out) {
 }
 
 static int nclf_save(const char *path, const dav_nc_login_flow_t *rec) {
+    /* preserve the previous owner's uid/gid across the rename
+     * (see save_entries in app_password.c) */
+    ad_file_owner_t keep;
+    ad_file_owner_capture(path, &keep);
     char tmp[1024];
     if (snprintf(tmp, sizeof(tmp), "%s.tmp%ld", path, (long)getpid()) >= (int)sizeof(tmp))
         return -1;
@@ -262,6 +266,7 @@ static int nclf_save(const char *path, const dav_nc_login_flow_t *rec) {
         return -1;
     }
     (void)chmod(path, 0600);
+    ad_file_owner_restore(path, &keep);
     return 0;
 }
 

@@ -900,6 +900,17 @@ static void note_request(const char *peer, const char *method, char *path, int s
  * credentials, tokens, or bodies. */
 static void davh2o_logf(davlog_level_t level, const char *fmt, ...)
     __attribute__((format(printf, 2, 3)));
+
+/* nextcloud-layer diagnostic sink (options.diag): failures that
+ * would otherwise be a bare 5xx in the access log (login-flow
+ * grant store errors). Messages arrive pre-formatted and
+ * credential-free from the library. */
+static void davh2o_nc_diag(void *ud, const char *msg) {
+    (void)ud;
+    if (msg && msg[0])
+        davh2o_logf(DAVLOG_WARN, "nextcloud: %s", msg);
+}
+
 static void davh2o_logf(davlog_level_t level, const char *fmt, ...) {
     if (!g_h2o || g_h2o->log_level < level)
         return;
@@ -4624,6 +4635,10 @@ int davh2o_serve(const davh2o_options_t *options) {
             ctx.nc_options.store_for_owner_ud = &ctx;
         }
     }
+    /* nextcloud-layer diagnostics (login-flow grant failures and
+     * kin) ride the leveled log at warn severity */
+    if (!ctx.nc_options.diag)
+        ctx.nc_options.diag = davh2o_nc_diag;
 #ifdef ALLDAV_HAVE_LIBCRYPTO
     /* the login-flow grant verifies browser credentials through
      * this adapter's own composition (LDAP/app_password/stub) */
