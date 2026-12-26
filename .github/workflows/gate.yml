@@ -127,3 +127,12 @@ jobs:
             # stage that runs git ls-files dies on that first.
             git config --global --add safe.directory "$PWD" || true
             scripts/gate.sh --keep-going --skip coverage,litmus,tester,interop,nc-matrix,property,fuzz-short
+            rc=$?
+            # vmactions copies the whole tree back to the runner
+            # afterward; the gate's build trees (gcc/clang/asan/
+            # tsan plus deps) exceed the runner's free disk and
+            # the rsync dies with ENOSPC, failing a green gate.
+            # Drop them inside the VM; the logs under .gate-work
+            # are small and ride back with the copy.
+            rm -rf build-gcc build-clang build-asan build-tsan build-fuzz build
+            exit $rc
