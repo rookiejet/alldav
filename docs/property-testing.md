@@ -167,6 +167,21 @@ Phased, cheapest value first:
    source mid-operation (`dav.c` refuses ancestor destinations
    with 403 up front). The C-level round-trip properties
    remain open. Re-evaluate Hegel then as planned.
+   Per-user variant done 2026-12-25 (same stage, same file):
+   `PerUserMachine` runs two principals (alice, bob) over
+   `per_user_files` delegates with an independent model tree
+   each. Drawn plain-path PUT/GET/MKCOL/DELETE/MOVE/COPY are
+   model-predicted per principal (delegate isolation: the same
+   path string is unrelated state per tree); cross-user
+   `files/{other}/...` PUT/GET/DELETE/PROPFIND must be refused
+   and must never leak or mutate the victim's bytes; a SEARCH
+   scoping rule asserts each caller's rows stay inside their
+   own tree. Locks are excluded (the lock table is
+   store-global; cross-principal lock semantics are a separate
+   oracle question). Fixture support: `Server(users=...,
+   per_user=True)` in `server_fixture.py` (env stub on
+   standalone, minted app passwords on h2o), opt-out via
+   `PROP_PER_USER=0`.
 
 What not to do: adopt Hegel (or anything) as gate infrastructure
 before step 2 prices the simpler option. The framing incident

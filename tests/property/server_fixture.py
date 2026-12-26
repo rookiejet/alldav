@@ -35,7 +35,7 @@ def free_port():
 
 class Server:
     def __init__(self, name="standalone", bindir=None, workdir=None,
-                 path="/prop.bin"):
+                 path="/prop.bin", users=(), per_user=False):
         self.name = name
         self._starts = 0
         self.bindir = bindir or ("build-clang" if os.path.exists(
@@ -50,6 +50,61 @@ class Server:
         self.proc = None
         self._conn = None
         self.ok = False
+        # Per-user mode (state-model variant): two principals over
+        # files_root delegates. Standalone takes the env stub
+        # (shared basic password per user); the h2o daemon takes
+        # minted app passwords. creds maps user -> Authorization
+        # header value ("Basic …").
+        self.users = list(users)
+        self.per_user = per_user
+        self.creds = {}
+        self.files_root = os.path.join(self.workdir, f"files-{name}")
+        self._env = {}
+        if per_user:
+            os.makedirs(self.files_root, exist_ok=True)
+            for u in self.users:
+                os.makedirs(os.path.join(self.files_root, u), exist_ok=True)
+            if name == "standalone":
+                import base64
+                self._env = {
+                    "ALLDAV_NEXTCLOUD": "1",
+                    "ALLDAV_UIDS": ",".join(self.users),
+                    "ALLDAV_BASIC_PASS": "pw-shared",
+                    "ALLDAV_PER_USER_FILES": "1",
+                    "ALLDAV_FILES_ROOT": self.files_root,
+                    "ALLDAV_NC_USER": self.users[0] if self.users else "alice",
+                }
+                for u in self.users:
+                    tok = base64.b64encode(f"{u}:pw-shared".encode()).decode()
+                    self.creds[u] = f"Basic {tok}"
+            else:
+                self._mint_app_passwords()
+
+    def _mint_app_passwords(self):
+        # h2o per-user mode: the daemon has no basic-auth backend,
+        # so mint one app password per user with alldav-admin.
+        import base64
+        ap_dir = os.path.join(self.workdir, f"apppw-{self.name}")
+        os.makedirs(ap_dir, exist_ok=True)
+        self._ap_dir = ap_dir
+        admin = os.path.join(ROOT, self.bindir, "alldav-admin")
+        for u in self.users:
+            out = subprocess.run(
+                [admin, "--store-dir", ap_dir, "app-password", "add", u,
+                 "prop-peruser"], capture_output=True, text=True)
+            pw = None
+            for line in out.stdout.splitlines():
+                if line.startswith("app-password: "):
+                    pw = line.split(": ", 1)[1].strip()
+            if pw is None:
+                raise RuntimeError(
+                    f"minting app password for {u} failed: "
+                    f"rc={out.returncode} out={out.stdout!r} err={out.stderr!r}")
+            tok = base64.b64encode(f"{u}:{pw}".encode()).decode()
+            self.creds[u] = f"Basic {tok}"
+
+    def auth_header(self, user):
+        return {"Authorization": self.creds[user]}
 
     def _ready_token(self):
         # Per-process nonce written through the server: a reused
@@ -60,23 +115,39 @@ class Server:
 
     def __enter__(self):
         self._starts += 1
+        env = dict(os.environ, **self._env) if self._env else None
         if self.name == "standalone":
             argv = [os.path.join(ROOT, self.bindir, "alldavd-standalone"),
                     self.store, str(self.port)]
         else:
             cfg = os.path.join(self.workdir, f"h2o-{self.name}.ini")
+            if self.per_user:
+                storage = (f"root = {self.store}\n"
+                           f"files_root = {self.files_root}\n"
+                           "per_user_files = yes\n")
+                nc = ("[nextcloud]\nenabled = yes\n"
+                      f"user = {self.users[0]}\n"
+                      f"public_links_dir = {self.workdir}/links-{self.name}\n")
+                ap = ("[auth_app_password]\nenabled = yes\n"
+                      f"store_dir = {self._ap_dir}\n")
+            else:
+                storage = f"root = {self.store}\nper_user_files = no\n"
+                nc = ap = ""
+            os.makedirs(os.path.join(self.workdir, f"links-{self.name}"),
+                        exist_ok=True)
             with open(cfg, "w") as f:
                 f.write("[server]\n"
                         f"host = 127.0.0.1\nport = {self.port}\n"
                         "workers = 2\njob_workers = 2\n"
-                        f"[storage]\nroot = {self.store}\nper_user_files = no\n"
+                        f"[storage]\n{storage}"
                         "[dav]\nmount = /\n"
+                        f"{nc}{ap}"
                         "[limits]\nmax_body_bytes = 67108864\n"
                         "shutdown_timeout = 1\n"
                         "[log]\nlevel = error\n")
             argv = [os.path.join(ROOT, self.bindir, "alldavd"), cfg]
         self.proc = subprocess.Popen(argv, stdout=subprocess.DEVNULL,
-                                     stderr=subprocess.DEVNULL)
+                                     stderr=subprocess.DEVNULL, env=env)
         # ~60 s budget with identity-verified readiness: under
         # load (the state-model harness resets per generated
         # case, shrinking replays each case several times) a
@@ -90,6 +161,9 @@ class Server:
         # small backoff so a resetting backlog drains.
         token = self._ready_token()
         probe = f"/ready-{token}"
+        # Per-user mode: probe authenticated as the first user
+        # (the delegate needs an identity; an anon PUT is 401).
+        probe_headers = self.auth_header(self.users[0]) if self.per_user else None
         deadline = time.time() + 60
         delay = 0.05
         while time.time() < deadline:
@@ -98,12 +172,15 @@ class Server:
             self.close_conn()
             try:
                 st, _ = self.request("PUT", probe, token.encode(),
+                                     headers=probe_headers,
                                      idempotent_put=True)
                 if st in (201, 204):
-                    st2, got = self.request("GET", probe)
+                    st2, got = self.request("GET", probe,
+                                            headers=probe_headers)
                     if st2 == 200 and got == token.encode() \
                             and self.proc.poll() is None:
-                        self.request("DELETE", probe)
+                        self.request("DELETE", probe,
+                                     headers=probe_headers)
                         self.ok = True
                         break
             except Exception:
@@ -136,6 +213,13 @@ class Server:
         self._stop_proc()
         shutil.rmtree(self.store, ignore_errors=True)
         os.makedirs(self.store, exist_ok=True)
+        if self.per_user:
+            # Delegates live under files_root, not the root store;
+            # a wipe must clear both or the next case inherits
+            # the previous one's tree.
+            shutil.rmtree(self.files_root, ignore_errors=True)
+            for u in self.users:
+                os.makedirs(os.path.join(self.files_root, u), exist_ok=True)
         # Fresh port per restart: reusing a just-closed port can
         # land the new listener behind the predecessor's dying
         # backlog, whose queued connections answer resets for
@@ -221,15 +305,30 @@ class Server:
                 return (-1, b"", {}) if want_headers else (-1, b"")
             finally:
                 c.close()
+        # RemoteDisconnected/BadStatusLine are raised by
+        # getresponse() before any status line arrives: the
+        # pooled socket died idle (standalone child timeout) or
+        # the accept backlog reset the connect. In the dominant
+        # stale-socket case the request never reached the
+        # server, so one retry is safe for every method; if it
+        # DID land, the retry's status diverges and the caller's
+        # model assert fires loudly (never silently). Other
+        # resets (mid-response) keep the conservative rule:
+        # retry only GET/HEAD/PROPFIND and idempotent_put.
         attempts = 3 if (method in ("GET", "HEAD", "PROPFIND")
                          or idempotent_put) else 1
         for attempt in range(attempts):
             try:
                 return self._once(method, path, body, headers, framing,
                                     want_headers)
+            except (http.client.RemoteDisconnected,
+                    http.client.BadStatusLine):
+                self.close_conn()
+                if attempt + 1 < 2:
+                    continue
+                return -1, b""
             except (ConnectionResetError, BrokenPipeError,
-                    http.client.RemoteDisconnected,
-                    http.client.BadStatusLine, ConnectionRefusedError):
+                    ConnectionRefusedError):
                 self.close_conn()
                 if attempt + 1 >= attempts:
                     return -1, b""

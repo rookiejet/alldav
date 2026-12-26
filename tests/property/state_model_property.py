@@ -1498,11 +1498,293 @@ def main():
             print(f"  [FAIL] {name} state-model property: {e}",
                   file=sys.stderr)
             rc = 1
+    if os.environ.get("PROP_PER_USER", "1") == "1":
+        for name in ADAPTERS:
+            try:
+                rc |= check_adapter_per_user(name)
+            except Exception as e:
+                traceback.print_exc()
+                print(f"  [FAIL] {name} per-user state-model property: {e}",
+                      file=sys.stderr)
+                rc = 1
     if rc:
         print("STATE-MODEL PROPERTY FAILED")
         return 1
     print("STATE-MODEL PROPERTY OK: drawn operation sequences "
           "match the model filesystem on both adapters")
+    return 0
+
+
+# ---------------- per-user variant (phase 3b) -----------------
+#
+# Two principals (alice, bob) over per_user_files delegates.
+# Each principal has an independent Model; drawn operations are
+# plain-path ops in the caller's own delegate (isolation: the
+# same path string in both trees is unrelated state) plus
+# cross-user Nextcloud files/{other}/... attempts, which must be
+# refused and must never mutate the victim's tree. A SEARCH
+# scoping rule asserts each caller's results stay inside their
+# own tree. Locks are excluded in this variant (the lock table
+# is store-global, so cross-principal lock semantics are a
+# separate oracle question; DavMachine covers single-principal
+# lock behavior).
+
+PU_USERS = ("alice", "bob")
+PU_NC = "/remote.php/dav"
+
+
+def _pu_other(user):
+    return PU_USERS[1] if user == PU_USERS[0] else PU_USERS[0]
+
+
+class PerUserMachine(RuleBasedStateMachine):
+    def __init__(self):
+        super().__init__()
+        self.models = {u: Model() for u in PU_USERS}
+        self.srv = _CURRENT[0]
+        assert self.srv is not None and self.srv.ok, \
+            "per-user state-model server did not start"
+        self.srv.wipe_store()
+
+    def teardown(self):
+        pass
+
+    def req(self, user, method, path, body=None, headers=None):
+        h = dict(headers or {})
+        h.update(self.srv.auth_header(user))
+        return self.srv.request(method, path, body, h,
+                                idempotent_put=True)
+
+    def nc_path(self, user, plain):
+        return f"{PU_NC}/files/{user}{plain if plain != '/' else '/'}"
+
+    # -- plain-path rules (own delegate; model-predicted) --
+    # Discipline mirrors DavMachine (lock-free subset): Model
+    # methods predict the status int, apply_* mutate only on a
+    # predicted-success status the server confirmed.
+    @rule(user=st.sampled_from(PU_USERS), path=path_strategy(),
+          data=body_strategy())
+    def pu_put(self, user, path, data):
+        m = self.models[user]
+        want = m.put(path, data)
+        st_, _ = self.req(user, "PUT", path, data)
+        assert st_ == want, f"{user} PUT {path} -> {st_} != model {want}"
+        if st_ in (201, 204):
+            m.apply_put(path, data)
+
+    @rule(user=st.sampled_from(PU_USERS), path=path_strategy())
+    def pu_get(self, user, path):
+        m = self.models[user]
+        k = m.kind(path)
+        st_, got = self.req(user, "GET", path)
+        if k == "file":
+            assert st_ == 200 and got == m.files[path], \
+                f"{user} GET {path} -> {st_}"
+        elif k == "dir":
+            assert st_ == 403, f"{user} GET dir {path} -> {st_}"
+        else:
+            assert st_ == 404, f"{user} GET missing {path} -> {st_}"
+
+    @rule(user=st.sampled_from(PU_USERS), path=path_strategy())
+    def pu_mkcol(self, user, path):
+        m = self.models[user]
+        want = m.mkcol(path)
+        st_, _ = self.req(user, "MKCOL", path)
+        assert st_ == want, f"{user} MKCOL {path} -> {st_} != model {want}"
+        if st_ == 201:
+            m.apply_mkcol(path)
+
+    @rule(user=st.sampled_from(PU_USERS), path=path_strategy())
+    def pu_delete(self, user, path):
+        m = self.models[user]
+        want = m.delete(path)
+        st_, _ = self.req(user, "DELETE", path)
+        assert st_ == want, f"{user} DELETE {path} -> {st_} != model {want}"
+        if st_ == 204:
+            m.apply_delete(path)
+
+    @rule(user=st.sampled_from(PU_USERS), src=path_strategy(),
+          dst=path_strategy(), overwrite=st.sampled_from([None, "T", "F"]))
+    def pu_move(self, user, src, dst, overwrite):
+        m = self.models[user]
+        want = m.copy_move(src, dst, overwrite or "T")
+        hdrs = {"Destination": dst}
+        if overwrite:
+            hdrs["Overwrite"] = overwrite
+        st_, _ = self.req(user, "MOVE", src, None, hdrs)
+        if overwrite == "F" and m.kind(dst) is not None \
+                and want in (201, 204):
+            want = 412
+        assert st_ == want, (
+            f"{user} MOVE {src} -> {dst} ow={overwrite}: "
+            f"{st_} != model {want}")
+        if st_ in (201, 204):
+            m.apply_move(src, dst)
+
+    @rule(user=st.sampled_from(PU_USERS), src=path_strategy(),
+          dst=path_strategy(), overwrite=st.sampled_from([None, "T", "F"]))
+    def pu_copy(self, user, src, dst, overwrite):
+        m = self.models[user]
+        want = m.copy_move(src, dst, overwrite or "T")
+        hdrs = {"Destination": dst}
+        if overwrite:
+            hdrs["Overwrite"] = overwrite
+        st_, _ = self.req(user, "COPY", src, None, hdrs)
+        if overwrite == "F" and m.kind(dst) is not None \
+                and want in (201, 204):
+            want = 412
+        assert st_ == want, (
+            f"{user} COPY {src} -> {dst} ow={overwrite}: "
+            f"{st_} != model {want}")
+        if st_ in (201, 204):
+            m.apply_copy(src, dst)
+
+    # -- cross-user NC binding (strict) --
+    @rule(user=st.sampled_from(PU_USERS), path=path_strategy(),
+          data=body_strategy())
+    def pu_cross_put(self, user, path, data):
+        other = _pu_other(user)
+        st_, _ = self.req(user, "PUT", self.nc_path(other, path), data)
+        assert st_ in (400, 403, 404, 409), \
+            f"{user} cross PUT files/{other}{path} -> {st_} want refused"
+        # Victim-tree immutability is asserted exhaustively by
+        # the per-principal tree invariant after every step.
+
+    @rule(user=st.sampled_from(PU_USERS), path=path_strategy())
+    def pu_cross_get(self, user, path):
+        other = _pu_other(user)
+        st_, body = self.req(user, "GET", self.nc_path(other, path))
+        assert st_ in (400, 403, 404), \
+            f"{user} cross GET files/{other}{path} -> {st_} want refused"
+        # Byte-leak check only bites for non-empty victim files:
+        # an empty victim file's bytes (b"") equal any empty
+        # refusal body, so the status assert above is the check.
+        want_bytes = self.models[other].files.get(path)
+        if want_bytes:
+            assert body != want_bytes, \
+                f"{user} cross GET leaked {other}'s bytes at {path}"
+
+    @rule(user=st.sampled_from(PU_USERS), path=path_strategy())
+    def pu_cross_delete(self, user, path):
+        other = _pu_other(user)
+        st_, _ = self.req(user, "DELETE", self.nc_path(other, path))
+        assert st_ in (400, 403, 404, 409), \
+            f"{user} cross DELETE files/{other}{path} -> {st_} want refused"
+
+    @rule(user=st.sampled_from(PU_USERS), path=path_strategy())
+    def pu_cross_propfind(self, user, path):
+        other = _pu_other(user)
+        st_, _ = self.req(user, "PROPFIND", self.nc_path(other, path),
+                          b"", {"Depth": "1"})
+        assert st_ in (400, 403, 404, 409), \
+            f"{user} cross PROPFIND files/{other}{path} -> {st_} want refused"
+
+    # -- SEARCH scoping --
+    @rule(user=st.sampled_from(PU_USERS))
+    def pu_search_scope(self, user):
+        other = _pu_other(user)
+        scope = f"{PU_NC}/files/{user}"
+        q = (f'<?xml version="1.0"?>'
+             f'<D:searchrequest xmlns:D="DAV:" xmlns:nc="http://nextcloud.org/ns">'
+             f'<D:basicsearch>'
+             f'<D:select><D:prop><D:displayname/></D:prop></D:select>'
+             f'<D:from><D:scope><D:href>{scope}</D:href>'
+             f'<D:depth>infinity</D:depth></D:scope></D:from>'
+             f'</D:basicsearch></D:searchrequest>').encode()
+        st_, body = self.req(user, "SEARCH", PU_NC, q,
+                             {"Content-Type": "application/xml"})
+        assert st_ == 207, f"{user} SEARCH own scope -> {st_}"
+        hrefs = [h.decode() for h in
+                 re.findall(rb"<D:href>([^<]+)</D:href>", body)
+                 if h.startswith(b"/")]
+        for h in hrefs:
+            assert h.startswith(scope + "/") or h == scope + "/", \
+                f"{user} SEARCH leaked foreign href {h}"
+        # Own files (when the model has any) must be findable.
+        mine = {self.nc_path(user, p) for p in self.models[user].files}
+        got = set(hrefs)
+        missing = mine - got
+        assert not missing, f"{user} SEARCH missed own {sorted(missing)[:3]}"
+
+    @invariant()
+    def pu_tree_matches(self):
+        for user in PU_USERS:
+            self._check_tree(user)
+
+    def _check_tree(self, user):
+        m = self.models[user]
+        # Own delegate via plain paths.
+        for p in sorted(set(m.files)):
+            st_, got = self.req(user, "GET", p)
+            assert st_ == 200 and got == m.files[p], \
+                f"{user} final GET {p} -> {st_} len={len(got)}"
+            # Same bytes via own NC path.
+            st_, got = self.req(user, "GET", self.nc_path(user, p))
+            assert st_ == 200 and got == m.files[p], \
+                f"{user} final NC GET {p} -> {st_}"
+        # Other principal sees none of this tree at plain paths.
+        # The plain-path answer is governed by the CALLER's model:
+        # when the caller has its own entry at the same path, that
+        # entry (file bytes, or 403 for a dir) is the correct
+        # answer; only a caller-missing path must 404.
+        other = _pu_other(user)
+        om = self.models[other]
+        for p in sorted(set(m.files)):
+            k = om.kind(p)
+            st_, body = self.req(other, "GET", p)
+            if k == "file":
+                assert st_ == 200 and body == om.files[p], \
+                    f"{other} plain {p} -> {st_} (own file shadowed?)"
+            elif k == "dir":
+                assert st_ == 403, \
+                    f"{other} GET own dir {p} -> {st_} want 403"
+            else:
+                assert st_ == 404, \
+                    f"{other} sees {user}'s {p} at plain path -> {st_}"
+
+
+def check_adapter_per_user(name):
+    phase_names = [p.strip() for p in
+                   os.environ.get("PROP_PHASES", "generate").split(",")
+                   if p.strip()]
+    phase_map = {"generate": Phase.generate, "shrink": Phase.shrink,
+                 "explicit": Phase.explicit}
+    try:
+        phases = [phase_map[p] for p in phase_names]
+    except KeyError as e:
+        print(f"unknown PROP_PHASES entry {e}", file=sys.stderr)
+        return 1
+    # Fewer sequences by default than the shared-root machine:
+    # every case is a full server restart (wipe_store), and the
+    # stage now runs four lifecycles back to back. The load
+    # correlates with pooled-connection deaths under Hypothesis
+    # generation (the fixture's documented stale-connection
+    # class); 12 sequences keeps the isolation coverage with
+    # half the churn. PROP_PER_USER_EXAMPLES overrides.
+    pu_examples = int(os.environ.get(
+        "PROP_PER_USER_EXAMPLES", str(min(MAX_EXAMPLES, 12))))
+    print(f"adapter(per-user): {name} (seed={SEED} "
+          f"sequences={pu_examples} steps<={MAX_STEPS} "
+          f"phases={','.join(phase_names)})")
+    machine_settings = settings(
+        max_examples=pu_examples, stateful_step_count=MAX_STEPS,
+        database=None, deadline=None, derandomize=False, phases=phases)
+    with Server(name, users=PU_USERS, per_user=True) as srv:
+        if not srv.ok:
+            srv.wipe_store()
+        if not srv.ok:
+            print(f"  [FAIL] {name} per-user starts", file=sys.stderr)
+            return 1
+        _CURRENT[0] = srv
+        try:
+            seed(SEED + 7)(lambda: run_state_machine_as_test(
+                PerUserMachine, settings=machine_settings))()
+        except Exception:
+            srv.keep = True
+            raise
+        finally:
+            _CURRENT[0] = None
+    print(f"  [ok] {name} per-user state-model property")
     return 0
 
 
