@@ -203,14 +203,13 @@ static bool ex_valid_datetime(const char *s) {
         return false;
     for (size_t i = 0; i < 19; i++) {
         char ch = s[i];
-        if (i == 4 || i == 7) {
-            if (ch != ':')
-                return false;
-        } else if (i == 10) {
-            if (ch != ' ')
-                return false;
-        } else if (i == 13 || i == 16) {
-            if (ch != ':')
+        char want = '\0';
+        if (i == 4 || i == 7 || i == 13 || i == 16)
+            want = ':';
+        else if (i == 10)
+            want = ' ';
+        if (want) {
+            if (ch != want)
                 return false;
         } else if (ch < '0' || ch > '9') {
             return false;
