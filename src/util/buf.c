@@ -140,5 +140,10 @@ void ad_file_owner_capture(const char *path, ad_file_owner_t *out) {
 void ad_file_owner_restore(const char *path, const ad_file_owner_t *keep) {
     if (!path || !keep || !keep->have)
         return;
-    (void)chown(path, (uid_t)keep->uid, (gid_t)keep->gid);
+    /* best-effort: glibc marks chown warn_unused_result, and a
+     * failed restore (unprivileged writer, foreign gid) must
+     * never fail the save that precedes it */
+    if (chown(path, (uid_t)keep->uid, (gid_t)keep->gid) != 0) {
+        /* writer already owns the file or may not chown: fine */
+    }
 }
