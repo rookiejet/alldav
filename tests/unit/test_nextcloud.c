@@ -12276,56 +12276,61 @@ int main(void) {
                 dav_request_free(&q);
             }
             CHECK(nc_test_diag_count == 0);
-            /* store file unreadable -> grant 500 + named diagnostic */
+            /* store file unreadable -> grant 500 + named diagnostic.
+             * Skipped under root (the FreeBSD CI VM runs as root,
+             * where mode bits do not deny access); the unprivileged
+             * runners cover the arm. */
             char storef[640];
             snprintf(storef, sizeof(storef), "%s/alice.app_password", apdir);
-            CHECK(chmod(storef, 0000) == 0);
-            tok2[0] = '\0';
-            dav_request_init(&q);
-            q.method = "POST";
-            q.path = strdup(init_path);
-            dav_response_init(&pr);
-            CHECK(dav_nextcloud_dispatch(g_store, &q, &lf_opt, &pr) == DAV_OK);
-            CHECK(pr.status == 200);
-            {
-                const char *lt = pr.body.data ? strstr(pr.body.data, "/flow/") : NULL;
-                CHECK(lt != NULL);
-                if (lt) {
-                    lt += strlen("/flow/");
-                    size_t ll = 0;
-                    while (lt[ll] && lt[ll] != '"' && ll < sizeof(tok2) - 1) {
-                        tok2[ll] = lt[ll];
-                        ll++;
-                    }
-                    tok2[ll] = '\0';
-                }
-                CHECK(tok2[0] != '\0');
-            }
-            dav_response_free(&pr);
-            dav_request_free(&q);
-            {
-                char u[700], body[256];
-                snprintf(u, sizeof(u), "/index.php/login/v2/flow/%s/grant", tok2);
-                snprintf(body, sizeof(body), "user=alice&password=hunter2");
+            if (geteuid() != 0) {
+                CHECK(chmod(storef, 0000) == 0);
+                tok2[0] = '\0';
                 dav_request_init(&q);
                 q.method = "POST";
-                q.path = strdup(u);
-                q.body = body;
-                q.body_len = strlen(body);
-                q.has_body = true;
+                q.path = strdup(init_path);
                 dav_response_init(&pr);
                 CHECK(dav_nextcloud_dispatch(g_store, &q, &lf_opt, &pr) == DAV_OK);
-                CHECK(pr.status == 500);
+                CHECK(pr.status == 200);
+                {
+                    const char *lt = pr.body.data ? strstr(pr.body.data, "/flow/") : NULL;
+                    CHECK(lt != NULL);
+                    if (lt) {
+                        lt += strlen("/flow/");
+                        size_t ll = 0;
+                        while (lt[ll] && lt[ll] != '"' && ll < sizeof(tok2) - 1) {
+                            tok2[ll] = lt[ll];
+                            ll++;
+                        }
+                        tok2[ll] = '\0';
+                    }
+                    CHECK(tok2[0] != '\0');
+                }
                 dav_response_free(&pr);
                 dav_request_free(&q);
+                {
+                    char u[700], body[256];
+                    snprintf(u, sizeof(u), "/index.php/login/v2/flow/%s/grant", tok2);
+                    snprintf(body, sizeof(body), "user=alice&password=hunter2");
+                    dav_request_init(&q);
+                    q.method = "POST";
+                    q.path = strdup(u);
+                    q.body = body;
+                    q.body_len = strlen(body);
+                    q.has_body = true;
+                    dav_response_init(&pr);
+                    CHECK(dav_nextcloud_dispatch(g_store, &q, &lf_opt, &pr) == DAV_OK);
+                    CHECK(pr.status == 500);
+                    dav_response_free(&pr);
+                    dav_request_free(&q);
+                }
+                CHECK(nc_test_diag_count == 1);
+                CHECK(strstr(nc_test_diag_buf,
+                             "login-flow: grant failed: cannot mint app password") != NULL);
+                CHECK(strstr(nc_test_diag_buf, "principal=alice") != NULL);
+                /* the submitted password never rides a diagnostic */
+                CHECK(strstr(nc_test_diag_buf, "hunter2") == NULL);
+                CHECK(chmod(storef, 0600) == 0);
             }
-            CHECK(nc_test_diag_count == 1);
-            CHECK(strstr(nc_test_diag_buf, "login-flow: grant failed: cannot mint app password") !=
-                  NULL);
-            CHECK(strstr(nc_test_diag_buf, "principal=alice") != NULL);
-            /* the submitted password never rides a diagnostic */
-            CHECK(strstr(nc_test_diag_buf, "hunter2") == NULL);
-            CHECK(chmod(storef, 0600) == 0);
             lf_opt.diag = NULL;
         }
 
