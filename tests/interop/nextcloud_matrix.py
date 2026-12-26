@@ -543,6 +543,11 @@ def run_adapter(label, binary, port, workdir):
               f"{p} caps version string (got {data.get('version')!r})")
         check(data.get("capabilities", {}).get("core", {}).get("status", {}).get("installed") is True,
               f"{p} caps core.status installed:true")
+        # files.comments backs the iOS Details sheet gates (with
+        # files_sharing.api_enabled when configured, asserted in
+        # the public-links section)
+        check(data.get("capabilities", {}).get("files", {}).get("comments") is True,
+              f"{p} caps files.comments true (got {data.get('capabilities', {}).get('files')!r})")
 
         # cloud/user: the identity document the real desktop
         # client fetches after login (JSON with Accept, XML else)
@@ -925,6 +930,10 @@ def run_adapter(label, binary, port, workdir):
             headers={"OCS-APIRequest": "true", "Accept": "application/json"})
         check(st == 200 and b'"files_sharing"' in body and b'"public"' in body,
               f"{p} caps files_sharing.public advertised (got {st})")
+        # api_enabled is the iOS Details-sheet gate (NK
+        # fileSharingApiEnabled); it rides the same configured gate
+        check(st == 200 and b'"api_enabled":true' in body,
+              f"{p} caps files_sharing.api_enabled true (got {st})")
 
         # 11b. password-protected link (Basic anonymous:<pw>)
         p = f"{label}: nc-publinks-pw"

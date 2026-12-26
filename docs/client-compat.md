@@ -337,6 +337,19 @@ Sec. 11a; dispositions per the definitions above):
 
 Supported (emitted with covered endpoint behavior):
 
+- `files.comments`: true since 2026-12-26, backed by the Tier 2
+  comments endpoints. Advertising it (with
+  `files_sharing.api_enabled` below) is load-bearing beyond the
+  comments surface: the iOS app's Details (info) sheet refuses
+  to present at all unless at least one of its three capability
+  gates passes, and with neither key advertised every Details
+  tap fell through silently (diagnosed from the iOS app +
+  NextcloudKit sources, Sec. 11f).
+- `files_sharing.api_enabled`: true when a public-links dir is
+  configured (the same gate as the `files_sharing.public`
+  block), backed by the OCS shares routes (public-link CRUD).
+  Group/user sharing keys (`group_sharing`, `resharing`,
+  `default_permissions`, `sharee`, `user`) stay absent.
 - `dav.chunking`, `dav.bulkupload`, `dav.public_shares_chunking`:
   chunked and bulk upload surfaces live on both adapters.
 - `dav.search_supports_upload_time`: true, backed by
@@ -364,7 +377,8 @@ named client flow:
   reference-*, user locale, token creation), `dav.*` absence
   handling, `dav.search_supports_last_activity`, `files.*`
   (chunk limits, directEditing, forbidden names, version
-  flags), `files_sharing.*` sub-keys (sharee/user policies).
+  flags), `files_sharing.*` sub-keys beyond `api_enabled`
+  (sharee/user policies, group sharing, resharing defaults).
   Absence reads as defaults/feature-off by documented client
   behavior; per-key client-branch evidence is pending capture.
 - Unified-search providers `systemtags`, `circles`, `comments`,
@@ -699,3 +713,46 @@ unclassified diffs to 0 with the EXIF diffs closed; remaining
 classified items are documented in its EXPECTED list (fuzz-seed
 `gps.jpg` is rejected by PHP's exif reader but accepted by
 alldav's parser; standalone-adapter auth artifacts).
+
+## 11f. iOS Details sheet fall-through (2026-12-26)
+
+Report: tapping Details in the Nextcloud iOS app did nothing
+(no sheet, no error). Diagnosed from the iOS app and
+NextcloudKit sources (no device capture; Sec. 5 status
+unchanged):
+
+- The file-list context menu always offers Details; the tap
+  calls `NCCreate.createShare(page: .activity)`, which first
+  re-reads the file (`readFileOrFolder` Depth:0 PROPFIND with
+  the NKProperties prop list; alldav answers 207 well-formed,
+  same shape class as stock) and then composes the sheet tabs
+  from capabilities.
+- Tab composition (`NCInfoPagingTab` = activity/sharing/
+  details): activity drops when `capabilities.activity`
+  (the apiv2 list) is empty; sharing drops when
+  `!fileSharingApiEnabled` (`files_sharing.api_enabled`);
+  details drops when governance is absent (absent on stock
+  33 too). If the page list ends up empty, `createShare`
+  returns before presenting: the tap falls through. A second
+  guard in the sheet's `viewWillAppear` dismisses instantly
+  unless sharing-API, comments, or activity is advertised.
+- Alldav advertised none of the three (no activity block by
+  design, `files_sharing` block without `api_enabled`,
+  `files` block without `comments`), so the sheet could
+  never present, while stock 33 keeps the activity tab.
+
+Fix (capabilities only, both backed by implemented handlers):
+advertise `files.comments: true` (Tier 2 comments endpoints)
+and `files_sharing.api_enabled: true` under the existing
+public-links-dir gate (OCS shares routes). The sheet then
+presents with the sharing tab (activity and governance tabs
+absent, as the app composes for any server without them).
+Stock caps verified live against the pinned oracle:
+`files.comments=true`, `files_sharing.api_enabled=true`,
+`activity.apiv2` present, `governance` absent. Pinned in
+unit caps assertions and the nc-matrix capabilities checks.
+Residual: the activity tab and its API remain unimplemented
+(`absent-fallback-unknown` for the block, Sec. 7); whether the
+sharing tab's every sub-flow matches stock is covered only
+to the extent the matrix public-links section exercises it,
+not by a device capture.

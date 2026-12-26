@@ -4663,10 +4663,17 @@ static void nc_discovery_caps_body(ad_buf_t *b, const dav_nextcloud_options_t *o
     (void)ad_buf_append_str(b, "}"); /* core */
     nc_json_obj_open(b, "files", false);
     nc_json_field(b, "versioning", "true", true);
+    /* comments API is implemented (Tier 2 comments store), and
+     * the iOS Details sheet gates its presentation on it (and on
+     * files_sharing.api_enabled below): with neither advertised
+     * the Details tap silently falls through. Both claims are
+     * backed by the handlers below. */
+    nc_json_field(b, "comments", "true", false);
     (void)ad_buf_append_str(b, "}");
     if (nc_public_dir(opt)) {
         nc_json_obj_open(b, "files_sharing", false);
-        nc_json_obj_open(b, "public", true);
+        nc_json_field(b, "api_enabled", "true", true);
+        nc_json_obj_open(b, "public", false);
         nc_json_field(b, "enabled", "true", true);
         /* password is an object (enforced/askForOptionalPassword),
          * never a bare bool: strict clients (NextcloudKit)
@@ -4758,9 +4765,12 @@ static void nc_discovery_caps_xml(ad_buf_t *b, const dav_nextcloud_options_t *op
     nc_xml_elem(b, "extendedSupport", "false");
     (void)ad_buf_append_str(b, "</status></core><files>");
     nc_xml_elem(b, "versioning", "true");
+    nc_xml_elem(b, "comments", "true");
     (void)ad_buf_append_str(b, "</files>");
     if (nc_public_dir(opt)) {
-        (void)ad_buf_append_str(b, "<files_sharing><public>");
+        (void)ad_buf_append_str(b, "<files_sharing>");
+        nc_xml_elem(b, "api_enabled", "true");
+        (void)ad_buf_append_str(b, "<public>");
         nc_xml_elem(b, "enabled", "true");
         (void)ad_buf_append_str(
             b, "<password><enforced>false</enforced>"

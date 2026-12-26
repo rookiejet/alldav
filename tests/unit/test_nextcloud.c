@@ -5111,6 +5111,9 @@ int main(void) {
             CHECK(contains(&resp, "\"chunking\":\"1.0\""));
             CHECK(contains(&resp, "\"bulkupload\":\"1.0\""));
             CHECK(contains(&resp, "\"public_shares_chunking\":true"));
+            /* files.comments backs the iOS Details sheet gates
+             * (with files_sharing.api_enabled when configured) */
+            CHECK(contains(&resp, "\"comments\":true"));
             CHECK(contains(&resp, "\"search_supports_creation_time\":true"));
             CHECK(contains(&resp, "\"search_supports_upload_time\":true"));
             CHECK(contains(&resp, "\"installed\":true"));
@@ -5139,9 +5142,40 @@ int main(void) {
             CHECK(contains(&resp, "<chunking>1.0</chunking>"));
             CHECK(contains(&resp, "<bulkupload>1.0</bulkupload>"));
             CHECK(contains(&resp, "<public_shares_chunking>true</public_shares_chunking>"));
+            CHECK(contains(&resp, "<comments>true</comments>"));
             CHECK(contains(&resp, "<installed>true</installed>"));
             CHECK(contains(&resp, "<productname>alldav</productname>"));
             dav_response_free(&resp);
+        }
+        /* files_sharing.api_enabled rides the public-links gate:
+         * advertised only when the shares backend is configured
+         * (the iOS Details sheet gates on it). JSON + XML forms. */
+        {
+            dav_nextcloud_options_t popt = g_nc;
+            popt.public_links_dir = "/nonexistent-links";
+            dav_request_t srq;
+            dav_request_init(&srq);
+            srq.method = "GET";
+            srq.path = strdup("/ocs/v2.php/cloud/capabilities");
+            CHECK(dav_request_set_header(&srq, "OCS-APIRequest", "true") == 0);
+            CHECK(dav_request_set_header(&srq, "Accept", "application/json") == 0);
+            dav_response_init(&resp);
+            CHECK(dav_nextcloud_dispatch(g_store, &srq, &popt, &resp) == DAV_OK);
+            CHECK(resp.status == 200);
+            CHECK(contains(&resp, "\"api_enabled\":true"));
+            CHECK(contains(&resp, "\"files_sharing\""));
+            dav_response_free(&resp);
+            dav_request_free(&srq);
+            dav_request_init(&srq);
+            srq.method = "GET";
+            srq.path = strdup("/ocs/v2.php/cloud/capabilities");
+            CHECK(dav_request_set_header(&srq, "OCS-APIRequest", "true") == 0);
+            dav_response_init(&resp);
+            CHECK(dav_nextcloud_dispatch(g_store, &srq, &popt, &resp) == DAV_OK);
+            CHECK(resp.status == 200);
+            CHECK(contains(&resp, "<api_enabled>true</api_enabled>"));
+            dav_response_free(&resp);
+            dav_request_free(&srq);
         }
         /* OCS gate: no OCS-APIRequest header -> 412 + error envelope;
          * the meta code mirrors the HTTP status on v2, 998 on v1 */
@@ -10201,7 +10235,8 @@ int main(void) {
             dav_response_init(&pr);
             CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
             CHECK(pr.status == 200);
-            CHECK(contains(&pr, "\"files_sharing\":{\"public\":{\"enabled\":true"));
+            CHECK(contains(&pr, "\"files_sharing\":{\"api_enabled\":true,"
+                                "\"public\":{\"enabled\":true"));
             /* password is an object, never a bare bool: strict
              * clients (NextcloudKit) decode it into a struct and
              * reject the whole document on a type mismatch */
@@ -11633,7 +11668,7 @@ int main(void) {
                 dav_response_init(&pr);
                 CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
                 CHECK(pr.status == 200);
-                CHECK(contains(&pr, "<files_sharing><public>"));
+                CHECK(contains(&pr, "<files_sharing><api_enabled>true</api_enabled><public>"));
                 CHECK(contains(&pr, "<enabled>true</enabled>"));
                 CHECK(contains(&pr, "<password><enforced>false</enforced>"
                                     "<askForOptionalPassword>false</askForOptionalPassword>"
