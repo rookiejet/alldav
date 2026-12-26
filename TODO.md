@@ -518,7 +518,10 @@ list (gate exclusions included, since they are also targets).
   `/.well-known/caldav` and `/.well-known/carddav` with a
   method-preserving 307 to the DAV mount root (anonymous,
   trailing slash tolerated; asserted anonymous in the
-  nc-matrix on both adapters). Task (2) remains open.
+  nc-matrix on both adapters). Task (2) decided 2026-12-25:
+  leave the legacy prefix 404 - client-side reconfiguration
+  (drop `/files/<user>/` from the saved path) is the fix, no
+  redirect or mount alias.
 - **Auth-failure backoff masks the 401 from clients (UX): fixed.**
   Failed verifications in the h2o adapter held their finished
   401 (`rl_fail()` in `davh2o.c`: 250 ms doubling per
