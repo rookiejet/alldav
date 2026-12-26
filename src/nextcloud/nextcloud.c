@@ -8476,8 +8476,9 @@ bool dav_nextcloud_is_login_flow_request(const char *path, const dav_nextcloud_o
 }
 
 /* Query-stamping probe for the adapters (see the header
- * declaration): login-flow endpoints, unified search, and
- * preview generation (fileId/x/y ride the query string). */
+ * declaration): login-flow endpoints, unified search, the
+ * shares list (?path= filter), and preview generation
+ * (fileId/x/y ride the query string). */
 bool dav_nextcloud_wants_query(const char *path, const dav_nextcloud_options_t *options) {
     if (!path || !options)
         return false;
@@ -8488,7 +8489,7 @@ bool dav_nextcloud_wants_query(const char *path, const dav_nextcloud_options_t *
     nc_route_info_t ri;
     memset(&ri, 0, sizeof(ri));
     nc_route_t r = nc_discovery_match(root, path, &ri);
-    if (r == NC_ROUTE_USEARCH_LIST || r == NC_ROUTE_USEARCH_SEARCH)
+    if (r == NC_ROUTE_USEARCH_LIST || r == NC_ROUTE_USEARCH_SEARCH || r == NC_ROUTE_SHARES)
         return true;
     memset(&ri, 0, sizeof(ri));
     if (nc_preview_match(root, path, options, &ri) != NC_ROUTE_NONE)
@@ -8503,7 +8504,7 @@ bool dav_nextcloud_wants_query(const char *path, const dav_nextcloud_options_t *
             rest = "/";
         memset(&ri, 0, sizeof(ri));
         r = nc_discovery_match(root, rest, &ri);
-        if (r == NC_ROUTE_USEARCH_LIST || r == NC_ROUTE_USEARCH_SEARCH)
+        if (r == NC_ROUTE_USEARCH_LIST || r == NC_ROUTE_USEARCH_SEARCH || r == NC_ROUTE_SHARES)
             return true;
         memset(&ri, 0, sizeof(ri));
         return nc_preview_match(root, rest, options, &ri) != NC_ROUTE_NONE;
@@ -8664,20 +8665,70 @@ static dav_err_t nc_handle_shares(dav_store_t *store, const dav_nextcloud_option
             nc_ocs_error(resp, wants_json, 500, "internal error");
             return DAV_OK;
         }
+        /* Optional ?path= filter (stock getSharesByPath): the
+         * iOS Details Sharing tab lists shares for one file, so
+         * an unfiltered answer shows every link the caller owns
+         * under every file. The query rides the adapters'
+         * X-Alldav-Query stamp; the value is normalized exactly
+         * as grant paths are at creation, then matched verbatim.
+         * Absent param = unfiltered; present-but-unusable (bad
+         * normalization) = no such path, empty list -- the same
+         * answer stock gives for a path its lookup cannot
+         * resolve. */
+        char path_filter[DAV_MAX_PATH];
+        bool filter_active = false;
+        bool filter_ok = false;
+        {
+            nc_form_field_t *fields = NULL;
+            size_t nfields = 0;
+            const char *qs = dav_request_header(req, NC_QUERY_HEADER);
+            if (qs && qs[0] && nc_form_parse(qs, strlen(qs), &fields, &nfields) == 0) {
+                const char *p = nc_form_get(fields, nfields, "path");
+                if (p) {
+                    filter_active = true;
+                    filter_ok = dav_normalize_path(p, path_filter, sizeof(path_filter)) == 0;
+                    if (filter_ok) {
+                        /* stock resolves the path to a node, where
+                         * a trailing slash names the same entry;
+                         * strip it (root exempt) so /pubdir and
+                         * /pubdir/ select the same links */
+                        size_t fl = strlen(path_filter);
+                        while (fl > 1 && path_filter[fl - 1] == '/')
+                            path_filter[--fl] = '\0';
+                    }
+                }
+            }
+            nc_form_free(fields, nfields);
+        }
         resp->status = 200;
         dav_response_set_header(resp, "Content-Type",
                                 wants_json ? "application/json; charset=utf-8"
                                            : "application/xml; charset=utf-8");
         nc_ocs_open(&resp->body, wants_json, nc_ocs_ok_code(ri));
-        if (wants_json) {
+        bool first = true;
+        if (wants_json)
             (void)ad_buf_append_str(&resp->body, "[");
-            for (size_t i = 0; i < n; i++)
-                nc_share_json(&resp->body, &list[i], i == 0);
-            (void)ad_buf_append_str(&resp->body, "]");
-        } else {
-            for (size_t i = 0; i < n; i++)
+        for (size_t i = 0; i < n; i++) {
+            if (filter_active) {
+                /* same trailing-slash insensitivity on the stored
+                 * side (a link created with path=/pubdir/ stores
+                 * the slash) */
+                const char *ep = list[i].path ? list[i].path : "";
+                size_t el = strlen(ep);
+                while (el > 1 && ep[el - 1] == '/')
+                    el--;
+                if (!filter_ok || strlen(path_filter) != el || strncmp(ep, path_filter, el) != 0)
+                    continue;
+            }
+            if (wants_json) {
+                nc_share_json(&resp->body, &list[i], first);
+                first = false;
+            } else {
                 nc_share_xml(&resp->body, &list[i]);
+            }
         }
+        if (wants_json)
+            (void)ad_buf_append_str(&resp->body, "]");
         nc_ocs_close(&resp->body, wants_json);
         dav_nextcloud_public_links_free(list, n);
         return DAV_OK;

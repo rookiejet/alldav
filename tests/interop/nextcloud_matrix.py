@@ -886,6 +886,37 @@ def run_adapter(label, binary, port, workdir):
         st, hd2, body = req(port, "GET", shares, headers=ocs)
         check(st == 200 and tok.encode() in body,
               f"{p} list shows the link (got {st})")
+        # path-filtered list (stock getSharesByPath; the iOS
+        # Details Sharing tab): a second link on another path,
+        # then ?path= selects exactly the matching link(s)
+        form = urllib.parse.urlencode(
+            {"path": "/shareddoc/one.txt", "shareType": "3", "permissions": "1"})
+        st, hd2, body = req(port, "POST", shares, form.encode(), dict(
+            ocs, **{"Content-Type": "application/x-www-form-urlencoded"}))
+        check(st == 200, f"{p} OCS create second link -> 200 (got {st})")
+        tok2 = ""
+        if st == 200:
+            try:
+                _u2 = json.loads(body.decode())["ocs"]["data"].get("url", "")
+                if "/public.php/s/" in _u2:
+                    tok2 = _u2.rsplit("/public.php/s/", 1)[1]
+            except Exception:  # noqa: BLE001
+                tok2 = ""
+        check(bool(tok2), f"{p} second link token present")
+        for fq, want_tok, want_tok2, label in (
+                ("/shareddoc", True, False, "dir path"),
+                ("/shareddoc/one.txt", False, True, "file path"),
+                ("/shareddoc/", True, False, "trailing slash"),
+                ("/no-such-path", False, False, "unknown path")):
+            st, hd2, body = req(port, "GET",
+                                f"{shares}?path={urllib.parse.quote(fq, safe='')}",
+                                headers=ocs)
+            check(st == 200 and ((tok.encode() in body) == want_tok)
+                  and ((tok2.encode() in body) == want_tok2),
+                  f"{p} shares ?path= filter ({label}) (got {st})")
+        st, hd2, body = req(port, "GET", shares, headers=ocs)
+        check(st == 200 and tok.encode() in body and tok2.encode() in body,
+              f"{p} unfiltered list shows both links (got {st})")
         if sid:
             st, hd2, body = req(port, "GET", f"{shares}/{sid}", headers=ocs)
             check(st == 200 and b'"share_type":3' in body,

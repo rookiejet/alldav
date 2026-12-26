@@ -567,7 +567,8 @@ bool dav_nextcloud_is_login_flow_request(const char *path, const dav_nextcloud_o
 
 /* True when path names an endpoint whose handler reads the
  * request query string (login-flow poll token, unified-search
- * term/limit/cursor): the adapters stamp it as the internal
+ * term/limit/cursor, shares-list path filter, preview
+ * fileId/x/y): the adapters stamp it as the internal
  * X-Alldav-Query header for library handlers. Matches the
  * root-relative and mount-relative spellings. */
 bool dav_nextcloud_wants_query(const char *path, const dav_nextcloud_options_t *options);

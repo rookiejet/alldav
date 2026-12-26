@@ -10100,6 +10100,85 @@ int main(void) {
         CHECK(contains(&pr, created_tok));
         dav_response_free(&pr);
         dav_request_free(&q);
+        /* path-filtered list (stock getSharesByPath; the iOS
+         * Details Sharing tab): a second link on another path,
+         * then filtered lists must select exactly one, with the
+         * filter normalized like grant paths (leading slash
+         * optional, trailing slash dropped, dot segments
+         * resolved); prefix and unknown paths match nothing. */
+        {
+            char tok2[128];
+            tok2[0] = '\0';
+            const char *b = "path=%2Fpubfile.txt&shareType=3&permissions=1";
+            dav_request_init(&q);
+            q.method = "POST";
+            q.path = strdup(shares);
+            q.body = b;
+            q.body_len = strlen(b);
+            q.has_body = true;
+            CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+            CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+            dav_response_init(&pr);
+            CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
+            CHECK(pr.status == 200);
+            {
+                const char *u = pr.body.data ? strstr(pr.body.data, "/public.php/s/") : NULL;
+                CHECK(u != NULL);
+                if (u) {
+                    u += strlen("/public.php/s/");
+                    size_t tl = 0;
+                    while (u[tl] && u[tl] != '"' && tl < sizeof(tok2) - 1) {
+                        tok2[tl] = u[tl];
+                        tl++;
+                    }
+                    tok2[tl] = '\0';
+                }
+                CHECK(tok2[0] != '\0');
+            }
+            dav_response_free(&pr);
+            dav_request_free(&q);
+            static const struct {
+                const char *query; /* NULL = no query header */
+                bool want_dir;
+                bool want_file;
+            } filters[] = {
+                {NULL, true, true},
+                {"path=%2Fpubdir", true, false},
+                {"path=/pubdir/", true, false},
+                {"path=pubdir", true, false},
+                {"path=%2F.%2Fpubdir", true, false},
+                {"path=%2Fpubfile.txt", false, true},
+                {"path=%2Fpub", false, false},
+                {"path=%2Fno-such-path", false, false},
+            };
+            for (size_t fi = 0; fi < sizeof(filters) / sizeof(filters[0]); fi++) {
+                dav_request_init(&q);
+                q.method = M;
+                q.path = strdup(shares);
+                CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+                CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+                if (filters[fi].query)
+                    CHECK(dav_request_set_header(&q, "X-Alldav-Query", filters[fi].query) == 0);
+                dav_response_init(&pr);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
+                CHECK(pr.status == 200);
+                CHECK(contains(&pr, created_tok) == filters[fi].want_dir);
+                CHECK(contains(&pr, tok2) == filters[fi].want_file);
+                dav_response_free(&pr);
+                dav_request_free(&q);
+            }
+            /* the probe stamps the query for the list endpoint in
+             * both spellings, never for the with-id form */
+            CHECK(dav_nextcloud_wants_query(shares, &popt));
+            CHECK(dav_nextcloud_wants_query("/remote.php/dav/ocs/v2.php/apps/files_sharing/api/"
+                                            "v1/shares",
+                                            &popt));
+            {
+                char ip[512];
+                snprintf(ip, sizeof(ip), "%s/%s", shares, created_id);
+                CHECK(!dav_nextcloud_wants_query(ip, &popt));
+            }
+        }
         /* GET by id (XML flavour) */
         {
             char ip[512];
