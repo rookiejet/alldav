@@ -471,7 +471,494 @@ static void test_path_limits(void) {
     printf("path limits ok\n");
 }
 
+/* ---------------- EXIF parser fixtures ----------------
+ * Hand-built minimal JPEGs: SOI + APP1("Exif\0\0" + TIFF) + EOI.
+ * Layout (TIFF stream offsets):
+ *   0   header (8): byte order, magic 42, IFD0 offset (=8)
+ *   8   IFD0: count, entries, next-IFD 0
+ *   ..  sub-IFDs (Exif, GPS) and out-of-line value data
+ * Entries are emitted in a fixed order; value data is appended
+ * after each IFD block. The builder is endianness-parameterised
+ * so the same logical fixture serves both byte orders. */
+
+typedef struct {
+    unsigned char buf[1024];
+    size_t len;
+    bool le;
+} exif_fix_t;
+
+static void fx_u16(exif_fix_t *f, uint16_t v) {
+    if (f->le) {
+        f->buf[f->len++] = (unsigned char)(v & 0xffu);
+        f->buf[f->len++] = (unsigned char)(v >> 8);
+    } else {
+        f->buf[f->len++] = (unsigned char)(v >> 8);
+        f->buf[f->len++] = (unsigned char)(v & 0xffu);
+    }
+}
+
+static void fx_u32(exif_fix_t *f, uint32_t v) {
+    if (f->le) {
+        for (int i = 0; i < 4; i++)
+            f->buf[f->len++] = (unsigned char)(v >> (8 * i));
+    } else {
+        for (int i = 3; i >= 0; i--)
+            f->buf[f->len++] = (unsigned char)(v >> (8 * i));
+    }
+}
+
+static void fx_bytes(exif_fix_t *f, const void *p, size_t n) {
+    memcpy(f->buf + f->len, p, n);
+    f->len += n;
+}
+
+static void fx_put16(exif_fix_t *f, size_t off, uint16_t v) {
+    unsigned char save_hi = 0, save_lo;
+    (void)save_hi;
+    if (f->le) {
+        f->buf[off] = (unsigned char)(v & 0xffu);
+        f->buf[off + 1] = (unsigned char)(v >> 8);
+    } else {
+        f->buf[off] = (unsigned char)(v >> 8);
+        f->buf[off + 1] = (unsigned char)(v & 0xffu);
+    }
+    (void)save_lo;
+}
+
+static void fx_put32(exif_fix_t *f, size_t off, uint32_t v) {
+    if (f->le) {
+        for (int i = 0; i < 4; i++)
+            f->buf[off + (size_t)i] = (unsigned char)(v >> (8 * i));
+    } else {
+        for (int i = 0; i < 4; i++)
+            f->buf[off + (size_t)i] = (unsigned char)(v >> (24 - 8 * i));
+    }
+}
+
+/* ASCII value (with NUL) placed at absolute TIFF offset. */
+static void fx_ascii(exif_fix_t *f, size_t off, const char *s) {
+    size_t n = strlen(s) + 1;
+    memcpy(f->buf + off, s, n);
+}
+
+/* Write a 12-byte IFD entry at absolute offset. */
+static void fx_entry(exif_fix_t *f, size_t off, uint16_t tag, uint16_t type, uint32_t count,
+                     uint32_t value_or_offset) {
+    fx_put16(f, off, tag);
+    fx_put16(f, off + 2, type);
+    fx_put32(f, off + 4, count);
+    fx_put32(f, off + 8, value_or_offset);
+}
+
+/* JPEG wrapper: SOI + APP1 + EOI around the TIFF stream in f. */
+static size_t fx_wrap_jpeg(const exif_fix_t *f, unsigned char *out, size_t cap) {
+    size_t seglen = 2 + 6 + f->len; /* length field incl. itself + "Exif\0\0" */
+    out[0] = 0xff;
+    out[1] = 0xd8;
+    out[2] = 0xff;
+    out[3] = 0xe1;
+    out[4] = (unsigned char)(seglen >> 8);
+    out[5] = (unsigned char)(seglen & 0xffu);
+    memcpy(out + 6, "Exif\0\0", 6);
+    memcpy(out + 12, f->buf, f->len);
+    size_t o = 12 + f->len;
+    out[o++] = 0xff;
+    out[o++] = 0xd9;
+    (void)cap;
+    return o;
+}
+
+/* TIFF header at offset 0; IFD0 at 8. Returns data-area offset
+ * reserving ifd_entries entries at IFD0 (2 + 12*n + 4 bytes). */
+static size_t fx_begin(exif_fix_t *f, bool le, uint16_t ifd0_entries) {
+    memset(f, 0, sizeof(*f));
+    f->le = le;
+    if (le) {
+        fx_bytes(f, "II*\0", 4);
+    } else {
+        fx_bytes(f, "MM\0*", 4);
+    }
+    fx_u32(f, 8); /* IFD0 offset */
+    fx_u16(f, ifd0_entries);
+    size_t data = 8 + 2 + (size_t)ifd0_entries * 12 + 4;
+    f->len = data;
+    /* next-IFD offset field stays zeroed */
+    return data;
+}
+
+/* Append an ASCII value to the data area; returns its offset. */
+static size_t fx_add_ascii(exif_fix_t *f, const char *s) {
+    size_t off = f->len;
+    fx_ascii(f, off, s);
+    f->len = off + strlen(s) + 1;
+    return off;
+}
+
+/* Standard fixture: IFD0 {Orientation=6, DateTime=fallback,
+ * ExifIFD->, GPSIFD->}, ExifIFD {DateTimeOriginal, Offset},
+ * GPSIFD {lat ref/rationals, lon ref/rationals}. */
+static size_t build_exif_fixture(bool le, const char *dto, const char *offset, const char *ifd0dt,
+                                 unsigned char orientation, bool gps_south_west, unsigned char *out,
+                                 size_t cap) {
+    exif_fix_t f;
+    /* IFD0: 4 entries; ExifIFD: 2; GPSIFD: 4 */
+    size_t data = fx_begin(&f, le, 4);
+    size_t exif_ifd = data;
+    (void)exif_ifd;
+    /* reserve space so value offsets can be fixed in one pass:
+       ExifIFD block (2 + 2*12 + 4 = 30), then GPSIFD block
+       (2 + 4*12 + 4 = 54), then data. */
+    size_t gps_ifd = data + 30;
+    size_t vdata = gps_ifd + 54;
+    f.len = vdata;
+    /* IFD0 entries at 10, 22, 34, 46 */
+    fx_entry(&f, 10, 0x0112, 3, 1, orientation); /* SHORT inline (low bytes) */
+    if (le) {
+        f.buf[18] = orientation;
+        f.buf[19] = 0;
+    } else {
+        f.buf[18] = 0;
+        f.buf[19] = orientation;
+    }
+    fx_entry(&f, 22, 0x0132, 2, 20, (uint32_t)(vdata + 32));
+    fx_add_ascii(&f, ifd0dt); /* lands exactly at vdata+32 after DTO/OFF below? No:
+                                 appended after the reserved vdata point, which is
+                                 dto(20)+offset(8)=28 bytes in; see below */
+    /* We appended at f.len (== vdata), which clobbers the plan; instead
+     * place strings explicitly and re-fix lengths. */
+    fx_ascii(&f, vdata, dto);         /* 20 bytes incl NUL */
+    fx_ascii(&f, vdata + 20, offset); /* 8 bytes incl NUL */
+    fx_ascii(&f, vdata + 32, ifd0dt); /* 20 bytes incl NUL (pad) */
+    fx_entry(&f, 22, 0x0132, 2, 20, (uint32_t)(vdata + 32));
+    fx_entry(&f, 34, 0x8769, 4, 1, (uint32_t)(data));  /* ExifIFD ptr */
+    fx_entry(&f, 46, 0x8825, 4, 1, (uint32_t)gps_ifd); /* GPSIFD ptr */
+    /* ExifIFD at `data`: 2 entries */
+    fx_put16(&f, data, 2);
+    fx_entry(&f, data + 2, 0x9003, 2, 20, (uint32_t)vdata);
+    fx_entry(&f, data + 14, 0x9011, 2, 8, (uint32_t)(vdata + 20));
+    /* GPSIFD at gps_ifd: 4 entries; rationals at vdata+64 */
+    fx_put16(&f, gps_ifd, 4);
+    size_t lat_rat = vdata + 64;
+    size_t lon_rat = vdata + 64 + 24;
+    fx_entry(&f, gps_ifd + 2, 0x0001, 2, 2, gps_south_west ? 'S' : 'N');
+    fx_entry(&f, gps_ifd + 14, 0x0002, 5, 3, (uint32_t)lat_rat);
+    fx_entry(&f, gps_ifd + 26, 0x0003, 2, 2, gps_south_west ? 'W' : 'E');
+    fx_entry(&f, gps_ifd + 38, 0x0004, 5, 3, (uint32_t)lon_rat);
+    /* lat 48 deg 12 min 30.00 s ; lon 2 deg 21 min 7.50 s */
+    uint32_t latn[3] = {48, 12, 3000}, latd[3] = {1, 1, 100};
+    uint32_t lonn[3] = {2, 21, 750}, lond[3] = {1, 1, 100};
+    for (int i = 0; i < 3; i++) {
+        fx_put32(&f, lat_rat + (size_t)i * 8, latn[i]);
+        fx_put32(&f, lat_rat + (size_t)i * 8 + 4, latd[i]);
+        fx_put32(&f, lon_rat + (size_t)i * 8, lonn[i]);
+        fx_put32(&f, lon_rat + (size_t)i * 8 + 4, lond[i]);
+    }
+    /* Inline ASCII refs occupy the first byte(s) of the value field
+     * in both byte orders (only multi-byte scalars are endian-swapped);
+     * the rest of the field is NUL padding. */
+    f.buf[gps_ifd + 2 + 8] = gps_south_west ? 'S' : 'N';
+    f.buf[gps_ifd + 2 + 9] = 0;
+    f.buf[gps_ifd + 2 + 10] = 0;
+    f.buf[gps_ifd + 2 + 11] = 0;
+    f.buf[gps_ifd + 26 + 8] = gps_south_west ? 'W' : 'E';
+    f.buf[gps_ifd + 26 + 9] = 0;
+    f.buf[gps_ifd + 26 + 10] = 0;
+    f.buf[gps_ifd + 26 + 11] = 0;
+    f.len = lon_rat + 24;
+    if (f.len > cap)
+        return 0;
+    return fx_wrap_jpeg(&f, out, cap);
+}
+
+static bool near(double a, double b) {
+    double d = a - b;
+    return d < 1e-9 && d > -1e-9;
+}
+
+static void test_exif(void) {
+    unsigned char jpg[1024];
+    ad_exif_t ex;
+
+    /* LE, +02:00: 2023:07:15 13:59:47 local = epoch 1689422387 */
+    size_t n = build_exif_fixture(true, "2023:07:15 13:59:47", "+02:00", "2001:02:03 04:05:06", 6,
+                                  false, jpg, sizeof(jpg));
+    CHECK(n > 0);
+    CHECK(ad_exif_parse_jpeg(jpg, n, &ex) == 0);
+    CHECK(ex.has_original && ex.original_epoch == 1689422387LL);
+    CHECK(ex.has_gps);
+    CHECK(near(ex.latitude, 48.0 + 12.0 / 60.0 + 30.0 / 3600.0));
+    CHECK(near(ex.longitude, 2.0 + 21.0 / 60.0 + 7.5 / 3600.0));
+    CHECK(ex.orientation == 6);
+
+    /* BE, -05:30, S/W: 2023:07:15 13:59:47 - (-05:30) = 1689449387 */
+    n = build_exif_fixture(false, "2023:07:15 13:59:47", "-05:30", "2001:02:03 04:05:06", 1, true,
+                           jpg, sizeof(jpg));
+    CHECK(n > 0);
+    CHECK(ad_exif_parse_jpeg(jpg, n, &ex) == 0);
+    CHECK(ex.has_original && ex.original_epoch == 1689449387LL);
+    CHECK(ex.has_gps && ex.latitude < 0 && ex.longitude < 0);
+    CHECK(near(ex.latitude, -(48.0 + 12.0 / 60.0 + 30.0 / 3600.0)));
+    CHECK(ex.orientation == 1);
+
+    /* Truncated mid-APP1: still structurally handled, fields shrink
+       to whatever fits (here: no crash, defined rc). */
+    CHECK(ad_exif_parse_jpeg(jpg, 40, &ex) == -1 || ex.orientation <= 8);
+    /* Non-JPEG and NULLs */
+    CHECK(ad_exif_parse_jpeg(jpg, 0, &ex) == -1);
+    CHECK(ad_exif_parse_jpeg(NULL, 10, &ex) == -1);
+    CHECK(ad_exif_parse_jpeg(jpg, n, NULL) == -1);
+    {
+        unsigned char junk[] = {0x00, 0x01, 0x02, 0x03, 0xff, 0xe1};
+        CHECK(ad_exif_parse_jpeg(junk, sizeof(junk), &ex) == -1);
+    }
+    /* TIFF magic corrupted: APP1 present but unusable */
+    n = build_exif_fixture(true, "2023:07:15 13:59:47", "+02:00", "2001:02:03 04:05:06", 6, false,
+                           jpg, sizeof(jpg));
+    CHECK(n > 0);
+    jpg[14] = 0x7f; /* TIFF magic byte */
+    CHECK(ad_exif_parse_jpeg(jpg, n, &ex) == -1);
+
+    /* IFD0 DateTime fallback: ExifIFD DTO made invalid (month 13),
+       parser keeps the IFD0 stamp (2001:02:03 04:05:06 UTC). */
+    n = build_exif_fixture(true, "2023:13:15 13:59:47", "+02:00", "2001:02:03 04:05:06", 3, false,
+                           jpg, sizeof(jpg));
+    CHECK(n > 0);
+    CHECK(ad_exif_parse_jpeg(jpg, n, &ex) == 0);
+    CHECK(ex.has_original && ex.original_epoch == 981173106LL);
+
+    /* Malformed-input branches. TIFF byte N sits at JPEG byte
+       N+12 ("Exif\0\0" prefix + APP1 header). Mutations target the
+       parser's defensive paths: each must yield absent fields,
+       never a crash or a fabricated value. */
+    {
+        unsigned char mjpg[1024];
+        ad_exif_t mex;
+        size_t mn;
+
+        /* Unknown field type (99) on the DTO entry: entry unusable,
+           IFD0 fallback wins. */
+        mn = build_exif_fixture(true, "2023:07:15 13:59:47", "+02:00", "2001:02:03 04:05:06", 6,
+                                false, mjpg, sizeof(mjpg));
+        CHECK(mn > 0);
+        mjpg[12 + 62 + 2 + 2] = 99; /* ExifIFD entry 0 type */
+        mjpg[12 + 62 + 2 + 3] = 0;
+        CHECK(ad_exif_parse_jpeg(mjpg, mn, &mex) == 0);
+        CHECK(mex.has_original && mex.original_epoch == 981173106LL);
+
+        /* Zero count on the DTO entry: unusable. */
+        mn = build_exif_fixture(true, "2023:07:15 13:59:47", "+02:00", "2001:02:03 04:05:06", 6,
+                                false, mjpg, sizeof(mjpg));
+        memset(mjpg + 12 + 62 + 2 + 4, 0, 4);
+        CHECK(ad_exif_parse_jpeg(mjpg, mn, &mex) == 0);
+        CHECK(mex.has_original && mex.original_epoch == 981173106LL);
+
+        /* Count overflow: DTO count 0xFFFFFFFF with unit 1. */
+        mn = build_exif_fixture(true, "2023:07:15 13:59:47", "+02:00", "2001:02:03 04:05:06", 6,
+                                false, mjpg, sizeof(mjpg));
+        memset(mjpg + 12 + 62 + 2 + 4, 0xff, 4);
+        CHECK(ad_exif_parse_jpeg(mjpg, mn, &mex) == 0);
+        CHECK(mex.has_original && mex.original_epoch == 981173106LL);
+
+        /* Value offset beyond the segment on the DTO entry. */
+        mn = build_exif_fixture(true, "2023:07:15 13:59:47", "+02:00", "2001:02:03 04:05:06", 6,
+                                false, mjpg, sizeof(mjpg));
+        mjpg[12 + 62 + 2 + 8] = 0xff;
+        mjpg[12 + 62 + 2 + 9] = 0xff;
+        mjpg[12 + 62 + 2 + 10] = 0xff;
+        mjpg[12 + 62 + 2 + 11] = 0x7f;
+        CHECK(ad_exif_parse_jpeg(mjpg, mn, &mex) == 0);
+        CHECK(mex.has_original && mex.original_epoch == 981173106LL);
+
+        /* ExifIFD pointer out of range: sub-IFD walk is a no-op,
+           IFD0 fallback still applies. */
+        mn = build_exif_fixture(true, "2023:07:15 13:59:47", "+02:00", "2001:02:03 04:05:06", 6,
+                                false, mjpg, sizeof(mjpg));
+        mjpg[12 + 34 + 8] = 0xe8;
+        mjpg[12 + 34 + 9] = 0x03; /* offset 1000 > tiff len */
+        mjpg[12 + 34 + 10] = 0;
+        mjpg[12 + 34 + 11] = 0;
+        CHECK(ad_exif_parse_jpeg(mjpg, mn, &mex) == 0);
+        CHECK(mex.has_original && mex.original_epoch == 981173106LL);
+
+        /* IFD0 entry count inflated past the buffer: clamped, the
+           walk simply ends. */
+        mn = build_exif_fixture(true, "2023:07:15 13:59:47", "+02:00", "2001:02:03 04:05:06", 6,
+                                false, mjpg, sizeof(mjpg));
+        mjpg[12 + 8] = 0xff;
+        mjpg[12 + 9] = 0xff;
+        CHECK(ad_exif_parse_jpeg(mjpg, mn, &mex) == 0);
+
+        /* ExifIFD pointer with wrong type (SHORT): not followed. */
+        mn = build_exif_fixture(true, "2023:07:15 13:59:47", "+02:00", "2001:02:03 04:05:06", 6,
+                                false, mjpg, sizeof(mjpg));
+        mjpg[12 + 34 + 2] = 3;
+        mjpg[12 + 34 + 3] = 0;
+        CHECK(ad_exif_parse_jpeg(mjpg, mn, &mex) == 0);
+        CHECK(mex.has_original && mex.original_epoch == 981173106LL);
+
+        /* Long ASCII string (count 40, stamp plus padding): copy is
+           clamped to the buffer, validation then rejects it. */
+        mn = build_exif_fixture(true, "2023:07:15 13:59:47", "+02:00", "2001:02:03 04:05:06", 6,
+                                false, mjpg, sizeof(mjpg));
+        memcpy(mjpg + 12 + 146, "2023:07:15 13:59:4XEXTRA-PADDING-XXXXXXX", 40);
+        mjpg[12 + 62 + 2 + 4] = 40; /* DTO count */
+        /* restore the strings the 40-byte write overlapped */
+        memcpy(mjpg + 12 + 166, "+02:00", 7);
+        memcpy(mjpg + 12 + 178, "2001:02:03 04:05:06", 20);
+        CHECK(ad_exif_parse_jpeg(mjpg, mn, &mex) == 0);
+        CHECK(mex.has_original && mex.original_epoch == 981173106LL);
+
+        /* Zero GPS denominator: coordinate rejected, date intact. */
+        mn = build_exif_fixture(true, "2023:07:15 13:59:47", "+02:00", "2001:02:03 04:05:06", 6,
+                                false, mjpg, sizeof(mjpg));
+        memset(mjpg + 12 + 210 + 4, 0, 4); /* lat den[0] */
+        CHECK(ad_exif_parse_jpeg(mjpg, mn, &mex) == 0);
+        CHECK(!mex.has_gps && mex.has_original);
+
+        /* Out-of-range latitude (91 deg): rejected. */
+        mn = build_exif_fixture(true, "2023:07:15 13:59:47", "+02:00", "2001:02:03 04:05:06", 6,
+                                false, mjpg, sizeof(mjpg));
+        mjpg[12 + 210] = 91;
+        CHECK(ad_exif_parse_jpeg(mjpg, mn, &mex) == 0);
+        CHECK(!mex.has_gps);
+
+        /* Datetime shape rejects: non-digit, bad separator, bad
+           space, hour 24, day 32, month 00, bad time colon. Each
+           falls back to the IFD0 stamp. */
+        static const char *const bad_dtos[] = {"2023:07:15 13:59:4X", "2023-07:15 13:59:47",
+                                               "2023:07:15X13:59:47", "2023:07:15 24:59:47",
+                                               "2023:07:32 13:59:47", "2023:00:15 13:59:47",
+                                               "2023:07:15 13:59;47"};
+        for (size_t i = 0; i < sizeof(bad_dtos) / sizeof(bad_dtos[0]); i++) {
+            mn = build_exif_fixture(true, bad_dtos[i], "+02:00", "2001:02:03 04:05:06", 6, false,
+                                    mjpg, sizeof(mjpg));
+            CHECK(mn > 0);
+            CHECK(ad_exif_parse_jpeg(mjpg, mn, &mex) == 0);
+            CHECK(mex.has_original && mex.original_epoch == 981173106LL);
+        }
+
+        /* Offset shape rejects: bad sign char, bad colon, bad digit,
+           hour 24, minute 60. DTO read as UTC. */
+        static const char *const bad_offsets[] = {"X02:00", "+02X00", "+0X:00", "+24:00", "+02:60"};
+        for (size_t i = 0; i < sizeof(bad_offsets) / sizeof(bad_offsets[0]); i++) {
+            mn = build_exif_fixture(true, "2023:07:15 13:59:47", bad_offsets[i],
+                                    "2001:02:03 04:05:06", 6, false, mjpg, sizeof(mjpg));
+            CHECK(mn > 0);
+            CHECK(ad_exif_parse_jpeg(mjpg, mn, &mex) == 0);
+            CHECK(mex.has_original && mex.original_epoch == 1689429587LL);
+        }
+
+        /* Standalone markers (RST0) before APP1 are skipped. */
+        mn = build_exif_fixture(true, "2023:07:15 13:59:47", "+02:00", "2001:02:03 04:05:06", 6,
+                                false, mjpg, sizeof(mjpg));
+        CHECK(mn > 0);
+        memmove(mjpg + 4, mjpg + 2, mn - 2);
+        mjpg[2] = 0xff;
+        mjpg[3] = 0xd0;
+        CHECK(ad_exif_parse_jpeg(mjpg, mn + 2, &mex) == 0);
+        CHECK(mex.has_original && mex.original_epoch == 1689422387LL);
+
+        /* Segment length below minimum, and length past the buffer. */
+        mn = build_exif_fixture(true, "2023:07:15 13:59:47", "+02:00", "2001:02:03 04:05:06", 6,
+                                false, mjpg, sizeof(mjpg));
+        mjpg[4] = 0;
+        mjpg[5] = 1;
+        CHECK(ad_exif_parse_jpeg(mjpg, mn, &mex) == -1);
+        mn = build_exif_fixture(true, "2023:07:15 13:59:47", "+02:00", "2001:02:03 04:05:06", 6,
+                                false, mjpg, sizeof(mjpg));
+        mjpg[4] = 0xff;
+        mjpg[5] = 0xff;
+        CHECK(ad_exif_parse_jpeg(mjpg, mn, &mex) == -1);
+
+        /* APP1 without the Exif prefix is skipped, not parsed. */
+        mn = build_exif_fixture(true, "2023:07:15 13:59:47", "+02:00", "2001:02:03 04:05:06", 6,
+                                false, mjpg, sizeof(mjpg));
+        mjpg[6] = 'X';
+        CHECK(ad_exif_parse_jpeg(mjpg, mn, &mex) == -1);
+
+        /* BYTE type (1) on the ExifIFD pointer entry: the generic
+           validation sizes it (1 byte) but the LONG requirement
+           rejects it, IFD0 fallback still applies. */
+        mn = build_exif_fixture(true, "2023:07:15 13:59:47", "+02:00", "2001:02:03 04:05:06", 6,
+                                false, mjpg, sizeof(mjpg));
+        mjpg[12 + 34 + 2] = 1;
+        mjpg[12 + 34 + 3] = 0;
+        CHECK(ad_exif_parse_jpeg(mjpg, mn, &mex) == 0);
+        CHECK(mex.has_original && mex.original_epoch == 981173106LL);
+
+        /* Unknown type (99) on the ExifIFD pointer entry: the
+           generic entry validation rejects it, pointer reads as 0,
+           IFD0 fallback still applies. */
+        mn = build_exif_fixture(true, "2023:07:15 13:59:47", "+02:00", "2001:02:03 04:05:06", 6,
+                                false, mjpg, sizeof(mjpg));
+        mjpg[12 + 34 + 2] = 99;
+        mjpg[12 + 34 + 3] = 0;
+        CHECK(ad_exif_parse_jpeg(mjpg, mn, &mex) == 0);
+        CHECK(mex.has_original && mex.original_epoch == 981173106LL);
+
+        /* Both datetimes invalid: no capture stamp at all. */
+        mn = build_exif_fixture(true, "2023:13:15 13:59:47", "+02:00", "2001:13:03 04:05:06", 6,
+                                false, mjpg, sizeof(mjpg));
+        CHECK(mn > 0);
+        CHECK(ad_exif_parse_jpeg(mjpg, mn, &mex) == 0);
+        CHECK(!mex.has_original);
+
+        /* Short DTO string (count 6, "2023:"): length validation
+           rejects it, IFD0 fallback applies. */
+        mn = build_exif_fixture(true, "2023:07:15 13:59:47", "+02:00", "2001:02:03 04:05:06", 6,
+                                false, mjpg, sizeof(mjpg));
+        mjpg[12 + 62 + 2 + 4] = 6;
+        CHECK(ad_exif_parse_jpeg(mjpg, mn, &mex) == 0);
+        CHECK(mex.has_original && mex.original_epoch == 981173106LL);
+
+        /* GPS rational count 2 (needs 3): coordinate rejected. */
+        mn = build_exif_fixture(true, "2023:07:15 13:59:47", "+02:00", "2001:02:03 04:05:06", 6,
+                                false, mjpg, sizeof(mjpg));
+        mjpg[12 + 92 + 14 + 4] = 2;
+        CHECK(ad_exif_parse_jpeg(mjpg, mn, &mex) == 0);
+        CHECK(!mex.has_gps && mex.has_original);
+
+        /* Unknown GPSIFD tag (lat-ref entry renamed): ignored by
+           the collector, coordinate left undefined. */
+        mn = build_exif_fixture(true, "2023:07:15 13:59:47", "+02:00", "2001:02:03 04:05:06", 6,
+                                false, mjpg, sizeof(mjpg));
+        mjpg[12 + 92 + 2] = 0x99;
+        mjpg[12 + 92 + 3] = 0x99;
+        CHECK(ad_exif_parse_jpeg(mjpg, mn, &mex) == 0);
+        CHECK(!mex.has_gps && mex.has_original);
+
+        /* Unknown IFD0 tag: ignored by the collector. */
+        mn = build_exif_fixture(true, "2023:07:15 13:59:47", "+02:00", "2001:02:03 04:05:06", 6,
+                                false, mjpg, sizeof(mjpg));
+        mjpg[12 + 10] = 0x99;
+        mjpg[12 + 11] = 0x99; /* orientation tag -> unknown */
+        CHECK(ad_exif_parse_jpeg(mjpg, mn, &mex) == 0);
+        CHECK(mex.orientation == 0 && mex.has_original);
+
+        /* Garbage byte where a segment marker must start. */
+        mn = build_exif_fixture(true, "2023:07:15 13:59:47", "+02:00", "2001:02:03 04:05:06", 6,
+                                false, mjpg, sizeof(mjpg));
+        mjpg[2] = 0x12;
+        CHECK(ad_exif_parse_jpeg(mjpg, mn, &mex) == -1);
+
+        /* Truncated segment header (length bytes cut off). */
+        mn = build_exif_fixture(true, "2023:07:15 13:59:47", "+02:00", "2001:02:03 04:05:06", 6,
+                                false, mjpg, sizeof(mjpg));
+        CHECK(ad_exif_parse_jpeg(mjpg, 3, &mex) == -1);
+        printf("exif malformed ok\n");
+    }
+
+    /* Bad offset string: DTO read as UTC (no offset applied). */
+    n = build_exif_fixture(true, "2020:12:31 23:59:59", "XX:XX", "2001:02:03 04:05:06", 1, false,
+                           jpg, sizeof(jpg));
+    CHECK(n > 0);
+    CHECK(ad_exif_parse_jpeg(jpg, n, &ex) == 0);
+    CHECK(ex.has_original && ex.original_epoch == 1609459199LL);
+    printf("exif ok\n");
+}
+
 int main(void) {
+    test_exif();
     test_sha256();
     test_buf();
     test_uri();

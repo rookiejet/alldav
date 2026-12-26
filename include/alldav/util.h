@@ -82,6 +82,33 @@ bool ad_segment_valid(const char *seg, size_t len);
  */
 const char *ad_path_basename(const char *path, size_t *len);
 
+/* --- JPEG EXIF (capture date, GPS, orientation) --- */
+
+/* Fields extracted from a JPEG APP1 Exif segment. `original_epoch`
+ * is DateTimeOriginal (EXIF 0x9003, falling back to IFD0 DateTime
+ * 0x0132) with OffsetTimeOriginal (0x9011) applied when embedded;
+ * without a valid offset the wall clock is read as UTC. GPS
+ * coordinates are signed decimal degrees (S/W negative). All
+ * fields are absent (zero / has_* false) on any malformed input:
+ * the parser is total and never fabricates a value. */
+typedef struct {
+    bool has_original;
+    int64_t original_epoch;
+    bool has_gps;
+    double latitude;
+    double longitude;
+    uint16_t orientation;
+} ad_exif_t;
+
+/*
+ * Extract EXIF photo metadata from the head of a JPEG file (the
+ * first APP1 segment suffices; callers typically pass the first
+ * 64 KiB). Returns 0 when a structurally valid EXIF segment was
+ * found (*out zeroed first; individual fields may still be absent),
+ * -1 when there is no usable EXIF segment. No allocation.
+ */
+int ad_exif_parse_jpeg(const unsigned char *in, size_t len, ad_exif_t *out);
+
 /* Hex helpers for etags/tokens. */
 int ad_hex_encode(const unsigned char *in, size_t len, char *out, size_t outcap);
 int ad_hex_decode(const char *in, size_t len, unsigned char *out, size_t outcap, size_t *outlen);

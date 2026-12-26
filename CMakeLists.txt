@@ -72,6 +72,7 @@ endif()
 
 add_library(alldav-util STATIC
   src/util/buf.c
+  src/util/exif.c
   src/util/sha256.c
   src/util/uri.c
 )
@@ -396,6 +397,12 @@ alldav_harden(fuzz-xml)
 alldav_harden(fuzz-uri)
   target_compile_options(fuzz-uri PRIVATE -fsanitize=fuzzer,address)
   target_link_options(fuzz-uri PRIVATE -fsanitize=fuzzer,address)
+
+  add_executable(fuzz-exif tests/fuzz/fuzz_exif.c)
+  target_link_libraries(fuzz-exif PRIVATE alldav-util)
+alldav_harden(fuzz-exif)
+  target_compile_options(fuzz-exif PRIVATE -fsanitize=fuzzer,address)
+  target_link_options(fuzz-exif PRIVATE -fsanitize=fuzzer,address)
 endif()
 
 # ---- libdavcore (transport-independent DAV engine + stores) ----

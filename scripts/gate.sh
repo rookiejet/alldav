@@ -21,7 +21,7 @@
 #   framing       PUT/GET byte integrity across sizes and framings (both adapters)
 #   property      Hypothesis framing pilot + filesystem state-model (tester venv)
 #   fuzz-seed     replay the seed corpus on every harness
-#   fuzz-short    60s fuzz per harness (7 harnesses, about 7 min)
+#   fuzz-short    60s fuzz per harness (8 harnesses, about 8 min)
 #   coverage      clang source-based coverage (llvm-cov); blocking floors
 #
 # Measured on this WSL host (2026-12-15): the full default gate is
@@ -455,7 +455,7 @@ setup_fuzz_build() {
 stage_fuzz_seed() {
     setup_fuzz_build || return 1
     rc=0
-    for t in xml uri ifheader ical vcard synctoken chunk; do
+    for t in xml uri exif ifheader ical vcard synctoken chunk; do
         bin=build-fuzz/fuzz-$t
         [ -x "$bin" ] || continue
         timeout 120 "$bin" "tests/fuzz/corpus/$t" -runs=1 > "$WORK/logs/fuzz-$t-seed.log" 2>&1 || rc=1
@@ -466,7 +466,7 @@ stage_fuzz_seed() {
 stage_fuzz_short() {
     setup_fuzz_build || return 1
     rc=0
-    for t in xml uri ifheader ical vcard synctoken chunk; do
+    for t in xml uri exif ifheader ical vcard synctoken chunk; do
         bin=build-fuzz/fuzz-$t
         [ -x "$bin" ] || continue
         mkdir -p "$WORK/fuzz-$t"
