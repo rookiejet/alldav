@@ -999,3 +999,41 @@ size_t dav_lock_discover(dav_lock_table_t *tbl, const char *path_in, dav_lock_in
     guard_unlock(tbl);
     return w;
 }
+
+size_t dav_lock_snapshot(dav_lock_table_t *tbl, dav_lock_info_t **out) {
+    if (out)
+        *out = NULL;
+    if (!tbl || !out)
+        return 0;
+    if (guard_lock(tbl) != DAV_OK)
+        return 0;
+    size_t w = 0;
+    if (load_fresh(tbl) == DAV_OK) {
+        time_t now = time(NULL);
+        size_t count = 0;
+        for (size_t i = 0; i < tbl->ncache; i++)
+            if (info_live(&tbl->cache[i], now))
+                count++;
+        dav_lock_info_t *arr = count ? calloc(count, sizeof(*arr)) : NULL;
+        if (count && !arr) {
+            guard_unlock(tbl);
+            return 0;
+        }
+        for (size_t i = 0; i < tbl->ncache; i++) {
+            if (info_live(&tbl->cache[i], now)) {
+                if (info_copy(&arr[w], &tbl->cache[i]) != 0) {
+                    dav_lock_info_list_free(arr, count);
+                    guard_unlock(tbl);
+                    return 0;
+                }
+                w++;
+            }
+        }
+        if (w)
+            *out = arr;
+        else
+            free(arr);
+    }
+    guard_unlock(tbl);
+    return w;
+}

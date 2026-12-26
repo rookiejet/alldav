@@ -522,6 +522,7 @@ static dav_err_t report_calendar_query(dav_store_t *store, const dav_request_t *
     memset(&qmemo, 0, sizeof(qmemo));
     if (!(store->caps & DAV_CAP_CALDAV)) {
         resp->status = 501;
+        dav_memo_locks_free(&qmemo);
         return DAV_OK;
     }
     dav_meta_t meta;
@@ -529,12 +530,14 @@ static dav_err_t report_calendar_query(dav_store_t *store, const dav_request_t *
     dav_err_t e = store->ops->stat(store, req->path, &meta);
     if (e != DAV_OK) {
         dav_meta_free(&meta);
+        dav_memo_locks_free(&qmemo);
         return dav_err_resp(resp, 404, NULL);
     }
     bool is_coll = meta.kind == DAV_RES_COLLECTION;
     dav_meta_free(&meta);
     if (!is_coll) {
         resp->status = 403;
+        dav_memo_locks_free(&qmemo);
         return DAV_OK;
     }
     /* Floating times and DATE values take the collection timezone
@@ -555,8 +558,10 @@ static dav_err_t report_calendar_query(dav_store_t *store, const dav_request_t *
     long limit = limit_of(root);
 
     ad_xmlw_t w;
-    if (emit_begin(resp, &w) != 0)
+    if (emit_begin(resp, &w) != 0) {
+        dav_memo_locks_free(&qmemo);
         return DAV_OK;
+    }
     long emitted = 0;
     if (depth_of(req) == 1) {
         dav_meta_t *kids = NULL;
@@ -635,6 +640,7 @@ static dav_err_t report_calendar_query(dav_store_t *store, const dav_request_t *
         }
     }
     (void)emit_end(resp, &w);
+    dav_memo_locks_free(&qmemo);
     return DAV_OK;
 }
 
@@ -647,6 +653,7 @@ static dav_err_t report_addressbook_query(dav_store_t *store, const dav_request_
     memset(&qmemo, 0, sizeof(qmemo));
     if (!(store->caps & DAV_CAP_CARDDAV)) {
         resp->status = 501;
+        dav_memo_locks_free(&qmemo);
         return DAV_OK;
     }
     dav_meta_t meta;
@@ -654,12 +661,14 @@ static dav_err_t report_addressbook_query(dav_store_t *store, const dav_request_
     dav_err_t e = store->ops->stat(store, req->path, &meta);
     if (e != DAV_OK) {
         dav_meta_free(&meta);
+        dav_memo_locks_free(&qmemo);
         return dav_err_resp(resp, 404, NULL);
     }
     bool is_coll = meta.kind == DAV_RES_COLLECTION;
     dav_meta_free(&meta);
     if (!is_coll) {
         resp->status = 403;
+        dav_memo_locks_free(&qmemo);
         return DAV_OK;
     }
     const ad_xml_node_t *filter = child_ns(root, DAV_NS_CARDDAV, "filter");
@@ -679,8 +688,10 @@ static dav_err_t report_addressbook_query(dav_store_t *store, const dav_request_
     bool any = filter && test_type_any(filter);
 
     ad_xmlw_t w;
-    if (emit_begin(resp, &w) != 0)
+    if (emit_begin(resp, &w) != 0) {
+        dav_memo_locks_free(&qmemo);
         return DAV_OK;
+    }
     long emitted = 0;
     if (depth_of(req) == 1) {
         dav_meta_t *kids = NULL;
@@ -762,6 +773,7 @@ static dav_err_t report_addressbook_query(dav_store_t *store, const dav_request_
         }
     }
     (void)emit_end(resp, &w);
+    dav_memo_locks_free(&qmemo);
     return DAV_OK;
 }
 

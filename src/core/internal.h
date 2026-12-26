@@ -3,6 +3,7 @@
 /* Internal surface shared between dav.c and the REPORT engine
  * (report.c). Not installed. */
 #include "alldav/dav.h"
+#include "alldav/lock.h"
 #include "alldav/util.h"
 #include "alldav/xml.h"
 
@@ -25,12 +26,21 @@ int davw_text_elem(ad_xmlw_t *w, const char *q, const char *text);
  * otherwise re-walks the quota-root subtree for every resource in
  * a listing (O(members x subtree)). Stack-allocate one (zeroed)
  * per request handler and pass it to dav_collect_props_memo for
- * every resource of that request; read-only requests only. */
+ * every resource of that request; read-only requests only.
+ * The same bag carries the lock snapshot for listings: one
+ * guard + journal replay per request instead of an flock + stat
+ * pair per child (dav_lock_snapshot via locking.c). The snapshot
+ * array is owned by the memo; callers must not free it. */
 typedef struct {
     char root[DAV_MAX_PATH];
     uint64_t used;
     bool known;
     bool have;
+    /* Lock snapshot, loaded lazily on first use. locks_loaded
+     * distinguishes "not yet taken" from a genuinely empty table. */
+    dav_lock_info_t *locks;
+    size_t nlocks;
+    bool locks_loaded;
 } dav_quota_memo_t;
 
 int dav_collect_props(dav_store_t *store, const char *mount, const dav_meta_t *meta,
@@ -68,6 +78,14 @@ bool dav_precondition_gate(dav_store_t *store, const dav_request_t *req, const c
 /* lockdiscovery fragment for `path` (activelock elements), NULL when
  * the resource carries no locks.  supportedlock fragment (static). */
 char *dav_lockdiscovery_fragment(dav_store_t *store, const char *mount, const char *path);
+/* Memo variant: matches against the per-request lock snapshot
+ * (one dav_lock_snapshot per request, loaded lazily) and takes
+ * the lockroot collection marker from the caller's meta instead
+ * of re-statting. NULL memo falls back to the direct discover. */
+char *dav_lockdiscovery_fragment_memo(dav_store_t *store, const char *mount, const dav_meta_t *meta,
+                                      dav_quota_memo_t *memo);
+/* Release a memo's lock snapshot (NULL/no-op when never loaded). */
+void dav_memo_locks_free(dav_quota_memo_t *memo);
 char *dav_supportedlock_fragment(void);
 
 /* If-header well-formedness (fuzz/test surface, locking.c). */

@@ -223,6 +223,50 @@ char *dav_lockdiscovery_fragment(dav_store_t *store, const char *mount, const ch
     return b.data ? b.data : ad_xstrdup("");
 }
 
+/* Snapshot-backed variant for listings: the memo loads the live
+ * lock set once per request (dav_lock_snapshot); each child's
+ * fragment is then a memory match, and the lockroot collection
+ * marker comes from the caller's meta. The store roots in the
+ * snapshot are already normalised by the lock table; meta->path
+ * is the store path the lock was rooted at. */
+char *dav_lockdiscovery_fragment_memo(dav_store_t *store, const char *mount, const dav_meta_t *meta,
+                                      dav_quota_memo_t *memo) {
+    if (!store->locks || !meta)
+        return NULL;
+    if (!memo)
+        return dav_lockdiscovery_fragment(store, mount, meta->path);
+    if (!memo->locks_loaded) {
+        memo->nlocks = dav_lock_snapshot(store->locks, &memo->locks);
+        memo->locks_loaded = true;
+    }
+    bool any = false;
+    for (size_t i = 0; i < memo->nlocks; i++) {
+        if (strcmp(memo->locks[i].root_path, meta->path) == 0) {
+            any = true;
+            break;
+        }
+    }
+    if (!any)
+        return NULL;
+    ad_buf_t b;
+    ad_buf_init(&b);
+    bool is_coll = meta->kind == DAV_RES_COLLECTION;
+    for (size_t i = 0; i < memo->nlocks; i++) {
+        if (strcmp(memo->locks[i].root_path, meta->path) == 0)
+            append_activelock(&b, &memo->locks[i], mount, is_coll);
+    }
+    return b.data ? b.data : ad_xstrdup("");
+}
+
+void dav_memo_locks_free(dav_quota_memo_t *memo) {
+    if (!memo || !memo->locks_loaded)
+        return;
+    dav_lock_info_list_free(memo->locks, memo->nlocks);
+    memo->locks = NULL;
+    memo->nlocks = 0;
+    memo->locks_loaded = false;
+}
+
 char *dav_supportedlock_fragment(void) {
     return ad_xstrdup("<D:lockentry><D:lockscope><D:exclusive/></D:lockscope>"
                       "<D:locktype><D:write/></D:locktype></D:lockentry>"

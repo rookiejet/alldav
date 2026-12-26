@@ -1362,6 +1362,7 @@ dav_err_t dav_search_handle_ex(dav_store_t *store, const dav_request_t *req, dav
 done:
     if (have_where)
         sw_free(&where);
+    dav_memo_locks_free(&qmemo);
     sp_rows_free(rows, nrows);
     ad_xml_free(&tree);
     if (bad) {

@@ -167,6 +167,7 @@ static dav_err_t report_sync_collection(dav_store_t *store, const dav_request_t 
     memset(&qmemo, 0, sizeof(qmemo));
     if (!(store->caps & DAV_CAP_SYNC_TOKENS) || !store->ops->sync_since) {
         resp->status = 501;
+        dav_memo_locks_free(&qmemo);
         return DAV_OK;
     }
     dav_meta_t meta;
@@ -174,11 +175,13 @@ static dav_err_t report_sync_collection(dav_store_t *store, const dav_request_t 
     dav_err_t e = store->ops->stat(store, req->path, &meta);
     if (e != DAV_OK) {
         dav_meta_free(&meta);
+        dav_memo_locks_free(&qmemo);
         return dav_err_resp(resp, 404, NULL);
     }
     if (meta.kind != DAV_RES_COLLECTION) {
         dav_meta_free(&meta);
         resp->status = 403;
+        dav_memo_locks_free(&qmemo);
         return DAV_OK;
     }
     dav_meta_free(&meta);
@@ -196,8 +199,10 @@ static dav_err_t report_sync_collection(dav_store_t *store, const dav_request_t 
     const ad_xml_node_t *limn = child_ns(root, DAV_NS, "limit");
     if (limn) {
         const ad_xml_node_t *nr = child_ns(limn, DAV_NS, "nresults");
-        if (nr && !parse_nonneg(ntext(nr), &limit))
+        if (nr && !parse_nonneg(ntext(nr), &limit)) {
+            dav_memo_locks_free(&qmemo);
             return report_bad_request(resp);
+        }
         if (limit > REPORT_MAX_LIMIT)
             limit = REPORT_MAX_LIMIT;
     }
@@ -206,10 +211,12 @@ static dav_err_t report_sync_collection(dav_store_t *store, const dav_request_t 
     e = store->ops->sync_since(store, req->path, token, limit > 0 ? (size_t)limit : 0, &changes);
     if (e == DAV_ERR_BADTOKEN) {
         dav_sync_changes_free(&changes);
+        dav_memo_locks_free(&qmemo);
         return dav_err_resp(resp, 403, "D:valid-sync-token");
     }
     if (e != DAV_OK) {
         dav_sync_changes_free(&changes);
+        dav_memo_locks_free(&qmemo);
         return dav_err_resp(resp, dav_status_for_err(e), NULL);
     }
 
@@ -296,6 +303,7 @@ static dav_err_t report_sync_collection(dav_store_t *store, const dav_request_t 
         resp->status = 500;
         ad_buf_clear(&resp->body);
     }
+    dav_memo_locks_free(&qmemo);
     return DAV_OK;
 }
 
@@ -308,10 +316,12 @@ static dav_err_t report_multiget(dav_store_t *store, const dav_request_t *req, d
     (void)req;
     if (is_calendar && !(store->caps & DAV_CAP_CALDAV)) {
         resp->status = 501;
+        dav_memo_locks_free(&qmemo);
         return DAV_OK;
     }
     if (!is_calendar && !(store->caps & DAV_CAP_CARDDAV)) {
         resp->status = 501;
+        dav_memo_locks_free(&qmemo);
         return DAV_OK;
     }
     const ad_xml_node_t *propn = report_prop_node(root);
@@ -330,8 +340,10 @@ static dav_err_t report_multiget(dav_store_t *store, const dav_request_t *req, d
                 data_local = "address-data";
         }
         if (data_node && is_calendar &&
-            parse_expand(data_node, &exp_start, &exp_end, &limit_recs) != 0)
+            parse_expand(data_node, &exp_start, &exp_end, &limit_recs) != 0) {
+            dav_memo_locks_free(&qmemo);
             return report_bad_request(resp);
+        }
     }
     resp->status = 207;
     dav_response_set_header(resp, "Content-Type", "application/xml; charset=utf-8");
@@ -417,6 +429,7 @@ static dav_err_t report_multiget(dav_store_t *store, const dav_request_t *req, d
         resp->status = 500;
         ad_buf_clear(&resp->body);
     }
+    dav_memo_locks_free(&qmemo);
     return DAV_OK;
 }
 
@@ -642,6 +655,7 @@ static dav_err_t report_filter_files(dav_store_t *store, const dav_request_t *re
         resp->status = 500;
         ad_buf_clear(&resp->body);
     }
+    dav_memo_locks_free(&qmemo);
     return DAV_OK;
 }
 

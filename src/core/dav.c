@@ -1080,7 +1080,7 @@ static int collect_live_props(dav_store_t *store, const char *mount, const dav_m
             dav_collection_info_free(&info);
             return -1;
         }
-        char *ld = dav_lockdiscovery_fragment(store, mount, meta->path);
+        char *ld = dav_lockdiscovery_fragment_memo(store, mount, meta, qmemo);
         if (ld) {
             if (add_live_prop(out, "D:lockdiscovery", "lockdiscovery", ld) != 0) {
                 free(ld);
@@ -3532,6 +3532,7 @@ static dav_err_t handle_propfind(dav_store_t *store, const dav_request_t *req, c
             dav_props_free(&all);
             dav_meta_free(&meta);
             dav_req_principal = NULL;
+            dav_memo_locks_free(&qmemo);
             if (has_tree)
                 ad_xml_free(&tree);
             resp->status = 500;
@@ -3572,6 +3573,7 @@ static dav_err_t handle_propfind(dav_store_t *store, const dav_request_t *req, c
     }
     dav_meta_free(&meta);
     (void)davw_close(&w, "D:multistatus");
+    dav_memo_locks_free(&qmemo);
     if (has_tree)
         ad_xml_free(&tree);
     if (ad_xmlw_done(&w) != 0) {

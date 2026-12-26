@@ -71,6 +71,13 @@ bool dav_lock_write_blocked(dav_lock_table_t *tbl, const char *path, const char 
  * malloc'd array when count > 0 (free via dav_lock_info_list_free). */
 size_t dav_lock_discover(dav_lock_table_t *tbl, const char *path, dav_lock_info_t **out);
 
+/* Snapshot of every live lock (listing batch path): one guard +
+ * journal-tail replay, then an in-memory copy the caller matches
+ * against many paths. Returns count; *out is a malloc'd array when
+ * count > 0 (free via dav_lock_info_list_free). A Depth:1 listing
+ * otherwise pays a flock + stat pair per child through discover. */
+size_t dav_lock_snapshot(dav_lock_table_t *tbl, dav_lock_info_t **out);
+
 void dav_lock_info_clear(dav_lock_info_t *info);
 void dav_lock_info_list_free(dav_lock_info_t *list, size_t n);
 
