@@ -243,6 +243,73 @@ static void test_path_edges(void) {
     printf("path edges ok\n");
 }
 
+/* Seeded path-normalization property (docs/property-testing.md
+ * C-level candidates): for every generated path, normalize is
+ * idempotent (normalize(normalize(p)) == normalize(p)) and never
+ * escapes the root (no ".." segment survives, no "//"). The
+ * generator draws segments from {".", "..", names, ""} (empty
+ * segments produce "//" runs) at depths 1..6, absolute and
+ * relative, with a trailing-slash coin flip. Fixed-seed LCG:
+ * deterministic across runs and platforms. Rejected inputs must
+ * fail with a defined code (-1 invalid, -2 space/stack), never
+ * crash or emit partial garbage. */
+static uint32_t prop_rng_state;
+static unsigned prop_rng(unsigned mod) {
+    prop_rng_state = prop_rng_state * 1664525u + 1013904223u;
+    return (prop_rng_state >> 16) % mod;
+}
+
+static void test_path_property(void) {
+    static const char *const segs[] = {".", "..", "a", "bb", "ccc", "x-y_z", ""};
+    const unsigned nseg_choices = sizeof(segs) / sizeof(segs[0]);
+    prop_rng_state = 0x20261225u;
+    char in[256], once[512], twice[512];
+    for (int iter = 0; iter < 200000; iter++) {
+        bool absolute = prop_rng(2) != 0;
+        unsigned depth = 1 + prop_rng(6);
+        size_t o = 0;
+        if (absolute)
+            in[o++] = '/';
+        for (unsigned d = 0; d < depth; d++) {
+            if (d > 0)
+                in[o++] = '/';
+            const char *s = segs[prop_rng(nseg_choices)];
+            size_t sl = strlen(s);
+            memcpy(in + o, s, sl);
+            o += sl;
+        }
+        if (prop_rng(3) == 0 && o + 1 < sizeof(in))
+            in[o++] = '/';
+        in[o] = '\0';
+        int rc = ad_path_normalize(in, once, sizeof(once), absolute);
+        if (rc != 0) {
+            CHECK(rc == -1 || rc == -2);
+            continue;
+        }
+        /* Idempotence. */
+        int rc2 = ad_path_normalize(once, twice, sizeof(twice), absolute);
+        CHECK(rc2 == 0);
+        if (strcmp(once, twice) != 0) {
+            fprintf(stderr, "not idempotent: in=%s once=%s twice=%s\n", in, once, twice);
+            CHECK(0);
+        }
+        /* Never escapes: no ".." segment, no "//" run survives. */
+        CHECK(strstr(once, "//") == NULL);
+        const char *p = once;
+        while (*p) {
+            const char *slash = strchr(p, '/');
+            size_t n = slash ? (size_t)(slash - p) : strlen(p);
+            CHECK(!(n == 2 && p[0] == '.' && p[1] == '.'));
+            if (!slash)
+                break;
+            p = slash + 1;
+        }
+        /* Absoluteness is preserved. */
+        CHECK(absolute ? (once[0] == '/') : (once[0] != '/'));
+    }
+    printf("path property ok\n");
+}
+
 static void test_hex(void) {
     const unsigned char bytes[4] = {0x00, 0x1a, 0xFF, 0x7f};
     char enc[16];
@@ -413,6 +480,7 @@ int main(void) {
     test_utf8_edges();
     test_uri_edges();
     test_path_edges();
+    test_path_property();
     test_hex();
     test_buf_edges();
     test_buf_faults();
