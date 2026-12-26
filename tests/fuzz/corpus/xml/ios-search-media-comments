@@ -1,0 +1,11 @@
+<?xml version="1.0"?>
+<d:searchrequest xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns" xmlns:nc="http://nextcloud.org/ns">
+<!-- ====================================================== -->
+<d:basicsearch>
+<!-- Media search: image/video by modified date, newest first. -->
+<d:select><d:prop><oc:id/><oc:fileid/><oc:permissions/><oc:favorite/><d:getetag/><d:getlastmodified/><nc:upload_time/><oc:size/><nc:has-preview/><nc:metadata-files-live-photo/><nc:metadata-photos-gps/><nc:metadata-photos-original_date_time/></d:prop></d:select>
+<d:from><d:scope><d:href>/remote.php/dav/files/alice</d:href><d:depth>infinity</d:depth></d:scope></d:from>
+<d:where><d:and><d:or><d:like><d:prop><d:getcontenttype/></d:prop><d:literal>image/%</d:literal></d:like><d:like><d:prop><d:getcontenttype/></d:prop><d:literal>video/%</d:literal></d:like></d:or><d:and><d:lte><d:prop><d:getlastmodified/></d:prop><d:literal>2035-01-01T00:00:00+00:00</d:literal></d:lte><d:gte><d:prop><d:getlastmodified/></d:prop><d:literal>1970-01-01T00:00:00+00:00</d:literal></d:gte></d:and></d:and></d:where>
+<d:orderby><d:order><d:prop><d:getlastmodified/></d:prop><d:descending/></d:order><d:order><d:prop><d:displayname/></d:prop><d:descending/></d:order></d:orderby>
+<d:limit><d:nresults>100</d:nresults></d:limit>
+</d:basicsearch></d:searchrequest>

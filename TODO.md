@@ -158,12 +158,18 @@ list (gate exclusions included, since they are also targets).
   Recorded as expected diffs: stock-only capability blocks/keys
   (the Sec. 7 inventory), stock 404/501 SEARCH route refusals
   alldav supersets, the fake-mp4 has-preview seed artifact.
-  Remaining, in order: (3) confirm every absent capability block
-  against pinned-client captures (fallbacks currently assumed,
-  not proven); (4) freeze sanitized real-client fixtures
-  (desktop sync first, then iOS files/media/manual search) with
-  replay bindings; (5) promote stable scenarios into `nc-matrix`,
-  seed the fuzz corpus with permissiveness-exposing bodies, and
+  (3) done 2026-12-25: Sec. 7 inventory completed with explicit
+  dispositions; every stock-only block/key is
+  `absent-fallback-unknown` until a pinned-client capture
+  proves the fallback (desktop login flow named as the proving
+  evidence). Remaining, in order: (4) freeze sanitized
+  real-client fixtures (desktop sync first, then iOS
+  files/media/manual search) with replay bindings -- needs
+  `nextcloudcmd`/device capture, not available in the current
+  environment; (5) promote stable scenarios into `nc-matrix`
+  (parser half done 2026-12-25: the comments and
+  mount-relative iOS SEARCH bodies are tracked fuzz seeds in
+  `tests/fuzz/corpus/xml/`, replayed by `fuzz-seed`), and
   decide the gate/dependency policy for promoting
   `tests/interop/nextcloudcmd_smoke.sh` from manual smoke to a
   gate stage. Do not add a gate stage until its runner and

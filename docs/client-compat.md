@@ -3,7 +3,9 @@
 Status: prototype landed 2026-12-23 (`tests/interop/nextcloud_oracle.py`
 against pinned stock 33.0.10.1, SQLite, PHP built-in server;
 see Sec. 11a/11b/11c for the first-run, unified-search, and
-preview findings).
+preview findings). Sec. 7 capabilities inventory completed
+2026-12-25 (Sec. 11d); the three production-discovered iOS
+SEARCH body shapes are tracked fuzz seeds.
 Real-client captures and gate promotion remain open. Target: replace
 feature-by-feature discovery from production client reports with
 a repeatable compatibility pipeline.
@@ -330,29 +332,61 @@ record one of:
   endpoint because clients may branch into code paths we have not
   implemented behind the flag.
 
-Known inventory starting points:
+Inventory (completed 2026-12-25 from the oracle EXPECTED list,
+Sec. 11a; dispositions per the definitions above):
 
-- `dav.chunking` and `dav.bulkupload`: supported.
-- `dav.search_supports_upload_time`: true and backed by
-  `nc:upload_time`.
+Supported (emitted with covered endpoint behavior):
+
+- `dav.chunking`, `dav.bulkupload`, `dav.public_shares_chunking`:
+  chunked and bulk upload surfaces live on both adapters.
+- `dav.search_supports_upload_time`: true, backed by
+  `nc:upload_time` (dead prop `oc:creationtime`, else mtime).
 - `dav.search_supports_creation_time`: true since the
   `D:creationdate` backing (`ctime_ns`) landed; the prop is
   omitted where the filesystem reports no birth time, and
   clients must still tolerate its absence per-resource.
-- `files.versioning`: advertised true with the versions surface;
-  verify stock/client responses beyond the current matrix checks.
-- `files_sharing.public`: emitted only when public links are
-  configured; verify anonymous and authenticated shapes.
-- Absent stock blocks (for example app/provider-specific
-  capabilities) are not automatically defects. They enter the
-  inventory only when a pinned client reads them or the
-  capabilities diff shows a branch-relevant omission.
+- `dav.search_supports_last_activity` is the one stock dav key
+  alldav omits (below).
+
+Absent, fallback unproven (`absent-fallback-unknown`): no
+pinned-client capture yet exercises the fallback branch, so
+each stays a tracked risk until Sec. 5 capture lands the
+named client flow:
+
+- Whole stock-only blocks: `activity`, `app_api`, `bruteforce`,
+  `circles`, `downloadlimit`, `notifications`,
+  `password_policy`, `provisioning_api`, `recommendations`,
+  `systemtags`, `theming`, `user_status`, `weather_status`.
+  Desktop/iOS clients hide these surfaces when the block is
+  absent; capture of the desktop login flow is the proving
+  evidence (Sec. 5.1).
+- Stock-only keys inside shared blocks: `core.*` (pollinterval,
+  reference-*, user locale, token creation), `dav.*` absence
+  handling, `dav.search_supports_last_activity`, `files.*`
+  (chunk limits, directEditing, forbidden names, version
+  flags), `files_sharing.*` sub-keys (sharee/user policies).
+  Absence reads as defaults/feature-off by documented client
+  behavior; per-key client-branch evidence is pending capture.
+- Unified-search providers `systemtags`, `circles`, `comments`,
+  `settings_apps`, `settings` (files-only list; the other
+  endpoints answer stock-shaped empty results, Sec. 11b) and
+  the stock files-provider filter map beyond `term`.
+
+Present-but-different:
+
+- `core.status` embedded in the capabilities document (stock
+  omits it there): clients ignore unknown keys; harmless
+  superset, recorded in the oracle EXPECTED list.
+- `productname` / `version.edition` carry alldav's own strings
+  rather than stock's: server identity, not a contract key.
 
 The capabilities diff is generated from the oracle, but the
 inventory is curated: a key being absent from stock's document is
 not a task, and a key being present in stock's document is not
 automatically an implementation task. Client branch behavior is
-the deciding evidence.
+the deciding evidence. `absent-fallback-unknown` entries move
+to `absent-fallback-tested` only with a captured flow in the
+Sec. 5 corpus; they never graduate by assumption.
 
 ## 8. Promoting coverage into the gate
 
@@ -585,3 +619,32 @@ shape for undecodable targets instead of icon/303 renders;
 alldav adds `Allow: GET, HEAD` to the 405. ETag values are
 volatile-normalized by the runner (different bytes and hash
 namespace: md5 stock, sha256 alldav).
+
+## 11d. Capabilities inventory and SEARCH seeds (2026-12-25)
+
+Sec. 11 step (3) completed from the oracle EXPECTED data: the
+stock-only blocks and keys of Sec. 11a now carry explicit Sec. 7
+dispositions (rewritten Sec. 7). No entry claims
+`absent-fallback-tested`: without a captured pinned-client flow
+(step 4), every omission stays `absent-fallback-unknown` with
+the proving capture named (desktop login flow for the whole
+blocks). That is deliberate: the three December production
+incidents were all cases where an assumed fallback was wrong.
+
+Sec. 11 step (5), parser hardening half: the two production
+SEARCH body shapes are now tracked fuzz seeds in
+`tests/fuzz/corpus/xml/` (`ios-search-media-comments`,
+`ios-search-media-mountrel`), replayed by the `fuzz-seed` gate
+stage through `fuzz_xml`. They guard the permissiveness class
+behind `1c8e43c` (XML comments in the body) and `79b43c9`
+(mount-relative scope href) at the parser level; `a6416dc`
+(has-preview termination) is a response-shape contract and
+stays covered in `nc-matrix`. The hand-written matrix bodies
+stay as they are: a seed that only the fuzzer parses does not
+replace an end-to-end contract assertion.
+
+Still open: Sec. 5 real-client captures (desktop first, then
+iOS; needs `nextcloudcmd` / a device, neither is available in
+the current environment), the `nextcloudcmd` gate-stage policy
+decision (Sec. 10.2), and oracle hosting in automation
+(Sec. 10.1).
