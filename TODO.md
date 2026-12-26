@@ -669,9 +669,15 @@ list (gate exclusions included, since they are also targets).
   cache eviction landed 2026-12-25 (`preview_cache_max_bytes`,
   default 1 GiB per store root, oldest-first after each
   publish; the cache key also carries a transform generation
-  so pre-orientation entries are abandoned). Remaining
-  follow-up: the search-side EXIF parser (docs/search.md
-  Sec. 6.3). Known deviations: always-JPEG output (stock
+  so pre-orientation entries are abandoned). The search-side
+  EXIF parser shipped 2026-12-25 for capture dates (hand-rolled
+  JPEG APP1 reader in alldav-util, `ad_exif_parse_jpeg`; PUT-time
+  extraction persisted as the
+  `nc:metadata-photos-original_date_time` dead prop with a
+  size+mtime identity stamp, lazy re-extraction at collect on
+  mismatch; docs/search.md Sec. 6.3). GPS/live-photo value
+  formats stay undefined pending an oracle pin. Known
+  deviations: always-JPEG output (stock
   preserves the source container), no mime-icon rendering
   for undecodable files or `mimeFallback` (stock answers a
   200 icon / 303 redirect; alldav answers the 404 `[]`).

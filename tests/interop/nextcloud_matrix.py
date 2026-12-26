@@ -1231,6 +1231,59 @@ def run_adapter(label, binary, port, workdir):
         else:
             check("pic.jpg" not in text_cd2,
                   f"{p} omitted creationdate never matches gte 0")
+        # EXIF capture date (Sec. 6.3): a JPEG carrying
+        # DateTimeOriginal 2023:07:15 13:59:47 +02:00 extracts to
+        # the bare-epoch dead prop on PUT; the prop is defined on
+        # PROPFIND and a capture-date SEARCH clause matches it.
+        # Overwriting with non-JPEG bytes clears it (PUT is an
+        # invalidation point). The seed bytes are the tracked
+        # fuzz corpus fixture so parser and corpus cannot drift.
+        seed_path = os.path.join(ROOT, "tests", "fuzz", "corpus", "exif", "seed-le-exif")
+        with open(seed_path, "rb") as fh:
+            exif_jpeg = fh.read()
+        st, hd2, _ = req(port, "PUT", f"{NC}/files/{USER}/media/capture.jpg", exif_jpeg)
+        check(st in (201, 204), f"{p} PUT capture.jpg -> 201/204 (got {st})")
+        st, hd2, body = req(port, "PROPFIND", f"{NC}/files/{USER}/media/capture.jpg",
+                            headers={"Depth": "0"})
+        text_ex = body.decode("utf-8", "replace")
+        check(prop_text(text_ex, "metadata-photos-original_date_time") == "1689422387",
+              f"{p} EXIF original_date_time on PROPFIND "
+              f"(got {prop_text(text_ex, 'original_date_time')!r})")
+
+        def _capture_q(lo, hi):
+            return (
+                '<?xml version="1.0" encoding="utf-8" ?>'
+                '<D:searchrequest xmlns:D="DAV:" xmlns:nc="http://nextcloud.org/ns">'
+                '<D:basicsearch>'
+                '<D:select><D:prop><D:displayname/>'
+                '<nc:metadata-photos-original_date_time/></D:prop></D:select>'
+                f'<D:from><D:scope><D:href>{scope}</D:href>'
+                '<D:depth>infinity</D:depth></D:scope></D:from>'
+                f'<D:where><D:and>'
+                f'<D:gte><D:prop><nc:metadata-photos-original_date_time/></D:prop>'
+                f'<D:literal>{lo}</D:literal></D:gte>'
+                f'<D:lte><D:prop><nc:metadata-photos-original_date_time/></D:prop>'
+                f'<D:literal>{hi}</D:literal></D:lte>'
+                '</D:and></D:where>'
+                '</D:basicsearch></D:searchrequest>'
+            ).encode()
+
+        st, hd2, body = req(port, "SEARCH", NC, _capture_q(1689422387, 1689422387),
+                            {"Content-Type": "application/xml"})
+        check(st == 207 and b"capture.jpg" in body,
+              f"{p} capture-date SEARCH matches EXIF stamp (got {st})")
+        st, hd2, body = req(port, "SEARCH", NC, _capture_q(1700000000, 1800000000),
+                            {"Content-Type": "application/xml"})
+        check(st == 207 and b"capture.jpg" not in body,
+              f"{p} wrong-window SEARCH excludes capture.jpg (got {st})")
+        st, hd2, _ = req(port, "PUT", f"{NC}/files/{USER}/media/capture.jpg", b"not a jpeg")
+        check(st in (201, 204), f"{p} overwrite capture.jpg -> 201/204 (got {st})")
+        st, hd2, body = req(port, "PROPFIND", f"{NC}/files/{USER}/media/capture.jpg",
+                            headers={"Depth": "0"})
+        text_ex = body.decode("utf-8", "replace")
+        check(prop_text(text_ex, "metadata-photos-original_date_time") in (None, ""),
+              f"{p} EXIF stamp cleared on overwrite "
+              f"(got {prop_text(text_ex, 'original_date_time')!r})")
         # empty result is a successful empty multistatus, not an error
         empty_q = _media_q(scope).replace(b"image/%", b"audio/%").replace(b"video/%", b"audio/%")
         st, hd2, body = req(port, "SEARCH", NC, empty_q, {"Content-Type": "application/xml"})

@@ -565,9 +565,11 @@ Implemented from the live stock contract:
   union plus page count rather than per-page sets.
 - Stock synthesizes `metadata-photos-original_date_time` from
   file mtime when a photo has no EXIF (observed on the
-  text-bytes rootpic seed); alldav has no EXIF reader and
-  404s the prop. Classified expected; photo metadata parsing
-  belongs with the thumbnails work.
+  text-bytes rootpic seed); alldav now parses JPEG EXIF capture
+  dates (docs/search.md Sec. 6.3) but does not synthesize from
+  mtime, so the prop 404s exactly where stock fabricates it.
+  Classified expected; the iOS media search tolerates both
+  placements.
 
 Classified expected diffs (runner EXPECTED list): the five
 stock-only providers in both JSON and XML lists; the ten

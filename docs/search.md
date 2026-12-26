@@ -5,7 +5,7 @@ intercept, `nc:upload_time` emission, `search_supports_creation_time`
 `true` since the Sec. 6.2 `creationdate` backing landed). This document is the
 design record; decisions taken during implementation are noted inline
 where they diverge from the draft text (scope-depth honoring, the
-pagination window arithmetic, and the EXIF deferral).
+pagination window arithmetic, and the EXIF capture-date landing).
 
 Target: unblock the Nextcloud iOS media tab ("search in progress"
 forever), which issues `SEARCH /remote.php/dav` and previously got
@@ -113,8 +113,9 @@ trap that broke trashbin (404 propstat = blank rows).
   `oc:checksums`, `oc:quota` via `nc_inject_props`
   (`src/nextcloud/nextcloud.c`), called only from
   `nc_handle_propfind`. `nc:upload_time` and `creationdate` are
-  collected (Sec. 6.1/6.2); `nc:metadata-photos-*` are **not**
-  collected today -- see Sec. 6 for what each needs.
+  collected (Sec. 6.1/6.2); `nc:metadata-photos-original_date_time`
+  is collected as a dead prop (Sec. 6.3); GPS and live-photo are
+  not supplied -- see Sec. 6 for what each needs.
 - Capabilities already advertise `dav.search_supports_creation_time`
   and `dav.search_supports_upload_time` (`true`) in
   `nc_discovery_caps_body`. Once SEARCH lands these become honest;
@@ -242,7 +243,7 @@ Type-aware compare, keyed by property definition table (Sec. 2):
 | `D:getcontenttype` | string | `like` with `%` wildcards at either end; `eq` exact |
 | `D:displayname` | string | `like`/`eq` |
 | `D:getlastmodified`, `D:creationdate`, `nc:upload_time` | datetime | literal ATOM or epoch int; prop side is epoch seconds |
-| `nc:metadata-photos-original_date_time` | datetime (epoch int) | iOS sends bare epoch; prop absent today -> undefined |
+| `nc:metadata-photos-original_date_time` | datetime (epoch int) | iOS sends bare epoch; defined from JPEG EXIF on PUT (Sec. 6.3), undefined otherwise |
 | `nc:has-preview` | bool | injected (Nextcloud layer): `true` for image/video/audio files, `false` otherwise; preview generation itself not implemented |
 | `oc:size` | non-negative int | numeric compare |
 | `oc:favorite` | bool | literal `1`/`true`/`yes` all true (iOS sends `1`) |
@@ -457,62 +458,65 @@ in-process and asserts the iff (defined-and-equal vs omitted).
 
 ### 6.3 `nc:metadata-photos-*` (capture date, GPS, live photo) -- the real project
 
-Nothing exists: no EXIF parsing anywhere in the tree, no libexif
-dependency (not present on redstar or the mercury build VM;
-CMake finds only libical/libargon2/OpenSSL today),
-`content_type_for()` is a small extension table.
+Status: **capture date landed 2026-12-25** (steps 1-3 below for
+the date half). GPS and live-photo remain undefined: their
+stock value formats are not pinned down by the oracle, and an
+invented format would be worse than omission (undefined
+comparisons are false; `is-defined` is false). HEIF extraction
+is a second parser of comparable size and stays open.
 
-What's needed, in dependency order:
+1. **Parser (landed, JPEG half).** Hand-rolled, no new
+   dependency: `ad_exif_parse_jpeg()` in `src/util/exif.c`
+   (alldav-util) reads the first APP1 `Exif` segment, TIFF LE/BE,
+   IFD0 + one-level ExifIFD/GPSIFD. It returns the capture epoch
+   (`DateTimeOriginal` 0x9003 with `OffsetTimeOriginal` 0x9011
+   applied only when the ExifIFD stamp itself is well-formed --
+   cameras routinely leave zeroed placeholder DTO values while
+   IFD0 `DateTime` 0x0132 is real, and the offset pairs with DTO
+   only), GPS coordinates, and orientation. Total by
+   construction: every read is bounds-checked, entry counts are
+   clamped to the buffer, sub-IFD chains are one level, and
+   malformed input yields absent fields, never fabricated ones.
+   Unit fixtures (LE+BE, offsets, fallback, S/W) live in
+   `tests/unit/test_util.c`; `fuzz-exif` replays
+   `tests/fuzz/corpus/exif/`.
+2. **Where computed (landed for the date).** Extraction happens
+   on PUT in the Nextcloud layer (`nc_exif_on_put`, next to the
+   checksum/`X-OC-CTime` handling in `nc_put_post`), parsing the
+   already-in-hand bytes, and lazily at collect
+   (`nc_inject_props`) when the stored identity stamp
+   (`urn:alldav:internal` `exif-stamp`, `size:mtime_ns`) is
+   missing or stale -- mirroring oc:id minting for trees that
+   predate the feature. The result persists as the
+   `nc:metadata-photos-original_date_time` dead prop (bare epoch
+   seconds, the shape iOS sends/compares), so core collect
+   merges it into PROPFIND and SEARCH with no further work.
+   The lazy extract reads only the file head (64 KiB cap).
+3. **Invalidation/MOVE/COPY (landed).** PUT overwrite always
+   refreshes the pair (value cleared when the new bytes carry no
+   capture stamp). The stamp makes out-of-band rewrites
+   detectable at collect: a mismatch re-extracts once and the
+   fresh value is mirrored into the current response. MOVE/COPY
+   ride the existing sidecar relocation; COPY into a new path
+   inherits the value+stamp, which stay valid because the bytes
+   are identical.
 
-1. **Parser.** Read `DateTimeOriginal` (ExifIFD 0x9003) +
-   `OffsetTimeOriginal` (0x9011) for
-   `nc:metadata-photos-original_date_time` (epoch int -- iOS
-   sends/compares bare epoch seconds); GPS lat/long rationals
-   for `nc:metadata-photos-gps`; `metadata-files-live-photo`
-   is a content-id string for paired HEIC/JPEG+MOV live photos.
-   JPEG APP1/TIFF IFD parsing is the core; HEIC/HEIF `Exif`
-   boxes are a second parser of comparable size (iOS captures
-   are frequently HEIC, so JPEG-only may disappoint). Options:
-   hand-rolled minimal reader (no new dependency, bounded
-   surface, fuzz the parser like the XML one) vs libexif
-   (CMake `find_package`, packaging updates for DEB/RPM/FreeBSD
-   port, new gate failure modes). Leaning hand-rolled JPEG
-   first, HEIF second.
-2. **Where computed.** PROPFIND-time extraction opens every
-   image on every listing -- I/O and page faults per photo
-   folder. Upstream indexes into the DB (files_metadata /
-   `metadata-photos`) precisely to avoid this. Proper shape
-   here: extract on PUT (Nextcloud layer, next to the
-   checksum/`X-OC-CTime` handling) and lazily on first collect,
-   persisting results as dead props (`nc:metadata-photos-*`
-   in the existing `.props` sidecar mechanism, which already
-   stores `oc:creationtime`/`oc:checksum`), invalidated when
-   size+mtime change. A cache-miss extract reads only the file
-   head (first ~64 KiB covers APP1 + ExifIFD offsets in
-   practice; cap the read).
-3. **Invalidation/MOVE/COPY.** Dead props already relocate with
-   the sidecar logic used by trashbin/versions -- reuse, do not
-   reinvent. PUT overwrite clears the cached props (same sites
-   that clear `oc:checksum`).
-
-Until this exists, capture-date media search returns no rows
-and iOS falls back to modification-date search (already handled
-client-side: empty capture set + successful fallback = correct
-page, `complete` false only affects deletion-detection against
-the cache). Cost: days, plus a dependency/format decision for
-HEIF. Defer until capture-date ordering is actually wanted;
-mtime ordering (with 6.1) covers the common case.
+Capture-date media search now works end to end (the matrix
+asserts a `gte`/`lte` window on the bare-epoch prop over HTTP).
+HEIF captures still fall back to modification-date search
+client-side, which remains correct behavior.
 
 ### Sequencing
 
-SEARCH v1 ships with undefined semantics for all three
-(comparisons false, `is-defined` false) **except** 6.1, which is
+SEARCH v1 shipped with undefined semantics for all three
+(comparisons false, `is-defined` false) **except** 6.1, which was
 small enough to ride along. Flip `dav.search_supports_*` to match
-reality per-tranche: `search_supports_upload_time` stays `true`
-once 6.1 lands; `search_supports_creation_time` went `false`
-until 6.2 landed, and is `true` now. No capability exists for
-metadata-photos; iOS probes it by trying and falling back, which
-undefined semantics already satisfy.
+reality per-tranche: `search_supports_upload_time` is `true`;
+`search_supports_creation_time` went `false` until 6.2 landed,
+and is `true` now. The capture-date half of 6.3 is defined since
+its landing (Sec. 6.3); GPS and live-photo stay undefined. No
+capability exists for metadata-photos; iOS probes it by trying
+and falling back, which undefined semantics already satisfy.
 
 ## 7. Limits and safety
 
@@ -651,11 +655,11 @@ with the deferred surfaces below still open:
 2. **Sec. 6.2 `creationdate` backing** -- LANDED (see Sec. 6.2:
    `dav_meta_t.ctime_ns` end to end, omit when unavailable,
    `search_supports_creation_time` now `true`).
-3. **Sec. 6.3 EXIF metadata-photos**: hand-rolled JPEG APP1
-   parser first, HEIF second; extract on PUT, persist as dead
-   props, invalidate on size+mtime change. Defer until
-   capture-date ordering is actually wanted (current iOS
-   fall-back to modification date is correct behavior).
+3. **Sec. 6.3 EXIF metadata-photos** -- capture date LANDED
+   (see Sec. 6.3: hand-rolled JPEG APP1 parser, PUT-time
+   extraction, dead-prop persistence, size+mtime stamp). HEIF
+   extraction and the GPS/live-photo value formats remain open;
+   iOS fall-back to modification date covers those cases.
 
 ## 10. Effort sketch
 
@@ -671,9 +675,9 @@ with the deferred surfaces below still open:
 - Docs/capabilities fixups: small.
 
 No new config, no on-disk format changes, no schema. Reversible:
-removing the dispatch branches restores today's 405.
-(`creationdate` 6.2 and EXIF 6.3 are separate follow-up tranches,
-not part of this effort sketch.)
+removing the dispatch branches restores the pre-SEARCH 405.
+(`creationdate` 6.2 and EXIF 6.3 landed as separate follow-up
+tranches after this sketch.)
 
 ## 11. Full-text content search (FTS5, Phases A and B)
 

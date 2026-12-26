@@ -380,6 +380,141 @@ static char *nc_get_checksum(dav_store_t *store, const char *path) {
     return v;
 }
 
+/* EXIF capture metadata (docs/search.md Sec. 6.3): on PUT of a JPEG
+ * the capture stamp is extracted once and persisted as the
+ * nc:metadata-photos-original_date_time dead prop (bare epoch
+ * seconds, the shape the iOS media search compares against), so
+ * PROPFIND/SEARCH collect never opens the file. Invalidation: a
+ * sidecar stamp of "size:mtime_ns" next to the value lets collect
+ * detect an out-of-band rewrite (same-filesystem edit bypassing
+ * PUT) and re-extract lazily. GPS and live-photo props stay
+ * undefined: their stock value formats are not pinned down by the
+ * oracle, and inventing one would be worse than omitting. */
+#define NC_EXIF_ORIG_QNAME "nc:metadata-photos-original_date_time"
+#define NC_EXIF_STAMP_NS "urn:alldav:internal"
+#define NC_EXIF_STAMP_LOCAL "exif-stamp"
+
+/* Read up to cap bytes of a file resource through the store. */
+static int nc_read_head(dav_store_t *store, const char *path, unsigned char *buf, size_t cap,
+                        size_t *out_len) {
+    *out_len = 0;
+    /* caller guarantees open_read is present */
+    int fd = -1;
+    dav_meta_t m;
+    dav_meta_init(&m);
+    dav_err_t err = DAV_ERR_IO;
+    if (store->ops->open_read(store, path, &fd, &m, &err) != DAV_OK || fd < 0) {
+        dav_meta_free(&m);
+        return -1;
+    }
+    dav_meta_free(&m);
+    size_t done = 0;
+    while (done < cap) {
+        ssize_t r = read(fd, buf + done, cap - done);
+        if (r < 0) {
+            if (errno == EINTR)
+                continue;
+            close(fd);
+            return -1;
+        }
+        if (r == 0)
+            break;
+        done += (size_t)r;
+    }
+    close(fd);
+    *out_len = done;
+    return 0;
+}
+
+static bool nc_is_jpeg_head(const unsigned char *p, size_t n) {
+    return n >= 4 && p[0] == 0xff && p[1] == 0xd8 && p[2] == 0xff && (p[3] & 0xf0) == 0xe0;
+}
+
+/* (Re)extract capture metadata for path from its head bytes and
+ * persist value + stamp dead props. Returns 1 when a capture
+ * stamp is now persisted (*epoch_out set), 0 when the file has no
+ * usable EXIF capture stamp (any previous value cleared), -1 when
+ * nothing could be read (previous props left untouched). The
+ * identity stamp is written last, so collect retries a failed
+ * extract rather than caching absence. */
+static int nc_exif_extract_and_store(dav_store_t *store, const char *path, const dav_meta_t *meta,
+                                     int64_t *epoch_out) {
+    *epoch_out = 0;
+    if (!(store->caps & DAV_CAP_DEAD_PROPS) || !store->ops->props_set || !store->ops->open_read)
+        return -1;
+    unsigned char head[65536];
+    size_t n = 0;
+    if (nc_read_head(store, path, head, sizeof(head), &n) != 0)
+        return -1;
+    if (!nc_is_jpeg_head(head, n)) {
+        /* Readable, but definitively not a JPEG: the previous
+         * contents are gone, so clear rather than serve stale. */
+        char stamp[64];
+        snprintf(stamp, sizeof(stamp), "%llu:%lld", (unsigned long long)meta->size,
+                 (long long)meta->mtime_ns);
+        (void)store->ops->props_set(store, path, NC_EXIF_ORIG_QNAME, DAV_NS_NEXTCLOUD,
+                                    "metadata-photos-original_date_time", NULL);
+        (void)store->ops->props_set(store, path, "ad:exif-stamp", NC_EXIF_STAMP_NS,
+                                    NC_EXIF_STAMP_LOCAL, stamp);
+        return 0;
+    }
+    ad_exif_t ex;
+    if (ad_exif_parse_jpeg(head, n, &ex) != 0)
+        return -1;
+    char stamp[64];
+    snprintf(stamp, sizeof(stamp), "%llu:%lld", (unsigned long long)meta->size,
+             (long long)meta->mtime_ns);
+    int rc = 0;
+    if (ex.has_original) {
+        char vb[32];
+        snprintf(vb, sizeof(vb), "%lld", (long long)ex.original_epoch);
+        (void)store->ops->props_set(store, path, NC_EXIF_ORIG_QNAME, DAV_NS_NEXTCLOUD,
+                                    "metadata-photos-original_date_time", vb);
+        *epoch_out = ex.original_epoch;
+        rc = 1;
+    } else {
+        (void)store->ops->props_set(store, path, NC_EXIF_ORIG_QNAME, DAV_NS_NEXTCLOUD,
+                                    "metadata-photos-original_date_time", NULL);
+    }
+    (void)store->ops->props_set(store, path, "ad:exif-stamp", NC_EXIF_STAMP_NS, NC_EXIF_STAMP_LOCAL,
+                                stamp);
+    return rc;
+}
+
+/* PUT-time extraction: fresh bytes are already in hand, so parse
+ * them directly. Always refresh the pair (PUT overwrite is an
+ * invalidation point): a JPEG without EXIF clears a stale value
+ * from the previous contents. */
+static void nc_exif_on_put(dav_store_t *store, const char *path, const void *data, size_t len) {
+    if (!(store->caps & DAV_CAP_DEAD_PROPS) || !store->ops->props_set)
+        return;
+    dav_meta_t m;
+    dav_meta_init(&m);
+    if (store->ops->stat(store, path, &m) != DAV_OK) {
+        dav_meta_free(&m);
+        return;
+    }
+    size_t head = len < 65536 ? len : 65536;
+    ad_exif_t ex;
+    char vb[32];
+    const char *val = NULL;
+    /* Non-JPEG payloads leave val NULL: the props_set below clears
+     * any stamp from the previous contents (PUT is an invalidation
+     * point, and the identity stamp is refreshed either way). */
+    if (nc_is_jpeg_head((const unsigned char *)data, len) &&
+        ad_exif_parse_jpeg((const unsigned char *)data, head, &ex) == 0 && ex.has_original) {
+        snprintf(vb, sizeof(vb), "%lld", (long long)ex.original_epoch);
+        val = vb;
+    }
+    (void)store->ops->props_set(store, path, NC_EXIF_ORIG_QNAME, DAV_NS_NEXTCLOUD,
+                                "metadata-photos-original_date_time", val);
+    char stamp[64];
+    snprintf(stamp, sizeof(stamp), "%llu:%lld", (unsigned long long)m.size, (long long)m.mtime_ns);
+    (void)store->ops->props_set(store, path, "ad:exif-stamp", NC_EXIF_STAMP_NS, NC_EXIF_STAMP_LOCAL,
+                                stamp);
+    dav_meta_free(&m);
+}
+
 static int nc_set_checksum(dav_store_t *store, const char *path, const char *hdr) {
     if (!(store->caps & DAV_CAP_DEAD_PROPS) || !store->ops->props_set)
         return -1;
@@ -540,6 +675,65 @@ static int nc_inject_props(dav_store_t *store, dav_store_t *upload_store, const 
             snprintf(numbuf, sizeof(numbuf), "%lld", (long long)(meta->mtime_ns / 1000000000LL));
         }
         NC_ADD("nc:upload_time", DAV_NS_NEXTCLOUD, "upload_time", numbuf);
+    }
+    /* nc:metadata-photos-original_date_time - EXIF capture stamp,
+     * persisted on PUT (nc_exif_on_put). The dead prop merges into
+     * `all` through core collect, so a present value needs no work
+     * here; only validate it against the file identity stamp. A
+     * stale stamp means the file changed behind our back: refresh
+     * from the head bytes once and merge the fresh value. Absent
+     * prop + absent stamp on a JPEG means never extracted (tree
+     * predates the feature, or the sidecar was created by another
+     * path): extract lazily, mirroring oc:id minting. */
+    if (store_path && meta->kind == DAV_RES_FILE && meta->content_type &&
+        strcmp(meta->content_type, "image/jpeg") == 0) {
+        dav_prop_t *st = nc_find_prop(all, NC_EXIF_STAMP_NS, NC_EXIF_STAMP_LOCAL);
+        char want[64];
+        snprintf(want, sizeof(want), "%llu:%lld", (unsigned long long)meta->size,
+                 (long long)meta->mtime_ns);
+        bool fresh = st && st->value && strcmp(st->value, want) == 0;
+        if (!fresh) {
+            int64_t epoch = 0;
+            int erc = nc_exif_extract_and_store(store, store_path, meta, &epoch);
+            if (erc == 1) {
+                /* The refresh persisted a fresh value after collect
+                   ran; mirror it into `all` for this response. */
+                char vb[32];
+                snprintf(vb, sizeof(vb), "%lld", (long long)epoch);
+                dav_prop_t *orig =
+                    nc_find_prop(all, DAV_NS_NEXTCLOUD, "metadata-photos-original_date_time");
+                if (orig) {
+                    char *nv = ad_xstrdup(vb);
+                    if (nv) {
+                        free(orig->value);
+                        orig->value = nv;
+                        orig->found = true;
+                    }
+                } else {
+                    NC_ADD(NC_EXIF_ORIG_QNAME, DAV_NS_NEXTCLOUD,
+                           "metadata-photos-original_date_time", vb);
+                }
+            } else if (erc == 0) {
+                /* No EXIF capture stamp on the current bytes: a
+                   stale collected value must not be served. The
+                   prop writer renders any entry in `all`, so the
+                   entry has to leave the list, not just flag. */
+                for (size_t i = 0; i < all->nprops; i++) {
+                    dav_prop_t *p = &all->props[i];
+                    if (strcmp(p->ns_uri, DAV_NS_NEXTCLOUD) == 0 &&
+                        strcmp(p->local, "metadata-photos-original_date_time") == 0) {
+                        free(p->qname);
+                        free(p->ns_uri);
+                        free(p->local);
+                        free(p->value);
+                        memmove(&all->props[i], &all->props[i + 1],
+                                (all->nprops - i - 1) * sizeof(*p));
+                        all->nprops--;
+                        break;
+                    }
+                }
+            }
+        }
     }
     /* nc:has-preview - "true" for files whose content type the
      * upstream preview manager handles (image, video, audio),
@@ -807,6 +1001,10 @@ static bool nc_put_post(dav_store_t *store, const dav_request_t *req, dav_respon
                         const char *store_path, const void *data, size_t len, bool existed_before) {
     (void)existed_before;
     bool ok = true;
+
+    /* EXIF capture stamp: extract from the uploaded bytes now so
+       listings never open the file (docs/search.md Sec. 6.3). */
+    nc_exif_on_put(store, store_path, data, len);
 
     /* X-OC-MTime */
     const char *mt = dav_request_header(req, "X-OC-MTime");
@@ -7908,8 +8106,8 @@ static dav_err_t nc_handle_login_flow(const dav_nextcloud_options_t *options,
     /* the flow must still be live before paying a verify */
     dav_nc_login_flow_t rec;
     if (dav_nextcloud_login_flow_login_lookup(dir, ri->login_token, now, &rec) != DAV_NC_FLOW_OK) {
-        nc_form_free(f, nf);
         memset((char *)pass, 0, strlen(pass));
+        nc_form_free(f, nf);
         resp->status = 404;
         dav_response_set_header(resp, "Content-Type", "application/json");
         (void)ad_buf_append_str(&resp->body, "[]");

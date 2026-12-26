@@ -206,6 +206,40 @@ static dav_err_t nc_test_mkcol_fail(dav_store_t *s, const char *path) {
     return DAV_ERR_IO;
 }
 
+/* open_read stubs for the EXIF lazy-extract failure arms: hard
+ * failure, and a directory fd whose read() errors. */
+static int nc_test_open_read_fail(dav_store_t *s, const char *path, int *fd_out,
+                                  dav_meta_t *meta_out, dav_err_t *err_out) {
+    (void)s;
+    (void)path;
+    dav_meta_init(meta_out);
+    *fd_out = -1;
+    *err_out = DAV_ERR_IO;
+    return -1;
+}
+
+static int nc_test_open_read_dir(dav_store_t *s, const char *path, int *fd_out,
+                                 dav_meta_t *meta_out, dav_err_t *err_out) {
+    (void)s;
+    (void)path;
+    (void)err_out;
+    dav_meta_init(meta_out);
+    *fd_out = open("/", O_RDONLY);
+    return *fd_out >= 0 ? 0 : -1;
+}
+
+/* stat stub that fails NOTFOUND for one store path only (routing
+ * stats for everything else still resolve) */
+static dav_err_t (*nc_test_real_stat)(dav_store_t *, const char *, dav_meta_t *);
+static const char *nc_test_stat_fail_path;
+static dav_err_t nc_test_stat_fail_one(dav_store_t *s, const char *path, dav_meta_t *out) {
+    if (nc_test_stat_fail_path && strcmp(path, nc_test_stat_fail_path) == 0) {
+        dav_meta_init(out);
+        return DAV_ERR_NOTFOUND;
+    }
+    return nc_test_real_stat(s, path, out);
+}
+
 /* Test auth_verify for the login-flow fixture: alice/hunter2 only,
  * canonical principal "alice". */
 static bool nc_test_auth_verify(void *ud, const char *user, const char *password,
@@ -744,6 +778,307 @@ int main(void) {
         CHECK(contains(&resp, "pic.jpg"));
         CHECK(contains(&resp, "1700000001")); /* pic.jpg's injected value */
         dav_response_free(&resp);
+        /* EXIF capture date (Sec. 6.3): PUT of a JPEG carrying
+         * DateTimeOriginal 2023:07:15 13:59:47 +02:00 extracts the
+         * bare-epoch dead prop at PUT time; PROPFIND and a
+         * capture-date SEARCH clause see it. Overwriting with
+         * non-JPEG bytes clears it. The bytes are the tracked
+         * fuzz-corpus LE seed (SOI + APP1 Exif + EOI, GPS
+         * 48.208333/2.352083, orientation 6). */
+        {
+            static const unsigned char exif_jpg[] = {
+                0xff, 0xd8, 0xff, 0xe1, 0x01, 0x0a, 0x45, 0x78, 0x69, 0x66, 0x00, 0x00, 0x49, 0x49,
+                0x2a, 0x00, 0x08, 0x00, 0x00, 0x00, 0x04, 0x00, 0x12, 0x01, 0x03, 0x00, 0x01, 0x00,
+                0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x32, 0x01, 0x02, 0x00, 0x14, 0x00, 0x00, 0x00,
+                0xb2, 0x00, 0x00, 0x00, 0x69, 0x87, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3e, 0x00,
+                0x00, 0x00, 0x25, 0x88, 0x04, 0x00, 0x01, 0x00, 0x00, 0x00, 0x5c, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x03, 0x90, 0x02, 0x00, 0x14, 0x00, 0x00, 0x00,
+                0x92, 0x00, 0x00, 0x00, 0x11, 0x90, 0x02, 0x00, 0x08, 0x00, 0x00, 0x00, 0xa6, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x00, 0x01, 0x00, 0x02, 0x00, 0x02, 0x00,
+                0x00, 0x00, 0x4e, 0x00, 0x00, 0x00, 0x02, 0x00, 0x05, 0x00, 0x03, 0x00, 0x00, 0x00,
+                0xd2, 0x00, 0x00, 0x00, 0x03, 0x00, 0x02, 0x00, 0x02, 0x00, 0x00, 0x00, 0x45, 0x00,
+                0x00, 0x00, 0x04, 0x00, 0x05, 0x00, 0x03, 0x00, 0x00, 0x00, 0xea, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x32, 0x30, 0x32, 0x33, 0x3a, 0x30, 0x37, 0x3a, 0x31, 0x35,
+                0x20, 0x31, 0x33, 0x3a, 0x35, 0x39, 0x3a, 0x34, 0x37, 0x00, 0x2b, 0x30, 0x32, 0x3a,
+                0x30, 0x30, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x32, 0x30, 0x30, 0x31, 0x3a, 0x30,
+                0x32, 0x3a, 0x30, 0x33, 0x20, 0x30, 0x34, 0x3a, 0x30, 0x35, 0x3a, 0x30, 0x36, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x30, 0x00,
+                0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+                0xb8, 0x0b, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00,
+                0x00, 0x00, 0x15, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0xee, 0x02, 0x00, 0x00,
+                0x64, 0x00, 0x00, 0x00, 0xff, 0xd9,
+            };
+            dav_request_t rq;
+            dav_request_init(&rq);
+            rq.method = "PUT";
+            char normx[DAV_MAX_PATH];
+            CHECK(dav_normalize_path("/remote.php/dav/files/alice/media/capture.jpg", normx,
+                                     sizeof(normx)) == 0);
+            rq.path = strdup(normx);
+            CHECK(rq.path != NULL);
+            rq.body = (const char *)exif_jpg;
+            rq.body_len = sizeof(exif_jpg);
+            rq.has_body = true;
+            dav_response_init(&resp);
+            CHECK(dav_nextcloud_dispatch(g_store, &rq, &g_nc, &resp) == DAV_OK);
+            CHECK(resp.status == 201);
+            dav_response_free(&resp);
+            dav_request_free(&rq);
+            /* PROPFIND Depth 0: dead prop merged through collect */
+            CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/media/capture.jpg", NULL, NULL, 0,
+                         &resp) == DAV_OK);
+            CHECK(resp.status == 207);
+            CHECK(contains(&resp, "metadata-photos-original_date_time>1689422387<"));
+            dav_response_free(&resp);
+            /* capture-date window matches exactly, misses outside */
+            const char *cap_q =
+                "<?xml version=\"1.0\"?>"
+                "<D:searchrequest xmlns:D=\"DAV:\" xmlns:nc=\"http://nextcloud.org/ns\">"
+                "<D:basicsearch>"
+                "<D:select><D:prop><D:displayname/>"
+                "<nc:metadata-photos-original_date_time/></D:prop></D:select>"
+                "<D:from><D:scope><D:href>/remote.php/dav/files/alice/media</D:href></D:scope></"
+                "D:from>"
+                "<D:where><D:and>"
+                "<D:gte><D:prop><nc:metadata-photos-original_date_time/></D:prop>"
+                "<D:literal>1689422387</D:literal></D:gte>"
+                "<D:lte><D:prop><nc:metadata-photos-original_date_time/></D:prop>"
+                "<D:literal>1689422387</D:literal></D:lte>"
+                "</D:and></D:where>"
+                "</D:basicsearch></D:searchrequest>";
+            CHECK(nc_req("SEARCH", "/remote.php/dav", cap_q, NULL, 0, &resp) == DAV_OK);
+            CHECK(resp.status == 207);
+            CHECK(contains(&resp, "capture.jpg"));
+            CHECK(contains(&resp, ">1689422387<"));
+            dav_response_free(&resp);
+            /* overwrite with non-JPEG bytes clears the stamp */
+            CHECK(nc_req("PUT", "/remote.php/dav/files/alice/media/capture.jpg", "notajpeg", NULL,
+                         0, &resp) == DAV_OK);
+            CHECK(resp.status == 204);
+            dav_response_free(&resp);
+            CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/media/capture.jpg", NULL, NULL, 0,
+                         &resp) == DAV_OK);
+            CHECK(!contains(&resp, "1689422387"));
+            CHECK(!contains(&resp, "metadata-photos-original_date_time>"));
+            dav_response_free(&resp);
+            /* Lazy path: bytes seeded straight through the store
+             * (no PUT, no stamp) extract on first collect. */
+            {
+                dav_meta_t wm;
+                dav_meta_init(&wm);
+                CHECK(g_store->ops->write_new(g_store, "/media/lazy.jpg", (const char *)exif_jpg,
+                                              sizeof(exif_jpg), &wm) == DAV_OK);
+                dav_meta_free(&wm);
+            }
+            CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/media/lazy.jpg", NULL, NULL, 0,
+                         &resp) == DAV_OK);
+            CHECK(contains(&resp, "metadata-photos-original_date_time>1689422387<"));
+            dav_response_free(&resp);
+            /* Out-of-band rewrite (same size, fresh mtime): the
+             * identity stamp goes stale and collect re-extracts.
+             * Mutate one APP1 data byte so the rewrite lands even
+             * on coarse-mtime filesystems, then flip the offset
+             * sign digit "+02:00" -> "+03:00" (data offset 166+12
+             * in the wrapped JPEG) for a different epoch. */
+            {
+                unsigned char mut[sizeof(exif_jpg)];
+                memcpy(mut, exif_jpg, sizeof(mut));
+                mut[12 + 146 + 19] = '+'; /* was NUL after the stamp */
+                mut[12 + 166 + 2] = '3';  /* "+03:00" */
+                dav_meta_t wm;
+                dav_meta_init(&wm);
+                CHECK(g_store->ops->write_new(g_store, "/media/lazy.jpg", (const char *)mut,
+                                              sizeof(mut), &wm) == DAV_OK);
+                dav_meta_free(&wm);
+            }
+            CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/media/lazy.jpg", NULL, NULL, 0,
+                         &resp) == DAV_OK);
+            CHECK(contains(&resp, "metadata-photos-original_date_time>1689418787<"));
+            CHECK(!contains(&resp, "1689422387"));
+            dav_response_free(&resp);
+            /* Out-of-band rewrite to non-JPEG: collect drops the
+             * stale value instead of serving it. */
+            {
+                dav_meta_t wm;
+                dav_meta_init(&wm);
+                CHECK(g_store->ops->write_new(g_store, "/media/lazy.jpg", "notajpeg", 8, &wm) ==
+                      DAV_OK);
+                dav_meta_free(&wm);
+            }
+            CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/media/lazy.jpg", NULL, NULL, 0,
+                         &resp) == DAV_OK);
+            CHECK(!contains(&resp, "metadata-photos-original_date_time>"));
+            dav_response_free(&resp);
+            /* Lazy-extract failure arms via stub ops tables: no
+             * open_read, failing open_read, failing read. Each
+             * leaves the (absent) prop absent and PROPFIND intact.
+             * Plus: JPEG magic with no EXIF segment (parse failure
+             * path), and a PUT whose post-write stat fails. */
+            {
+                dav_meta_t wm;
+                dav_meta_init(&wm);
+                CHECK(g_store->ops->write_new(g_store, "/media/stub.jpg", (const char *)exif_jpg,
+                                              sizeof(exif_jpg), &wm) == DAV_OK);
+                dav_meta_free(&wm);
+                static const unsigned char fake_jpg[] = {0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10,
+                                                         'J',  'F',  'I',  'F',  0x00, 0x01};
+                dav_meta_init(&wm);
+                CHECK(g_store->ops->write_new(g_store, "/media/fake.jpg", (const char *)fake_jpg,
+                                              sizeof(fake_jpg), &wm) == DAV_OK);
+                dav_meta_free(&wm);
+
+                const char *depth[] = {"Depth: 0"};
+                /* no open_read at all */
+                {
+                    dav_store_t sstub = *g_store;
+                    dav_store_ops_t sops = *g_store->ops;
+                    sops.open_read = NULL;
+                    sstub.ops = &sops;
+                    dav_request_t srq;
+                    dav_request_init(&srq);
+                    srq.method = "PROPFIND";
+                    srq.path = strdup("/remote.php/dav/files/alice/media/stub.jpg");
+                    CHECK(dav_request_set_header(&srq, "Depth", "0") == 0);
+                    (void)depth;
+                    dav_response_init(&resp);
+                    CHECK(dav_nextcloud_dispatch(&sstub, &srq, &g_nc, &resp) == DAV_OK);
+                    CHECK(resp.status == 207);
+                    CHECK(!contains(&resp, "metadata-photos-original_date_time>"));
+                    dav_response_free(&resp);
+                    dav_request_free(&srq);
+                }
+                /* open_read hard-fails; then read()-fails (dir fd) */
+                for (int use_dir = 0; use_dir < 2; use_dir++) {
+                    dav_store_t sstub = *g_store;
+                    dav_store_ops_t sops = *g_store->ops;
+                    sops.open_read = use_dir ? nc_test_open_read_dir : nc_test_open_read_fail;
+                    sstub.ops = &sops;
+                    dav_request_t srq;
+                    dav_request_init(&srq);
+                    srq.method = "PROPFIND";
+                    srq.path = strdup("/remote.php/dav/files/alice/media/stub.jpg");
+                    CHECK(dav_request_set_header(&srq, "Depth", "0") == 0);
+                    dav_response_init(&resp);
+                    CHECK(dav_nextcloud_dispatch(&sstub, &srq, &g_nc, &resp) == DAV_OK);
+                    CHECK(resp.status == 207);
+                    CHECK(!contains(&resp, "metadata-photos-original_date_time>"));
+                    dav_response_free(&resp);
+                    dav_request_free(&srq);
+                }
+                /* JPEG magic, no EXIF segment */
+                CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/media/fake.jpg", NULL, NULL,
+                             0, &resp) == DAV_OK);
+                CHECK(resp.status == 207);
+                CHECK(!contains(&resp, "metadata-photos-original_date_time>"));
+                dav_response_free(&resp);
+                /* EXIF segment present but both capture stamps
+                 * invalid (zeroed): parse succeeds, no epoch */
+                {
+                    unsigned char nod[sizeof(exif_jpg)];
+                    memcpy(nod, exif_jpg, sizeof(nod));
+                    /* DTO string (TIFF 146) and IFD0 DateTime (TIFF
+                     * 178) zeroed to invalid month/day/hour fields */
+                    memcpy(nod + 12 + 146, "0000:00:00 00:00:00", 19);
+                    memcpy(nod + 12 + 178, "0000:00:00 00:00:00", 19);
+                    dav_meta_t wm2;
+                    dav_meta_init(&wm2);
+                    CHECK(g_store->ops->write_new(g_store, "/media/nodate.jpg", (const char *)nod,
+                                                  sizeof(nod), &wm2) == DAV_OK);
+                    dav_meta_free(&wm2);
+                }
+                CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/media/nodate.jpg", NULL, NULL,
+                             0, &resp) == DAV_OK);
+                CHECK(resp.status == 207);
+                CHECK(!contains(&resp, "metadata-photos-original_date_time>"));
+                dav_response_free(&resp);
+                /* PUT through a store whose stat fails for the
+                 * target path only: the write lands, extraction's
+                 * stat fails quietly */
+                {
+                    dav_store_t sstub = *g_store;
+                    dav_store_ops_t sops = *g_store->ops;
+                    nc_test_real_stat = sops.stat;
+                    nc_test_stat_fail_path = "/media/statfail.jpg";
+                    sops.stat = nc_test_stat_fail_one;
+                    sstub.ops = &sops;
+                    dav_request_t srq;
+                    dav_request_init(&srq);
+                    srq.method = "PUT";
+                    char snormx[DAV_MAX_PATH];
+                    CHECK(dav_normalize_path("/remote.php/dav/files/alice/media/statfail.jpg",
+                                             snormx, sizeof(snormx)) == 0);
+                    srq.path = strdup(snormx);
+                    CHECK(srq.path != NULL);
+                    srq.body = (const char *)exif_jpg;
+                    srq.body_len = sizeof(exif_jpg);
+                    srq.has_body = true;
+                    dav_response_init(&resp);
+                    CHECK(dav_nextcloud_dispatch(&sstub, &srq, &g_nc, &resp) == DAV_OK);
+                    CHECK(resp.status == 201);
+                    dav_response_free(&resp);
+                    dav_request_free(&srq);
+                    nc_test_stat_fail_path = NULL;
+                    /* PUT-time extraction was skipped (stat failed),
+                     * so the stamp comes from lazy extract now */
+                    CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/media/statfail.jpg", NULL,
+                                 NULL, 0, &resp) == DAV_OK);
+                    CHECK(contains(&resp, "metadata-photos-original_date_time>1689422387<"));
+                    dav_response_free(&resp);
+                }
+                /* PUT through a store without props_set: extraction
+                 * and checksum persistence are inert, PUT succeeds */
+                {
+                    dav_store_t sstub = *g_store;
+                    dav_store_ops_t sops = *g_store->ops;
+                    sops.props_set = NULL;
+                    sstub.ops = &sops;
+                    dav_request_t srq;
+                    dav_request_init(&srq);
+                    srq.method = "PUT";
+                    /* OC-Checksum present so nc_set_checksum runs
+                     * (and reports the missing props_set) */
+                    CHECK(dav_request_set_header(&srq, "OC-Checksum",
+                                                 "md5:2ccf96afaeb5cb739816270cb921d71c") == 0);
+                    char snormx[DAV_MAX_PATH];
+                    CHECK(dav_normalize_path("/remote.php/dav/files/alice/media/noprops.jpg",
+                                             snormx, sizeof(snormx)) == 0);
+                    srq.path = strdup(snormx);
+                    CHECK(srq.path != NULL);
+                    srq.body = (const char *)exif_jpg;
+                    srq.body_len = sizeof(exif_jpg);
+                    srq.has_body = true;
+                    dav_response_init(&resp);
+                    CHECK(dav_nextcloud_dispatch(&sstub, &srq, &g_nc, &resp) == DAV_OK);
+                    CHECK(resp.status == 201);
+                    dav_response_free(&resp);
+                    dav_request_free(&srq);
+                }
+            }
+            /* version-snapshot dest-open failure: the versions
+             * file dir is read-only, so the snapshot copy fails
+             * while the overwriting PUT still succeeds */
+            {
+                CHECK(nc_req("PUT", "/remote.php/dav/files/alice/media/vsnap.txt", "v1", NULL, 0,
+                             &resp) == DAV_OK);
+                CHECK(resp.status == 201);
+                const char *vid = dav_response_header(&resp, "OC-FileId");
+                CHECK(vid != NULL);
+                char vidbuf[64];
+                snprintf(vidbuf, sizeof(vidbuf), "%s", vid);
+                dav_response_free(&resp);
+                char vroot[512], vfdir[640];
+                snprintf(vroot, sizeof(vroot), "%s/.alldav.d/versions", g_dir);
+                snprintf(vfdir, sizeof(vfdir), "%s/%s", vroot, vidbuf);
+                (void)mkdir(vroot, 0700);
+                CHECK(mkdir(vfdir, 0700) == 0 || errno == EEXIST);
+                CHECK(chmod(vfdir, 0500) == 0);
+                CHECK(nc_req("PUT", "/remote.php/dav/files/alice/media/vsnap.txt", "v2", NULL, 0,
+                             &resp) == DAV_OK);
+                CHECK(resp.status == 204);
+                dav_response_free(&resp);
+                CHECK(chmod(vfdir, 0700) == 0);
+            }
+        }
         /* ORDER BY the injected upload_time: pic.jpg (CTime set)
          * orders ahead of note.txt (mtime fallback, newer) under
          * descending upload_time */
@@ -11115,6 +11450,145 @@ int main(void) {
             CHECK(pr.status == 404);
             dav_response_free(&pr);
             dav_request_free(&q);
+        }
+    }
+
+    /* mount-relative route arms: login/preview spellings
+     * under the DAV mount (adapters strip the mount, so
+     * dispatch sees rest-relative forms) */
+    {
+        dav_nextcloud_options_t ropt = g_nc;
+        ropt.previews_enabled = true;
+        /* preview under the mount: no such file id here */
+        {
+            dav_request_t srq;
+            dav_request_init(&srq);
+            srq.method = "GET";
+            srq.path = strdup("/remote.php/dav/index.php/core/preview");
+            CHECK(dav_request_set_header(&srq, "X-Alldav-Query", "fileId=1&x=64&y=64") == 0);
+            dav_response_init(&resp);
+            CHECK(dav_nextcloud_dispatch(g_store, &srq, &ropt, &resp) == DAV_OK);
+            CHECK(resp.status == 404);
+            dav_response_free(&resp);
+            dav_request_free(&srq);
+        }
+        /* login v2 init (POST) under the mount */
+        {
+            char lfdir[256], apdir[256];
+            snprintf(lfdir, sizeof(lfdir), "%s/loginflow-mountrel", g_dir);
+            snprintf(apdir, sizeof(apdir), "%s/apppw-mountrel", g_dir);
+            (void)mkdir(lfdir, 0700); /* may pre-exist */
+            (void)mkdir(apdir, 0700);
+            ropt.login_flow_dir = lfdir;
+            ropt.app_password_dir = apdir;
+            ropt.auth_verify = nc_test_auth_verify;
+            dav_request_t srq;
+            dav_request_init(&srq);
+            srq.method = "POST";
+            srq.path = strdup("/remote.php/dav/index.php/login/v2");
+            dav_response_init(&resp);
+            CHECK(dav_nextcloud_dispatch(g_store, &srq, &ropt, &resp) == DAV_OK);
+            CHECK(resp.status == 200);
+            /* harvest the minted flow token for the grant */
+            char flowtok[129];
+            flowtok[0] = '\0';
+            {
+                const char *fp = resp.body.data ? strstr(ad_buf_cstr(&resp.body), "/flow/") : NULL;
+                CHECK(fp != NULL);
+                if (fp) {
+                    fp += strlen("/flow/");
+                    size_t ti = 0;
+                    while (fp[ti] && fp[ti] != '"' && fp[ti] != '/' && ti < sizeof(flowtok) - 1) {
+                        flowtok[ti] = fp[ti];
+                        ti++;
+                    }
+                    flowtok[ti] = '\0';
+                }
+                CHECK(flowtok[0] != '\0');
+            }
+            dav_response_free(&resp);
+            dav_request_free(&srq);
+            /* grant arm: wrong method -> 405; no app-password
+             * store -> 501; form credentials -> 200 */
+            {
+                dav_request_t gq;
+                dav_response_t gr;
+                /* GET -> 405 */
+                dav_request_init(&gq);
+                gq.method = "GET";
+                gq.path = strdup("/remote.php/dav/index.php/login/v2/flow/sometoken/grant");
+                dav_response_init(&gr);
+                CHECK(dav_nextcloud_dispatch(g_store, &gq, &ropt, &gr) == DAV_OK);
+                CHECK(gr.status == 405);
+                dav_response_free(&gr);
+                dav_request_free(&gq);
+                /* POST without app-password store -> 501 */
+                {
+                    dav_nextcloud_options_t noapp = ropt;
+                    noapp.app_password_dir = NULL;
+                    dav_request_init(&gq);
+                    gq.method = "POST";
+                    gq.path = strdup("/remote.php/dav/index.php/login/v2/flow/sometoken/grant");
+                    static char grant_body_noapp[] = "user=alice&password=hunter2";
+                    gq.body = grant_body_noapp;
+                    gq.body_len = strlen(gq.body);
+                    gq.has_body = true;
+                    dav_response_init(&gr);
+                    CHECK(dav_nextcloud_dispatch(g_store, &gq, &noapp, &gr) == DAV_OK);
+                    CHECK(gr.status == 501);
+                    dav_response_free(&gr);
+                    dav_request_free(&gq);
+                }
+                /* POST grant, dead token -> 404 */
+                dav_request_init(&gq);
+                gq.method = "POST";
+                gq.path = strdup("/remote.php/dav/index.php/login/v2/flow/deadbeef/grant");
+                static char grant_body_dead[] = "user=alice&password=hunter2";
+                gq.body = grant_body_dead;
+                gq.body_len = strlen(gq.body);
+                gq.has_body = true;
+                dav_response_init(&gr);
+                CHECK(dav_nextcloud_dispatch(g_store, &gq, &ropt, &gr) == DAV_OK);
+                CHECK(gr.status == 404);
+                dav_response_free(&gr);
+                dav_request_free(&gq);
+                /* POST grant, password field missing -> 401 */
+                {
+                    char gpath[512];
+                    snprintf(gpath, sizeof(gpath),
+                             "/remote.php/dav/index.php/login/v2/flow/%s/grant", flowtok);
+                    dav_request_init(&gq);
+                    gq.method = "POST";
+                    gq.path = strdup(gpath);
+                    static char grant_body_short[] = "user=alice";
+                    gq.body = grant_body_short;
+                    gq.body_len = strlen(gq.body);
+                    gq.has_body = true;
+                    dav_response_init(&gr);
+                    CHECK(dav_nextcloud_dispatch(g_store, &gq, &ropt, &gr) == DAV_OK);
+                    CHECK(gr.status == 401);
+                    dav_response_free(&gr);
+                    dav_request_free(&gq);
+                }
+                /* POST with form credentials -> 200 */
+                {
+                    char gpath[512];
+                    snprintf(gpath, sizeof(gpath),
+                             "/remote.php/dav/index.php/login/v2/flow/%s/grant", flowtok);
+                    dav_request_init(&gq);
+                    gq.method = "POST";
+                    gq.path = strdup(gpath);
+                    static char grant_body_ok[] = "user=alice&password=hunter2";
+                    gq.body = grant_body_ok;
+                    gq.body_len = strlen(gq.body);
+                    gq.has_body = true;
+                    dav_response_init(&gr);
+                    CHECK(dav_nextcloud_dispatch(g_store, &gq, &ropt, &gr) == DAV_OK);
+                    CHECK(gr.status == 200);
+                    dav_response_free(&gr);
+                    dav_request_free(&gq);
+                }
+            }
         }
     }
 

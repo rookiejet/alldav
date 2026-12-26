@@ -100,10 +100,11 @@ EXPECTED = [
     # Stock falls back to the file mtime as
     # metadata-photos-original_date_time when a photo has no
     # EXIF (rootpic.jpg seed bytes are not a real JPEG); alldav
-    # does not parse EXIF at all, so the prop 404s there. The iOS
-    # media search tolerates both placements.
+    # parses JPEG EXIF capture dates (docs/search.md Sec. 6.3)
+    # but does not synthesize from mtime, so the prop 404s there.
+    # The iOS media search tolerates both placements.
     ("prop-placement", "metadata-photos-original_date_time",
-     "stock synthesizes original_date_time from mtime for EXIF-less photos; alldav has no EXIF reader"),
+     "stock synthesizes original_date_time from mtime for EXIF-less photos; alldav does not synthesize"),
     # --- unified search (OCS) provider inventory ---
     # Stock ships six default providers; alldav implements files
     # only. The other five search endpoints still answer with
