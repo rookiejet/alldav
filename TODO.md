@@ -675,8 +675,11 @@ list (gate exclusions included, since they are also targets).
   extraction persisted as the
   `nc:metadata-photos-original_date_time` dead prop with a
   size+mtime identity stamp, lazy re-extraction at collect on
-  mismatch; docs/search.md Sec. 6.3). GPS/live-photo value
-  formats stay undefined pending an oracle pin. Known
+  mismatch; docs/search.md Sec. 6.3). GPS emission,
+  the filename/mtime capture-date fallback chain, and the
+  live-photo client-written dead-prop echo shipped 2026-12-26
+  (oracle-pinned formats, docs/client-compat.md Sec. 11e;
+  live-photo pairing lifecycle sync stays a known gap). Known
   deviations: always-JPEG output (stock
   preserves the source container), no mime-icon rendering
   for undecodable files or `mimeFallback` (stock answers a

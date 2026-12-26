@@ -86,17 +86,22 @@ const char *ad_path_basename(const char *path, size_t *len);
 
 /* Fields extracted from a JPEG APP1 Exif segment. `original_epoch`
  * is DateTimeOriginal (EXIF 0x9003, falling back to IFD0 DateTime
- * 0x0132) with OffsetTimeOriginal (0x9011) applied when embedded;
- * without a valid offset the wall clock is read as UTC. GPS
- * coordinates are signed decimal degrees (S/W negative). All
- * fields are absent (zero / has_* false) on any malformed input:
- * the parser is total and never fabricates a value. */
+ * 0x0132) read as UTC wall clock; OffsetTimeOriginal (0x9011) is
+ * not applied, matching stock Nextcloud (see src/util/exif.c).
+ * GPS coordinates are signed decimal degrees (S/W negative);
+ * altitude is signed metres (ref 1 = below sea level).
+ * has_altitude requires a nonzero rational ("0/1" reads as
+ * absent). All fields are absent (zero / has_* false) on any
+ * malformed input: the parser is total and never fabricates a
+ * value. */
 typedef struct {
     bool has_original;
     int64_t original_epoch;
     bool has_gps;
     double latitude;
     double longitude;
+    bool has_altitude;
+    double altitude;
     uint16_t orientation;
 } ad_exif_t;
 

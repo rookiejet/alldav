@@ -650,3 +650,52 @@ iOS; needs `nextcloudcmd` / a device, neither is available in
 the current environment), the `nextcloudcmd` gate-stage policy
 decision (Sec. 10.2), and oracle hosting in automation
 (Sec. 10.1).
+
+## 11e. EXIF metadata formats (2026-12-26)
+
+Stock 33.0.10.1 probed live (pinned oracle, Sec. 4.1); formats
+recorded verbatim from `apps/photos` (`ExifMetadataProvider`,
+`OriginalDateTimeMetadataProvider`) and wire captures:
+
+- **GPS** (`nc:metadata-photos-gps`): real child elements
+  under the prop, `<latitude>48.208333333333</latitude><longitude>2.3520833333333</longitude>`
+  for a 48deg12'30" / 2deg21'7.5" fixture. Numbers are PHP
+  float strings (precision 14; exponent form `1.0E-5`:
+  uppercase E, no zero-padded exponent, mantissa always
+  dotted). `<altitude>` follows when GPSAltitude is present
+  (signed by GPSAltitudeRef; altitude 0 is skipped by the
+  builder). An `<nc:metadata-photos-place>` reverse-geocoded
+  sibling exists on stock; alldav omits it (no geocoder).
+- **Capture date** (`nc:metadata-photos-original_date_time`,
+  bare epoch int): EXIF `DateTimeOriginal` parsed as UTC wall
+  clock; `OffsetTimeOriginal` is surfaced by PHP's exif reader
+  as an uninterpreted tag and **not** applied (fixture
+  `2023:07:15 13:59:47 +02:00` -> 1689429587 = the UTC reading,
+  oracle-confirmed). Fallback chain for image/video mimes
+  only: filename regexes `^[A-Z]{3,4}_(\d{8}_\d{6})`
+  (`Ymd_Gis`) and `^(\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}).+`
+  (`Y-m-d-G-i-s`, trailing `.+` required), then file mtime,
+  then upload time. Stock generates these at PUT/scan time
+  into its metadata table (`oc_files_metadata`); metadata
+  generation is driven by `NodeWrittenEvent` on PUT, and
+  `occ files:scan` only regenerates with `--generate-metadata`.
+- **Live photo** (`nc:metadata-files-live-photo`): no
+  server-side pairing exists in stock 33 (whole-tree search:
+  only the PROPPATCH handler in `FilesPlugin` touches the key;
+  it is registered `EDIT_REQ_WRITE_PERMISSION`, stored as a
+  string, echoed verbatim, and drives `oc:hidden` for .mov
+  peers). Initial pairing is entirely client-side (the iOS
+  app PROPPATCHes the peer fileid). Alldav matches with zero
+  live-photo code: generic dead props round-trip the value.
+  Stock additionally syncs the pairing on move/delete via a
+  listener; that lifecycle maintenance is not mirrored.
+
+Implementation followed in alldav the same day (docs/search.md
+Sec. 6.3 steps 4-6): GPS dead prop with PHP-formatted numbers,
+the EXIF -> filename -> mtime chain computed live at collect,
+and unit/matrix pins for the live-photo echo. The differential
+runner (`tests/interop/nextcloud_oracle.py`) went from 21
+unclassified diffs to 0 with the EXIF diffs closed; remaining
+classified items are documented in its EXPECTED list (fuzz-seed
+`gps.jpg` is rejected by PHP's exif reader but accepted by
+alldav's parser; standalone-adapter auth artifacts).

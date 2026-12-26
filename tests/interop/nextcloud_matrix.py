@@ -1233,11 +1233,17 @@ def run_adapter(label, binary, port, workdir):
                   f"{p} omitted creationdate never matches gte 0")
         # EXIF capture date (Sec. 6.3): a JPEG carrying
         # DateTimeOriginal 2023:07:15 13:59:47 +02:00 extracts to
-        # the bare-epoch dead prop on PUT; the prop is defined on
-        # PROPFIND and a capture-date SEARCH clause matches it.
-        # Overwriting with non-JPEG bytes clears it (PUT is an
-        # invalidation point). The seed bytes are the tracked
-        # fuzz corpus fixture so parser and corpus cannot drift.
+        # the bare-epoch dead prop on PUT (offset not applied,
+        # stock parity: wall clock read as UTC = 1689429587);
+        # the prop is defined on PROPFIND and a capture-date
+        # SEARCH clause matches it. GPS coordinates persist as
+        # the metadata-photos-gps raw-XML dead prop (PHP float
+        # strings). Overwriting with non-JPEG bytes clears both
+        # (PUT is an invalidation point); the capture-date
+        # fallback chain (filename, then mtime) then defines
+        # original_date_time again. The seed bytes are the
+        # tracked fuzz corpus fixture so parser and corpus
+        # cannot drift.
         seed_path = os.path.join(ROOT, "tests", "fuzz", "corpus", "exif", "seed-le-exif")
         with open(seed_path, "rb") as fh:
             exif_jpeg = fh.read()
@@ -1246,9 +1252,14 @@ def run_adapter(label, binary, port, workdir):
         st, hd2, body = req(port, "PROPFIND", f"{NC}/files/{USER}/media/capture.jpg",
                             headers={"Depth": "0"})
         text_ex = body.decode("utf-8", "replace")
-        check(prop_text(text_ex, "metadata-photos-original_date_time") == "1689422387",
+        check(prop_text(text_ex, "metadata-photos-original_date_time") == "1689429587",
               f"{p} EXIF original_date_time on PROPFIND "
               f"(got {prop_text(text_ex, 'original_date_time')!r})")
+        check("<nc:metadata-photos-gps><latitude>48.208333333333</latitude>"
+              "<longitude>2.3520833333333</longitude></nc:metadata-photos-gps>" in text_ex
+              or "<latitude>48.208333333333</latitude><longitude>2.3520833333333</longitude>"
+              in text_ex,
+              f"{p} EXIF GPS dead prop on PROPFIND")
 
         def _capture_q(lo, hi):
             return (
@@ -1268,7 +1279,7 @@ def run_adapter(label, binary, port, workdir):
                 '</D:basicsearch></D:searchrequest>'
             ).encode()
 
-        st, hd2, body = req(port, "SEARCH", NC, _capture_q(1689422387, 1689422387),
+        st, hd2, body = req(port, "SEARCH", NC, _capture_q(1689429587, 1689429587),
                             {"Content-Type": "application/xml"})
         check(st == 207 and b"capture.jpg" in body,
               f"{p} capture-date SEARCH matches EXIF stamp (got {st})")
@@ -1281,9 +1292,40 @@ def run_adapter(label, binary, port, workdir):
         st, hd2, body = req(port, "PROPFIND", f"{NC}/files/{USER}/media/capture.jpg",
                             headers={"Depth": "0"})
         text_ex = body.decode("utf-8", "replace")
-        check(prop_text(text_ex, "metadata-photos-original_date_time") in (None, ""),
-              f"{p} EXIF stamp cleared on overwrite "
+        # EXIF stamp and GPS cleared; the mtime fallback defines
+        # original_date_time again (stock parity), with a value
+        # that is not the EXIF epoch.
+        _odt_after = prop_text(text_ex, "metadata-photos-original_date_time")
+        check(_odt_after not in (None, "", "1689429587"),
+              f"{p} EXIF stamp cleared on overwrite, mtime fallback serves "
+              f"(got {_odt_after!r})")
+        check("<latitude>" not in text_ex,
+              f"{p} GPS dead prop cleared on overwrite")
+        # Filename-pattern fallback: junk bytes under a camera
+        # name still yield the name-derived capture date.
+        st, hd2, _ = req(port, "PUT", f"{NC}/files/{USER}/media/IMG_20230715_135947.jpg",
+                         b"not a jpeg")
+        check(st in (201, 204), f"{p} PUT IMG-named jpg -> 201/204 (got {st})")
+        st, hd2, body = req(port, "PROPFIND",
+                            f"{NC}/files/{USER}/media/IMG_20230715_135947.jpg",
+                            headers={"Depth": "0"})
+        text_ex = body.decode("utf-8", "replace")
+        check(prop_text(text_ex, "metadata-photos-original_date_time") == "1689429587",
+              f"{p} filename-pattern capture date on PROPFIND "
               f"(got {prop_text(text_ex, 'original_date_time')!r})")
+        # Live-photo pairing: client-written dead prop echoing
+        # the peer fileid (stock synthesises no pairing).
+        _lp = ('<?xml version="1.0"?>'
+               '<D:propertyupdate xmlns:D="DAV:" xmlns:nc="http://nextcloud.org/ns">'
+               '<D:set><D:prop><nc:metadata-files-live-photo>4242'
+               '</nc:metadata-files-live-photo></D:prop></D:set></D:propertyupdate>').encode()
+        st, hd2, _ = req(port, "PROPPATCH", f"{NC}/files/{USER}/media/capture.jpg", _lp)
+        check(st == 207, f"{p} live-photo PROPPATCH -> 207 (got {st})")
+        st, hd2, body = req(port, "PROPFIND", f"{NC}/files/{USER}/media/capture.jpg",
+                            headers={"Depth": "0"})
+        check(prop_text(body.decode("utf-8", "replace"),
+                        "metadata-files-live-photo") == "4242",
+              f"{p} live-photo dead prop round-trips on PROPFIND")
         # empty result is a successful empty multistatus, not an error
         empty_q = _media_q(scope).replace(b"image/%", b"audio/%").replace(b"video/%", b"audio/%")
         st, hd2, body = req(port, "SEARCH", NC, empty_q, {"Content-Type": "application/xml"})

@@ -114,8 +114,9 @@ trap that broke trashbin (404 propstat = blank rows).
   (`src/nextcloud/nextcloud.c`), called only from
   `nc_handle_propfind`. `nc:upload_time` and `creationdate` are
   collected (Sec. 6.1/6.2); `nc:metadata-photos-original_date_time`
-  is collected as a dead prop (Sec. 6.3); GPS and live-photo are
-  not supplied -- see Sec. 6 for what each needs.
+  and `nc:metadata-photos-gps` are collected as dead props
+  (Sec. 6.3); the live-photo prop round-trips as a generic
+  client-written dead prop (Sec. 6.3 step 6).
 - Capabilities already advertise `dav.search_supports_creation_time`
   and `dav.search_supports_upload_time` (`true`) in
   `nc_discovery_caps_body`. Once SEARCH lands these become honest;
@@ -243,7 +244,8 @@ Type-aware compare, keyed by property definition table (Sec. 2):
 | `D:getcontenttype` | string | `like` with `%` wildcards at either end; `eq` exact |
 | `D:displayname` | string | `like`/`eq` |
 | `D:getlastmodified`, `D:creationdate`, `nc:upload_time` | datetime | literal ATOM or epoch int; prop side is epoch seconds |
-| `nc:metadata-photos-original_date_time` | datetime (epoch int) | iOS sends bare epoch; defined from JPEG EXIF on PUT (Sec. 6.3), undefined otherwise |
+| `nc:metadata-photos-original_date_time` | datetime (epoch int) | iOS sends bare epoch; EXIF -> filename -> mtime chain defines it for every image/video (Sec. 6.3) |
+| `nc:metadata-photos-gps` | string (raw XML fragment) | `<latitude>/<longitude>[/<altitude>]` children, PHP float strings; from JPEG EXIF (Sec. 6.3) |
 | `nc:has-preview` | bool | injected (Nextcloud layer): `true` for image/video/audio files, `false` otherwise; preview generation itself not implemented |
 | `oc:size` | non-negative int | numeric compare |
 | `oc:favorite` | bool | literal `1`/`true`/`yes` all true (iOS sends `1`) |
@@ -458,26 +460,34 @@ in-process and asserts the iff (defined-and-equal vs omitted).
 
 ### 6.3 `nc:metadata-photos-*` (capture date, GPS, live photo) -- the real project
 
-Status: **capture date landed 2026-12-25** (steps 1-3 below for
-the date half). GPS and live-photo remain undefined: their
-stock value formats are not pinned down by the oracle, and an
-invented format would be worse than omission (undefined
-comparisons are false; `is-defined` is false). HEIF extraction
-is a second parser of comparable size and stays open.
+Status: **capture date landed 2026-12-25; GPS + stock fallback
+chain + live-photo wire contract landed 2026-12-26** against
+the stock oracle (docs/client-compat.md Sec. 11e): all three
+props now match stock 33.0.10.1 byte-for-byte on real JPEGs.
+HEIF extraction is a second parser of comparable size and
+stays open.
 
 1. **Parser (landed, JPEG half).** Hand-rolled, no new
    dependency: `ad_exif_parse_jpeg()` in `src/util/exif.c`
    (alldav-util) reads the first APP1 `Exif` segment, TIFF LE/BE,
    IFD0 + one-level ExifIFD/GPSIFD. It returns the capture epoch
-   (`DateTimeOriginal` 0x9003 with `OffsetTimeOriginal` 0x9011
-   applied only when the ExifIFD stamp itself is well-formed --
-   cameras routinely leave zeroed placeholder DTO values while
-   IFD0 `DateTime` 0x0132 is real, and the offset pairs with DTO
-   only), GPS coordinates, and orientation. Total by
-   construction: every read is bounds-checked, entry counts are
-   clamped to the buffer, sub-IFD chains are one level, and
-   malformed input yields absent fields, never fabricated ones.
-   Unit fixtures (LE+BE, offsets, fallback, S/W) live in
+   (`DateTimeOriginal` 0x9003, falling back to IFD0 `DateTime`
+   0x0132 when a well-formed DTO is absent -- cameras routinely
+   leave zeroed placeholder DTO values while IFD0 is real; only
+   a well-formed DTO displaces the fallback), signed GPS
+   coordinates, altitude (GPSAltitude 0x0006 signed by
+   GPSAltitudeRef 0x0005; a zero numerator reads as absent,
+   matching stock), and orientation. The epoch is the DTO wall
+   clock read as UTC: `OffsetTimeOriginal` (0x9011) is
+   deliberately **not** applied, because stock's PHP exif
+   reader surfaces the offset as an uninterpreted tag and its
+   timestamp builder parses the naive datetime (oracle-verified:
+   DTO `2023:07:15 13:59:47 +02:00` yields 1689429587 on stock,
+   the UTC reading). Total by construction: every read is
+   bounds-checked, entry counts are clamped to the buffer,
+   sub-IFD chains are one level, and malformed input yields
+   absent fields, never fabricated ones. Unit fixtures
+   (LE+BE, fallback, S/W, altitude) live in
    `tests/unit/test_util.c`; `fuzz-exif` replays
    `tests/fuzz/corpus/exif/`.
 2. **Where computed (landed for the date).** Extraction happens
@@ -500,6 +510,45 @@ is a second parser of comparable size and stays open.
    ride the existing sidecar relocation; COPY into a new path
    inherits the value+stamp, which stay valid because the bytes
    are identical.
+4. **GPS (landed).** Coordinates persist alongside the capture
+   stamp as the `nc:metadata-photos-gps` dead prop, whose value
+   is the raw XML fragment stock's serializer emits:
+   `<latitude>..</latitude><longitude>..</longitude>` plus
+   `<altitude>..</altitude>` when the file carries a nonzero
+   altitude, numbers formatted as PHP float strings (precision
+   14, exponent form `1.0E-5`). Absent coordinates clear the
+   prop at the same invalidation points as the stamp; a fresh
+   extract without a stamp still refreshes GPS. The fragment
+   rides core dead-prop collect/emission verbatim (stock emits
+   real child elements under the prop; ours does too).
+   `nc:metadata-photos-place` (stock's reverse-geocoded place
+   name) stays undefined: it needs a geocoding backend, and
+   clients tolerate its absence.
+5. **Fallback chain (landed, stock parity).** Stock defines
+   `original_date_time` for **every** image/video file via its
+   photos-app metadata provider: EXIF `DateTimeOriginal`, then
+   filename patterns (`^[A-Z]{3,4}_(\d{8}_\d{6})` camera names,
+   `^(\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}).+` dashed stamps,
+   parsed as UTC wall clock), then file mtime (then upload
+   time). Alldav mirrors the first three steps live at collect
+   when no EXIF dead prop is present (nothing persisted for
+   the fallback values; a later extraction supersedes them).
+   One deliberate superset: stock generates the value at
+   scan/PUT time into its metadata table, so an externally
+   seeded file can read 404 until generation runs; alldav
+   defines it synchronously. On the PUT path (how clients
+   upload) the two are indistinguishable.
+6. **Live photo (wire contract landed).** Stock 33 has no
+   server-side initial pairing: `nc:metadata-files-live-photo`
+   is a metadata-store string the client writes via PROPPATCH
+   (the peer fileid) and the server echoes verbatim on PROPFIND
+   (also driving stock's `oc:hidden` for .mov peers). Alldav
+   needs no live-photo code: the prop round-trips through
+   generic dead props, pinned by unit + matrix tests.
+   Pairing *lifecycle* maintenance (stock's move/delete peer
+   sync) is not mirrored; a moved peer leaves the stored
+   fileid stale until the client re-pairs. Known gap,
+   outside the iOS media contract.
 
 Capture-date media search now works end to end (the matrix
 asserts a `gte`/`lte` window on the bare-epoch prop over HTTP).
@@ -514,9 +563,10 @@ small enough to ride along. Flip `dav.search_supports_*` to match
 reality per-tranche: `search_supports_upload_time` is `true`;
 `search_supports_creation_time` went `false` until 6.2 landed,
 and is `true` now. The capture-date half of 6.3 is defined since
-its landing (Sec. 6.3); GPS and live-photo stay undefined. No
-capability exists for metadata-photos; iOS probes it by trying
-and falling back, which undefined semantics already satisfy.
+its landing (Sec. 6.3); GPS and the live-photo echo landed
+2026-12-26 in the same step. No capability exists for
+metadata-photos; iOS probes it by trying and falling back,
+which undefined semantics already satisfy.
 
 ## 7. Limits and safety
 
@@ -656,10 +706,11 @@ with the deferred surfaces below still open:
    `dav_meta_t.ctime_ns` end to end, omit when unavailable,
    `search_supports_creation_time` now `true`).
 3. **Sec. 6.3 EXIF metadata-photos** -- capture date LANDED
-   (see Sec. 6.3: hand-rolled JPEG APP1 parser, PUT-time
-   extraction, dead-prop persistence, size+mtime stamp). HEIF
-   extraction and the GPS/live-photo value formats remain open;
-   iOS fall-back to modification date covers those cases.
+   2026-12-25; GPS emission, the filename/mtime fallback chain,
+   and the live-photo wire contract LANDED 2026-12-26 (see
+   Sec. 6.3 steps 4-6; oracle-verified formats in
+   docs/client-compat.md Sec. 11e). HEIF extraction remains
+   open; iOS fall-back to modification date covers it.
 
 ## 10. Effort sketch
 

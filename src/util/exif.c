@@ -3,11 +3,18 @@
  * Parses the first APP1 segment carrying "Exif\0\0" and, inside
  * its TIFF stream, the tags the files layer needs:
  *   0x9003 DateTimeOriginal (ExifIFD, ASCII "YYYY:MM:DD HH:MM:SS")
- *   0x9011 OffsetTimeOriginal (ASCII "+HH:MM"/"-HH:MM")
  *   0x0132 DateTime (IFD0 fallback for the capture stamp)
  *   GPSLatitudeRef/GPSLatitude, GPSLongitudeRef/GPSLongitude
  *   (GPSIFD, three unsigned rationals each + N/E/S/W ref)
+ *   GPSAltitudeRef/GPSAltitude (GPSIFD, BYTE + rational)
  *   0x0112 Orientation (IFD0, SHORT)
+ *
+ * Capture stamps are read as UTC wall clock: OffsetTimeOriginal
+ * is deliberately not applied, matching stock Nextcloud whose
+ * PHP exif reader surfaces the offset as an uninterpreted tag
+ * and whose timestamp builder parses the naive datetime
+ * (verified against stock 33.0.10.1, docs/client-compat.md
+ * Sec. 11e).
  *
  * The parser is total: every read is bounds-checked against the
  * caller's buffer, offsets and counts are validated before use,
@@ -27,11 +34,12 @@
 #define EXIF_TAG_EXIFIFD 0x8769u
 #define EXIF_TAG_GPSIFD 0x8825u
 #define EXIF_TAG_DATETIME_ORIGINAL 0x9003u
-#define EXIF_TAG_OFFSET_TIME_ORIGINAL 0x9011u
 #define EXIF_TAG_GPS_LAT_REF 0x0001u
 #define EXIF_TAG_GPS_LAT 0x0002u
 #define EXIF_TAG_GPS_LON_REF 0x0003u
 #define EXIF_TAG_GPS_LON 0x0004u
+#define EXIF_TAG_GPS_ALT_REF 0x0005u
+#define EXIF_TAG_GPS_ALTITUDE 0x0006u
 
 #define TIFF_BYTE 1u
 #define TIFF_ASCII 2u
@@ -147,11 +155,13 @@ static uint32_t ex_ptr_value(const exif_tiff_t *t, const exif_entry_t *e) {
 typedef struct {
     char datetime[20];
     bool datetime_is_original; /* ExifIFD DateTimeOriginal won over IFD0 */
-    char offset[8];            /* OffsetTimeOriginal: pairs with DTO only */
     char lat_ref;
     char lon_ref;
     uint32_t lat_num[3], lat_den[3], lon_num[3], lon_den[3];
     bool have_lat, have_lon;
+    uint32_t alt_num, alt_den;
+    bool have_alt;
+    unsigned char alt_ref;
     uint16_t orientation;
     uint32_t exif_ifd, gps_ifd;
 } exif_collect_t;
@@ -223,25 +233,6 @@ static bool ex_valid_datetime(const char *s) {
     return mo >= 1 && mo <= 12 && d >= 1 && d <= 31 && h <= 23 && mi <= 59 && se <= 60;
 }
 
-static bool ex_valid_offset(const char *s) {
-    /* "+HH:MM" / "-HH:MM" exactly. */
-    if (!s || strlen(s) != 6)
-        return false;
-    if (s[0] != '+' && s[0] != '-')
-        return false;
-    if (s[3] != ':')
-        return false;
-    for (size_t i = 1; i < 6; i++) {
-        if (i == 3)
-            continue;
-        if (s[i] < '0' || s[i] > '9')
-            return false;
-    }
-    unsigned h = (unsigned)(s[1] - '0') * 10u + (unsigned)(s[2] - '0');
-    unsigned m = (unsigned)(s[4] - '0') * 10u + (unsigned)(s[5] - '0');
-    return h <= 23 && m <= 59;
-}
-
 static void ex_collect_exif(void *ud, const exif_tiff_t *t, const exif_entry_t *e) {
     exif_collect_t *c = ud;
     const unsigned char *p = NULL;
@@ -258,9 +249,6 @@ static void ex_collect_exif(void *ud, const exif_tiff_t *t, const exif_entry_t *
             memcpy(c->datetime, tmp, sizeof(tmp));
             c->datetime_is_original = true;
         }
-    } else if (e->tag == EXIF_TAG_OFFSET_TIME_ORIGINAL && e->type == TIFF_ASCII &&
-               ex_entry_bytes(t, e, &p, &n)) {
-        ex_copy_ascii(c->offset, sizeof(c->offset), p, n);
     }
 }
 
@@ -302,6 +290,24 @@ static void ex_collect_gps(void *ud, const exif_tiff_t *t, const exif_entry_t *e
             }
         }
         break;
+    case EXIF_TAG_GPS_ALT_REF:
+        if (e->type == TIFF_BYTE && e->count >= 1 && ex_entry_bytes(t, e, &p, &n) && n >= 1) {
+            c->alt_ref = p[0];
+            c->have_alt = true;
+        }
+        break;
+    case EXIF_TAG_GPS_ALTITUDE:
+        if (e->type == TIFF_RATIONAL && e->count >= 1 && ex_entry_bytes(t, e, &p, &n) && n >= 8) {
+            size_t base = (size_t)(p - t->base);
+            uint32_t num = ex_rd32(t, base);
+            uint32_t den = ex_rd32(t, base + 4);
+            if (den != 0) {
+                c->alt_num = num;
+                c->alt_den = den;
+                c->have_alt = true;
+            }
+        }
+        break;
     default:
         break;
     }
@@ -317,7 +323,7 @@ static int64_t ex_days_from_civil(int y, unsigned m, unsigned d) {
     return (int64_t)era * 146097 + (int64_t)doe - 719468;
 }
 
-static bool ex_parse_datetime(const char *s, const char *offset, int64_t *epoch_out) {
+static bool ex_parse_datetime(const char *s, int64_t *epoch_out) {
     if (!ex_valid_datetime(s))
         return false;
     int year = (s[0] - '0') * 1000 + (s[1] - '0') * 100 + (s[2] - '0') * 10 + (s[3] - '0');
@@ -326,15 +332,9 @@ static bool ex_parse_datetime(const char *s, const char *offset, int64_t *epoch_
     unsigned h = (unsigned)(s[11] - '0') * 10u + (unsigned)(s[12] - '0');
     unsigned mi = (unsigned)(s[14] - '0') * 10u + (unsigned)(s[15] - '0');
     unsigned se = (unsigned)(s[17] - '0') * 10u + (unsigned)(s[18] - '0');
-    int64_t epoch = ex_days_from_civil(year, mo, d) * 86400 + (int64_t)h * 3600 + (int64_t)mi * 60 +
-                    (int64_t)se;
-    if (offset && ex_valid_offset(offset)) {
-        long zh = (long)(offset[1] - '0') * 10 + (offset[2] - '0');
-        long zm = (long)(offset[4] - '0') * 10 + (offset[5] - '0');
-        long zoff = zh * 3600 + zm * 60;
-        epoch -= offset[0] == '-' ? -zoff : zoff;
-    }
-    *epoch_out = epoch;
+    /* Wall clock read as UTC (stock parity; see file header). */
+    *epoch_out = ex_days_from_civil(year, mo, d) * 86400 + (int64_t)h * 3600 + (int64_t)mi * 60 +
+                 (int64_t)se;
     return true;
 }
 
@@ -404,11 +404,7 @@ int ad_exif_parse_jpeg(const unsigned char *in, size_t len, ad_exif_t *out) {
         ex_walk_ifd(&t, c.gps_ifd, ex_collect_gps, &c);
 
     out->orientation = c.orientation;
-    /* OffsetTimeOriginal pairs with DateTimeOriginal only; the IFD0
-     * DateTime fallback has no offset tag in scope and is read as
-     * the wall clock it is. */
-    const char *use_offset = (c.datetime_is_original && c.offset[0]) ? c.offset : NULL;
-    if (c.datetime[0] && ex_parse_datetime(c.datetime, use_offset, &out->original_epoch)) {
+    if (c.datetime[0] && ex_parse_datetime(c.datetime, &out->original_epoch)) {
         out->has_original = true;
     }
     if (c.have_lat && c.lat_ref && c.have_lon && c.lon_ref) {
@@ -423,6 +419,13 @@ int ad_exif_parse_jpeg(const unsigned char *in, size_t len, ad_exif_t *out) {
             out->longitude = lon;
             out->has_gps = true;
         }
+    }
+    if (c.have_alt && c.alt_num != 0) {
+        double alt = ex_rational(c.alt_num, c.alt_den);
+        if (c.alt_ref == 1)
+            alt = -alt;
+        out->altitude = alt;
+        out->has_altitude = true;
     }
     return 0;
 }

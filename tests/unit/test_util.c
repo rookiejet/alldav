@@ -596,20 +596,23 @@ static size_t fx_add_ascii(exif_fix_t *f, const char *s) {
 
 /* Standard fixture: IFD0 {Orientation=6, DateTime=fallback,
  * ExifIFD->, GPSIFD->}, ExifIFD {DateTimeOriginal, Offset},
- * GPSIFD {lat ref/rationals, lon ref/rationals}. */
+ * GPSIFD {lat ref/rationals, lon ref/rationals, alt ref/
+ * altitude}. The altitude rational is 425/10 (42.5 m) at
+ * vdata+112 with ref 0 (above sea level) unless a mutation
+ * changes it; alt=height lets a test flip the distance bytes. */
 static size_t build_exif_fixture(bool le, const char *dto, const char *offset, const char *ifd0dt,
                                  unsigned char orientation, bool gps_south_west, unsigned char *out,
                                  size_t cap) {
     exif_fix_t f;
-    /* IFD0: 4 entries; ExifIFD: 2; GPSIFD: 4 */
+    /* IFD0: 4 entries; ExifIFD: 2; GPSIFD: 6 */
     size_t data = fx_begin(&f, le, 4);
     size_t exif_ifd = data;
     (void)exif_ifd;
     /* reserve space so value offsets can be fixed in one pass:
        ExifIFD block (2 + 2*12 + 4 = 30), then GPSIFD block
-       (2 + 4*12 + 4 = 54), then data. */
+       (2 + 6*12 + 4 = 78), then data. */
     size_t gps_ifd = data + 30;
-    size_t vdata = gps_ifd + 54;
+    size_t vdata = gps_ifd + 78;
     f.len = vdata;
     /* IFD0 entries at 10, 22, 34, 46 */
     fx_entry(&f, 10, 0x0112, 3, 1, orientation); /* SHORT inline (low bytes) */
@@ -636,14 +639,19 @@ static size_t build_exif_fixture(bool le, const char *dto, const char *offset, c
     fx_put16(&f, data, 2);
     fx_entry(&f, data + 2, 0x9003, 2, 20, (uint32_t)vdata);
     fx_entry(&f, data + 14, 0x9011, 2, 8, (uint32_t)(vdata + 20));
-    /* GPSIFD at gps_ifd: 4 entries; rationals at vdata+64 */
-    fx_put16(&f, gps_ifd, 4);
+    /* GPSIFD at gps_ifd: 6 entries; rationals at vdata+64 */
+    fx_put16(&f, gps_ifd, 6);
     size_t lat_rat = vdata + 64;
     size_t lon_rat = vdata + 64 + 24;
+    size_t alt_rat = vdata + 64 + 48;
     fx_entry(&f, gps_ifd + 2, 0x0001, 2, 2, gps_south_west ? 'S' : 'N');
     fx_entry(&f, gps_ifd + 14, 0x0002, 5, 3, (uint32_t)lat_rat);
     fx_entry(&f, gps_ifd + 26, 0x0003, 2, 2, gps_south_west ? 'W' : 'E');
     fx_entry(&f, gps_ifd + 38, 0x0004, 5, 3, (uint32_t)lon_rat);
+    fx_entry(&f, gps_ifd + 50, 0x0005, 1, 1, 0); /* alt ref: above sea level */
+    fx_entry(&f, gps_ifd + 62, 0x0006, 5, 1, (uint32_t)alt_rat);
+    fx_put32(&f, alt_rat, 425);
+    fx_put32(&f, alt_rat + 4, 10);
     /* lat 48 deg 12 min 30.00 s ; lon 2 deg 21 min 7.50 s */
     uint32_t latn[3] = {48, 12, 3000}, latd[3] = {1, 1, 100};
     uint32_t lonn[3] = {2, 21, 750}, lond[3] = {1, 1, 100};
@@ -664,7 +672,7 @@ static size_t build_exif_fixture(bool le, const char *dto, const char *offset, c
     f.buf[gps_ifd + 26 + 9] = 0;
     f.buf[gps_ifd + 26 + 10] = 0;
     f.buf[gps_ifd + 26 + 11] = 0;
-    f.len = lon_rat + 24;
+    f.len = alt_rat + 8;
     if (f.len > cap)
         return 0;
     return fx_wrap_jpeg(&f, out, cap);
@@ -679,23 +687,26 @@ static void test_exif(void) {
     unsigned char jpg[1024];
     ad_exif_t ex;
 
-    /* LE, +02:00: 2023:07:15 13:59:47 local = epoch 1689422387 */
+    /* LE, +02:00: offset not applied (stock parity); wall clock
+       2023:07:15 13:59:47 read as UTC = epoch 1689429587 */
     size_t n = build_exif_fixture(true, "2023:07:15 13:59:47", "+02:00", "2001:02:03 04:05:06", 6,
                                   false, jpg, sizeof(jpg));
     CHECK(n > 0);
     CHECK(ad_exif_parse_jpeg(jpg, n, &ex) == 0);
-    CHECK(ex.has_original && ex.original_epoch == 1689422387LL);
+    CHECK(ex.has_original && ex.original_epoch == 1689429587LL);
+    CHECK(ex.has_altitude && near(ex.altitude, 42.5));
     CHECK(ex.has_gps);
     CHECK(near(ex.latitude, 48.0 + 12.0 / 60.0 + 30.0 / 3600.0));
     CHECK(near(ex.longitude, 2.0 + 21.0 / 60.0 + 7.5 / 3600.0));
     CHECK(ex.orientation == 6);
 
-    /* BE, -05:30, S/W: 2023:07:15 13:59:47 - (-05:30) = 1689449387 */
+    /* BE, -05:30, S/W: offset ignored, same UTC wall clock */
     n = build_exif_fixture(false, "2023:07:15 13:59:47", "-05:30", "2001:02:03 04:05:06", 1, true,
                            jpg, sizeof(jpg));
     CHECK(n > 0);
     CHECK(ad_exif_parse_jpeg(jpg, n, &ex) == 0);
-    CHECK(ex.has_original && ex.original_epoch == 1689449387LL);
+    CHECK(ex.has_original && ex.original_epoch == 1689429587LL);
+    CHECK(ex.has_altitude && near(ex.altitude, 42.5));
     CHECK(ex.has_gps && ex.latitude < 0 && ex.longitude < 0);
     CHECK(near(ex.latitude, -(48.0 + 12.0 / 60.0 + 30.0 / 3600.0)));
     CHECK(ex.orientation == 1);
@@ -800,25 +811,25 @@ static void test_exif(void) {
            clamped to the buffer, validation then rejects it. */
         mn = build_exif_fixture(true, "2023:07:15 13:59:47", "+02:00", "2001:02:03 04:05:06", 6,
                                 false, mjpg, sizeof(mjpg));
-        memcpy(mjpg + 12 + 146, "2023:07:15 13:59:4XEXTRA-PADDING-XXXXXXX", 40);
+        memcpy(mjpg + 12 + 170, "2023:07:15 13:59:4XEXTRA-PADDING-XXXXXXX", 40);
         mjpg[12 + 62 + 2 + 4] = 40; /* DTO count */
         /* restore the strings the 40-byte write overlapped */
-        memcpy(mjpg + 12 + 166, "+02:00", 7);
-        memcpy(mjpg + 12 + 178, "2001:02:03 04:05:06", 20);
+        memcpy(mjpg + 12 + 190, "+02:00", 7);
+        memcpy(mjpg + 12 + 202, "2001:02:03 04:05:06", 20);
         CHECK(ad_exif_parse_jpeg(mjpg, mn, &mex) == 0);
         CHECK(mex.has_original && mex.original_epoch == 981173106LL);
 
         /* Zero GPS denominator: coordinate rejected, date intact. */
         mn = build_exif_fixture(true, "2023:07:15 13:59:47", "+02:00", "2001:02:03 04:05:06", 6,
                                 false, mjpg, sizeof(mjpg));
-        memset(mjpg + 12 + 210 + 4, 0, 4); /* lat den[0] */
+        memset(mjpg + 12 + 234 + 4, 0, 4); /* lat den[0] */
         CHECK(ad_exif_parse_jpeg(mjpg, mn, &mex) == 0);
         CHECK(!mex.has_gps && mex.has_original);
 
         /* Out-of-range latitude (91 deg): rejected. */
         mn = build_exif_fixture(true, "2023:07:15 13:59:47", "+02:00", "2001:02:03 04:05:06", 6,
                                 false, mjpg, sizeof(mjpg));
-        mjpg[12 + 210] = 91;
+        mjpg[12 + 234] = 91;
         CHECK(ad_exif_parse_jpeg(mjpg, mn, &mex) == 0);
         CHECK(!mex.has_gps);
 
@@ -837,11 +848,13 @@ static void test_exif(void) {
             CHECK(mex.has_original && mex.original_epoch == 981173106LL);
         }
 
-        /* Offset shape rejects: bad sign char, bad colon, bad digit,
-           hour 24, minute 60. DTO read as UTC. */
-        static const char *const bad_offsets[] = {"X02:00", "+02X00", "+0X:00", "+24:00", "+02:60"};
-        for (size_t i = 0; i < sizeof(bad_offsets) / sizeof(bad_offsets[0]); i++) {
-            mn = build_exif_fixture(true, "2023:07:15 13:59:47", bad_offsets[i],
+        /* Offset strings never shift the stamp (stock parity):
+           valid, malformed, and extreme offsets all read the
+           DTO as UTC. */
+        static const char *const any_offsets[] = {"X02:00", "+02X00", "+24:00",
+                                                  "+02:00", "-11:30", "+14:00"};
+        for (size_t i = 0; i < sizeof(any_offsets) / sizeof(any_offsets[0]); i++) {
+            mn = build_exif_fixture(true, "2023:07:15 13:59:47", any_offsets[i],
                                     "2001:02:03 04:05:06", 6, false, mjpg, sizeof(mjpg));
             CHECK(mn > 0);
             CHECK(ad_exif_parse_jpeg(mjpg, mn, &mex) == 0);
@@ -856,7 +869,7 @@ static void test_exif(void) {
         mjpg[2] = 0xff;
         mjpg[3] = 0xd0;
         CHECK(ad_exif_parse_jpeg(mjpg, mn + 2, &mex) == 0);
-        CHECK(mex.has_original && mex.original_epoch == 1689422387LL);
+        CHECK(mex.has_original && mex.original_epoch == 1689429587LL);
 
         /* Segment length below minimum, and length past the buffer. */
         mn = build_exif_fixture(true, "2023:07:15 13:59:47", "+02:00", "2001:02:03 04:05:06", 6,
@@ -917,6 +930,37 @@ static void test_exif(void) {
         mjpg[12 + 92 + 14 + 4] = 2;
         CHECK(ad_exif_parse_jpeg(mjpg, mn, &mex) == 0);
         CHECK(!mex.has_gps && mex.has_original);
+
+        /* Altitude ref 1 (below sea level): signed negative. */
+        mn = build_exif_fixture(true, "2023:07:15 13:59:47", "+02:00", "2001:02:03 04:05:06", 6,
+                                false, mjpg, sizeof(mjpg));
+        /* alt-ref entry value field low byte (gps_ifd+50+8) */
+        mjpg[12 + 92 + 50 + 8] = 1;
+        CHECK(ad_exif_parse_jpeg(mjpg, mn, &mex) == 0);
+        CHECK(mex.has_altitude && near(mex.altitude, -42.5));
+
+        /* Zero altitude numerator: reads as absent (stock skips
+           altitude 0 in its metadata builder). */
+        mn = build_exif_fixture(true, "2023:07:15 13:59:47", "+02:00", "2001:02:03 04:05:06", 6,
+                                false, mjpg, sizeof(mjpg));
+        memset(mjpg + 12 + 282, 0, 4); /* alt num */
+        CHECK(ad_exif_parse_jpeg(mjpg, mn, &mex) == 0);
+        CHECK(!mex.has_altitude && mex.has_gps);
+
+        /* Zero altitude denominator: entry rejected, GPS intact. */
+        mn = build_exif_fixture(true, "2023:07:15 13:59:47", "+02:00", "2001:02:03 04:05:06", 6,
+                                false, mjpg, sizeof(mjpg));
+        memset(mjpg + 12 + 286, 0, 4); /* alt den */
+        CHECK(ad_exif_parse_jpeg(mjpg, mn, &mex) == 0);
+        CHECK(!mex.has_altitude && mex.has_gps);
+
+        /* Altitude entry wrong type (SHORT): rejected. */
+        mn = build_exif_fixture(true, "2023:07:15 13:59:47", "+02:00", "2001:02:03 04:05:06", 6,
+                                false, mjpg, sizeof(mjpg));
+        mjpg[12 + 92 + 62 + 2] = 3; /* type SHORT */
+        mjpg[12 + 92 + 62 + 3] = 0;
+        CHECK(ad_exif_parse_jpeg(mjpg, mn, &mex) == 0);
+        CHECK(!mex.has_altitude && mex.has_gps);
 
         /* Unknown GPSIFD tag (lat-ref entry renamed): ignored by
            the collector, coordinate left undefined. */

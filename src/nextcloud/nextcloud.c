@@ -387,12 +387,54 @@ static char *nc_get_checksum(dav_store_t *store, const char *path) {
  * PROPFIND/SEARCH collect never opens the file. Invalidation: a
  * sidecar stamp of "size:mtime_ns" next to the value lets collect
  * detect an out-of-band rewrite (same-filesystem edit bypassing
- * PUT) and re-extract lazily. GPS and live-photo props stay
- * undefined: their stock value formats are not pinned down by the
- * oracle, and inventing one would be worse than omitting. */
+ * PUT) and re-extract lazily. GPS coordinates persist alongside
+ * as the nc:metadata-photos-gps dead prop (raw XML fragment,
+ * stock wire shape). Live-photo pairing stays a client-written
+ * dead prop (nc:metadata-files-live-photo), echoed verbatim by
+ * core dead-prop handling; stock synthesises no pairing. */
 #define NC_EXIF_ORIG_QNAME "nc:metadata-photos-original_date_time"
+#define NC_GPS_QNAME "nc:metadata-photos-gps"
 #define NC_EXIF_STAMP_NS "urn:alldav:internal"
 #define NC_EXIF_STAMP_LOCAL "exif-stamp"
+
+/* Format a double the way PHP stringifies floats at precision
+ * 14: %.14g, with exponent output normalised to PHP's shape
+ * ("1.0E-5": uppercase E, no zero-padded exponent, mantissa
+ * always carries a decimal point). Values stock emits in
+ * metadata-photos-gps compare equal this way. */
+static void nc_fmt_php_float(char *out, size_t cap, double v) {
+    char tmp[40];
+    snprintf(tmp, sizeof(tmp), "%.14g", v);
+    char *e = strchr(tmp, 'e');
+    if (!e) {
+        snprintf(out, cap, "%s", tmp);
+        return;
+    }
+    size_t mlen = (size_t)(e - tmp);
+    long expv = strtol(e + 1, NULL, 10);
+    if (memchr(tmp, '.', mlen))
+        snprintf(out, cap, "%.*sE%ld", (int)mlen, tmp, expv);
+    else
+        snprintf(out, cap, "%.*s.0E%ld", (int)mlen, tmp, expv);
+}
+
+/* Build the metadata-photos-gps value: the raw XML fragment
+ * stock's serializer emits from its EXIF metadata array,
+ * <latitude>..<longitude>[<altitude>..], numbers formatted as
+ * PHP float strings. */
+static void nc_format_gps_value(char *out, size_t cap, const ad_exif_t *ex) {
+    char lat[40], lon[40], alt[40];
+    nc_fmt_php_float(lat, sizeof(lat), ex->latitude);
+    nc_fmt_php_float(lon, sizeof(lon), ex->longitude);
+    if (ex->has_altitude) {
+        nc_fmt_php_float(alt, sizeof(alt), ex->altitude);
+        snprintf(out, cap,
+                 "<latitude>%s</latitude><longitude>%s</longitude><altitude>%s</altitude>", lat,
+                 lon, alt);
+    } else {
+        snprintf(out, cap, "<latitude>%s</latitude><longitude>%s</longitude>", lat, lon);
+    }
+}
 
 /* Read up to cap bytes of a file resource through the store. */
 static int nc_read_head(dav_store_t *store, const char *path, unsigned char *buf, size_t cap,
@@ -436,10 +478,15 @@ static bool nc_is_jpeg_head(const unsigned char *p, size_t n) {
  * usable EXIF capture stamp (any previous value cleared), -1 when
  * nothing could be read (previous props left untouched). The
  * identity stamp is written last, so collect retries a failed
- * extract rather than caching absence. */
+ * extract rather than caching absence. When GPS coordinates are
+ * present they persist as the metadata-photos-gps dead prop
+ * (gpsbuf/gpscap carry the same fresh value back to collect);
+ * the GPS prop is cleared whenever the stamp is cleared. */
 static int nc_exif_extract_and_store(dav_store_t *store, const char *path, const dav_meta_t *meta,
-                                     int64_t *epoch_out) {
+                                     int64_t *epoch_out, char *gpsbuf, size_t gpscap) {
     *epoch_out = 0;
+    if (gpsbuf && gpscap)
+        gpsbuf[0] = '\0';
     if (!(store->caps & DAV_CAP_DEAD_PROPS) || !store->ops->props_set || !store->ops->open_read)
         return -1;
     unsigned char head[65536];
@@ -454,6 +501,8 @@ static int nc_exif_extract_and_store(dav_store_t *store, const char *path, const
                  (long long)meta->mtime_ns);
         (void)store->ops->props_set(store, path, NC_EXIF_ORIG_QNAME, DAV_NS_NEXTCLOUD,
                                     "metadata-photos-original_date_time", NULL);
+        (void)store->ops->props_set(store, path, NC_GPS_QNAME, DAV_NS_NEXTCLOUD,
+                                    "metadata-photos-gps", NULL);
         (void)store->ops->props_set(store, path, "ad:exif-stamp", NC_EXIF_STAMP_NS,
                                     NC_EXIF_STAMP_LOCAL, stamp);
         return 0;
@@ -476,6 +525,17 @@ static int nc_exif_extract_and_store(dav_store_t *store, const char *path, const
         (void)store->ops->props_set(store, path, NC_EXIF_ORIG_QNAME, DAV_NS_NEXTCLOUD,
                                     "metadata-photos-original_date_time", NULL);
     }
+    if (ex.has_gps) {
+        char gv[256];
+        nc_format_gps_value(gv, sizeof(gv), &ex);
+        (void)store->ops->props_set(store, path, NC_GPS_QNAME, DAV_NS_NEXTCLOUD,
+                                    "metadata-photos-gps", gv);
+        if (gpsbuf && gpscap)
+            snprintf(gpsbuf, gpscap, "%s", gv);
+    } else {
+        (void)store->ops->props_set(store, path, NC_GPS_QNAME, DAV_NS_NEXTCLOUD,
+                                    "metadata-photos-gps", NULL);
+    }
     (void)store->ops->props_set(store, path, "ad:exif-stamp", NC_EXIF_STAMP_NS, NC_EXIF_STAMP_LOCAL,
                                 stamp);
     return rc;
@@ -497,22 +557,103 @@ static void nc_exif_on_put(dav_store_t *store, const char *path, const void *dat
     size_t head = len < 65536 ? len : 65536;
     ad_exif_t ex;
     char vb[32];
+    char gv[256];
     const char *val = NULL;
-    /* Non-JPEG payloads leave val NULL: the props_set below clears
+    const char *gpsval = NULL;
+    /* Non-JPEG payloads leave both NULL: the props_set below clears
      * any stamp from the previous contents (PUT is an invalidation
      * point, and the identity stamp is refreshed either way). */
     if (nc_is_jpeg_head((const unsigned char *)data, len) &&
-        ad_exif_parse_jpeg((const unsigned char *)data, head, &ex) == 0 && ex.has_original) {
-        snprintf(vb, sizeof(vb), "%lld", (long long)ex.original_epoch);
-        val = vb;
+        ad_exif_parse_jpeg((const unsigned char *)data, head, &ex) == 0) {
+        if (ex.has_original) {
+            snprintf(vb, sizeof(vb), "%lld", (long long)ex.original_epoch);
+            val = vb;
+        }
+        if (ex.has_gps) {
+            nc_format_gps_value(gv, sizeof(gv), &ex);
+            gpsval = gv;
+        }
     }
     (void)store->ops->props_set(store, path, NC_EXIF_ORIG_QNAME, DAV_NS_NEXTCLOUD,
                                 "metadata-photos-original_date_time", val);
+    (void)store->ops->props_set(store, path, NC_GPS_QNAME, DAV_NS_NEXTCLOUD, "metadata-photos-gps",
+                                gpsval);
     char stamp[64];
     snprintf(stamp, sizeof(stamp), "%llu:%lld", (unsigned long long)m.size, (long long)m.mtime_ns);
     (void)store->ops->props_set(store, path, "ad:exif-stamp", NC_EXIF_STAMP_NS, NC_EXIF_STAMP_LOCAL,
                                 stamp);
     dav_meta_free(&m);
+}
+
+/* Days-from-civil (Howard Hinnant's algorithm), proleptic
+ * Gregorian; mirrors the EXIF reader's conversion. */
+static int64_t nc_days_from_civil(int y, unsigned m, unsigned d) {
+    y -= m <= 2;
+    const int era = (y >= 0 ? y : y - 399) / 400;
+    const unsigned yoe = (unsigned)(y - era * 400);
+    const unsigned doy = (153u * (m + (m > 2 ? 0u - 3u : 9u)) + 2u) / 5u + d - 1;
+    const unsigned doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
+    return (int64_t)era * 146097 + (int64_t)doe - 719468;
+}
+
+static bool nc_digits(const char *s, size_t n) {
+    for (size_t i = 0; i < n; i++)
+        if (s[i] < '0' || s[i] > '9')
+            return false;
+    return true;
+}
+
+static unsigned nc_num(const char *s, size_t n) {
+    unsigned v = 0;
+    for (size_t i = 0; i < n; i++)
+        v = v * 10u + (unsigned)(s[i] - '0');
+    return v;
+}
+
+/* Filename capture-date patterns, mirroring the stock files app
+ * fallback chain (after EXIF, before mtime): camera names like
+ * IMG_20230715_135947.jpg (stock regex ^[A-Z]{3,4}_(\d{8}_\d{6}))
+ * and dashed stamps like 2023-07-15-13-59-47.jpg (stock regex
+ * ^(\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}).+). Parsed as UTC wall
+ * clock, like the EXIF stamp. Returns false when neither pattern
+ * matches (or the fields are out of range). */
+static bool nc_filename_capture_epoch(const char *name, int64_t *out) {
+    if (!name || !name[0])
+        return false;
+    int year = 0;
+    unsigned mo = 0, d = 0, h = 0, mi = 0, se = 0;
+    /* Dashed stamp: 19 chars "YYYY-MM-DD-HH-MM-SS" plus at least
+     * one trailing character (stock's trailing .+). */
+    if (strlen(name) >= 20 && nc_digits(name, 4) && name[4] == '-' && nc_digits(name + 5, 2) &&
+        name[7] == '-' && nc_digits(name + 8, 2) && name[10] == '-' && nc_digits(name + 11, 2) &&
+        name[13] == '-' && nc_digits(name + 14, 2) && name[16] == '-' && nc_digits(name + 17, 2)) {
+        year = (int)nc_num(name, 4);
+        mo = nc_num(name + 5, 2);
+        d = nc_num(name + 8, 2);
+        h = nc_num(name + 11, 2);
+        mi = nc_num(name + 14, 2);
+        se = nc_num(name + 17, 2);
+    } else {
+        /* Camera stamp: 3-4 uppercase letters, '_', YYYYMMDD,
+         * '_', HHMMSS. */
+        size_t i = 0;
+        while (name[i] >= 'A' && name[i] <= 'Z')
+            i++;
+        if ((i != 3 && i != 4) || name[i] != '_' || !nc_digits(name + i + 1, 8) ||
+            name[i + 9] != '_' || !nc_digits(name + i + 10, 6))
+            return false;
+        year = (int)nc_num(name + i + 1, 4);
+        mo = nc_num(name + i + 5, 2);
+        d = nc_num(name + i + 7, 2);
+        h = nc_num(name + i + 10, 2);
+        mi = nc_num(name + i + 12, 2);
+        se = nc_num(name + i + 14, 2);
+    }
+    if (mo < 1 || mo > 12 || d < 1 || d > 31 || h > 23 || mi > 59 || se > 60)
+        return false;
+    *out = nc_days_from_civil(year, mo, d) * 86400 + (int64_t)h * 3600 + (int64_t)mi * 60 +
+           (int64_t)se;
+    return true;
 }
 
 static int nc_set_checksum(dav_store_t *store, const char *path, const char *hdr) {
@@ -694,7 +835,9 @@ static int nc_inject_props(dav_store_t *store, dav_store_t *upload_store, const 
         bool fresh = st && st->value && strcmp(st->value, want) == 0;
         if (!fresh) {
             int64_t epoch = 0;
-            int erc = nc_exif_extract_and_store(store, store_path, meta, &epoch);
+            char gpsval[256];
+            int erc =
+                nc_exif_extract_and_store(store, store_path, meta, &epoch, gpsval, sizeof(gpsval));
             if (erc == 1) {
                 /* The refresh persisted a fresh value after collect
                    ran; mirror it into `all` for this response. */
@@ -713,11 +856,35 @@ static int nc_inject_props(dav_store_t *store, dav_store_t *upload_store, const 
                     NC_ADD(NC_EXIF_ORIG_QNAME, DAV_NS_NEXTCLOUD,
                            "metadata-photos-original_date_time", vb);
                 }
+                /* GPS refreshed with the stamp when present; a
+                   JPEG that lost its GPS must not serve the stale
+                   collected fragment either. */
+                dav_prop_t *gps = nc_find_prop(all, DAV_NS_NEXTCLOUD, "metadata-photos-gps");
+                if (gpsval[0]) {
+                    if (gps) {
+                        char *nv = ad_xstrdup(gpsval);
+                        if (nv) {
+                            free(gps->value);
+                            gps->value = nv;
+                            gps->found = true;
+                        }
+                    } else {
+                        NC_ADD(NC_GPS_QNAME, DAV_NS_NEXTCLOUD, "metadata-photos-gps", gpsval);
+                    }
+                } else if (gps) {
+                    gps->found = false;
+                    free(gps->value);
+                    gps->value = NULL;
+                }
             } else if (erc == 0) {
                 /* No EXIF capture stamp on the current bytes: a
                    stale collected value must not be served. The
                    prop writer renders any entry in `all`, so the
-                   entry has to leave the list, not just flag. */
+                   entry has to leave the list, not just flag.
+                   GPS is a separate axis: the fresh extract may
+                   have persisted coordinates without a stamp
+                   (gpsval carries them); mirror those, drop the
+                   rest. */
                 for (size_t i = 0; i < all->nprops; i++) {
                     dav_prop_t *p = &all->props[i];
                     if (strcmp(p->ns_uri, DAV_NS_NEXTCLOUD) == 0 &&
@@ -731,6 +898,60 @@ static int nc_inject_props(dav_store_t *store, dav_store_t *upload_store, const 
                         all->nprops--;
                         break;
                     }
+                }
+                dav_prop_t *gps = nc_find_prop(all, DAV_NS_NEXTCLOUD, "metadata-photos-gps");
+                if (gpsval[0]) {
+                    if (gps) {
+                        char *nv = ad_xstrdup(gpsval);
+                        if (nv) {
+                            free(gps->value);
+                            gps->value = nv;
+                            gps->found = true;
+                        }
+                    } else {
+                        NC_ADD(NC_GPS_QNAME, DAV_NS_NEXTCLOUD, "metadata-photos-gps", gpsval);
+                    }
+                } else if (gps) {
+                    gps->found = false;
+                    free(gps->value);
+                    gps->value = NULL;
+                }
+            }
+        }
+    }
+    /* Capture-date fallbacks (stock parity): stock defines
+     * original_date_time for every image/video file, deriving it
+     * from the filename pattern when EXIF has no stamp and from
+     * the file mtime otherwise. The values are computed live at
+     * collect time (nothing persisted): the basename and mtime
+     * are already in hand, and a later lazy EXIF extraction
+     * supersedes them through the dead prop. */
+    if (meta->kind == DAV_RES_FILE && meta->content_type &&
+        (strncmp(meta->content_type, "image/", 6) == 0 ||
+         strncmp(meta->content_type, "video/", 6) == 0)) {
+        dav_prop_t *orig =
+            nc_find_prop(all, DAV_NS_NEXTCLOUD, "metadata-photos-original_date_time");
+        if (!orig || !orig->found || !orig->value || !orig->value[0]) {
+            int64_t epoch = 0;
+            const char *base = store_path ? strrchr(store_path, '/') : NULL;
+            bool have = base && nc_filename_capture_epoch(base + 1, &epoch);
+            if (!have) {
+                epoch = (int64_t)(meta->mtime_ns / 1000000000LL);
+                have = epoch > 0;
+            }
+            if (have) {
+                char vb[32];
+                snprintf(vb, sizeof(vb), "%lld", (long long)epoch);
+                if (orig) {
+                    char *nv = ad_xstrdup(vb);
+                    if (nv) {
+                        free(orig->value);
+                        orig->value = nv;
+                        orig->found = true;
+                    }
+                } else {
+                    NC_ADD(NC_EXIF_ORIG_QNAME, DAV_NS_NEXTCLOUD,
+                           "metadata-photos-original_date_time", vb);
                 }
             }
         }

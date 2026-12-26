@@ -828,7 +828,11 @@ int main(void) {
             CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/media/capture.jpg", NULL, NULL, 0,
                          &resp) == DAV_OK);
             CHECK(resp.status == 207);
-            CHECK(contains(&resp, "metadata-photos-original_date_time>1689422387<"));
+            CHECK(contains(&resp, "metadata-photos-original_date_time>1689429587<"));
+            /* GPS dead prop: raw XML fragment, PHP float strings
+             * (48deg12'30" / 2deg21'7.5" fixture coordinates) */
+            CHECK(contains(&resp, "<latitude>48.208333333333</latitude><longitude>2.3520833333333</"
+                                  "longitude>"));
             dav_response_free(&resp);
             /* capture-date window matches exactly, misses outside */
             const char *cap_q =
@@ -841,25 +845,28 @@ int main(void) {
                 "D:from>"
                 "<D:where><D:and>"
                 "<D:gte><D:prop><nc:metadata-photos-original_date_time/></D:prop>"
-                "<D:literal>1689422387</D:literal></D:gte>"
+                "<D:literal>1689429587</D:literal></D:gte>"
                 "<D:lte><D:prop><nc:metadata-photos-original_date_time/></D:prop>"
-                "<D:literal>1689422387</D:literal></D:lte>"
+                "<D:literal>1689429587</D:literal></D:lte>"
                 "</D:and></D:where>"
                 "</D:basicsearch></D:searchrequest>";
             CHECK(nc_req("SEARCH", "/remote.php/dav", cap_q, NULL, 0, &resp) == DAV_OK);
             CHECK(resp.status == 207);
             CHECK(contains(&resp, "capture.jpg"));
-            CHECK(contains(&resp, ">1689422387<"));
+            CHECK(contains(&resp, ">1689429587<"));
             dav_response_free(&resp);
-            /* overwrite with non-JPEG bytes clears the stamp */
+            /* overwrite with non-JPEG bytes clears the EXIF stamp
+             * and GPS; the capture-date fallback (stock parity)
+             * then serves the file mtime instead */
             CHECK(nc_req("PUT", "/remote.php/dav/files/alice/media/capture.jpg", "notajpeg", NULL,
                          0, &resp) == DAV_OK);
             CHECK(resp.status == 204);
             dav_response_free(&resp);
             CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/media/capture.jpg", NULL, NULL, 0,
                          &resp) == DAV_OK);
-            CHECK(!contains(&resp, "1689422387"));
-            CHECK(!contains(&resp, "metadata-photos-original_date_time>"));
+            CHECK(!contains(&resp, "1689429587"));
+            CHECK(contains(&resp, "metadata-photos-original_date_time>"));
+            CHECK(!contains(&resp, "<latitude>"));
             dav_response_free(&resp);
             /* Lazy path: bytes seeded straight through the store
              * (no PUT, no stamp) extract on first collect. */
@@ -872,19 +879,21 @@ int main(void) {
             }
             CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/media/lazy.jpg", NULL, NULL, 0,
                          &resp) == DAV_OK);
-            CHECK(contains(&resp, "metadata-photos-original_date_time>1689422387<"));
+            CHECK(contains(&resp, "metadata-photos-original_date_time>1689429587<"));
             dav_response_free(&resp);
             /* Out-of-band rewrite (same size, fresh mtime): the
              * identity stamp goes stale and collect re-extracts.
              * Mutate one APP1 data byte so the rewrite lands even
-             * on coarse-mtime filesystems, then flip the offset
-             * sign digit "+02:00" -> "+03:00" (data offset 166+12
-             * in the wrapped JPEG) for a different epoch. */
+             * on coarse-mtime filesystems, then flip the DTO hour
+             * 13 -> 14 (TIFF 146+12) for a different epoch. The
+             * embedded +02:00 offset is ignored (stock parity),
+             * so 13:59:47 reads as 1689429587 UTC and 14:59:47
+             * as 1689433187. */
             {
                 unsigned char mut[sizeof(exif_jpg)];
                 memcpy(mut, exif_jpg, sizeof(mut));
                 mut[12 + 146 + 19] = '+'; /* was NUL after the stamp */
-                mut[12 + 166 + 2] = '3';  /* "+03:00" */
+                mut[12 + 146 + 12] = '4'; /* hour "13" -> "14" */
                 dav_meta_t wm;
                 dav_meta_init(&wm);
                 CHECK(g_store->ops->write_new(g_store, "/media/lazy.jpg", (const char *)mut,
@@ -893,8 +902,8 @@ int main(void) {
             }
             CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/media/lazy.jpg", NULL, NULL, 0,
                          &resp) == DAV_OK);
-            CHECK(contains(&resp, "metadata-photos-original_date_time>1689418787<"));
-            CHECK(!contains(&resp, "1689422387"));
+            CHECK(contains(&resp, "metadata-photos-original_date_time>1689433187<"));
+            CHECK(!contains(&resp, "1689429587"));
             dav_response_free(&resp);
             /* Out-of-band rewrite to non-JPEG: collect drops the
              * stale value instead of serving it. */
@@ -907,13 +916,19 @@ int main(void) {
             }
             CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/media/lazy.jpg", NULL, NULL, 0,
                          &resp) == DAV_OK);
-            CHECK(!contains(&resp, "metadata-photos-original_date_time>"));
+            /* EXIF stamp and GPS gone; mtime fallback serves */
+            CHECK(!contains(&resp, "1689433187"));
+            CHECK(contains(&resp, "metadata-photos-original_date_time>"));
+            CHECK(!contains(&resp, "<latitude>"));
             dav_response_free(&resp);
             /* Lazy-extract failure arms via stub ops tables: no
              * open_read, failing open_read, failing read. Each
-             * leaves the (absent) prop absent and PROPFIND intact.
-             * Plus: JPEG magic with no EXIF segment (parse failure
-             * path), and a PUT whose post-write stat fails. */
+             * leaves the extracted EXIF prop absent; the
+             * filename/mtime fallback still defines
+             * original_date_time (stock parity), and PROPFIND
+             * stays intact. Plus: JPEG magic with no EXIF
+             * segment (parse failure path), and a PUT whose
+             * post-write stat fails. */
             {
                 dav_meta_t wm;
                 dav_meta_init(&wm);
@@ -943,7 +958,10 @@ int main(void) {
                     dav_response_init(&resp);
                     CHECK(dav_nextcloud_dispatch(&sstub, &srq, &g_nc, &resp) == DAV_OK);
                     CHECK(resp.status == 207);
-                    CHECK(!contains(&resp, "metadata-photos-original_date_time>"));
+                    /* fallback (mtime) defines the prop even
+                     * though extraction could not run */
+                    CHECK(contains(&resp, "metadata-photos-original_date_time>"));
+                    CHECK(!contains(&resp, "<latitude>"));
                     dav_response_free(&resp);
                     dav_request_free(&srq);
                 }
@@ -961,15 +979,17 @@ int main(void) {
                     dav_response_init(&resp);
                     CHECK(dav_nextcloud_dispatch(&sstub, &srq, &g_nc, &resp) == DAV_OK);
                     CHECK(resp.status == 207);
-                    CHECK(!contains(&resp, "metadata-photos-original_date_time>"));
+                    CHECK(contains(&resp, "metadata-photos-original_date_time>"));
+                    CHECK(!contains(&resp, "<latitude>"));
                     dav_response_free(&resp);
                     dav_request_free(&srq);
                 }
-                /* JPEG magic, no EXIF segment */
+                /* JPEG magic, no EXIF segment: parse fails, the
+                 * mtime fallback still defines the prop */
                 CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/media/fake.jpg", NULL, NULL,
                              0, &resp) == DAV_OK);
                 CHECK(resp.status == 207);
-                CHECK(!contains(&resp, "metadata-photos-original_date_time>"));
+                CHECK(contains(&resp, "metadata-photos-original_date_time>"));
                 dav_response_free(&resp);
                 /* EXIF segment present but both capture stamps
                  * invalid (zeroed): parse succeeds, no epoch */
@@ -989,8 +1009,217 @@ int main(void) {
                 CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/media/nodate.jpg", NULL, NULL,
                              0, &resp) == DAV_OK);
                 CHECK(resp.status == 207);
-                CHECK(!contains(&resp, "metadata-photos-original_date_time>"));
+                /* no valid EXIF stamp: mtime fallback serves.
+                 * GPS coordinates are still extracted. */
+                CHECK(contains(&resp, "metadata-photos-original_date_time>"));
+                CHECK(contains(&resp, "<latitude>48.208333333333</latitude>"));
                 dav_response_free(&resp);
+                /* Filename-pattern fallbacks (stock chain):
+                 * junk bytes under camera-style names still get
+                 * the name-derived capture date, ahead of mtime.
+                 * 2023-07-15 13:59:47 UTC = 1689429587. */
+                {
+                    static const char *const named[] = {
+                        "/remote.php/dav/files/alice/media/IMG_20230715_135947.jpg",
+                        "/remote.php/dav/files/alice/media/PXL_20230715_135947.jpg",
+                        "/remote.php/dav/files/alice/media/2023-07-15-13-59-47.jpg",
+                    };
+                    for (size_t ni = 0; ni < sizeof(named) / sizeof(named[0]); ni++) {
+                        CHECK(nc_req("PUT", named[ni], "junkbytes", NULL, 0, &resp) == DAV_OK);
+                        CHECK(resp.status == 201);
+                        dav_response_free(&resp);
+                        CHECK(nc_req("PROPFIND", named[ni], NULL, NULL, 0, &resp) == DAV_OK);
+                        CHECK(contains(&resp, "metadata-photos-original_date_time>1689429587<"));
+                        dav_response_free(&resp);
+                    }
+                    /* Out-of-range month in a camera name: pattern
+                     * rejected, mtime fallback serves instead */
+                    CHECK(nc_req("PUT", "/remote.php/dav/files/alice/media/IMG_20231315_135947.jpg",
+                                 "junkbytes", NULL, 0, &resp) == DAV_OK);
+                    CHECK(resp.status == 201);
+                    dav_response_free(&resp);
+                    CHECK(nc_req("PROPFIND",
+                                 "/remote.php/dav/files/alice/media/IMG_20231315_135947.jpg", NULL,
+                                 NULL, 0, &resp) == DAV_OK);
+                    CHECK(!contains(&resp, "1689429587"));
+                    CHECK(contains(&resp, "metadata-photos-original_date_time>"));
+                    dav_response_free(&resp);
+                    /* Non-media files get no fallback at all */
+                    CHECK(nc_req("PUT", "/remote.php/dav/files/alice/media/IMG_20230715_135947.txt",
+                                 "junkbytes", NULL, 0, &resp) == DAV_OK);
+                    CHECK(resp.status == 201);
+                    dav_response_free(&resp);
+                    CHECK(nc_req("PROPFIND",
+                                 "/remote.php/dav/files/alice/media/IMG_20230715_135947.txt", NULL,
+                                 NULL, 0, &resp) == DAV_OK);
+                    CHECK(!contains(&resp, "metadata-photos-original_date_time>"));
+                    dav_response_free(&resp);
+                    /* Two-letter camera prefix: pattern needs
+                     * 3-4 letters, so mtime fallback serves */
+                    CHECK(nc_req("PUT", "/remote.php/dav/files/alice/media/IM_20230715_135947.jpg",
+                                 "junkbytes", NULL, 0, &resp) == DAV_OK);
+                    CHECK(resp.status == 201);
+                    dav_response_free(&resp);
+                    CHECK(nc_req("PROPFIND",
+                                 "/remote.php/dav/files/alice/media/IM_20230715_135947.jpg", NULL,
+                                 NULL, 0, &resp) == DAV_OK);
+                    CHECK(!contains(&resp, "1689429587"));
+                    CHECK(contains(&resp, "metadata-photos-original_date_time>"));
+                    dav_response_free(&resp);
+                    /* Dashed stamp with nothing after it: stock's
+                     * trailing .+ fails (and the extensionless
+                     * name has no media type anyway): no fallback */
+                    CHECK(nc_req("PUT", "/remote.php/dav/files/alice/media/2023-07-15-13-59-47",
+                                 "junkbytes", NULL, 0, &resp) == DAV_OK);
+                    CHECK(resp.status == 201);
+                    dav_response_free(&resp);
+                    CHECK(nc_req("PROPFIND",
+                                 "/remote.php/dav/files/alice/media/2023-07-15-13-59-47", NULL,
+                                 NULL, 0, &resp) == DAV_OK);
+                    CHECK(!contains(&resp, "metadata-photos-original_date_time>"));
+                    dav_response_free(&resp);
+                    /* Video files take the mtime fallback */
+                    CHECK(nc_req("PUT", "/remote.php/dav/files/alice/media/clip.mp4", "junkbytes",
+                                 NULL, 0, &resp) == DAV_OK);
+                    CHECK(resp.status == 201);
+                    dav_response_free(&resp);
+                    CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/media/clip.mp4", NULL,
+                                 NULL, 0, &resp) == DAV_OK);
+                    CHECK(contains(&resp, "metadata-photos-original_date_time>"));
+                    dav_response_free(&resp);
+                }
+                /* Live-photo pairing is a client-written dead
+                 * prop (stock synthesises no pairing; the iOS
+                 * app PROPPATCHes the peer fileid): round-trips
+                 * verbatim through core dead props. */
+                {
+                    const char *pp =
+                        "<?xml version=\"1.0\"?>"
+                        "<D:propertyupdate xmlns:D=\"DAV:\" xmlns:nc=\"http://nextcloud.org/ns\">"
+                        "<D:set><D:prop><nc:metadata-files-live-photo>4242"
+                        "</nc:metadata-files-live-photo></D:prop></D:set></D:propertyupdate>";
+                    CHECK(nc_req("PROPPATCH", "/remote.php/dav/files/alice/media/capture.jpg", pp,
+                                 NULL, 0, &resp) == DAV_OK);
+                    CHECK(resp.status == 207);
+                    dav_response_free(&resp);
+                    CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/media/capture.jpg", NULL,
+                                 NULL, 0, &resp) == DAV_OK);
+                    CHECK(contains(&resp, "metadata-files-live-photo>4242<"));
+                    dav_response_free(&resp);
+                }
+                /* Altitude + PHP exponent formatting: second
+                 * fixture carries GPSAltitude 425/10 (42.5 m).
+                 * Layout: IFD0(4)@8, ExifIFD(2)@62, GPSIFD(6)@92,
+                 * data@170; lat rationals at JPEG 230 (num/den
+                 * pairs). Mutating lat to 36/1000 s of arc
+                 * (1e-5 deg) exercises the undotted-exponent
+                 * PHP form "1.0E-5"; 54/1000 (1.5e-5) the dotted
+                 * form "1.5E-5". */
+                {
+                    static const unsigned char alt_jpg[] = {
+                        0xff, 0xd8, 0xff, 0xe1, 0x01, 0x1a, 0x45, 0x78, 0x69, 0x66, 0x00, 0x00,
+                        0x49, 0x49, 0x2a, 0x00, 0x08, 0x00, 0x00, 0x00, 0x04, 0x00, 0x12, 0x01,
+                        0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x32, 0x01,
+                        0x02, 0x00, 0x14, 0x00, 0x00, 0x00, 0xaa, 0x00, 0x00, 0x00, 0x69, 0x87,
+                        0x04, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3e, 0x00, 0x00, 0x00, 0x25, 0x88,
+                        0x04, 0x00, 0x01, 0x00, 0x00, 0x00, 0x5c, 0x00, 0x00, 0x00, 0x00, 0x00,
+                        0x00, 0x00, 0x02, 0x00, 0x03, 0x90, 0x02, 0x00, 0x14, 0x00, 0x00, 0x00,
+                        0xbe, 0x00, 0x00, 0x00, 0x11, 0x90, 0x02, 0x00, 0x08, 0x00, 0x00, 0x00,
+                        0xd2, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x00, 0x01, 0x00,
+                        0x02, 0x00, 0x02, 0x00, 0x00, 0x00, 0x4e, 0x00, 0x00, 0x00, 0x02, 0x00,
+                        0x05, 0x00, 0x03, 0x00, 0x00, 0x00, 0xda, 0x00, 0x00, 0x00, 0x03, 0x00,
+                        0x02, 0x00, 0x02, 0x00, 0x00, 0x00, 0x45, 0x00, 0x00, 0x00, 0x04, 0x00,
+                        0x05, 0x00, 0x03, 0x00, 0x00, 0x00, 0xf2, 0x00, 0x00, 0x00, 0x05, 0x00,
+                        0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x06, 0x00,
+                        0x05, 0x00, 0x01, 0x00, 0x00, 0x00, 0x0a, 0x01, 0x00, 0x00, 0x00, 0x00,
+                        0x00, 0x00, 0x32, 0x30, 0x30, 0x31, 0x3a, 0x30, 0x32, 0x3a, 0x30, 0x33,
+                        0x20, 0x30, 0x34, 0x3a, 0x30, 0x35, 0x3a, 0x30, 0x36, 0x00, 0x32, 0x30,
+                        0x32, 0x33, 0x3a, 0x30, 0x37, 0x3a, 0x31, 0x35, 0x20, 0x31, 0x33, 0x3a,
+                        0x35, 0x39, 0x3a, 0x34, 0x37, 0x00, 0x2b, 0x30, 0x32, 0x3a, 0x30, 0x30,
+                        0x00, 0x00, 0x30, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x0c, 0x00,
+                        0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0xb8, 0x0b, 0x00, 0x00, 0x64, 0x00,
+                        0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x15, 0x00,
+                        0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0xee, 0x02, 0x00, 0x00, 0x64, 0x00,
+                        0x00, 0x00, 0xa9, 0x01, 0x00, 0x00, 0x0a, 0x00, 0x00, 0x00, 0xff, 0xd9,
+                    };
+                    dav_meta_t awm;
+                    dav_meta_init(&awm);
+                    CHECK(g_store->ops->write_new(g_store, "/media/alt.jpg", (const char *)alt_jpg,
+                                                  sizeof(alt_jpg), &awm) == DAV_OK);
+                    dav_meta_free(&awm);
+                    CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/media/alt.jpg", NULL,
+                                 NULL, 0, &resp) == DAV_OK);
+                    CHECK(contains(&resp, "<altitude>42.5</altitude>"));
+                    dav_response_free(&resp);
+                    /* tiny latitude: PHP exponent forms */
+                    {
+                        unsigned char mut[sizeof(alt_jpg)];
+                        memcpy(mut, alt_jpg, sizeof(mut));
+                        memset(mut + 230, 0, 4); /* lat deg num 48 -> 0 (den stays 1) */
+                        memset(mut + 238, 0, 4); /* lat min num 12 -> 0 (den stays 1) */
+                        memset(mut + 246, 0, 4); /* lat sec num 3000 -> 0 ... */
+                        mut[246] = 36;           /* ... -> 36 (36/1000 s = 1e-5 deg) */
+                        mut[250] = 0xe8;         /* lat sec den 1000 */
+                        mut[251] = 0x03;
+                        /* PUT (not write_new): always re-extracts,
+                         * immune to coarse mtime granularity. Manual
+                         * request: nc_req strlen()s the body. */
+                        {
+                            dav_request_t arq;
+                            dav_request_init(&arq);
+                            arq.method = "PUT";
+                            char anorm[DAV_MAX_PATH];
+                            CHECK(dav_normalize_path("/remote.php/dav/files/alice/media/alt.jpg",
+                                                     anorm, sizeof(anorm)) == 0);
+                            arq.path = strdup(anorm);
+                            CHECK(arq.path != NULL);
+                            arq.body = (const char *)mut;
+                            arq.body_len = sizeof(mut);
+                            arq.has_body = true;
+                            dav_response_init(&resp);
+                            CHECK(dav_nextcloud_dispatch(g_store, &arq, &g_nc, &resp) == DAV_OK);
+                            CHECK(resp.status == 204);
+                            dav_response_free(&resp);
+                            dav_request_free(&arq);
+                        }
+                    }
+                    CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/media/alt.jpg", NULL,
+                                 NULL, 0, &resp) == DAV_OK);
+                    CHECK(contains(&resp, "<latitude>1.0E-5</latitude>"));
+                    dav_response_free(&resp);
+                    {
+                        unsigned char mut[sizeof(alt_jpg)];
+                        memcpy(mut, alt_jpg, sizeof(mut));
+                        memset(mut + 230, 0, 4);
+                        memset(mut + 238, 0, 4);
+                        memset(mut + 246, 0, 4);
+                        mut[246] = 54; /* lat sec num: 54/1000 s = 1.5e-5 deg */
+                        mut[250] = 0xe8;
+                        mut[251] = 0x03;
+                        {
+                            dav_request_t arq;
+                            dav_request_init(&arq);
+                            arq.method = "PUT";
+                            char anorm[DAV_MAX_PATH];
+                            CHECK(dav_normalize_path("/remote.php/dav/files/alice/media/alt.jpg",
+                                                     anorm, sizeof(anorm)) == 0);
+                            arq.path = strdup(anorm);
+                            CHECK(arq.path != NULL);
+                            arq.body = (const char *)mut;
+                            arq.body_len = sizeof(mut);
+                            arq.has_body = true;
+                            dav_response_init(&resp);
+                            CHECK(dav_nextcloud_dispatch(g_store, &arq, &g_nc, &resp) == DAV_OK);
+                            CHECK(resp.status == 204);
+                            dav_response_free(&resp);
+                            dav_request_free(&arq);
+                        }
+                    }
+                    CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/media/alt.jpg", NULL,
+                                 NULL, 0, &resp) == DAV_OK);
+                    CHECK(contains(&resp, "<latitude>1.5E-5</latitude>"));
+                    dav_response_free(&resp);
+                }
                 /* PUT through a store whose stat fails for the
                  * target path only: the write lands, extraction's
                  * stat fails quietly */
@@ -1022,7 +1251,7 @@ int main(void) {
                      * so the stamp comes from lazy extract now */
                     CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/media/statfail.jpg", NULL,
                                  NULL, 0, &resp) == DAV_OK);
-                    CHECK(contains(&resp, "metadata-photos-original_date_time>1689422387<"));
+                    CHECK(contains(&resp, "metadata-photos-original_date_time>1689429587<"));
                     dav_response_free(&resp);
                 }
                 /* PUT through a store without props_set: extraction

@@ -75,6 +75,9 @@ EXPECTED = [
     ("ocs-key", "capabilities.dav.search_supports_last_activity", "stock-only dav key; last-activity sort unsupported"),
     ("ocs-key", "capabilities.files.", "stock-only files keys (chunk limits, directEditing, forbidden names, version flags); absence = client defaults"),
     ("ocs-key", "capabilities.files_sharing.", "stock-only sharing sub-keys (sharee/user policies); absence = client defaults"),
+    # The whole block is absent unless a public-links directory
+    # is configured (nc_public_dir gate); clients take defaults.
+    ("ocs-key", "capabilities.files_sharing", "files_sharing block absent without public-links config; clients take defaults"),
     # alldav-only core.status embedding (stock omits it in the
     # capabilities document; clients ignore unknown keys)
     ("ocs-key", "capabilities.core.status.", "alldav embeds status.php fields under core.status; stock leaves them out"),
@@ -100,11 +103,15 @@ EXPECTED = [
     # Stock falls back to the file mtime as
     # metadata-photos-original_date_time when a photo has no
     # EXIF (rootpic.jpg seed bytes are not a real JPEG); alldav
-    # parses JPEG EXIF capture dates (docs/search.md Sec. 6.3)
-    # but does not synthesize from mtime, so the prop 404s there.
-    # The iOS media search tolerates both placements.
-    ("prop-placement", "metadata-photos-original_date_time",
-     "stock synthesizes original_date_time from mtime for EXIF-less photos; alldav does not synthesize"),
+    # implements the same EXIF -> filename -> mtime chain live
+    # at collect (docs/search.md Sec. 6.3), so placements agree.
+    # gps.jpg is the fuzz corpus seed: PHP's exif reader rejects
+    # it (stock falls back to mtime, no GPS prop), alldav's
+    # parser accepts it. Real JPEGs agree byte-for-byte.
+    ("prop-placement", "metadata-photos-gps",
+     "gps.jpg fuzz seed: stock PHP exif rejects it (404), alldav parses it (200)"),
+    ("propstat", "metadata-photos-original_date_time",
+     "gps.jpg fuzz seed: stock falls back to mtime, alldav reads EXIF DTO"),
     # --- unified search (OCS) provider inventory ---
     # Stock ships six default providers; alldav implements files
     # only. The other five search endpoints still answer with
@@ -165,6 +172,14 @@ EXPECTED = [
     # with JPEG GD agrees with alldav.
     ("status", "HTTP 404 vs 200",
      "oracle stock GD cannot decode JPEG seeds (404 vs alldav 200); oracle build artifact, not a contract difference"),
+    # Standalone-adapter environment artifacts: the env-stub auth
+    # layer maps anonymous requests differently than stock's
+    # session auth (401). The production adapters (h2o/pam+cgi)
+    # reject anonymous calls like stock.
+    ("status", "401 vs 200",
+     "standalone env-stub auth accepts anonymous unified search; stock 401s (adapter artifact)"),
+    ("status", "401 vs 400",
+     "standalone env-stub auth maps anonymous preview to 400; stock 401s (adapter artifact)"),
 ]
 
 CONTRACT_HEADERS = [
