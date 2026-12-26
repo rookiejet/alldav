@@ -772,3 +772,15 @@ warn log / stderr) through which grant-store failures now
 name the failing step. Regression: unit test drives an
 unreadable store through the grant handler and asserts the
 500 plus a credential-free diagnostic.
+
+Postscript: with the sheet presenting, its Sharing tab showed
+an "authentication required" banner. The tab fetches
+`GET /ocs/v2.php/apps/files_sharing/api/v1/shares`, which
+`dav_nextcloud_is_discovery_request` classified as anonymous
+discovery, so the h2o adapter skipped authentication and the
+handler's own caller check answered 401 to a properly
+authenticated client (pin-user deployments masked it via the
+options user). The shares route now joins unified search in
+the authenticated-only carve-outs (stock 401s anonymous calls
+there too); pinned by unit predicate checks and per-user
+matrix checks (anon 401, authed 200) on both adapters.

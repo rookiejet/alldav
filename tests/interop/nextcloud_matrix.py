@@ -1731,6 +1731,18 @@ def run_per_user_adapter(label, binary, port, workdir, bindir="build"):
                           {"Content-Type": "application/xml"}, auth=A)
         check(st in (400, 404) and b"notes.txt" not in body,
               f"{p} arbiter SEARCH cross-user scope refused (got {st})")
+        # shares API is authenticated-only (stock 401s anonymous):
+        # it must not ride the anonymous discovery bypass, or the
+        # handler's own 401 reaches authenticated clients (the iOS
+        # Details Sharing tab showed exactly that banner). Anon ->
+        # the adapter gate's 401; alice -> her (empty) link list.
+        shares = "/ocs/v2.php/apps/files_sharing/api/v1/shares"
+        st, _, _ = req(port, "GET", shares,
+                       headers={"OCS-APIRequest": "true"})
+        check(st == 401, f"{p} anon shares list -> 401 (got {st})")
+        st, _, _ = req(port, "GET", shares,
+                       headers={"OCS-APIRequest": "true"}, auth=A)
+        check(st == 200, f"{p} authed shares list -> 200 (got {st})")
     finally:
         proc.terminate()
         try:

@@ -5010,6 +5010,16 @@ bool dav_nextcloud_is_discovery_request(const char *path, const dav_nextcloud_op
      * from the caller's own store, which needs an identity. */
     if (route == NC_ROUTE_USEARCH_LIST || route == NC_ROUTE_USEARCH_SEARCH)
         return false;
+    /* The shares API is authenticated-only for the same reason:
+     * the handler scopes every answer to the caller's own links
+     * (nc_share_caller needs a principal; with a pin user it
+     * would otherwise serve that user's links anonymously).
+     * Left in the bypass, per-user deployments answered the
+     * handler's own 401 "authentication required" to properly
+     * authenticated clients -- the iOS Details sheet's Sharing
+     * tab rendered that as its auth-required banner. */
+    if (route == NC_ROUTE_SHARES)
+        return false;
     return true;
 }
 

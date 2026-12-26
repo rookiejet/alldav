@@ -5071,6 +5071,22 @@ int main(void) {
         CHECK(!dav_nextcloud_is_discovery_request("/ocs/v2.php/search/providers/files/search/x",
                                                   &g_nc));
         CHECK(!dav_nextcloud_is_discovery_request("/ocs/v2.php/search/", &g_nc));
+        /* the shares API is authenticated-only too (its handler
+         * scopes answers to the caller's links): never in the
+         * anonymous bypass, pinned user or not -- left in, the
+         * handler's own 401 reached authenticated iOS clients
+         * verbatim as the Details sheet's auth-required banner */
+        CHECK(!dav_nextcloud_is_discovery_request("/ocs/v2.php/apps/files_sharing/api/v1/shares",
+                                                  &g_nc));
+        CHECK(!dav_nextcloud_is_discovery_request("/ocs/v1.php/apps/files_sharing/api/v1/shares",
+                                                  &g_nc));
+        {
+            dav_nextcloud_options_t unpinned = g_nc;
+            unpinned.user = NULL;
+            CHECK(!dav_nextcloud_is_discovery_request(
+                "/ocs/v2.php/apps/files_sharing/api/v1/shares", &unpinned));
+            CHECK(!dav_nextcloud_is_discovery_request("/ocs/v1.php/cloud/user", &unpinned));
+        }
         /* the query-stamping probe covers usearch + login flow */
         CHECK(dav_nextcloud_wants_query("/ocs/v2.php/search/providers", &g_nc));
         CHECK(dav_nextcloud_wants_query("/ocs/v1.php/search/providers/files/search", &g_nc));
