@@ -33,6 +33,9 @@
 
 /* If-header parser fuzz/test surface (src/core/internal.h). */
 int dav_if_header_wellformed(const char *v);
+/* Lockdiscovery memo surface (src/core/internal.h): the memo
+ * struct layout must match, so include the real header. */
+#include "../../src/core/internal.h"
 /* Prop collection (src/core/internal.h). */
 int dav_collect_props(dav_store_t *store, const char *mount, const dav_meta_t *meta,
                       dav_prop_list_t *out);
@@ -6680,6 +6683,37 @@ static void test_locks(void) {
     CHECK(strstr(token, "opaquelocktoken:") != NULL);
     CHECK(body_contains(&r, "tester"));
     dav_response_free(&r);
+
+    /* lockdiscovery direct surface: the non-memo fragment builder
+     * and the memo variant, including the no-table / no-meta arms */
+    {
+        char *frag = dav_lockdiscovery_fragment(g_store, NULL, "/litmus/lockme.txt");
+        CHECK(frag != NULL && strstr(frag, "activelock") != NULL);
+        free(frag);
+        CHECK(dav_lockdiscovery_fragment(g_store, NULL, "/litmus/other.txt") == NULL);
+
+        dav_meta_t meta;
+        dav_meta_init(&meta);
+        CHECK(g_store->ops->stat(g_store, "/litmus/lockme.txt", &meta) == DAV_OK);
+        dav_quota_memo_t memo;
+        memset(&memo, 0, sizeof(memo));
+        frag = dav_lockdiscovery_fragment_memo(g_store, NULL, &meta, &memo);
+        CHECK(frag != NULL && strstr(frag, "activelock") != NULL);
+        free(frag);
+        /* second call reuses the loaded snapshot */
+        frag = dav_lockdiscovery_fragment_memo(g_store, NULL, &meta, &memo);
+        CHECK(frag != NULL);
+        free(frag);
+        dav_memo_locks_free(&memo);
+        dav_memo_locks_free(&memo); /* idempotent */
+        dav_memo_locks_free(NULL);
+        /* NULL meta / lock-less store arms */
+        CHECK(dav_lockdiscovery_fragment_memo(g_store, NULL, NULL, &memo) == NULL);
+        dav_store_t nolocks = *g_store;
+        nolocks.locks = NULL;
+        CHECK(dav_lockdiscovery_fragment_memo(&nolocks, NULL, &meta, &memo) == NULL);
+        dav_meta_free(&meta);
+    }
 
     /* second LOCK conflicts */
     CHECK(do_req_h("LOCK", "/litmus/lockme.txt", lockinfo, dh0, 1, &r) == DAV_OK);

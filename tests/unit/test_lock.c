@@ -208,6 +208,114 @@ int main(void) {
     list = NULL;
     CHECK(dav_lock_discover(t, "/nope", &list) == 0 && list == NULL);
 
+    /* snapshot: every live lock in one call, expired ones filtered;
+       NULL table/out yield 0 with *out cleared. The short-lived
+       lock below is already expired by snapshot time. */
+    {
+        dav_lock_info_t *snap = (dav_lock_info_t *)0x1;
+        CHECK(dav_lock_snapshot(NULL, &snap) == 0 && snap == NULL);
+        CHECK(dav_lock_snapshot(t, NULL) == 0);
+        dav_lock_info_t dying;
+        memset(&dying, 0, sizeof(dying));
+        CHECK(dav_lock_acquire(t, "/dying.txt", false, false, NULL, 1, false, &dying) == DAV_OK);
+        sleep(2);
+        size_t sn = dav_lock_snapshot(t, &snap);
+        CHECK(sn >= 3); /* s1, s2, + the /coll2 depth-0 lock's kin */
+        bool saw_shared = false, saw_dying = false;
+        for (size_t i = 0; i < sn; i++) {
+            if (strcmp(snap[i].root_path, "/shared.txt") == 0)
+                saw_shared = true;
+            if (strcmp(snap[i].root_path, "/dying.txt") == 0)
+                saw_dying = true;
+        }
+        CHECK(saw_shared && !saw_dying);
+        dav_lock_info_clear(&dying);
+        dav_lock_info_list_free(snap, sn);
+        snap = NULL;
+#if defined(__GLIBC__) && !defined(SFX_SANITIZED)
+        /* snapshot info-copy failure on a 32MB-owner lock: the
+           mmap-served owner copy fails at tight slacks and the
+           snapshot reports empty (guard released, no crash) */
+        {
+            char dirs[256];
+            snprintf(dirs, sizeof(dirs), "/tmp/alldav-lock-tests-%ld", (long)getpid());
+            rm_rf(dirs);
+            CHECK(mkdir(dirs, 0700) == 0);
+            size_t ol = 32 * 1024 * 1024;
+            char *own = malloc(ol + 1);
+            CHECK(own != NULL);
+            memset(own, 'o', ol);
+            own[ol] = '\0';
+            char dbp[512];
+            snprintf(dbp, sizeof(dbp), "%s/locks.db", dirs);
+            FILE *jf = fopen(dbp, "w");
+            CHECK(jf != NULL);
+            fprintf(jf, "A\topaquelocktoken:bigown\t/bigown.txt\tE\t0\t9999999999\t0\t%s\n", own);
+            fclose(jf);
+            free(own);
+            dav_lock_table_t *ts = dav_lock_table_open(dirs);
+            CHECK(ts != NULL);
+            /* warm the cache uncapped via token_covers (replays the
+               journal without materialising any copy blocks) */
+            CHECK(dav_lock_token_covers(ts, "/bigown.txt", "opaquelocktoken:bigown"));
+            /* precise-count drain (sx_ idiom): stock exactly the
+               snapshot array chunk, sweep every other free block
+               away under cap, then snapshot: the array allocation
+               succeeds from the stocked chunk and the first
+               info_copy strdup (token) starves */
+            {
+                struct rlimit save;
+                dav_lock_info_t *lst = NULL;
+                if (!sx_blks) {
+                    sx_blks = malloc(1000000 * sizeof(void *));
+                    CHECK(sx_blks != NULL);
+                }
+                sx_hold(40, 1); /* snapshot array calloc (chunk 48) */
+                sfx_cap_as(64 * 1024, &save);
+                sx_sweep_all();
+                sx_release_holds();
+                size_t ln = dav_lock_snapshot(ts, &lst);
+                sfx_restore_as(&save);
+                sx_undrain();
+                CHECK(ln == 0 && lst == NULL);
+            }
+            dav_lock_table_close(ts);
+            rm_rf(dirs);
+        }
+        /* snapshot array-allocation failure: 20000 seeded locks make
+           the snapshot array ~2MB, past a 256KB slack */
+        {
+            char dirm[256];
+            snprintf(dirm, sizeof(dirm), "/tmp/alldav-lock-testm-%ld", (long)getpid());
+            rm_rf(dirm);
+            CHECK(mkdir(dirm, 0700) == 0);
+            char dbp[512];
+            snprintf(dbp, sizeof(dbp), "%s/locks.db", dirm);
+            FILE *jf = fopen(dbp, "w");
+            CHECK(jf != NULL);
+            for (int i = 0; i < 20000; i++)
+                fprintf(jf, "A\topaquelocktoken:m%d\t/m%d.txt\tE\t0\t9999999999\t0\t\n", i, i);
+            fclose(jf);
+            dav_lock_table_t *tm = dav_lock_table_open(dirm);
+            CHECK(tm != NULL);
+            size_t full = dav_lock_snapshot(tm, &snap);
+            CHECK(full == 20000);
+            /* keep the first array alive: its 800KB chunk must not
+               be recycled into the capped call below, where the
+               array allocation itself is the failure under test */
+            struct rlimit save;
+            sfx_cap_as(256 * 1024, &save);
+            size_t fn = dav_lock_snapshot(tm, &snap);
+            sfx_restore_as(&save);
+            CHECK(fn == 0 && snap == NULL);
+            dav_lock_info_list_free(snap, full);
+            snap = NULL;
+            dav_lock_table_close(tm);
+            rm_rf(dirm);
+        }
+#endif
+    }
+
     /* refresh extends; unknown token fails */
     time_t before = s1.expires;
     sleep(1);
