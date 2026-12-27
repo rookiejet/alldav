@@ -5290,14 +5290,14 @@ int main(void) {
                                                   &g_nc));
         /* the activity stream is per-user: authenticated-only too,
          * never in the anonymous bypass */
-        CHECK(!dav_nextcloud_is_discovery_request(
-            "/ocs/v2.php/apps/activity/api/v2/activity/all", &g_nc));
+        CHECK(!dav_nextcloud_is_discovery_request("/ocs/v2.php/apps/activity/api/v2/activity/all",
+                                                  &g_nc));
         CHECK(!dav_nextcloud_is_discovery_request(
             "/ocs/v2.php/apps/activity/api/v2/activity/filter", &g_nc));
         CHECK(!dav_nextcloud_is_discovery_request(
             "/ocs/v2.php/apps/activity/api/v2/activity/filters", &g_nc));
-        CHECK(!dav_nextcloud_is_discovery_request(
-            "/ocs/v1.php/apps/activity/api/v2/activity", &g_nc));
+        CHECK(!dav_nextcloud_is_discovery_request("/ocs/v1.php/apps/activity/api/v2/activity",
+                                                  &g_nc));
         {
             dav_nextcloud_options_t unpinned = g_nc;
             unpinned.user = NULL;
@@ -6124,7 +6124,9 @@ int main(void) {
             CHECK(resp.status == 204);
             dav_response_free(&resp);
             {
-                static const char *const mv[] = {"Destination: http://example.test/remote.php/dav/files/alice/activity-moved.txt"};
+                static const char *const mv[] = {
+                    "Destination: "
+                    "http://example.test/remote.php/dav/files/alice/activity-moved.txt"};
                 CHECK(nc_req("MOVE", "/remote.php/dav/files/alice/activity-seed.txt", NULL, mv, 1,
                              &resp) == DAV_OK);
                 CHECK(resp.status == 201 || resp.status == 204);
@@ -6233,8 +6235,8 @@ int main(void) {
             /* object filter (the Details tab query shape) */
             {
                 char oq[160];
-                snprintf(oq, sizeof(oq),
-                         "object_type=files&object_id=%s&previews=true&format=json", fid_buf);
+                snprintf(oq, sizeof(oq), "object_type=files&object_id=%s&previews=true&format=json",
+                         fid_buf);
                 dav_request_init(&q);
                 q.method = "GET";
                 q.path = strdup("/ocs/v2.php/apps/activity/api/v2/activity/filter");

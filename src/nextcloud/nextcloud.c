@@ -3805,9 +3805,9 @@ int dav_nextcloud_comment_write_marker(dav_store_t *store, const char *type, con
  * mid-append) is dropped on read and the id space stays dense
  * because the writer re-derives the count from the valid prefix. */
 typedef struct {
-    char *app;         /* always "files" here */
-    char *type;        /* file_created, file_changed, file_deleted, file_moved, file_restored, ... */
-    char *user;        /* actor user id ("" = public/unknown) */
+    char *app;  /* always "files" here */
+    char *type; /* file_created, file_changed, file_deleted, file_moved, file_restored, ... */
+    char *user; /* actor user id ("" = public/unknown) */
     int64_t timestamp; /* epoch seconds */
     char *object_type; /* "files" */
     char *object_id;   /* minted oc:id string ("" when unknown) */
@@ -3912,13 +3912,13 @@ static int nc_activity_parse_line(const char *data, size_t len, nc_activity_t *o
             } else if (known) {
                 if (nc_json_string(&j, &val) != 0)
                     goto done;
-                char **slot = strcmp(k, "app") == 0          ? &out->app
-                              : strcmp(k, "type") == 0       ? &out->type
-                              : strcmp(k, "user") == 0       ? &out->user
+                char **slot = strcmp(k, "app") == 0           ? &out->app
+                              : strcmp(k, "type") == 0        ? &out->type
+                              : strcmp(k, "user") == 0        ? &out->user
                               : strcmp(k, "object_type") == 0 ? &out->object_type
-                              : strcmp(k, "object_id") == 0  ? &out->object_id
+                              : strcmp(k, "object_id") == 0   ? &out->object_id
                               : strcmp(k, "object_name") == 0 ? &out->object_name
-                              : strcmp(k, "subject") == 0    ? &out->subject
+                              : strcmp(k, "subject") == 0     ? &out->subject
                                                               : &out->message;
                 free(*slot);
                 *slot = nc_comment_take(&val);
@@ -9201,15 +9201,14 @@ static void nc_activity_atom(int64_t epoch, char *out, size_t outcap) {
     struct tm tmv;
     if (!gmtime_r(&t, &tmv))
         tmv = (struct tm){0};
-    snprintf(out, outcap, "%04d-%02d-%02dT%02d:%02d:%02d+00:00", tmv.tm_year + 1900,
-             tmv.tm_mon + 1, tmv.tm_mday, tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+    snprintf(out, outcap, "%04d-%02d-%02dT%02d:%02d:%02d+00:00", tmv.tm_year + 1900, tmv.tm_mon + 1,
+             tmv.tm_mday, tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
 }
 
 /* Per-type files-app icon URL on this host (stock serves the
  * same SVGs from the files app; the client falls back to a
  * placeholder when one 404s, so a missing asset is cosmetic). */
-static void nc_activity_icon(const char *base, const nc_activity_t *a, char *out,
-                             size_t outcap) {
+static void nc_activity_icon(const char *base, const nc_activity_t *a, char *out, size_t outcap) {
     const char *icon = "add-color.svg";
     if (a->type && strcmp(a->type, "file_changed") == 0)
         icon = "edit-color.svg";
@@ -9223,8 +9222,8 @@ static void nc_activity_icon(const char *base, const nc_activity_t *a, char *out
 }
 
 static bool nc_activity_filter_valid(const char *f) {
-    static const char *const ok[] = {"all",    "by",       "self",   "filter",
-                                     "files",  "files_favorites", "files_sharing", NULL};
+    static const char *const ok[] = {
+        "all", "by", "self", "filter", "files", "files_favorites", "files_sharing", NULL};
     for (size_t i = 0; ok[i]; i++)
         if (strcmp(f, ok[i]) == 0)
             return true;
@@ -9248,8 +9247,8 @@ static dav_err_t nc_handle_activity(dav_store_t *store, const dav_nextcloud_opti
         }
         nc_form_free(fields, nfields);
         const char *accept = dav_request_header(req, "Accept");
-        if (!wants_json || (accept && strstr(accept, "application/xml") &&
-                             !strstr(accept, "application/json")))
+        if (!wants_json ||
+            (accept && strstr(accept, "application/xml") && !strstr(accept, "application/json")))
             wants_json = false;
         if (accept && strstr(accept, "application/json"))
             wants_json = true;
@@ -9485,9 +9484,8 @@ static dav_err_t nc_handle_activity(dav_store_t *store, const dav_nextcloud_opti
         snprintf(linkv, sizeof(linkv),
                  "<%s/ocs/v%s.php/apps/activity/api/v2/activity/%s?since=%ld&limit=%ld&sort=%s"
                  "%s%s>; rel=\"next\"",
-                 basebuf, ri->ocs_v2 ? "2" : "1", filter, last_given, limit,
-                 asc ? "asc" : "desc", obj_type[0] ? "&object_type=" : "",
-                 obj_type[0] ? obj_type : "");
+                 basebuf, ri->ocs_v2 ? "2" : "1", filter, last_given, limit, asc ? "asc" : "desc",
+                 obj_type[0] ? "&object_type=" : "", obj_type[0] ? obj_type : "");
         dav_response_set_header(resp, "Link", linkv);
     }
     nc_ocs_open(&resp->body, wants_json, 200);
@@ -9526,8 +9524,9 @@ static dav_err_t nc_handle_activity(dav_store_t *store, const dav_nextcloud_opti
             (void)nc_json_escape(&resp->body, base_name);
             (void)ad_buf_append_str(&resp->body, "\",\"path\":\"");
             (void)nc_json_escape(&resp->body, a->object_name ? a->object_name : "");
-            (void)ad_buf_append_str(&resp->body, "\"}}],\"message\":\"\",\"message_rich\":[\"\",[]],"
-                                                "\"icon\":\"");
+            (void)ad_buf_append_str(&resp->body,
+                                    "\"}}],\"message\":\"\",\"message_rich\":[\"\",[]],"
+                                    "\"icon\":\"");
             (void)nc_json_escape(&resp->body, icon);
             (void)ad_buf_append_str(&resp->body, "\",\"link\":\"\",\"object_type\":\"");
             (void)nc_json_escape(&resp->body, a->object_type ? a->object_type : "");
@@ -9538,9 +9537,10 @@ static dav_err_t nc_handle_activity(dav_store_t *store, const dav_nextcloud_opti
             (void)nc_json_escape(&resp->body, a->object_name ? a->object_name : "");
             (void)ad_buf_append_str(&resp->body, "\"");
             if (want_previews) {
-                (void)ad_buf_append_str(&resp->body, ",\"previews\":[{\"link\":\"\",\"source\":\"\","
-                                                     "\"mimeType\":\"application/octet-stream\","
-                                                     "\"isMimeTypeIcon\":true,\"fileId\":");
+                (void)ad_buf_append_str(&resp->body,
+                                        ",\"previews\":[{\"link\":\"\",\"source\":\"\","
+                                        "\"mimeType\":\"application/octet-stream\","
+                                        "\"isMimeTypeIcon\":true,\"fileId\":");
                 snprintf(num, sizeof(num), "%s",
                          a->object_id && a->object_id[0] ? a->object_id : "0");
                 (void)ad_buf_append_str(&resp->body, num);
