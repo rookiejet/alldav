@@ -1,7 +1,9 @@
 #define _POSIX_C_SOURCE 200809L
 #define _DEFAULT_SOURCE 1
 #include "alldav/config.h"
+#include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -134,6 +136,25 @@ static void undrain_bins(void **blks, size_t n) {
         free(blks[i]);
 }
 #endif
+
+static void sfx_alarm_noop(int sig) { (void)sig; }
+
+/* read() interposition for the secret-loader EINTR/EIO tests
+ * (linked with -Wl,--wrap=read): while g_wrap_read_fail is armed,
+ * the first wrapped read fails once with that errno and disarms.
+ * Only direct read() references from linked objects are wrapped;
+ * libc-internal reads (stdio) are unaffected. */
+static int g_wrap_read_fail;
+extern ssize_t __real_read(int fd, void *buf, size_t n);
+ssize_t __wrap_read(int fd, void *buf, size_t n) {
+    if (g_wrap_read_fail) {
+        int e = g_wrap_read_fail;
+        g_wrap_read_fail = 0;
+        errno = e;
+        return -1;
+    }
+    return __real_read(fd, buf, n);
+}
 
 static char g_dir[256];
 
@@ -782,6 +803,47 @@ int main(void) {
                  "bind_password_file = %s/does-not-exist\n",
                  g_dir);
         CHECK(try_load("secret-missing.ini", body, &cfg) == AD_CFG_ERR_SECRET);
+    }
+
+    /* --- secret read EINTR retry + IO error exit: the wrapped
+     * read() (see __wrap_read) fails once with EINTR (the reader
+     * must retry and succeed) and once with EIO (the load must
+     * fail cleanly) --- */
+    {
+        char secret[512];
+        snprintf(secret, sizeof(secret), "%s/secret-eintr.txt", g_dir);
+        char big[65536];
+        memset(big, 'k', sizeof(big) - 2);
+        big[sizeof(big) - 2] = '\n';
+        big[sizeof(big) - 1] = '\0';
+        write_file(secret, big, 0600);
+        char body[1024];
+        snprintf(body, sizeof(body),
+                 "[storage]\n"
+                 "root = /x\n"
+                 "per_user_files = no\n"
+                 "[auth_ldap]\n"
+                 "bind_password_file = %s\n",
+                 secret);
+        struct sigaction sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sa_handler = sfx_alarm_noop;
+        sa.sa_flags = 0;
+        struct sigaction oldsa;
+        CHECK(sigaction(SIGALRM, &sa, &oldsa) == 0);
+        g_wrap_read_fail = EINTR;
+        CHECK(try_load("secret-eintr.ini", body, &cfg) == AD_CFG_OK);
+        {
+            const char *pw = ad_config_get(cfg, "auth_ldap", "bind_password_file");
+            CHECK(pw && strlen(pw) == sizeof(big) - 2);
+        }
+        ad_config_free(cfg);
+        cfg = NULL;
+        g_wrap_read_fail = EIO;
+        CHECK(try_load("secret-eio.ini", body, &cfg) == AD_CFG_ERR_IO);
+        CHECK(cfg == NULL);
+        g_wrap_read_fail = 0;
+        CHECK(sigaction(SIGALRM, &oldsa, NULL) == 0);
     }
 
     /* --- full valid config exercises every section --- */
