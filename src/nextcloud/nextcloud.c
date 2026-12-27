@@ -9421,11 +9421,15 @@ static dav_err_t nc_handle_activity(dav_store_t *store, const dav_nextcloud_opti
     size_t *page = NULL;
     if (take > 0) {
         page = malloc(take * sizeof(*page));
-        if (page) {
-            for (size_t k = 0; k < take; k++) {
-                size_t pos = asc ? start + k : end - 1 - k;
-                page[k] = idxs[pos];
-            }
+        if (!page) {
+            free(idxs);
+            nc_activity_list_free(list, n);
+            nc_ocs_error(resp, wants_json, 500, "internal error");
+            return DAV_OK;
+        }
+        for (size_t k = 0; k < take; k++) {
+            size_t pos = asc ? start + k : end - 1 - k;
+            page[k] = idxs[pos];
         }
     }
     long first_known = nidx > 0 ? (long)idxs[0] : 0;
