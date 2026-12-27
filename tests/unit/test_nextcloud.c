@@ -872,6 +872,56 @@ int main(void) {
         CHECK(contains(&resp, "pic.jpg"));
         CHECK(contains(&resp, "1700000001")); /* pic.jpg's injected value */
         dav_response_free(&resp);
+        /* favorite written in the nextcloud namespace reads back in
+         * the owncloud spelling: PROPFIND select, the iOS media
+         * SEARCH select, and an owncloud eq-favorite WHERE all see
+         * the flag (mirrored to 1), while an unfavorited row stays 0. */
+        {
+            const char *ppfav =
+                "<?xml version=\"1.0\"?><D:propertyupdate xmlns:D=\"DAV:\" "
+                "xmlns:oc=\"http://nextcloud.org/ns\"><D:set><D:prop>"
+                "<oc:favorite>true</oc:favorite></D:prop></D:set></D:propertyupdate>";
+            CHECK(nc_req("PROPPATCH", "/remote.php/dav/files/alice/media/pic.jpg", ppfav, NULL, 0,
+                         &resp) == DAV_OK);
+            CHECK(resp.status == 207);
+            dav_response_free(&resp);
+            const char *pf_fav =
+                "<?xml version=\"1.0\"?><D:propfind xmlns:D=\"DAV:\" "
+                "xmlns:oc=\"http://owncloud.org/ns\"><D:prop><oc:favorite/></D:prop></D:propfind>";
+            const char *h0[] = {"Depth: 0"};
+            CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/media/pic.jpg", pf_fav, h0, 1,
+                         &resp) == DAV_OK);
+            CHECK(resp.status == 207);
+            CHECK(contains(&resp, ":favorite>1<"));
+            CHECK(!contains(&resp, ":favorite>0<"));
+            dav_response_free(&resp);
+            CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/media/note.txt", pf_fav, h0, 1,
+                         &resp) == DAV_OK);
+            CHECK(contains(&resp, ":favorite>0<"));
+            dav_response_free(&resp);
+            /* iOS media SEARCH selects the owncloud spelling */
+            CHECK(nc_req("SEARCH", "/remote.php/dav", media_q, NULL, 0, &resp) == DAV_OK);
+            CHECK(resp.status == 207);
+            CHECK(contains(&resp, ":favorite>1<"));
+            dav_response_free(&resp);
+            /* owncloud-namespace WHERE resolves the nextcloud-stored flag */
+            const char *fav_q =
+                "<?xml version=\"1.0\"?>"
+                "<D:searchrequest xmlns:D=\"DAV:\" xmlns:oc=\"http://owncloud.org/ns\">"
+                "<D:basicsearch>"
+                "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+                "<D:from><D:scope><D:href>/remote.php/dav/files/alice/media</D:href></D:scope></"
+                "D:from>"
+                "<D:where><D:eq><D:prop><oc:favorite/></D:prop><D:literal>1</D:literal></D:eq></"
+                "D:where>"
+                "</D:basicsearch></D:searchrequest>";
+            CHECK(nc_req("SEARCH", "/remote.php/dav", fav_q, NULL, 0, &resp) == DAV_OK);
+            CHECK(resp.status == 207);
+            CHECK(contains(&resp, "pic.jpg"));
+            CHECK(!contains(&resp, "pic2.png"));
+            CHECK(!contains(&resp, "note.txt"));
+            dav_response_free(&resp);
+        }
         /* EXIF capture date (Sec. 6.3): PUT of a JPEG carrying
          * DateTimeOriginal 2023:07:15 13:59:47 +02:00 extracts the
          * bare-epoch dead prop at PUT time; PROPFIND and a

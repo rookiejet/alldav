@@ -3069,6 +3069,18 @@ static void test_report_surface3(void) {
     CHECK(r.status == 207);
     CHECK(!body_contains(&r, "<D:response>"));
     dav_response_free(&r);
+    /* a file favorited under the owncloud spelling also matches
+     * the nextcloud-namespace filter (either namespace accepted) */
+    const char *ppfav_own = "<?xml version=\"1.0\"?><D:propertyupdate xmlns:D=\"DAV:\" "
+                            "xmlns:oc=\"http://owncloud.org/ns\"><D:set><D:prop>"
+                            "<oc:favorite>true</oc:favorite></D:prop></D:set></D:propertyupdate>";
+    CHECK(do_req("PROPPATCH", "/ff3/plain.txt", ppfav_own, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    dav_response_free(&r);
+    CHECK(do_req("REPORT", "/ff3/plain.txt", ff_fav, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(body_contains(&r, "plain.txt"));
+    dav_response_free(&r);
 
     g_store = save_fs;
     dav_store_close(fs);
@@ -4163,6 +4175,21 @@ static void test_search(void) {
     CHECK(do_req("SEARCH", "/srch", favt, &r) == DAV_OK);
     CHECK(r.status == 207);
     CHECK(search_contains_href(&r, "/srch/a.jpg"));
+    dav_response_free(&r);
+    /* the same flag under the owncloud namespace spelling resolves
+     * the nextcloud-stored value (cross-namespace favorite) */
+    const char *fav_own =
+        "<?xml version=\"1.0\"?>"
+        "<D:searchrequest xmlns:D=\"DAV:\" xmlns:oc=\"http://owncloud.org/ns\">"
+        "<D:basicsearch>"
+        "<D:select><D:prop><D:displayname/></D:prop></D:select>"
+        "<D:from><D:scope><D:href>/srch</D:href></D:scope></D:from>"
+        "<D:where><D:eq><D:prop><oc:favorite/></D:prop><D:literal>1</D:literal></D:eq></D:where>"
+        "</D:basicsearch></D:searchrequest>";
+    CHECK(do_req("SEARCH", "/srch", fav_own, &r) == DAV_OK);
+    CHECK(r.status == 207);
+    CHECK(search_contains_href(&r, "/srch/a.jpg"));
+    CHECK(!search_contains_href(&r, "/srch/b.png"));
     dav_response_free(&r);
 
     /* pagination headers: count 2 over the 4-file tree (a,b,note,sub

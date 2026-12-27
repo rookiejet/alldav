@@ -830,12 +830,35 @@ static int nc_inject_props(dav_store_t *store, dav_store_t *upload_store, const 
         }
         free(minted);
     }
-    /* oc:favorite - defined on every row ("0" until a favorites
-     * surface lands): stock emits it in the 200 propstat, and
-     * NextcloudKit reads it from there; an empty 404 element
-     * would read as missing. The SEARCH eq-oc:favorite clause
-     * keeps working (0 compares false). */
-    NC_ADD("oc:favorite", DAV_NS_OWNCLOUD, "favorite", "0");
+    /* oc:favorite - defined on every row: stock emits it in the
+     * 200 propstat, and NextcloudKit reads it from there; an
+     * empty 404 element would read as missing. Clients write the
+     * nextcloud-namespace spelling (the filter-files REPORT reads
+     * it there), while selects ask for the owncloud spelling, so
+     * mirror a stored nextcloud value here normalized to 1/0
+     * (exact-namespace stored value wins and needs no mirror). */
+    {
+        dav_prop_t *own_fav = nc_find_prop(all, DAV_NS_OWNCLOUD, "favorite");
+        if (!own_fav) {
+            dav_prop_t *stored = nc_find_prop(all, DAV_NS_NEXTCLOUD, "favorite");
+            const char *favval = "0";
+            if (stored && stored->value) {
+                bool tv = false;
+                const char *v = stored->value;
+                while (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n')
+                    v++;
+                size_t vl = strlen(v);
+                while (vl > 0 && (v[vl - 1] == ' ' || v[vl - 1] == '\t' || v[vl - 1] == '\r' ||
+                                  v[vl - 1] == '\n'))
+                    vl--;
+                if ((vl == 1 && v[0] == '1') || (vl == 3 && strncasecmp(v, "yes", 3) == 0) ||
+                    (vl == 4 && strncasecmp(v, "true", 4) == 0))
+                    tv = true;
+                favval = tv ? "1" : "0";
+            }
+            NC_ADD("oc:favorite", DAV_NS_OWNCLOUD, "favorite", favval);
+        }
+    }
     /* oc:size - files: own size; collections: subtree total. */
     {
         uint64_t sz =

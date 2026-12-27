@@ -313,6 +313,27 @@ static const dav_prop_t *sp_find_prop(const dav_prop_list_t *all, const char *ns
     return NULL;
 }
 
+/* favorite written by clients in the nextcloud namespace but read
+ * back in the owncloud namespace (and vice versa): fall back to the
+ * sibling namespace so a WHERE / ORDER BY / is-defined in either
+ * spelling resolves the one logical flag. Exact-namespace wins. */
+static const dav_prop_t *sp_find_favorite(const dav_prop_list_t *all, const char *ns) {
+    const dav_prop_t *p = sp_find_prop(all, ns, "favorite");
+    if (p)
+        return p;
+    if (strcmp(ns, DAV_NS_NEXTCLOUD) == 0)
+        return sp_find_prop(all, DAV_NS_OWNCLOUD, "favorite");
+    if (strcmp(ns, DAV_NS_OWNCLOUD) == 0)
+        return sp_find_prop(all, DAV_NS_NEXTCLOUD, "favorite");
+    return NULL;
+}
+
+static const dav_prop_t *sp_find_def_prop(const dav_prop_list_t *all, const sp_def_t *def) {
+    if (strcmp(def->local, "favorite") == 0)
+        return sp_find_favorite(all, def->ns);
+    return sp_find_prop(all, def->ns, def->local);
+}
+
 /* Epoch-seconds value of a datetime property for one candidate.
  * getlastmodified comes from meta->mtime_ns (exact; no string reparse);
  * anything else parses the collected value. Returns false when the
@@ -328,7 +349,7 @@ static bool sp_prop_epoch(const sp_row_t *row, const sp_def_t *def, int64_t *out
         *out = row->meta.ctime_ns / 1000000000LL;
         return true;
     }
-    const dav_prop_t *p = sp_find_prop(&row->props, def->ns, def->local);
+    const dav_prop_t *p = sp_find_def_prop(&row->props, def);
     if (!p || !p->value || !p->value[0])
         return false;
     return parse_datetime_value(p->value, out);
@@ -602,7 +623,7 @@ static bool sw_eval(const sw_node_t *n, const sp_row_t *row, dav_search_index_t 
     case SW_ISDEFINED: {
         if (strcmp(n->def->ns, DAV_NS) == 0 && strcmp(n->def->local, "getlastmodified") == 0)
             return true;
-        return sp_find_prop(&row->props, n->def->ns, n->def->local) != NULL;
+        return sp_find_def_prop(&row->props, n->def) != NULL;
     }
     case SW_CMP: {
         const sp_def_t *d = n->def;
@@ -614,7 +635,7 @@ static bool sw_eval(const sw_node_t *n, const sp_row_t *row, dav_search_index_t 
                 /* LIKE on a datetime matches the epoch rendering /
                  * collected text form (upstream applies the text
                  * match to the column value). */
-                const dav_prop_t *p = sp_find_prop(&row->props, d->ns, d->local);
+                const dav_prop_t *p = sp_find_def_prop(&row->props, d);
                 char numbuf[32];
                 const char *text = p && p->value ? p->value : "";
                 if (strcmp(d->ns, DAV_NS) == 0 && strcmp(d->local, "getlastmodified") == 0) {
@@ -625,7 +646,7 @@ static bool sw_eval(const sw_node_t *n, const sp_row_t *row, dav_search_index_t 
             }
             return sw_cmp_i64(v, n->lit_i64, n->op);
         }
-        const dav_prop_t *p = sp_find_prop(&row->props, d->ns, d->local);
+        const dav_prop_t *p = sp_find_def_prop(&row->props, d);
         if (!p || !p->value)
             return false;
         switch (d->type) {
@@ -694,8 +715,8 @@ static int sp_cmp_typed(const sp_row_t *a, const sp_row_t *b, const sp_def_t *d,
             return 0;
         return va < vb ? -1 : va > vb ? 1 : 0;
     }
-    const dav_prop_t *pa = sp_find_prop(&a->props, d->ns, d->local);
-    const dav_prop_t *pb = sp_find_prop(&b->props, d->ns, d->local);
+    const dav_prop_t *pa = sp_find_def_prop(&a->props, d);
+    const dav_prop_t *pb = sp_find_def_prop(&b->props, d);
     *has_a = pa != NULL && pa->value != NULL;
     *has_b = pb != NULL && pb->value != NULL;
     if (!*has_a || !*has_b)

@@ -552,6 +552,29 @@ static dav_err_t report_principal_search(dav_store_t *store, const dav_request_t
 
 /* ---------------- Nextcloud filter-files (Tier 2) ---------------- */
 
+/* favorite as written by clients: either the nextcloud or the
+ * owncloud namespace spelling, value true/1/yes. */
+static bool prop_is_favorite_true(const dav_prop_list_t *all) {
+    for (size_t pi = 0; pi < all->nprops; pi++) {
+        if (strcmp(all->props[pi].local, "favorite") != 0 || !all->props[pi].value)
+            continue;
+        if (strcmp(all->props[pi].ns_uri, DAV_NS_NEXTCLOUD) != 0 &&
+            strcmp(all->props[pi].ns_uri, DAV_NS_OWNCLOUD) != 0)
+            continue;
+        const char *v = all->props[pi].value;
+        while (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n')
+            v++;
+        size_t vl = strlen(v);
+        while (vl > 0 &&
+               (v[vl - 1] == ' ' || v[vl - 1] == '\t' || v[vl - 1] == '\r' || v[vl - 1] == '\n'))
+            vl--;
+        if ((vl == 1 && v[0] == '1') || (vl == 3 && strncasecmp(v, "yes", 3) == 0) ||
+            (vl == 4 && strncasecmp(v, "true", 4) == 0))
+            return true;
+    }
+    return false;
+}
+
 /* Walk one collection level (recursing when depth < 0), emitting
    members whose oc:favorite dead prop is "true" when want_favorite.
    Returns entries emitted. */
@@ -577,13 +600,7 @@ static size_t filter_walk(dav_store_t *store, const char *mount, const char *pat
             dav_props_free(&all);
             continue;
         }
-        bool fav = false;
-        for (size_t pi = 0; pi < all.nprops; pi++) {
-            if (strcmp(all.props[pi].ns_uri, DAV_NS_NEXTCLOUD) == 0 &&
-                strcmp(all.props[pi].local, "favorite") == 0 && all.props[pi].value &&
-                strcmp(all.props[pi].value, "true") == 0)
-                fav = true;
-        }
+        bool fav = prop_is_favorite_true(&all);
         if (!want_favorite || fav) {
             (void)dav_write_prop_response(w, mount, mm, &all, propn, false);
             emitted++;
@@ -604,10 +621,24 @@ static dav_err_t report_filter_files(dav_store_t *store, const dav_request_t *re
     /* <oc:filter-rules><oc:favorite>true</oc:favorite></oc:filter-rules> */
     bool want_favorite = false;
     const ad_xml_node_t *rules = child_ns(root, DAV_NS_NEXTCLOUD, "filter-rules");
+    if (!rules)
+        rules = child_ns(root, DAV_NS_OWNCLOUD, "filter-rules");
     if (rules) {
         const ad_xml_node_t *fav = child_ns(rules, DAV_NS_NEXTCLOUD, "favorite");
-        if (fav && strcmp(ntext(fav), "true") == 0)
-            want_favorite = true;
+        if (!fav)
+            fav = child_ns(rules, DAV_NS_OWNCLOUD, "favorite");
+        if (fav) {
+            const char *v = ntext(fav);
+            while (*v == ' ' || *v == '\t' || *v == '\r' || *v == '\n')
+                v++;
+            size_t vl = strlen(v);
+            while (vl > 0 && (v[vl - 1] == ' ' || v[vl - 1] == '\t' || v[vl - 1] == '\r' ||
+                              v[vl - 1] == '\n'))
+                vl--;
+            if ((vl == 1 && v[0] == '1') || (vl == 3 && strncasecmp(v, "yes", 3) == 0) ||
+                (vl == 4 && strncasecmp(v, "true", 4) == 0))
+                want_favorite = true;
+        }
     }
     const char *depth_h = dav_request_header(req, "Depth");
     long depth = -1;
@@ -635,12 +666,7 @@ static dav_err_t report_filter_files(dav_store_t *store, const dav_request_t *re
         dav_prop_list_t all;
         dav_props_init(&all);
         if (dav_collect_props_memo(store, mount, &meta, &all, &qmemo) == 0) {
-            bool fav = false;
-            for (size_t pi = 0; pi < all.nprops; pi++)
-                if (strcmp(all.props[pi].ns_uri, DAV_NS_NEXTCLOUD) == 0 &&
-                    strcmp(all.props[pi].local, "favorite") == 0 && all.props[pi].value &&
-                    strcmp(all.props[pi].value, "true") == 0)
-                    fav = true;
+            bool fav = prop_is_favorite_true(&all);
             if (!want_favorite || fav)
                 (void)dav_write_prop_response(&w, mount, &meta, &all, propn, false);
         }
