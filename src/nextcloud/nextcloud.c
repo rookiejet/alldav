@@ -1638,7 +1638,16 @@ typedef enum {
      * path, the web-UI form). Authenticated only - previews are
      * per-user objects (stock 401s anonymous calls); the route
      * matches only when previews are enabled in the options. */
-    NC_ROUTE_PREVIEW
+    NC_ROUTE_PREVIEW,
+    /* Activity API v2 (OCS): GET
+     * /ocs/v{1,2}.php/apps/activity/api/v2/activity/{filter},
+     * .../activity/filters. Authenticated only: the stream is
+     * per-user (stock 401s anonymous calls), so it never joins
+     * the anonymous discovery bypass. Served from the per-user
+     * on-disk activity store (nc_handle_activity), not the FS
+     * tree. */
+    NC_ROUTE_ACTIVITY,
+    NC_ROUTE_ACTIVITY_FILTERS
 } nc_route_t;
 
 typedef struct {
@@ -1660,6 +1669,7 @@ typedef struct {
     char pub_upload_id[128];         /* pub-uploads route: session id segment */
     char share_id[65];               /* shares route: link id segment ("" on the collection) */
     char usearch_provider[128];      /* unified-search route: provider id segment */
+    char activity_filter[64];        /* activity route: {filter} segment ("all" default) */
     char login_token[129];           /* login-flow route: login-token segment ("" on init/poll) */
     bool ocs_v2;                     /* OCS routes: true for /ocs/v2.php spellings */
 } nc_route_info_t;
@@ -1813,6 +1823,48 @@ static nc_route_t nc_discovery_match(const char *root, const char *path, nc_rout
             }
         }
     }
+    /* Activity API v2 (OCS): /ocs/v{1,2}.php/apps/activity/api/v2/activity
+     * with an optional /{filter} tail, plus .../activity/filters.
+     * Matched here because it lives beside the discovery endpoints
+     * at the root, but authenticated-only like unified search and
+     * shares (see dav_nextcloud_is_discovery_request). The bare
+     * collection form defaults the filter to "all" (stock's
+     * getDefault route). */
+    {
+        static const char a1[] = "/ocs/v1.php/apps/activity/api/v2/activity";
+        static const char a2[] = "/ocs/v2.php/apps/activity/api/v2/activity";
+        const char *apfx = NULL;
+        bool v2 = false;
+        if (strncmp(rest, a2, sizeof(a2) - 1) == 0) {
+            apfx = a2;
+            v2 = true;
+        } else if (strncmp(rest, a1, sizeof(a1) - 1) == 0) {
+            apfx = a1;
+        }
+        if (apfx) {
+            const char *tail = rest + (sizeof(a2) - 1);
+            char filt[64];
+            filt[0] = '\0';
+            if (tail[0] == '/') {
+                nc_first_segment(tail + 1, filt, sizeof(filt));
+                const char *after = tail + 1 + strlen(filt);
+                if (!filt[0] || after[0] != '\0')
+                    filt[0] = '\0';
+            }
+            if (tail[0] == '\0' || filt[0]) {
+                snprintf(ri->mount, sizeof(ri->mount), "%s", path);
+                ri->ocs_v2 = v2;
+                if (strcmp(filt, "filters") == 0) {
+                    ri->route = NC_ROUTE_ACTIVITY_FILTERS;
+                    return NC_ROUTE_ACTIVITY_FILTERS;
+                }
+                snprintf(ri->activity_filter, sizeof(ri->activity_filter), "%s",
+                         filt[0] ? filt : "all");
+                ri->route = NC_ROUTE_ACTIVITY;
+                return NC_ROUTE_ACTIVITY;
+            }
+        }
+    }
     return NC_ROUTE_NONE;
 }
 
@@ -1830,6 +1882,11 @@ static nc_route_t nc_discovery_match(const char *root, const char *path, nc_rout
  * write paths call it unconditionally and it no-ops on stores
  * without a filesystem root. */
 static int nc_version_snapshot(dav_store_t *store, const char *store_path);
+/* Activity recorder (defined with the activity handler below);
+ * the comment dispatcher records through it too. */
+static void nc_activity_note(dav_store_t *store, const dav_nextcloud_options_t *options,
+                             const dav_request_t *req, const char *type, const char *store_path,
+                             bool changed);
 static dav_err_t nc_handle_pub_uploads(dav_store_t *store, const dav_nextcloud_options_t *options,
                                        const dav_request_t *req, nc_route_info_t *ri,
                                        dav_response_t *resp);
@@ -3735,6 +3792,343 @@ int dav_nextcloud_comment_write_marker(dav_store_t *store, const char *type, con
     return 0;
 }
 
+/* ------------------------------------------------------------------ */
+/* activity API v2 (OCS): per-user event stream                        */
+/* ------------------------------------------------------------------ */
+
+/* One recorded activity row. The store is one NDJSON file per
+ * affected user at <root>/.alldav.d/activity/<user>.ndjson (the
+ * comments-store precedent): lines are append-only, activity_id is
+ * the 1-based line number, and reads load the whole short list into
+ * memory. Writes append under an flock so concurrent dispatches
+ * cannot interleave a partial line; a torn final line (crash
+ * mid-append) is dropped on read and the id space stays dense
+ * because the writer re-derives the count from the valid prefix. */
+typedef struct {
+    char *app;         /* always "files" here */
+    char *type;        /* file_created, file_changed, file_deleted, file_moved, file_restored, ... */
+    char *user;        /* actor user id ("" = public/unknown) */
+    int64_t timestamp; /* epoch seconds */
+    char *object_type; /* "files" */
+    char *object_id;   /* minted oc:id string ("" when unknown) */
+    char *object_name; /* store path ("" when unknown) */
+    char *subject;     /* plain-text subject, pre-rendered */
+    char *message;     /* "" */
+} nc_activity_t;
+
+static void nc_activity_free(nc_activity_t *a) {
+    if (!a)
+        return;
+    free(a->app);
+    free(a->type);
+    free(a->user);
+    free(a->object_type);
+    free(a->object_id);
+    free(a->object_name);
+    free(a->subject);
+    free(a->message);
+    memset(a, 0, sizeof(*a));
+}
+
+static void nc_activity_list_free(nc_activity_t *list, size_t n) {
+    if (!list)
+        return;
+    for (size_t i = 0; i < n; i++)
+        nc_activity_free(&list[i]);
+    free(list);
+}
+
+/* "<root>/.alldav.d/activity" */
+static int nc_activity_dir(const dav_store_t *store, char *out, size_t outcap) {
+    const char *root = nc_store_root((dav_store_t *)store);
+    if (!root)
+        return -1;
+    int n = snprintf(out, outcap, "%s/.alldav.d/activity", root);
+    return (n < 0 || (size_t)n >= outcap) ? -1 : 0;
+}
+
+static int nc_activity_user_ok(const char *s) {
+    if (!s || !s[0] || strchr(s, '/') || strchr(s, '\\') || strstr(s, "..") || strlen(s) > 120)
+        return false;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++)
+        if (*p < 0x20 || *p == 0x7F)
+            return false;
+    return true;
+}
+
+static int nc_activity_user_path(const dav_store_t *store, const char *user, char *out,
+                                 size_t outcap) {
+    if (!nc_activity_user_ok(user))
+        return -1;
+    char dir[DAV_MAX_PATH];
+    if (nc_activity_dir(store, dir, sizeof(dir)) != 0)
+        return -1;
+    int n = snprintf(out, outcap, "%s/%s.ndjson", dir, user);
+    return (n < 0 || (size_t)n >= outcap) ? -1 : 0;
+}
+
+/* Parse one stored activity line. Returns 0 ok, -1 malformed. */
+static int nc_activity_parse_line(const char *data, size_t len, nc_activity_t *out) {
+    memset(out, 0, sizeof(*out));
+    nc_json_t j = {data, data + len};
+    ad_buf_t key, val;
+    ad_buf_init(&key);
+    ad_buf_init(&val);
+    int rc = -1;
+    for (;;) {
+        nc_json_ws(&j);
+        if (j.p >= j.end || *j.p != '{')
+            break;
+        j.p++;
+        for (;;) {
+            nc_json_ws(&j);
+            if (nc_json_string(&j, &key) != 0)
+                goto done;
+            nc_json_ws(&j);
+            if (j.p >= j.end || *j.p != ':')
+                goto done;
+            j.p++;
+            nc_json_ws(&j);
+            const char *k = key.data ? key.data : "";
+            bool is_ts = strcmp(k, "timestamp") == 0;
+            bool known = strcmp(k, "app") == 0 || strcmp(k, "type") == 0 ||
+                         strcmp(k, "user") == 0 || strcmp(k, "object_type") == 0 ||
+                         strcmp(k, "object_id") == 0 || strcmp(k, "object_name") == 0 ||
+                         strcmp(k, "subject") == 0 || strcmp(k, "message") == 0;
+            if (is_ts) {
+                const char *start = j.p;
+                while (j.p < j.end && *j.p != ',' && *j.p != '}')
+                    j.p++;
+                size_t n = (size_t)(j.p - start);
+                char tmp[32];
+                if (n >= sizeof(tmp))
+                    goto done;
+                memcpy(tmp, start, n);
+                tmp[n] = '\0';
+                char *endp = NULL;
+                long long v = strtoll(tmp, &endp, 10);
+                if (endp != tmp)
+                    out->timestamp = (int64_t)v;
+            } else if (known) {
+                if (nc_json_string(&j, &val) != 0)
+                    goto done;
+                char **slot = strcmp(k, "app") == 0          ? &out->app
+                              : strcmp(k, "type") == 0       ? &out->type
+                              : strcmp(k, "user") == 0       ? &out->user
+                              : strcmp(k, "object_type") == 0 ? &out->object_type
+                              : strcmp(k, "object_id") == 0  ? &out->object_id
+                              : strcmp(k, "object_name") == 0 ? &out->object_name
+                              : strcmp(k, "subject") == 0    ? &out->subject
+                                                              : &out->message;
+                free(*slot);
+                *slot = nc_comment_take(&val);
+                if (!*slot)
+                    goto done;
+            } else {
+                if (nc_json_skip_value(&j, 0) != 0)
+                    goto done;
+            }
+            nc_json_ws(&j);
+            if (j.p >= j.end)
+                goto done;
+            if (*j.p == ',') {
+                j.p++;
+                continue;
+            }
+            if (*j.p == '}') {
+                j.p++;
+                rc = 0;
+            }
+            break;
+        }
+        break;
+    }
+done:
+    ad_buf_free(&key);
+    ad_buf_free(&val);
+    if (rc != 0)
+        nc_activity_free(out);
+    return rc;
+}
+
+static void nc_activity_serialise(ad_buf_t *b, const nc_activity_t *a) {
+    char num[32];
+    (void)ad_buf_append_str(b, "{\"app\":\"");
+    (void)nc_json_escape(b, a->app ? a->app : "");
+    (void)ad_buf_append_str(b, "\",\"type\":\"");
+    (void)nc_json_escape(b, a->type ? a->type : "");
+    (void)ad_buf_append_str(b, "\",\"user\":\"");
+    (void)nc_json_escape(b, a->user ? a->user : "");
+    (void)ad_buf_append_str(b, "\",\"timestamp\":");
+    snprintf(num, sizeof(num), "%lld", (long long)a->timestamp);
+    (void)ad_buf_append_str(b, num);
+    (void)ad_buf_append_str(b, ",\"object_type\":\"");
+    (void)nc_json_escape(b, a->object_type ? a->object_type : "");
+    (void)ad_buf_append_str(b, "\",\"object_id\":\"");
+    (void)nc_json_escape(b, a->object_id ? a->object_id : "");
+    (void)ad_buf_append_str(b, "\",\"object_name\":\"");
+    (void)nc_json_escape(b, a->object_name ? a->object_name : "");
+    (void)ad_buf_append_str(b, "\",\"subject\":\"");
+    (void)nc_json_escape(b, a->subject ? a->subject : "");
+    (void)ad_buf_append_str(b, "\",\"message\":\"");
+    (void)nc_json_escape(b, a->message ? a->message : "");
+    (void)ad_buf_append_str(b, "\"}\n");
+}
+
+/* Load the whole user stream. A missing file is an empty stream;
+ * malformed lines stop the load at the valid prefix (torn tail). */
+static int nc_activity_load(const dav_store_t *store, const char *user, nc_activity_t **out,
+                            size_t *nout) {
+    *out = NULL;
+    *nout = 0;
+    char path[DAV_MAX_PATH];
+    if (nc_activity_user_path(store, user, path, sizeof(path)) != 0)
+        return -1;
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return errno == ENOENT ? 0 : -1;
+    ad_buf_t data;
+    ad_buf_init(&data);
+    char chunk[8192];
+    size_t r;
+    bool ioerr = false;
+    while ((r = fread(chunk, 1, sizeof(chunk), f)) > 0) {
+        if (ad_buf_append(&data, chunk, r) != 0) {
+            ioerr = true;
+            break;
+        }
+    }
+    if (ferror(f))
+        ioerr = true;
+    fclose(f);
+    if (ioerr) {
+        ad_buf_free(&data);
+        return -1;
+    }
+    nc_activity_t *arr = NULL;
+    size_t n = 0, cap = 0;
+    const char *p = data.data ? data.data : "";
+    size_t left = data.len;
+    while (left > 0) {
+        const char *nl = memchr(p, '\n', left);
+        size_t ll = nl ? (size_t)(nl - p) : left;
+        while (ll > 0 && p[ll - 1] == '\r')
+            ll--;
+        if (ll > 0) {
+            nc_activity_t a;
+            if (nc_activity_parse_line(p, ll, &a) != 0)
+                break; /* torn tail: keep the valid prefix */
+            if (n == cap) {
+                size_t nc2 = cap ? cap * 2 : 16;
+                nc_activity_t *na = realloc(arr, nc2 * sizeof(*na));
+                if (!na) {
+                    nc_activity_free(&a);
+                    nc_activity_list_free(arr, n);
+                    ad_buf_free(&data);
+                    return -1;
+                }
+                arr = na;
+                cap = nc2;
+            }
+            arr[n++] = a;
+        }
+        if (!nl)
+            break;
+        p = nl + 1;
+        left = data.len - (size_t)(p - (data.data ? data.data : ""));
+    }
+    ad_buf_free(&data);
+    *out = arr;
+    *nout = n;
+    return 0;
+}
+
+/* Append one event to the affected user's stream. object_id is the
+ * minted oc:id when resolvable ("" otherwise). Returns 0 ok. */
+static int nc_activity_record(dav_store_t *store, const char *affected, const nc_activity_t *ev) {
+    if (!store || !nc_activity_user_ok(affected) || !ev || !ev->type || !ev->type[0])
+        return -1;
+    char dir[DAV_MAX_PATH];
+    char path[DAV_MAX_PATH];
+    if (nc_activity_dir(store, dir, sizeof(dir)) != 0 ||
+        nc_activity_user_path(store, affected, path, sizeof(path)) != 0 ||
+        nc_comment_mkdir_p(dir) != 0)
+        return -1;
+    /* validate the existing prefix so a torn tail cannot shift ids */
+    nc_activity_t *old = NULL;
+    size_t nold = 0;
+    if (nc_activity_load(store, affected, &old, &nold) != 0)
+        return -1;
+    nc_activity_list_free(old, nold);
+    ad_buf_t b;
+    ad_buf_init(&b);
+    nc_activity_serialise(&b, ev);
+    int fd = open(path, O_RDWR | O_CREAT, 0644);
+    if (fd < 0) {
+        ad_buf_free(&b);
+        return -1;
+    }
+    int rc = -1;
+    if (flock(fd, LOCK_EX) == 0) {
+        /* truncate at the valid-prefix length so the appended line
+         * takes the next dense id even after a torn write */
+        size_t keep = 0;
+        {
+            FILE *rf = fdopen(dup(fd), "r");
+            if (rf) {
+                ad_buf_t data;
+                ad_buf_init(&data);
+                char chunk[8192];
+                size_t r;
+                while ((r = fread(chunk, 1, sizeof(chunk), rf)) > 0)
+                    (void)ad_buf_append(&data, chunk, r);
+                fclose(rf);
+                const char *p = data.data ? data.data : "";
+                size_t left = data.len;
+                while (left > 0) {
+                    const char *nl = memchr(p, '\n', left);
+                    size_t ll = nl ? (size_t)(nl - p) : left;
+                    size_t tl = ll;
+                    while (tl > 0 && p[tl - 1] == '\r')
+                        tl--;
+                    if (tl > 0) {
+                        nc_activity_t a;
+                        if (nc_activity_parse_line(p, tl, &a) != 0)
+                            break;
+                        nc_activity_free(&a);
+                    }
+                    if (!nl) {
+                        keep = data.len;
+                        break;
+                    }
+                    keep = (size_t)(nl - (data.data ? data.data : "")) + 1;
+                    p = nl + 1;
+                    left = data.len - (size_t)(p - (data.data ? data.data : ""));
+                }
+                ad_buf_free(&data);
+            }
+        }
+        if (ftruncate(fd, (off_t)keep) == 0 && lseek(fd, (off_t)keep, SEEK_SET) >= 0) {
+            size_t off = 0;
+            rc = 0;
+            while (off < b.len) {
+                ssize_t w = write(fd, b.data + off, b.len - off);
+                if (w <= 0) {
+                    rc = -1;
+                    break;
+                }
+                off += (size_t)w;
+            }
+            if (rc == 0 && fsync(fd) != 0)
+                rc = 0; /* durability is best-effort here */
+        }
+        (void)flock(fd, LOCK_UN);
+    }
+    close(fd);
+    ad_buf_free(&b);
+    return rc;
+}
+
 static void nc_comment_fmt_datetime(int64_t epoch, char *out, size_t outcap) {
     time_t t = (time_t)epoch;
     struct tm tmv;
@@ -4660,8 +5054,12 @@ static dav_err_t nc_handle_comments(dav_store_t *store, const dav_nextcloud_opti
         }
     }
     if (have_id) {
-        if (strcmp(method, "DELETE") == 0)
-            return nc_comment_handle_delete(store, ri, resp, user, cid);
+        if (strcmp(method, "DELETE") == 0) {
+            dav_err_t rc = nc_comment_handle_delete(store, ri, resp, user, cid);
+            if (resp->status == 204)
+                nc_activity_note(store, options, req, "file_deleted", ri->comment_object, false);
+            return rc;
+        }
         if (strcmp(method, "PROPFIND") == 0)
             return nc_comment_handle_propfind_comment(store, req, ri, resp, user, cid);
         if (strcmp(method, "PROPPATCH") == 0)
@@ -4670,8 +5068,12 @@ static dav_err_t nc_handle_comments(dav_store_t *store, const dav_nextcloud_opti
         dav_response_set_header(resp, "Allow", "PROPFIND, PROPPATCH, DELETE");
         return DAV_OK;
     }
-    if (strcmp(method, "POST") == 0)
-        return nc_comment_handle_post(store, req, ri, resp, user);
+    if (strcmp(method, "POST") == 0) {
+        dav_err_t rc = nc_comment_handle_post(store, req, ri, resp, user);
+        if (resp->status == 201)
+            nc_activity_note(store, options, req, "file_changed", ri->comment_object, true);
+        return rc;
+    }
     if (strcmp(method, "REPORT") == 0)
         return nc_comment_handle_report(store, req, ri, resp, user);
     if (strcmp(method, "PROPFIND") == 0)
@@ -4777,6 +5179,12 @@ static void nc_discovery_caps_body(ad_buf_t *b, const dav_nextcloud_options_t *o
     (void)nc_json_escape(b, nc_productname(opt));
     (void)ad_buf_append_str(b, "\",\"extendedSupport\":false}");
     (void)ad_buf_append_str(b, "}"); /* core */
+    /* activity API v2 is implemented (per-user on-disk stream);
+     * the iOS Details sheet composes its Activity tab only when
+     * this block is present, and NextcloudKit decodes apiv2 as a
+     * string array. */
+    nc_json_obj_open(b, "activity", false);
+    (void)ad_buf_append_str(b, "\"apiv2\":[\"filters\",\"previews\",\"rich-strings\"]}");
     nc_json_obj_open(b, "files", false);
     nc_json_field(b, "versioning", "true", true);
     /* comments API is implemented (Tier 2 comments store), and
@@ -4879,7 +5287,11 @@ static void nc_discovery_caps_xml(ad_buf_t *b, const dav_nextcloud_options_t *op
     nc_xml_elem(b, "edition", "");
     nc_xml_elem(b, "productname", nc_productname(opt));
     nc_xml_elem(b, "extendedSupport", "false");
-    (void)ad_buf_append_str(b, "</status></core><files>");
+    (void)ad_buf_append_str(b, "</status></core><activity><apiv2>");
+    nc_xml_elem(b, "element", "filters");
+    nc_xml_elem(b, "element", "previews");
+    nc_xml_elem(b, "element", "rich-strings");
+    (void)ad_buf_append_str(b, "</apiv2></activity><files>");
     nc_xml_elem(b, "versioning", "true");
     nc_xml_elem(b, "comments", "true");
     (void)ad_buf_append_str(b, "</files>");
@@ -5106,7 +5518,8 @@ bool dav_nextcloud_is_discovery_request(const char *path, const dav_nextcloud_op
      * calls): never part of the anonymous discovery bypass, even
      * for pinned single-user deployments - the handler answers
      * from the caller's own store, which needs an identity. */
-    if (route == NC_ROUTE_USEARCH_LIST || route == NC_ROUTE_USEARCH_SEARCH)
+    if (route == NC_ROUTE_USEARCH_LIST || route == NC_ROUTE_USEARCH_SEARCH ||
+        route == NC_ROUTE_ACTIVITY || route == NC_ROUTE_ACTIVITY_FILTERS)
         return false;
     /* The shares API is authenticated-only for the same reason:
      * the handler scopes every answer to the caller's own links
@@ -8587,7 +9000,8 @@ bool dav_nextcloud_wants_query(const char *path, const dav_nextcloud_options_t *
     nc_route_info_t ri;
     memset(&ri, 0, sizeof(ri));
     nc_route_t r = nc_discovery_match(root, path, &ri);
-    if (r == NC_ROUTE_USEARCH_LIST || r == NC_ROUTE_USEARCH_SEARCH || r == NC_ROUTE_SHARES)
+    if (r == NC_ROUTE_USEARCH_LIST || r == NC_ROUTE_USEARCH_SEARCH || r == NC_ROUTE_SHARES ||
+        r == NC_ROUTE_ACTIVITY || r == NC_ROUTE_ACTIVITY_FILTERS)
         return true;
     memset(&ri, 0, sizeof(ri));
     if (nc_preview_match(root, path, options, &ri) != NC_ROUTE_NONE)
@@ -8602,7 +9016,8 @@ bool dav_nextcloud_wants_query(const char *path, const dav_nextcloud_options_t *
             rest = "/";
         memset(&ri, 0, sizeof(ri));
         r = nc_discovery_match(root, rest, &ri);
-        if (r == NC_ROUTE_USEARCH_LIST || r == NC_ROUTE_USEARCH_SEARCH || r == NC_ROUTE_SHARES)
+        if (r == NC_ROUTE_USEARCH_LIST || r == NC_ROUTE_USEARCH_SEARCH || r == NC_ROUTE_SHARES ||
+            r == NC_ROUTE_ACTIVITY || r == NC_ROUTE_ACTIVITY_FILTERS)
             return true;
         memset(&ri, 0, sizeof(ri));
         return nc_preview_match(root, rest, options, &ri) != NC_ROUTE_NONE;
@@ -8733,6 +9148,448 @@ static void nc_share_xml(ad_buf_t *b, const dav_nc_public_link_t *l) {
         (void)ad_buf_append_str(b, "</expireDate>");
     }
     (void)ad_buf_append_str(b, "</element>");
+}
+
+/* Record one files-area write in the owner's activity stream.
+ * Best-effort: a store without a filesystem root records nothing.
+ * The subject is pre-rendered in the stock shape ("You created
+ * {file}" and friends); object_id is the minted oc:id when the
+ * node has one. */
+static void nc_activity_note(dav_store_t *store, const dav_nextcloud_options_t *options,
+                             const dav_request_t *req, const char *type, const char *store_path,
+                             bool changed) {
+    if (!store || !store_path || !type)
+        return;
+    const char *affected = NULL;
+    if (options && options->per_user_files && req && req->principal)
+        affected = req->principal;
+    else if (options && options->user)
+        affected = options->user;
+    else if (req && req->principal)
+        affected = req->principal;
+    if (!affected || !affected[0])
+        return;
+    const char *actor = affected;
+    nc_activity_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.app = "files";
+    ev.type = (char *)type;
+    ev.user = (char *)actor;
+    ev.timestamp = (int64_t)time(NULL);
+    ev.object_type = "files";
+    char *id = nc_get_id(store, store_path);
+    ev.object_id = id ? id : "";
+    ev.object_name = (char *)store_path;
+    const char *verb = changed ? "changed" : "created";
+    if (strcmp(type, "file_moved") == 0)
+        verb = "moved";
+    else if (strcmp(type, "file_deleted") == 0)
+        verb = "deleted";
+    else if (strcmp(type, "file_restored") == 0)
+        verb = "restored";
+    char subj[DAV_MAX_PATH + 32];
+    snprintf(subj, sizeof(subj), "You %s %s", verb, store_path);
+    ev.subject = subj;
+    ev.message = "";
+    (void)nc_activity_record(store, affected, &ev);
+    free(id);
+}
+
+/* ATOM datetime ("2015-11-20T12:49:31+00:00") for one epoch. */
+static void nc_activity_atom(int64_t epoch, char *out, size_t outcap) {
+    time_t t = (time_t)epoch;
+    struct tm tmv;
+    if (!gmtime_r(&t, &tmv))
+        tmv = (struct tm){0};
+    snprintf(out, outcap, "%04d-%02d-%02dT%02d:%02d:%02d+00:00", tmv.tm_year + 1900,
+             tmv.tm_mon + 1, tmv.tm_mday, tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+}
+
+/* Per-type files-app icon URL on this host (stock serves the
+ * same SVGs from the files app; the client falls back to a
+ * placeholder when one 404s, so a missing asset is cosmetic). */
+static void nc_activity_icon(const char *base, const nc_activity_t *a, char *out,
+                             size_t outcap) {
+    const char *icon = "add-color.svg";
+    if (a->type && strcmp(a->type, "file_changed") == 0)
+        icon = "edit-color.svg";
+    else if (a->type && strcmp(a->type, "file_deleted") == 0)
+        icon = "delete-color.svg";
+    else if (a->type && strcmp(a->type, "file_moved") == 0)
+        icon = "move-color.svg";
+    else if (a->type && strcmp(a->type, "file_restored") == 0)
+        icon = "undo-color.svg";
+    snprintf(out, outcap, "%s/apps/files/img/%s", base ? base : "", icon);
+}
+
+static bool nc_activity_filter_valid(const char *f) {
+    static const char *const ok[] = {"all",    "by",       "self",   "filter",
+                                     "files",  "files_favorites", "files_sharing", NULL};
+    for (size_t i = 0; ok[i]; i++)
+        if (strcmp(f, ok[i]) == 0)
+            return true;
+    return false;
+}
+
+static dav_err_t nc_handle_activity(dav_store_t *store, const dav_nextcloud_options_t *options,
+                                    const dav_request_t *req, nc_route_info_t *ri,
+                                    dav_response_t *resp) {
+    (void)store;
+    bool wants_json = true;
+    {
+        const char *fmt = NULL;
+        nc_form_field_t *fields = NULL;
+        size_t nfields = 0;
+        const char *qs = dav_request_header(req, NC_QUERY_HEADER);
+        if (qs && qs[0] && nc_form_parse(qs, strlen(qs), &fields, &nfields) == 0) {
+            fmt = nc_form_get(fields, nfields, "format");
+            if (fmt && strcmp(fmt, "xml") == 0)
+                wants_json = false;
+        }
+        nc_form_free(fields, nfields);
+        const char *accept = dav_request_header(req, "Accept");
+        if (!wants_json || (accept && strstr(accept, "application/xml") &&
+                             !strstr(accept, "application/json")))
+            wants_json = false;
+        if (accept && strstr(accept, "application/json"))
+            wants_json = true;
+    }
+    if (!nc_ocs_gate(req, resp, wants_json, ri))
+        return DAV_OK;
+    const char *caller = nc_share_caller(options, req);
+    if (!caller) {
+        nc_ocs_error(resp, wants_json, 401, "authentication required");
+        return DAV_OK;
+    }
+    const char *method = req->method ? req->method : "";
+    if (strcmp(method, "GET") != 0) {
+        resp->status = 405;
+        dav_response_set_header(resp, "Allow", "GET");
+        return DAV_OK;
+    }
+    /* filters listing (stock listFilters) */
+    if (ri->route == NC_ROUTE_ACTIVITY_FILTERS) {
+        static const struct {
+            const char *id;
+            const char *name;
+        } flt[] = {{"all", "All activities"},
+                   {"by", "By others"},
+                   {"self", "Your activities"},
+                   {"filter", "Filtered activities"},
+                   {"files", "Files"},
+                   {"files_favorites", "Favorites"},
+                   {NULL, NULL}};
+        resp->status = 200;
+        dav_response_set_header(resp, "Content-Type",
+                                wants_json ? "application/json; charset=utf-8"
+                                           : "application/xml; charset=utf-8");
+        nc_ocs_open(&resp->body, wants_json, 200);
+        if (wants_json) {
+            (void)ad_buf_append_str(&resp->body, "[");
+            for (size_t i = 0; flt[i].id; i++) {
+                if (i)
+                    (void)ad_buf_append_str(&resp->body, ",");
+                (void)ad_buf_append_str(&resp->body, "{\"id\":\"");
+                (void)nc_json_escape(&resp->body, flt[i].id);
+                (void)ad_buf_append_str(&resp->body, "\",\"name\":\"");
+                (void)nc_json_escape(&resp->body, flt[i].name);
+                (void)ad_buf_append_str(&resp->body, "\"}");
+            }
+            (void)ad_buf_append_str(&resp->body, "]");
+        } else {
+            for (size_t i = 0; flt[i].id; i++) {
+                (void)ad_buf_append_str(&resp->body, "<element><id>");
+                (void)nc_xml_text_append(&resp->body, flt[i].id);
+                (void)ad_buf_append_str(&resp->body, "</id><name>");
+                (void)nc_xml_text_append(&resp->body, flt[i].name);
+                (void)ad_buf_append_str(&resp->body, "</name></element>");
+            }
+        }
+        nc_ocs_close(&resp->body, wants_json);
+        return DAV_OK;
+    }
+    const char *filter = ri->activity_filter[0] ? ri->activity_filter : "all";
+    if (!nc_activity_filter_valid(filter)) {
+        nc_ocs_error(resp, wants_json, 404, "Invalid filter");
+        return DAV_OK;
+    }
+    /* query params */
+    long since = 0;
+    long limit = 50;
+    bool asc = false;
+    bool want_previews = false;
+    char obj_type[64];
+    obj_type[0] = '\0';
+    char obj_id_s[64];
+    obj_id_s[0] = '\0';
+    {
+        nc_form_field_t *fields = NULL;
+        size_t nfields = 0;
+        const char *qs = dav_request_header(req, NC_QUERY_HEADER);
+        if (qs && qs[0] && nc_form_parse(qs, strlen(qs), &fields, &nfields) == 0) {
+            const char *s;
+            if ((s = nc_form_get(fields, nfields, "since")) != NULL) {
+                char *e = NULL;
+                long v = strtol(s, &e, 10);
+                if (e != s)
+                    since = v;
+            }
+            if ((s = nc_form_get(fields, nfields, "limit")) != NULL) {
+                char *e = NULL;
+                long v = strtol(s, &e, 10);
+                if (e != s && v > 0)
+                    limit = v;
+            }
+            if (limit > 200)
+                limit = 200;
+            if ((s = nc_form_get(fields, nfields, "sort")) != NULL && strcmp(s, "asc") == 0)
+                asc = true;
+            if ((s = nc_form_get(fields, nfields, "previews")) != NULL &&
+                (strcmp(s, "true") == 0 || strcmp(s, "1") == 0))
+                want_previews = true;
+            if ((s = nc_form_get(fields, nfields, "object_type")) != NULL)
+                snprintf(obj_type, sizeof(obj_type), "%s", s);
+            if ((s = nc_form_get(fields, nfields, "object_id")) != NULL)
+                snprintf(obj_id_s, sizeof(obj_id_s), "%s", s);
+        }
+        nc_form_free(fields, nfields);
+    }
+    nc_activity_t *list = NULL;
+    size_t n = 0;
+    if (nc_activity_load(store, caller, &list, &n) != 0) {
+        nc_ocs_error(resp, wants_json, 500, "internal error");
+        return DAV_OK;
+    }
+    /* collect matching ids in stream order */
+    size_t *idxs = NULL;
+    size_t nidx = 0, capidx = 0;
+    for (size_t i = 0; i < n; i++) {
+        const nc_activity_t *a = &list[i];
+        long id = (long)i + 1;
+        if (strcmp(filter, "self") == 0 && strcmp(a->user ? a->user : "", caller) != 0)
+            continue;
+        if (strcmp(filter, "by") == 0 && strcmp(a->user ? a->user : "", caller) == 0)
+            continue;
+        if (strcmp(filter, "filter") == 0) {
+            if (obj_type[0] && strcmp(a->object_type ? a->object_type : "", obj_type) != 0)
+                continue;
+            if (obj_id_s[0] && strcmp(a->object_id ? a->object_id : "", obj_id_s) != 0)
+                continue;
+        }
+        if (strcmp(filter, "files") == 0 && strcmp(a->app ? a->app : "", "files") != 0)
+            continue;
+        if (nidx == capidx) {
+            size_t nc2 = capidx ? capidx * 2 : 32;
+            size_t *na = realloc(idxs, nc2 * sizeof(*na));
+            if (!na)
+                break;
+            idxs = na;
+            capidx = nc2;
+        }
+        idxs[nidx++] = (size_t)id;
+    }
+    /* since window: stock orders by (timestamp, activity_id) and
+     * cuts at the since row; with monotonic timestamps the id order
+     * is the stream order */
+    long since_pos = -1;
+    if (since > 0) {
+        for (size_t i = 0; i < nidx; i++) {
+            if ((long)idxs[i] == since) {
+                since_pos = (long)i;
+                break;
+            }
+        }
+        if (since_pos < 0) {
+            /* unknown since: first-known header + the whole stream
+             * from the start of the window (stock 403s only when
+             * the row belongs to another user; an unknown id in
+             * this caller's stream restarts the feed) */
+            since_pos = asc ? -1 : (long)nidx;
+        }
+    }
+    size_t start = 0, end = nidx;
+    if (asc) {
+        start = since_pos >= 0 ? (size_t)since_pos + 1 : 0;
+        if (start > nidx)
+            start = nidx;
+    } else {
+        end = since_pos >= 0 ? (size_t)since_pos : nidx;
+    }
+    size_t available = end > start ? end - start : 0;
+    size_t take = available < (size_t)limit ? available : (size_t)limit;
+    bool has_more = available > take;
+    /* page slice in display order */
+    size_t *page = NULL;
+    if (take > 0) {
+        page = malloc(take * sizeof(*page));
+        if (page) {
+            for (size_t k = 0; k < take; k++) {
+                size_t pos = asc ? start + k : end - 1 - k;
+                page[k] = idxs[pos];
+            }
+        }
+    }
+    long first_known = nidx > 0 ? (long)idxs[0] : 0;
+    long last_given = take > 0 ? (long)page[take - 1] : 0;
+    /* ETag over the returned ids (stock: md5 of the JSON id list) */
+    char etag[40];
+    {
+        ad_buf_t ids;
+        ad_buf_init(&ids);
+        (void)ad_buf_append_str(&ids, "[");
+        for (size_t k = 0; k < take; k++) {
+            char num[32];
+            if (k)
+                (void)ad_buf_append_str(&ids, ",");
+            snprintf(num, sizeof(num), "%zu", take ? page[k] : 0);
+            (void)ad_buf_append_str(&ids, num);
+        }
+        (void)ad_buf_append_str(&ids, "]");
+        /* md5 of the id list (stock ETag shape) */
+        char hex[64];
+        if (nc_digest(NC_ALG_MD5, ids.data ? ids.data : "", ids.len, hex, sizeof(hex)) != 0)
+            hex[0] = '\0';
+        snprintf(etag, sizeof(etag), "%s", hex);
+        ad_buf_free(&ids);
+    }
+    const char *inm = dav_request_header(req, "If-None-Match");
+    char basebuf[DAV_MAX_PATH + 512];
+    size_t baselen = nc_login_base_url(req, options, basebuf, sizeof(basebuf));
+    (void)baselen;
+    if (take == 0 || (inm && strcmp(inm, etag) == 0)) {
+        resp->status = 304;
+        dav_response_set_header(resp, "ETag", etag);
+        if (since > 0 && nidx > 0)
+            dav_response_set_header(resp, "X-Activity-First-Known", "0");
+        free(page);
+        free(idxs);
+        nc_activity_list_free(list, n);
+        return DAV_OK;
+    }
+    resp->status = 200;
+    dav_response_set_header(resp, "Content-Type",
+                            wants_json ? "application/json; charset=utf-8"
+                                       : "application/xml; charset=utf-8");
+    dav_response_set_header(resp, "ETag", etag);
+    {
+        char num[48];
+        snprintf(num, sizeof(num), "%ld", last_given);
+        dav_response_set_header(resp, "X-Activity-Last-Given", num);
+        if (since > 0 && since_pos < 0 && first_known > 0) {
+            snprintf(num, sizeof(num), "%ld", first_known);
+            dav_response_set_header(resp, "X-Activity-First-Known", num);
+        }
+    }
+    if (has_more) {
+        char linkv[DAV_MAX_PATH + 512];
+        snprintf(linkv, sizeof(linkv),
+                 "<%s/ocs/v%s.php/apps/activity/api/v2/activity/%s?since=%ld&limit=%ld&sort=%s"
+                 "%s%s>; rel=\"next\"",
+                 basebuf, ri->ocs_v2 ? "2" : "1", filter, last_given, limit,
+                 asc ? "asc" : "desc", obj_type[0] ? "&object_type=" : "",
+                 obj_type[0] ? obj_type : "");
+        dav_response_set_header(resp, "Link", linkv);
+    }
+    nc_ocs_open(&resp->body, wants_json, 200);
+    if (wants_json) {
+        (void)ad_buf_append_str(&resp->body, "[");
+        for (size_t k = 0; k < take; k++) {
+            const nc_activity_t *a = &list[page[k] - 1];
+            char num[48];
+            char dt[40];
+            char icon[DAV_MAX_PATH + 128];
+            nc_activity_atom(a->timestamp, dt, sizeof(dt));
+            nc_activity_icon(basebuf, a, icon, sizeof(icon));
+            const char *base_name = a->object_name ? strrchr(a->object_name, '/') : NULL;
+            base_name = base_name ? base_name + 1 : (a->object_name ? a->object_name : "");
+            if (k)
+                (void)ad_buf_append_str(&resp->body, ",");
+            (void)ad_buf_append_str(&resp->body, "{\"activity_id\":");
+            snprintf(num, sizeof(num), "%zu", page[k]);
+            (void)ad_buf_append_str(&resp->body, num);
+            (void)ad_buf_append_str(&resp->body, ",\"datetime\":\"");
+            (void)nc_json_escape(&resp->body, dt);
+            (void)ad_buf_append_str(&resp->body, "\",\"app\":\"");
+            (void)nc_json_escape(&resp->body, a->app ? a->app : "");
+            (void)ad_buf_append_str(&resp->body, "\",\"type\":\"");
+            (void)nc_json_escape(&resp->body, a->type ? a->type : "");
+            (void)ad_buf_append_str(&resp->body, "\",\"user\":\"");
+            (void)nc_json_escape(&resp->body, a->user ? a->user : "");
+            (void)ad_buf_append_str(&resp->body, "\",\"subject\":\"");
+            (void)nc_json_escape(&resp->body, a->subject ? a->subject : "");
+            (void)ad_buf_append_str(&resp->body,
+                                    "\",\"subject_rich\":[\"{file1}\",{\"file\":{\"type\":\"file\","
+                                    "\"id\":");
+            snprintf(num, sizeof(num), "%s", a->object_id && a->object_id[0] ? a->object_id : "0");
+            (void)ad_buf_append_str(&resp->body, num);
+            (void)ad_buf_append_str(&resp->body, ",\"name\":\"");
+            (void)nc_json_escape(&resp->body, base_name);
+            (void)ad_buf_append_str(&resp->body, "\",\"path\":\"");
+            (void)nc_json_escape(&resp->body, a->object_name ? a->object_name : "");
+            (void)ad_buf_append_str(&resp->body, "\"}}],\"message\":\"\",\"message_rich\":[\"\",[]],"
+                                                "\"icon\":\"");
+            (void)nc_json_escape(&resp->body, icon);
+            (void)ad_buf_append_str(&resp->body, "\",\"link\":\"\",\"object_type\":\"");
+            (void)nc_json_escape(&resp->body, a->object_type ? a->object_type : "");
+            (void)ad_buf_append_str(&resp->body, "\",\"object_id\":");
+            snprintf(num, sizeof(num), "%s", a->object_id && a->object_id[0] ? a->object_id : "0");
+            (void)ad_buf_append_str(&resp->body, num);
+            (void)ad_buf_append_str(&resp->body, ",\"object_name\":\"");
+            (void)nc_json_escape(&resp->body, a->object_name ? a->object_name : "");
+            (void)ad_buf_append_str(&resp->body, "\"");
+            if (want_previews) {
+                (void)ad_buf_append_str(&resp->body, ",\"previews\":[{\"link\":\"\",\"source\":\"\","
+                                                     "\"mimeType\":\"application/octet-stream\","
+                                                     "\"isMimeTypeIcon\":true,\"fileId\":");
+                snprintf(num, sizeof(num), "%s",
+                         a->object_id && a->object_id[0] ? a->object_id : "0");
+                (void)ad_buf_append_str(&resp->body, num);
+                (void)ad_buf_append_str(&resp->body, ",\"view\":\"files\",\"filename\":\"");
+                (void)nc_json_escape(&resp->body, base_name);
+                (void)ad_buf_append_str(&resp->body, "\"}]");
+            }
+            (void)ad_buf_append_str(&resp->body, "}");
+        }
+        (void)ad_buf_append_str(&resp->body, "]");
+    } else {
+        for (size_t k = 0; k < take; k++) {
+            const nc_activity_t *a = &list[page[k] - 1];
+            char num[48];
+            char dt[40];
+            char icon[DAV_MAX_PATH + 128];
+            nc_activity_atom(a->timestamp, dt, sizeof(dt));
+            nc_activity_icon(basebuf, a, icon, sizeof(icon));
+            (void)ad_buf_append_str(&resp->body, "<element><activity_id>");
+            snprintf(num, sizeof(num), "%zu", page[k]);
+            (void)ad_buf_append_str(&resp->body, num);
+            (void)ad_buf_append_str(&resp->body, "</activity_id><datetime>");
+            (void)nc_xml_text_append(&resp->body, dt);
+            (void)ad_buf_append_str(&resp->body, "</datetime><app>");
+            (void)nc_xml_text_append(&resp->body, a->app ? a->app : "");
+            (void)ad_buf_append_str(&resp->body, "</app><type>");
+            (void)nc_xml_text_append(&resp->body, a->type ? a->type : "");
+            (void)ad_buf_append_str(&resp->body, "</type><user>");
+            (void)nc_xml_text_append(&resp->body, a->user ? a->user : "");
+            (void)ad_buf_append_str(&resp->body, "</user><subject>");
+            (void)nc_xml_text_append(&resp->body, a->subject ? a->subject : "");
+            (void)ad_buf_append_str(&resp->body, "</subject><icon>");
+            (void)nc_xml_text_append(&resp->body, icon);
+            (void)ad_buf_append_str(&resp->body, "</icon><link></link><object_type>");
+            (void)nc_xml_text_append(&resp->body, a->object_type ? a->object_type : "");
+            (void)ad_buf_append_str(&resp->body, "</object_type><object_id>");
+            (void)nc_xml_text_append(&resp->body,
+                                     a->object_id && a->object_id[0] ? a->object_id : "0");
+            (void)ad_buf_append_str(&resp->body, "</object_id><object_name>");
+            (void)nc_xml_text_append(&resp->body, a->object_name ? a->object_name : "");
+            (void)ad_buf_append_str(&resp->body, "</object_name></element>");
+            (void)num;
+        }
+    }
+    nc_ocs_close(&resp->body, wants_json);
+    free(page);
+    free(idxs);
+    nc_activity_list_free(list, n);
+    return DAV_OK;
 }
 
 static dav_err_t nc_handle_shares(dav_store_t *store, const dav_nextcloud_options_t *options,
@@ -10511,6 +11368,9 @@ dav_err_t dav_nextcloud_dispatch(dav_store_t *store, const dav_request_t *req,
     if (ri.route == NC_ROUTE_SHARES) {
         return nc_handle_shares(store, options, req, &ri, resp);
     }
+    if (ri.route == NC_ROUTE_ACTIVITY || ri.route == NC_ROUTE_ACTIVITY_FILTERS) {
+        return nc_handle_activity(store, options, req, &ri, resp);
+    }
     if (ri.route == NC_ROUTE_LOGIN_INIT || ri.route == NC_ROUTE_LOGIN_POLL ||
         ri.route == NC_ROUTE_LOGIN_FLOW || ri.route == NC_ROUTE_LOGIN_GRANT) {
         return nc_handle_login_flow(options, req, &ri, resp);
@@ -10912,6 +11772,8 @@ dav_err_t dav_nextcloud_dispatch(dav_store_t *store, const dav_request_t *req,
                 resp->status = 400;
                 ad_buf_clear(&resp->body);
             } else {
+                nc_activity_note(store, options, req, existed ? "file_changed" : "file_created",
+                                 ri.store_path, existed);
                 /* OC-FileId / X-NC-OwnerId / X-NC-Permissions on
                  * creation (and useful on overwrite too). */
                 char *id = nc_ensure_id(store, ri.store_path);
@@ -10934,6 +11796,7 @@ dav_err_t dav_nextcloud_dispatch(dav_store_t *store, const dav_request_t *req,
         free(r.path);
         r.path = orig_path;
         if (resp->status == 201) {
+            nc_activity_note(store, options, req, "file_created", ri.store_path, false);
             char *id = nc_ensure_id(store, ri.store_path);
             if (id) {
                 dav_response_set_header(resp, "OC-FileId", id);
@@ -11021,6 +11884,8 @@ dav_err_t dav_nextcloud_dispatch(dav_store_t *store, const dav_request_t *req,
         free(r.path);
         r.path = orig_path;
         if ((resp->status == 201 || resp->status == 204) && dst_ok) {
+            nc_activity_note(store, options, req, is_move ? "file_moved" : "file_created",
+                             dri.store_path, false);
             if (is_move) {
                 /* keep the version location record pointing at the
                  * new path (the oc:id travelled with the sidecar) */
@@ -11081,6 +11946,7 @@ dav_err_t dav_nextcloud_dispatch(dav_store_t *store, const dav_request_t *req,
         }
         dav_nc_trash_item_t trashed;
         if (nc_trash_move_in(store, ri.user, ri.store_path, &trashed) == 0) {
+            nc_activity_note(store, options, req, "file_deleted", ri.store_path, false);
             dav_nextcloud_trash_item_free(&trashed);
             resp->status = 204;
             free(r.path);
@@ -11101,6 +11967,7 @@ dav_err_t dav_nextcloud_dispatch(dav_store_t *store, const dav_request_t *req,
         free(r.path);
         r.path = orig_path;
         if (was_delete && (resp->status == 204 || resp->status == 200)) {
+            nc_activity_note(store, options, req, "file_deleted", ri.store_path, false);
             nc_clear_id(store, ri.store_path);
         }
         if (is_get_head && (resp->status == 200 || resp->status == 206)) {

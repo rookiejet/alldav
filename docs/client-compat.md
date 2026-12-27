@@ -337,6 +337,14 @@ Sec. 11a; dispositions per the definitions above):
 
 Supported (emitted with covered endpoint behavior):
 
+- `activity.apiv2`: `["filters", "previews", "rich-strings"]`
+  since 2026-12-26, backed by the OCS activity API v2 handler
+  over a per-user on-disk event stream (writes through the
+  files area record created/changed/moved/deleted/restored
+  events; the iOS Details sheet composes its Activity tab only
+  when this block is present). The `search`/`from`/`to`/`actor`
+  parameters stock 33+ accepts are not implemented; the
+  `files_favorites` filter answers the unfiltered stream.
 - `files.comments`: true since 2026-12-26, backed by the Tier 2
   comments endpoints. Advertising it (with
   `files_sharing.api_enabled` below) is load-bearing beyond the
@@ -366,7 +374,7 @@ pinned-client capture yet exercises the fallback branch, so
 each stays a tracked risk until Sec. 5 capture lands the
 named client flow:
 
-- Whole stock-only blocks: `activity`, `app_api`, `bruteforce`,
+- Whole stock-only blocks: `app_api`, `bruteforce`,
   `circles`, `downloadlimit`, `notifications`,
   `password_policy`, `provisioning_api`, `recommendations`,
   `systemtags`, `theming`, `user_status`, `weather_status`.
@@ -813,3 +821,27 @@ same correctness-over-parity basis as HEIF extraction; the
 differential oracle would classify the resulting epoch
 value diffs on offset-carrying seeds (its gps.jpg entry
 already covers the seed-file case).
+
+Postscript 4 (same day): activity API v2 implemented. The
+Activity tab of the Details sheet now composes (Sec. 11f
+recorded the gate). `GET /ocs/v{1,2}.php/apps/activity/api/v2/`
+answers the stock contract from a per-user on-disk event
+stream (`<root>/.alldav.d/activity/<user>.ndjson`): files-area
+writes (PUT create/change, MKCOL, MOVE/COPY, DELETE including
+the trash move-in, comment post/delete) append events at the
+dispatch write hooks, and the handler
+serves filters (`all`/`self`/`by`/`filter` with
+`object_type`+`object_id`, `files`), `since` pagination in
+either sort direction, `X-Activity-Last-Given` /
+`X-Activity-First-Known` / `Link` / `ETag` headers, previews
+shaped (icon placeholders; real preview URLs ride the preview
+route once thumbnails land), and subject/subject_rich in the
+stock file shape. Empty pages answer 304, unknown filters
+404, exactly as stock. Not implemented: the `search` / `from` /
+`to` / `actor` parameters stock 33+ accepts, multi-user
+affected-user streams (single-user deployments record under
+the pin user, which is also the actor the subjects name), and
+non-files events (shares, comments-verbs beyond the generic
+changed marker). The differential oracle's `activity` EXPECTED
+entry now covers only value-level diffs; its tracked scenario
+set has no activity feed yet, so no new entry exists.

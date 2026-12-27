@@ -644,7 +644,11 @@ mount with restore/permanent-delete, `oc:trashbin-*` props);
 versions (copy-on-overwrite snapshots under
 `.alldav.d/versions/{fileId}/`, reflink-cloned where the
 filesystem offers it, `dav/versions` mount with download and
-restore, `files.versioning` capability advertised); public links
+restore, `files.versioning` capability advertised); activity
+API v2 (`/ocs/v{1,2}.php/apps/activity/api/v2/activity/{filter}`:
+per-user event stream under `.alldav.d/activity/<user>.ndjson`,
+stock filters and `since` pagination recorded at the dispatch
+write hooks, `activity.apiv2` capability advertised); public links
 (per-user grant store under `[nextcloud] public_links_dir`, the
 `shareType=3` OCS surface and the anonymous mount above, enabled
 only when the directory is configured). Still deferred, each

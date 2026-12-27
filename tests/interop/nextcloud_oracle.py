@@ -53,7 +53,7 @@ NC = "/remote.php/dav"
 EXPECTED = [
     # --- capabilities inventory (docs/client-compat.md Sec. 7) ---
     # Whole stock-only blocks (minimal-capabilities strategy):
-    ("ocs-key", "capabilities.activity", "stock-only block; activity API not implemented, clients hide it"),
+    ("ocs-key", "capabilities.activity", "activity block present on both sides since the apiv2 implementation; remaining diffs are value-level (filter names, icon URLs) and classified per-run"),
     ("ocs-key", "capabilities.app_api", "stock-only block; app API not implemented"),
     ("ocs-key", "capabilities.bruteforce", "stock-only block; delay info not advertised"),
     ("ocs-key", "capabilities.circles", "stock-only block; circles not implemented"),
