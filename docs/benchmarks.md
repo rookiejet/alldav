@@ -183,6 +183,31 @@ Fix direction (not yet applied): make append O(1) with a
 `{count, byte_offset}` sidecar under the same flock (tail-only
 validation instead of two full parses, drop the per-event
 `fsync`), and bound retention so the read load stays flat.
+
+Recorder rework (same day, after): appends are now O(1) via a
+`<user>.meta` sidecar (line count + valid byte length, rewritten
+under the stream flock via tmp+rename) with tail-only validation
+(walk back from EOF, parse at most the last few lines), no
+per-event `fsync`, and retention at 100k rows (rewrite keeping
+the newest half under the same lock; ids are line numbers, so a
+prune rebases them and clients restart via unknown-since). The
+forward-scan repair path remains for lost/torn sidecars only.
+Re-measured (200 iters, medians):
+
+| Stream rows | bare_put | nc_put_new | nc_put_over | nc_put_delete | act_read |
+|---|---|---|---|---|---|
+| 0 | 0.021 ms | 0.10 ms | 0.28 ms | 0.20 ms | 0.66 ms |
+| 1,000 | 0.021 ms | 0.10 ms | 0.28 ms | 0.20 ms | 1.72 ms |
+| 10,000 | 0.021 ms | 0.10 ms | 0.28 ms | 0.20 ms | 7.66 ms |
+| 100,000 | 0.022 ms | 0.10 ms | 0.28 ms | 0.20 ms | 49.38 ms |
+
+The write delta is flat (~0.08 ms at every size, and the
+put_delete case that recorded two events now costs *less* than
+put_over because put_over pays the version-snapshot copy).
+Reads remain linear in stream size (~0.5 µs/row, improved ~2x
+with the validation pass gone from the write path) but are now
+bounded by the retention cap: worst case ~50 ms at the cap
+instead of unbounded growth.
 Re-run this harness after the change; the acceptance shape is
 a flat curve across the row ladder.
 

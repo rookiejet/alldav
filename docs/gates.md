@@ -329,6 +329,16 @@ visible in gate output, never silent):
   table, and the older-format row derivation are driven by
   the unit activity cases, and the remaining uncovered arms
   are the NOMEM/NULL guards.
+  Measured 2026-12-27 after the activity recorder rework
+  (O(1) sidecar append, tail validation, retention prune):
+  nextcloud 91.3% (10766/11796 lines, floor held at 91.3%;
+  the display value sits within the documented replay wobble
+  for this library). The torn-tail, sidecar-repair (corrupt
+  and lost), CRLF-row, unterminated-final-line, and
+  over-cap prune arms are driven by the unit activity cases;
+  the remaining uncovered arms are the NOMEM/IO guards. The
+  bench-activity growth curve is flat after the rework
+  (docs/benchmarks.md).
   Measured 2026-12-22 after per-user document roots:
   davcore-fs 89.0% (3101/3485 lines) - the floor was reset to
   the measured value on the enlarged denominator (covered

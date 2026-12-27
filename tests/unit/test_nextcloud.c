@@ -6669,6 +6669,328 @@ int main(void) {
                 dav_response_free(&resp);
                 dav_request_free(&q);
             }
+            /* recorder rework: torn tail truncation, sidecar
+             * repair, and retention pruning. The stream above
+             * was extended by direct appends (no sidecar yet);
+             * the next recorded event must repair it, then a
+             * torn partial line must be truncated on the
+             * following append so ids stay dense. */
+            {
+                char apath[1024], mpath[1024];
+                snprintf(apath, sizeof(apath), "%s/.alldav.d/activity/alice.ndjson", g_dir);
+                snprintf(mpath, sizeof(mpath), "%s/.alldav.d/activity/alice.meta", g_dir);
+                /* one recorded write repairs the sidecar-less
+                 * stream (forward-scan repair path) */
+                CHECK(nc_req("PUT", "/remote.php/dav/files/alice/activity-repair.txt", "r1", NULL,
+                             0, &resp) == DAV_OK);
+                dav_response_free(&resp);
+                {
+                    FILE *mf = fopen(mpath, "r");
+                    CHECK(mf != NULL);
+                    char mbuf[64];
+                    size_t mn = fread(mbuf, 1, sizeof(mbuf) - 1, mf);
+                    fclose(mf);
+                    mbuf[mn] = '\0';
+                    long mc = strtol(mbuf, NULL, 10);
+                    CHECK(mc > 20); /* seeded suite rows + legacy rows + repair row */
+                }
+                /* a CRLF-terminated row appended directly: the
+                 * loader, tail walk, and forward scan all trim
+                 * the trailing CR */
+                {
+                    FILE *af = fopen(apath, "a");
+                    CHECK(af != NULL);
+                    fputs("{\"app\":\"files\",\"type\":\"file_created\",\"user\":\"alice\","
+                          "\"timestamp\":1700000998,\"object_type\":\"files\","
+                          "\"object_id\":\"991099\",\"object_name\":\"/crlf-row.txt\","
+                          "\"subject\":\"You created /crlf-row.txt\","
+                          "\"message\":\"\",\"verb\":\"created\"}\r\n",
+                          af);
+                    CHECK(fclose(af) == 0);
+                }
+                /* torn tail: a partial line with no newline is
+                 * truncated by the next append; the row after it
+                 * keeps a dense id space */
+                {
+                    FILE *af = fopen(apath, "a");
+                    CHECK(af != NULL);
+                    fputs("{\"app\":\"files\",\"type\":\"file_created\",\"user\":\"alice\","
+                          "\"timestamp\":1700000999,\"object_type\":\"files\",\"object_id\":\"0\","
+                          "\"object_name\":\"/torn-partial.txt\",\"subject\":\"You created /torn-",
+                          af);
+                    CHECK(fclose(af) == 0);
+                }
+                CHECK(nc_req("PUT", "/remote.php/dav/files/alice/activity-after-torn.txt", "r2",
+                             NULL, 0, &resp) == DAV_OK);
+                dav_response_free(&resp);
+                /* the torn bytes are gone and both rows read back */
+                {
+                    FILE *af = fopen(apath, "r");
+                    CHECK(af != NULL);
+                    char *content = NULL;
+                    size_t cap2 = 0, len2 = 0;
+                    char chunk2[8192];
+                    size_t rr;
+                    while ((rr = fread(chunk2, 1, sizeof(chunk2), af)) > 0) {
+                        if (len2 + rr > cap2) {
+                            cap2 = (len2 + rr) * 2 + 8192;
+                            content = realloc(content, cap2);
+                            CHECK(content != NULL);
+                        }
+                        memcpy(content + len2, chunk2, rr);
+                        len2 += rr;
+                    }
+                    fclose(af);
+                    CHECK(content != NULL);
+                    if (len2 + 1 > cap2) {
+                        content = realloc(content, len2 + 1);
+                        CHECK(content != NULL);
+                    }
+                    content[len2] = '\0';
+                    CHECK(strstr(content, "torn-partial") == NULL);
+                    CHECK(strstr(content, "/crlf-row.txt") != NULL);
+                    CHECK(strstr(content, "/activity-repair.txt") != NULL);
+                    CHECK(strstr(content, "/activity-after-torn.txt") != NULL);
+                    /* every line parses: count lines, no partial tail */
+                    long lcount = 0;
+                    for (size_t ci = 0; ci < len2; ci++)
+                        if (content[ci] == '\n')
+                            lcount++;
+                    CHECK(len2 == 0 || content[len2 - 1] == '\n');
+                    free(content);
+                    (void)lcount;
+                }
+                dav_request_init(&q);
+                q.method = "GET";
+                q.path = strdup("/ocs/v2.php/apps/activity/api/v2/activity/all");
+                CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+                CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+                CHECK(dav_request_set_header(&q, "X-Alldav-Query",
+                                             "search=activity-after-torn&limit=5") == 0);
+                dav_response_init(&resp);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &g_nc, &resp) == DAV_OK);
+                CHECK(resp.status == 200);
+                CHECK(contains(&resp, "activity-after-torn"));
+                CHECK(!contains(&resp, "torn-partial"));
+                dav_response_free(&resp);
+                dav_request_free(&q);
+                /* unterminated final valid line: strip the
+                 * trailing newline from the last row and anchor
+                 * the sidecar at the prefix before it; the next
+                 * append must pad a newline, keep the row, and
+                 * recount it (bounded recount arm) */
+                {
+                    struct stat ast;
+                    CHECK(stat(apath, &ast) == 0 && ast.st_size > 2);
+                    CHECK(truncate(apath, ast.st_size - 1) == 0);
+                    /* sidecar anchored at size-1-<this line>... we
+                     * instead point it at the size without the
+                     * final newline by shrinking bytes by the
+                     * last line length: simpler to drop the
+                     * sidecar count to the previous value minus
+                     * one row via a fresh repair-free anchor:
+                     * read current meta, decrement bytes to the
+                     * start of the last line */
+                    FILE *mf = fopen(mpath, "r");
+                    CHECK(mf != NULL);
+                    char mbuf[128];
+                    size_t mn = fread(mbuf, 1, sizeof(mbuf) - 1, mf);
+                    fclose(mf);
+                    mbuf[mn] = '\0';
+                    long mc2 = strtol(mbuf, NULL, 10);
+                    long mb2 = strtol(strchr(mbuf, '\n') + 1, NULL, 10);
+                    /* find the last line start in the file */
+                    long last_start = 0;
+                    {
+                        FILE *af = fopen(apath, "r");
+                        CHECK(af != NULL);
+                        int ch2, prev = '\n';
+                        long pos2 = 0;
+                        while ((ch2 = fgetc(af)) != EOF) {
+                            if (prev == '\n')
+                                last_start = pos2;
+                            prev = ch2;
+                            pos2++;
+                        }
+                        fclose(af);
+                    }
+                    CHECK(last_start > 0 && last_start < mb2);
+                    mf = fopen(mpath, "w");
+                    CHECK(mf != NULL);
+                    fprintf(mf, "%ld\n%ld\n", mc2 - 1, last_start);
+                    CHECK(fclose(mf) == 0);
+                }
+                CHECK(nc_req("PUT", "/remote.php/dav/files/alice/activity-padded.txt", "r2b", NULL,
+                             0, &resp) == DAV_OK);
+                dav_response_free(&resp);
+                {
+                    FILE *af = fopen(apath, "r");
+                    CHECK(af != NULL);
+                    char *content = NULL;
+                    size_t cap2 = 0, len2 = 0;
+                    char chunk2[8192];
+                    size_t rr;
+                    while ((rr = fread(chunk2, 1, sizeof(chunk2), af)) > 0) {
+                        if (len2 + rr > cap2) {
+                            cap2 = (len2 + rr) * 2 + 8192;
+                            content = realloc(content, cap2);
+                            CHECK(content != NULL);
+                        }
+                        memcpy(content + len2, chunk2, rr);
+                        len2 += rr;
+                    }
+                    fclose(af);
+                    CHECK(content != NULL);
+                    if (len2 + 1 > cap2) {
+                        content = realloc(content, len2 + 1);
+                        CHECK(content != NULL);
+                    }
+                    content[len2] = '\0';
+                    /* the previously unterminated row is intact
+                     * and newline-terminated now */
+                    CHECK(strstr(content, "/activity-after-torn.txt") != NULL);
+                    CHECK(strstr(content, "/activity-padded.txt") != NULL);
+                    CHECK(len2 == 0 || content[len2 - 1] == '\n');
+                    free(content);
+                }
+                /* sidecar-less unterminated tail: delete the
+                 * sidecar and strip the final newline; the next
+                 * append takes the forward-scan repair (the
+                 * unterminated-final-line arm) */
+                {
+                    struct stat ast;
+                    CHECK(stat(apath, &ast) == 0 && ast.st_size > 2);
+                    CHECK(truncate(apath, ast.st_size - 1) == 0);
+                    CHECK(unlink(mpath) == 0);
+                }
+                CHECK(nc_req("PUT", "/remote.php/dav/files/alice/activity-forward.txt", "r2c", NULL,
+                             0, &resp) == DAV_OK);
+                dav_response_free(&resp);
+                /* corrupt sidecar: the next append repairs from
+                 * the tail walk / forward scan and rewrites it */
+                {
+                    FILE *mf = fopen(mpath, "w");
+                    CHECK(mf != NULL);
+                    fputs("garbage\nnot-a-number\n", mf);
+                    CHECK(fclose(mf) == 0);
+                }
+                CHECK(nc_req("PUT", "/remote.php/dav/files/alice/activity-meta-repair.txt", "r3",
+                             NULL, 0, &resp) == DAV_OK);
+                dav_response_free(&resp);
+                {
+                    FILE *mf = fopen(mpath, "r");
+                    CHECK(mf != NULL);
+                    char mbuf[64];
+                    size_t mn = fread(mbuf, 1, sizeof(mbuf) - 1, mf);
+                    fclose(mf);
+                    mbuf[mn] = '\0';
+                    long mc = strtol(mbuf, NULL, 10);
+                    char *e1 = NULL;
+                    long mb2 = (long)strtol(mbuf, &e1, 10);
+                    (void)mb2;
+                    CHECK(mc > 20);
+                    struct stat mst;
+                    CHECK(stat(apath, &mst) == 0);
+                    /* second sidecar line (bytes) agrees roughly:
+                     * parse it and require exact equality */
+                    char bext[64];
+                    snprintf(bext, sizeof(bext), "%s", e1 ? e1 : "");
+                    long mb = strtol(bext, NULL, 10);
+                    CHECK(mb == (long)mst.st_size);
+                }
+                /* lost sidecar: delete it; the next append
+                 * rebuilds it via the repair path */
+                CHECK(unlink(mpath) == 0);
+                CHECK(nc_req("PUT", "/remote.php/dav/files/alice/activity-meta-lost.txt", "r4",
+                             NULL, 0, &resp) == DAV_OK);
+                dav_response_free(&resp);
+                {
+                    FILE *mf = fopen(mpath, "r");
+                    CHECK(mf != NULL);
+                    fclose(mf);
+                }
+                /* malformed unknown-key row: the loader's
+                 * skip-value arm rejects the line (valid prefix
+                 * ends before it); the next append's repair
+                 * truncates it */
+                {
+                    FILE *af = fopen(apath, "a");
+                    CHECK(af != NULL);
+                    fputs("{\"app\":\"files\",\"zzz\":}\n", af);
+                    CHECK(fclose(af) == 0);
+                }
+                CHECK(nc_req("PUT", "/remote.php/dav/files/alice/activity-skipval.txt", "r5b", NULL,
+                             0, &resp) == DAV_OK);
+                dav_response_free(&resp);
+                {
+                    FILE *af = fopen(apath, "r");
+                    CHECK(af != NULL);
+                    char *content = NULL;
+                    size_t cap2 = 0, len2 = 0;
+                    char chunk2[8192];
+                    size_t rr;
+                    while ((rr = fread(chunk2, 1, sizeof(chunk2), af)) > 0) {
+                        if (len2 + rr > cap2) {
+                            cap2 = (len2 + rr) * 2 + 8192;
+                            content = realloc(content, cap2);
+                            CHECK(content != NULL);
+                        }
+                        memcpy(content + len2, chunk2, rr);
+                        len2 += rr;
+                    }
+                    fclose(af);
+                    CHECK(content != NULL);
+                    if (len2 + 1 > cap2) {
+                        content = realloc(content, len2 + 1);
+                        CHECK(content != NULL);
+                    }
+                    content[len2] = '\0';
+                    CHECK(strstr(content, "\"zzz\"") == NULL);
+                    CHECK(strstr(content, "/activity-skipval.txt") != NULL);
+                    free(content);
+                }
+                /* torn tail beyond a fresh sidecar anchor: the
+                 * sidecar bytes land exactly on the last valid
+                 * line boundary, so the tail walk's keep equals
+                 * the sidecar length (no recount needed) */
+                {
+                    FILE *af = fopen(apath, "a");
+                    CHECK(af != NULL);
+                    fputs("{\"app\":\"files\",\"type\":\"file_crea", af);
+                    CHECK(fclose(af) == 0);
+                }
+                CHECK(nc_req("PUT", "/remote.php/dav/files/alice/activity-anchor.txt", "r6", NULL,
+                             0, &resp) == DAV_OK);
+                dav_response_free(&resp);
+                {
+                    FILE *af = fopen(apath, "r");
+                    CHECK(af != NULL);
+                    char *content = NULL;
+                    size_t cap2 = 0, len2 = 0;
+                    char chunk2[8192];
+                    size_t rr;
+                    while ((rr = fread(chunk2, 1, sizeof(chunk2), af)) > 0) {
+                        if (len2 + rr > cap2) {
+                            cap2 = (len2 + rr) * 2 + 8192;
+                            content = realloc(content, cap2);
+                            CHECK(content != NULL);
+                        }
+                        memcpy(content + len2, chunk2, rr);
+                        len2 += rr;
+                    }
+                    fclose(af);
+                    CHECK(content != NULL);
+                    if (len2 + 1 > cap2) {
+                        content = realloc(content, len2 + 1);
+                        CHECK(content != NULL);
+                    }
+                    content[len2] = '\0';
+                    CHECK(strstr(content, "\"type\":\"file_crea\"") == NULL);
+                    CHECK(strstr(content, "/activity-anchor.txt") != NULL);
+                    CHECK(len2 == 0 || content[len2 - 1] == '\n');
+                    free(content);
+                }
+            }
             /* previews for rows whose object no longer exists
              * guess the mime type from the path extension (the
              * stock path fallback) */
@@ -6836,6 +7158,121 @@ int main(void) {
                 CHECK(dav_nextcloud_dispatch(g_store, &q, &g_nc, &resp) == DAV_OK);
                 CHECK(resp.status == 200);
                 CHECK(contains(&resp, "\"type\":\"file_created\""));
+                dav_response_free(&resp);
+                dav_request_free(&q);
+            }
+            /* retention: a stream over the cap is rewritten
+             * keeping the newest half on the next append; ids
+             * rebase (line numbers) and clients restart via
+             * unknown-since. Seeds a synthetic over-cap file
+             * directly, then records one event. */
+            {
+                char apath[1024], mpath[1024];
+                snprintf(apath, sizeof(apath), "%s/.alldav.d/activity/alice.ndjson", g_dir);
+                snprintf(mpath, sizeof(mpath), "%s/.alldav.d/activity/alice.meta", g_dir);
+                /* count current rows, then pad past the cap with
+                 * filler rows (kept newest-half check below uses
+                 * a distinctive tail marker) */
+                long before = 0;
+                {
+                    FILE *af = fopen(apath, "r");
+                    CHECK(af != NULL);
+                    int ch;
+                    while ((ch = fgetc(af)) != EOF)
+                        if (ch == '\n')
+                            before++;
+                    fclose(af);
+                }
+                {
+                    FILE *af = fopen(apath, "a");
+                    CHECK(af != NULL);
+                    /* cap is 100000; pad to cap + 5000 */
+                    long want = 100000 + 5000 - before;
+                    if (want < 0)
+                        want = 0;
+                    char row[512];
+                    for (long i = 0; i < want; i++) {
+                        int rn = snprintf(row, sizeof(row),
+                                          "{\"app\":\"files\",\"type\":\"file_created\","
+                                          "\"user\":\"alice\",\"timestamp\":1700001000,"
+                                          "\"object_type\":\"files\",\"object_id\":\"991100\","
+                                          "\"object_name\":\"/filler-%ld.txt\","
+                                          "\"subject\":\"You created /filler-%ld.txt\","
+                                          "\"message\":\"\",\"verb\":\"created\"}\n",
+                                          i, i);
+                        CHECK(rn > 0 && (size_t)rn < sizeof(row));
+                        CHECK(fwrite(row, 1, (size_t)rn, af) == (size_t)rn);
+                    }
+                    /* distinctive newest marker just before the
+                     * triggering append */
+                    fputs("{\"app\":\"files\",\"type\":\"file_created\",\"user\":\"alice\","
+                          "\"timestamp\":1700001001,\"object_type\":\"files\","
+                          "\"object_id\":\"991101\",\"object_name\":\"/prune-marker.txt\","
+                          "\"subject\":\"You created /prune-marker.txt\","
+                          "\"message\":\"\",\"verb\":\"created\"}\n",
+                          af);
+                    CHECK(fclose(af) == 0);
+                    /* sidecar torn (crash mid-rewrite): writer
+                     * repairs via the forward scan, prunes to
+                     * the newest half, then appends */
+                    FILE *mf = fopen(mpath, "w");
+                    CHECK(mf != NULL);
+                    fputs("garbage", mf);
+                    CHECK(fclose(mf) == 0);
+                }
+                CHECK(nc_req("PUT", "/remote.php/dav/files/alice/activity-pruned.txt", "r5", NULL,
+                             0, &resp) == DAV_OK);
+                dav_response_free(&resp);
+                {
+                    FILE *af = fopen(apath, "r");
+                    CHECK(af != NULL);
+                    long lcount = 0;
+                    int ch;
+                    char tailbuf[4096];
+                    size_t tlen = 0;
+                    while ((ch = fgetc(af)) != EOF) {
+                        if (ch == '\n')
+                            lcount++;
+                        if (tlen + 1 < sizeof(tailbuf))
+                            tailbuf[tlen++] = (char)ch;
+                        if (tlen + 1 >= sizeof(tailbuf)) {
+                            memmove(tailbuf, tailbuf + 2048, tlen - 2048);
+                            tlen -= 2048;
+                        }
+                    }
+                    fclose(af);
+                    tailbuf[tlen] = '\0';
+                    /* pruned to ~half the cap (50000) + marker +
+                     * the new event: well under the cap, and the
+                     * newest rows survive */
+                    CHECK(lcount > 40000 && lcount <= 60000);
+                    CHECK(strstr(tailbuf, "prune-marker") != NULL);
+                    CHECK(strstr(tailbuf, "activity-pruned") != NULL);
+                    /* sidecar agrees with the new file */
+                    struct stat ast;
+                    CHECK(stat(apath, &ast) == 0);
+                    FILE *mf = fopen(mpath, "r");
+                    CHECK(mf != NULL);
+                    char mbuf[128];
+                    size_t mn = fread(mbuf, 1, sizeof(mbuf) - 1, mf);
+                    fclose(mf);
+                    mbuf[mn] = '\0';
+                    long mc = strtol(mbuf, NULL, 10);
+                    CHECK(mc == lcount);
+                }
+                /* the feed still answers (unknown-since restart
+                 * semantics cover the rebase) */
+                dav_request_init(&q);
+                q.method = "GET";
+                q.path = strdup("/ocs/v2.php/apps/activity/api/v2/activity/all");
+                CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+                CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+                CHECK(dav_request_set_header(&q, "X-Alldav-Query",
+                                             "search=activity-pruned&limit=5") == 0);
+                dav_response_init(&resp);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &g_nc, &resp) == DAV_OK);
+                CHECK(resp.status == 200);
+                CHECK(contains(&resp, "activity-pruned"));
                 dav_response_free(&resp);
                 dav_request_free(&q);
             }

@@ -3811,12 +3811,20 @@ int dav_nextcloud_comment_write_marker(dav_store_t *store, const char *type, con
 
 /* One recorded activity row. The store is one NDJSON file per
  * affected user at <root>/.alldav.d/activity/<user>.ndjson (the
- * comments-store precedent): lines are append-only, activity_id is
- * the 1-based line number, and reads load the whole short list into
- * memory. Writes append under an flock so concurrent dispatches
- * cannot interleave a partial line; a torn final line (crash
- * mid-append) is dropped on read and the id space stays dense
- * because the writer re-derives the count from the valid prefix. */
+ * comments-store precedent) plus a two-line sidecar
+ * (<user>.meta: line count, valid byte length). Lines are
+ * append-only; activity_id is the 1-based line number, and reads
+ * load the whole (retention-bounded) list into memory. Writes
+ * append under an flock so concurrent dispatches cannot
+ * interleave a partial line. The append path validates only the
+ * tail (walking back from EOF) against the sidecar, so appending
+ * is O(tail) instead of O(stream); a torn final line (crash
+ * mid-append) is truncated before the next append so the id
+ * space stays dense. When the stream exceeds the retention cap
+ * the writer rewrites it keeping the newest half (under the same
+ * lock); ids are line numbers, so a prune rebases them and
+ * clients see an unknown-since restart, which the stock
+ * pagination already handles. */
 typedef struct {
     char *app;  /* always "files" here */
     char *type; /* file_created, file_changed, file_deleted, file_moved, file_restored, ... */
@@ -3881,6 +3889,75 @@ static int nc_activity_user_path(const dav_store_t *store, const char *user, cha
         return -1;
     int n = snprintf(out, outcap, "%s/%s.ndjson", dir, user);
     return (n < 0 || (size_t)n >= outcap) ? -1 : 0;
+}
+
+static int nc_activity_meta_path(const dav_store_t *store, const char *user, char *out,
+                                 size_t outcap) {
+    if (!nc_activity_user_ok(user))
+        return -1;
+    char dir[DAV_MAX_PATH];
+    if (nc_activity_dir(store, dir, sizeof(dir)) != 0)
+        return -1;
+    int n = snprintf(out, outcap, "%s/%s.meta", dir, user);
+    return (n < 0 || (size_t)n >= outcap) ? -1 : 0;
+}
+
+/* Retention cap: when a stream grows past this many rows the
+ * writer rewrites it keeping the newest half. Bounds both the
+ * read-side full load and the file size. */
+#define NC_ACTIVITY_MAX_ROWS 100000L
+#define NC_ACTIVITY_KEEP_ROWS (NC_ACTIVITY_MAX_ROWS / 2)
+
+/* Read the sidecar (two lines: count, valid bytes). Returns 0 ok
+ * (both set, possibly 0/0 for a fresh stream), -1 absent/broken.
+ * Caller must hold the stream flock when consistency matters. */
+static int nc_activity_meta_read(const char *path, long long *count_out, long long *bytes_out) {
+    *count_out = 0;
+    *bytes_out = 0;
+    FILE *f = fopen(path, "r");
+    if (!f)
+        return -1;
+    char buf[128];
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    if (n == 0 || n >= sizeof(buf) - 1)
+        return -1;
+    buf[n] = '\0';
+    char *e1 = NULL, *e2 = NULL;
+    long long c = strtoll(buf, &e1, 10);
+    if (e1 == buf)
+        return -1;
+    while (*e1 == ' ' || *e1 == '\t' || *e1 == '\r' || *e1 == '\n')
+        e1++;
+    long long b = strtoll(e1, &e2, 10);
+    if (e2 == e1 || c < 0 || b < 0)
+        return -1;
+    *count_out = c;
+    *bytes_out = b;
+    return 0;
+}
+
+/* Write the sidecar atomically (tmp + rename in the same dir).
+ * Caller holds the stream flock. Best-effort: -1 leaves the old
+ * sidecar (or none), which the next append repairs by tail scan. */
+static int nc_activity_meta_write(const char *path, long long count, long long bytes) {
+    char tmp[DAV_MAX_PATH];
+    int tn = snprintf(tmp, sizeof(tmp), "%s.tmp%ld", path, (long)getpid());
+    if (tn < 0 || (size_t)tn >= sizeof(tmp))
+        return -1;
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0)
+        return -1;
+    char buf[64];
+    int bn = snprintf(buf, sizeof(buf), "%lld\n%lld\n", count, bytes);
+    int ok = bn > 0 && write(fd, buf, (size_t)bn) == bn;
+    if (ok && close(fd) != 0)
+        ok = 0;
+    if (!ok || rename(tmp, path) != 0) {
+        (void)unlink(tmp);
+        return -1;
+    }
+    return 0;
 }
 
 /* Parse one stored activity line. Returns 0 ok, -1 malformed. */
@@ -4065,23 +4142,239 @@ static int nc_activity_load(const dav_store_t *store, const char *user, nc_activ
     return 0;
 }
 
+/* Validate the tail of the stream fd (size bytes) by walking
+ * back from EOF: find the last line, parse it; if it is torn or
+ * malformed, step back one line and retry. On return *keep is
+ * the valid-prefix byte length. The line count is NOT recounted
+ * here - the caller derives it from the sidecar (trusted for
+ * everything before the sidecar's byte length) or from the
+ * repair path. Bounded: at most the last few lines are parsed
+ * (a single torn append can only damage the final line).
+ * Empty lines (which the loader skips) count as valid and are
+ * preserved. */
+static int nc_activity_tail_valid(int fd, off_t size, off_t *keep_out) {
+    *keep_out = 0;
+    if (size <= 0)
+        return 0;
+    const off_t block = 8192;
+    off_t pos = size;
+    ad_buf_t tail;
+    ad_buf_init(&tail);
+    /* collect up to the last few complete lines */
+    while (pos > 0 && tail.len < (size_t)block * 4) {
+        off_t want = pos < block ? pos : block;
+        pos -= want;
+        char chunk[8192];
+        ssize_t r = pread(fd, chunk, (size_t)want, pos);
+        if (r != want) {
+            ad_buf_free(&tail);
+            return -1;
+        }
+        ad_buf_t nb;
+        ad_buf_init(&nb);
+        if (ad_buf_append(&nb, chunk, (size_t)r) != 0 ||
+            ad_buf_append(&nb, tail.data, tail.len) != 0) {
+            ad_buf_free(&nb);
+            ad_buf_free(&tail);
+            return -1;
+        }
+        ad_buf_free(&tail);
+        tail = nb;
+    }
+    /* tail now holds the last bytes of the file */
+    const char *data = tail.data ? tail.data : "";
+    size_t tlen = tail.len;
+    off_t base = size - (off_t)tlen;
+    /* the final line may lack a trailing newline (torn write or
+     * a hand-trimmed file): only a newline-terminated parseable
+     * line counts as valid here, matching the loader, which
+     * accepts an unterminated final line only when it parses -
+     * we accept it too when it parses, since the next append
+     * starts by truncating anything after the last valid line
+     * boundary... except an unterminated valid line has no
+     * boundary after it, so it is kept whole (keep=size) and the
+     * append continues on a fresh line. */
+    size_t end = tlen;
+    while (end > 0) {
+        /* line = (ls, le) excluding the newline at le */
+        size_t le = end;
+        if (le > 0 && data[le - 1] == '\n')
+            le--;
+        size_t ls = le;
+        while (ls > 0 && data[ls - 1] != '\n')
+            ls--;
+        size_t ll = le - ls;
+        while (ll > 0 && data[ls + ll - 1] == '\r')
+            ll--;
+        bool ok = true;
+        if (ll > 0) {
+            nc_activity_t a;
+            ok = nc_activity_parse_line(data + ls, ll, &a) == 0;
+            if (ok)
+                nc_activity_free(&a);
+        }
+        if (ok) {
+            *keep_out = base + (off_t)end;
+            /* line count: every newline in the valid prefix plus
+             * (1 when the kept tail line is unterminated) - the
+             * prefix before base is measured by total newlines
+             * below via the sidecar-independent recount */
+            break;
+        }
+        /* torn/malformed: drop this line and look one step back */
+        end = ls;
+        if (end == 0)
+            break;
+    }
+    (void)base;
+    ad_buf_free(&tail);
+    return 0;
+}
+
+/* Forward scan fallback (used when the tail walk cannot trust
+ * the file: no sidecar AND a tail that does not validate even
+ * at the start - i.e. damaged from byte 0). Returns the
+ * valid-prefix byte length and line count exactly like the
+ * loader. O(file) but only on repair paths. */
+static int nc_activity_forward_valid(FILE *rf, off_t *keep_out, long long *lines_out) {
+    *keep_out = 0;
+    *lines_out = 0;
+    ad_buf_t data;
+    ad_buf_init(&data);
+    char chunk[8192];
+    size_t r;
+    while ((r = fread(chunk, 1, sizeof(chunk), rf)) > 0) {
+        if (ad_buf_append(&data, chunk, r) != 0) {
+            ad_buf_free(&data);
+            return -1;
+        }
+    }
+    const char *p = data.data ? data.data : "";
+    size_t left = data.len;
+    off_t keep = 0;
+    long long lines = 0;
+    while (left > 0) {
+        const char *nl = memchr(p, '\n', left);
+        size_t ll = nl ? (size_t)(nl - p) : left;
+        size_t tl = ll;
+        while (tl > 0 && p[tl - 1] == '\r')
+            tl--;
+        if (tl > 0) {
+            nc_activity_t a;
+            if (nc_activity_parse_line(p, tl, &a) != 0)
+                break;
+            nc_activity_free(&a);
+            lines++;
+        }
+        if (!nl) {
+            keep = (off_t)data.len;
+            break;
+        }
+        keep = (off_t)((nl - (data.data ? data.data : "")) + 1);
+        p = nl + 1;
+        left = data.len - (size_t)(p - (data.data ? data.data : ""));
+    }
+    ad_buf_free(&data);
+    *keep_out = keep;
+    *lines_out = lines;
+    return 0;
+}
+
+/* Rewrite the stream keeping only its last `keep` rows (the
+ * caller holds the stream flock and has already validated the
+ * prefix). Raw bytes are copied line-wise; no parsing beyond
+ * the caller's validation. Returns 0 ok. */
+static int nc_activity_prune_locked(int fd, const char *path, long long total_lines,
+                                    long long keep) {
+    if (keep < 0)
+        keep = 0;
+    long long drop = total_lines - keep;
+    if (drop <= 0)
+        return 0;
+    char tmp[DAV_MAX_PATH];
+    int tn = snprintf(tmp, sizeof(tmp), "%s.prune%ld", path, (long)getpid());
+    if (tn < 0 || (size_t)tn >= sizeof(tmp))
+        return -1;
+    int tfd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (tfd < 0)
+        return -1;
+    /* stream the source, skipping the first `drop` lines */
+    if (lseek(fd, 0, SEEK_SET) < 0) {
+        close(tfd);
+        (void)unlink(tmp);
+        return -1;
+    }
+    long long seen = 0;
+    char chunk[8192];
+    ssize_t r;
+    int bad = 0;
+    while (!bad && (r = read(fd, chunk, sizeof(chunk))) > 0) {
+        ssize_t i = 0;
+        while (i < r) {
+            const char *nl = memchr(chunk + i, '\n', (size_t)(r - i));
+            ssize_t seg_end = nl ? (ssize_t)(nl - chunk) + 1 : r;
+            if (seen >= drop) {
+                if (write(tfd, chunk + i, (size_t)(seg_end - i)) != seg_end - i) {
+                    bad = 1;
+                    break;
+                }
+            }
+            if (nl)
+                seen++;
+            i = seg_end;
+            if (!nl)
+                break;
+        }
+    }
+    if (r < 0)
+        bad = 1;
+    if (!bad && close(tfd) != 0)
+        bad = 1;
+    else if (bad)
+        close(tfd);
+    if (bad || rename(tmp, path) != 0) {
+        (void)unlink(tmp);
+        return -1;
+    }
+    /* reopen so the caller's fd sees the new inode */
+    int nfd = open(path, O_RDWR);
+    if (nfd < 0) {
+        /* the renamed file is valid; the caller's fd is stale
+         * but the append will be redone by the caller on the
+         * path - report failure so the caller reopens */
+        return -1;
+    }
+    /* swap fds: dup2 the new fd onto the old number */
+    if (dup2(nfd, fd) < 0) {
+        close(nfd);
+        return -1;
+    }
+    close(nfd);
+    return 0;
+}
+
 /* Append one event to the affected user's stream. object_id is the
- * minted oc:id when resolvable ("" otherwise). Returns 0 ok. */
+ * minted oc:id when resolvable ("" otherwise). Returns 0 ok.
+ *
+ * Cost shape: open + flock + sidecar read + tail validation
+ * (O(last lines)) + write + sidecar rewrite. No full-stream
+ * parse and no fsync: the sidecar is rewritten under the same
+ * lock after the line lands, and a crash mid-append leaves a
+ * torn tail the next writer truncates (possibly one repeated
+ * event if the crash hit between the line write and the
+ * sidecar rename - the id space stays dense either way because
+ * ids are line numbers of the valid prefix). */
 static int nc_activity_record(dav_store_t *store, const char *affected, const nc_activity_t *ev) {
     if (!store || !nc_activity_user_ok(affected) || !ev || !ev->type || !ev->type[0])
         return -1;
     char dir[DAV_MAX_PATH];
     char path[DAV_MAX_PATH];
+    char metapath[DAV_MAX_PATH];
     if (nc_activity_dir(store, dir, sizeof(dir)) != 0 ||
         nc_activity_user_path(store, affected, path, sizeof(path)) != 0 ||
+        nc_activity_meta_path(store, affected, metapath, sizeof(metapath)) != 0 ||
         nc_comment_mkdir_p(dir) != 0)
         return -1;
-    /* validate the existing prefix so a torn tail cannot shift ids */
-    nc_activity_t *old = NULL;
-    size_t nold = 0;
-    if (nc_activity_load(store, affected, &old, &nold) != 0)
-        return -1;
-    nc_activity_list_free(old, nold);
     ad_buf_t b;
     ad_buf_init(&b);
     nc_activity_serialise(&b, ev);
@@ -4092,48 +4385,114 @@ static int nc_activity_record(dav_store_t *store, const char *affected, const nc
     }
     int rc = -1;
     if (flock(fd, LOCK_EX) == 0) {
-        /* truncate at the valid-prefix length so the appended line
-         * takes the next dense id even after a torn write */
-        size_t keep = 0;
-        {
-            FILE *rf = fdopen(dup(fd), "r");
-            if (rf) {
-                ad_buf_t data;
-                ad_buf_init(&data);
-                char chunk[8192];
-                size_t r;
-                while ((r = fread(chunk, 1, sizeof(chunk), rf)) > 0)
-                    (void)ad_buf_append(&data, chunk, r);
-                fclose(rf);
-                const char *p = data.data ? data.data : "";
-                size_t left = data.len;
-                while (left > 0) {
-                    const char *nl = memchr(p, '\n', left);
-                    size_t ll = nl ? (size_t)(nl - p) : left;
-                    size_t tl = ll;
-                    while (tl > 0 && p[tl - 1] == '\r')
-                        tl--;
-                    if (tl > 0) {
-                        nc_activity_t a;
-                        if (nc_activity_parse_line(p, tl, &a) != 0)
-                            break;
-                        nc_activity_free(&a);
+        struct stat st;
+        off_t size = fstat(fd, &st) == 0 ? st.st_size : 0;
+        long long meta_count = 0, meta_bytes = 0;
+        bool have_meta = nc_activity_meta_read(metapath, &meta_count, &meta_bytes) == 0;
+        off_t keep = 0;
+        long long lines = 0;
+        bool fast_ok = false;
+        if (have_meta && meta_bytes == (long long)size) {
+            /* sidecar agrees with the file size byte-for-byte:
+             * trust it (the count was written under this lock) */
+            keep = size;
+            lines = meta_count;
+            fast_ok = true;
+        } else {
+            /* No sidecar (pre-existing stream or lost update) or
+             * disagreement: validate the tail. The tail walk
+             * yields the valid-prefix byte length; accept it
+             * when it reaches EOF, or when the sidecar's byte
+             * length lies inside it (the sidecar count then
+             * covers everything before that length, and the
+             * tail lines between the sidecar length and keep
+             * are counted by a bounded recount of that span).
+             * Malformed-tail steps walk back whole lines, so
+             * keep always ends at a line boundary (or EOF for
+             * an unterminated final line). */
+            if (nc_activity_tail_valid(fd, size, &keep) == 0) {
+                if (keep == size && have_meta && meta_bytes <= (long long)keep) {
+                    fast_ok = true;
+                    {
+                        /* bounded recount of [meta_bytes, keep) */
+                        long long extra = 0;
+                        off_t at = (off_t)meta_bytes;
+                        char chunk[8192];
+                        while (at < keep) {
+                            off_t want =
+                                keep - at < (off_t)sizeof(chunk) ? keep - at : (off_t)sizeof(chunk);
+                            ssize_t r2 = pread(fd, chunk, (size_t)want, at);
+                            if (r2 <= 0)
+                                break;
+                            for (ssize_t k = 0; k < r2; k++)
+                                if (chunk[k] == '\n')
+                                    extra++;
+                            at += r2;
+                        }
+                        if (keep > 0) {
+                            char last = '\n';
+                            ssize_t pr = pread(fd, &last, 1, keep - 1);
+                            if (!(pr == 1 && last == '\n'))
+                                extra++;
+                        }
+                        lines = meta_count + extra;
                     }
-                    if (!nl) {
-                        keep = data.len;
-                        break;
-                    }
-                    keep = (size_t)(nl - (data.data ? data.data : "")) + 1;
-                    p = nl + 1;
-                    left = data.len - (size_t)(p - (data.data ? data.data : ""));
+                } else if (have_meta && meta_bytes == (long long)keep) {
+                    lines = meta_count;
+                    fast_ok = true;
+                } else if (!have_meta) {
+                    /* first repair of a sidecar-less stream: the
+                     * tail walk found the last valid line; the
+                     * count before it is unknown, so take the
+                     * repair path for an authoritative count */
+                    fast_ok = false;
                 }
-                ad_buf_free(&data);
             }
         }
-        if (ftruncate(fd, (off_t)keep) == 0 && lseek(fd, (off_t)keep, SEEK_SET) >= 0) {
-            size_t off = 0;
+        if (!fast_ok) {
+            /* repair path (rare): authoritative forward scan */
+            FILE *rf = fdopen(dup(fd), "r");
+            if (rf) {
+                if (nc_activity_forward_valid(rf, &keep, &lines) != 0) {
+                    fclose(rf);
+                    (void)flock(fd, LOCK_UN);
+                    close(fd);
+                    ad_buf_free(&b);
+                    return -1;
+                }
+                fclose(rf);
+            }
+        }
+        /* retention: rewrite keeping the newest half when over
+         * the cap, before appending */
+        if (lines > NC_ACTIVITY_MAX_ROWS) {
+            if (nc_activity_prune_locked(fd, path, lines, NC_ACTIVITY_KEEP_ROWS) == 0) {
+                lines = NC_ACTIVITY_KEEP_ROWS;
+                struct stat nst;
+                size = fstat(fd, &nst) == 0 ? nst.st_size : 0;
+                keep = size;
+            }
+            /* prune failure keeps the stream as-is (still valid);
+             * the append below proceeds */
+            if (keep < 0)
+                keep = 0;
+        }
+        if (keep < size)
+            (void)ftruncate(fd, keep);
+        /* an unterminated final valid line (kept whole by the
+         * tail walk) needs a newline before the new row */
+        bool need_pad = keep > 0;
+        if (need_pad) {
+            char last = '\n';
+            ssize_t pr = pread(fd, &last, 1, keep - 1);
+            need_pad = !(pr == 1 && last == '\n');
+        }
+        if (lseek(fd, keep, SEEK_SET) >= 0) {
             rc = 0;
-            while (off < b.len) {
+            if (need_pad && write(fd, "\n", 1) != 1)
+                rc = -1;
+            size_t off = 0;
+            while (rc == 0 && off < b.len) {
                 ssize_t w = write(fd, b.data + off, b.len - off);
                 if (w <= 0) {
                     rc = -1;
@@ -4141,8 +4500,11 @@ static int nc_activity_record(dav_store_t *store, const char *affected, const nc
                 }
                 off += (size_t)w;
             }
-            if (rc == 0 && fsync(fd) != 0)
-                rc = 0; /* durability is best-effort here */
+            if (rc == 0) {
+                long long nlines = lines + 1;
+                off_t nbytes = keep + (need_pad ? 1 : 0) + (off_t)b.len;
+                (void)nc_activity_meta_write(metapath, nlines, (long long)nbytes);
+            }
         }
         (void)flock(fd, LOCK_UN);
     }
