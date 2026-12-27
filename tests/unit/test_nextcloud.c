@@ -4195,6 +4195,21 @@ int main(void) {
         CHECK(hdr(&r, "Content-Location") &&
               strcmp(hdr(&r, "Content-Location"), "/remote.php/dav/comments/files/42/1") == 0);
         dav_response_free(&r);
+        /* the add records a comments-app activity row (stock
+         * publishes on adds only); the file id 42 matches no
+         * tree node, so the row carries the unresolved id with
+         * an empty path */
+        {
+            static const char *const uj[] = {"OCS-APIRequest: true", "Accept: application/json"};
+            CHECK(nc_req("GET", "/ocs/v2.php/apps/activity/api/v2/activity/all", NULL, uj, 2, &r) ==
+                  DAV_OK);
+            CHECK(r.status == 200);
+            CHECK(contains(&r, "\"app\":\"comments\""));
+            CHECK(contains(&r, "\"type\":\"comments\""));
+            CHECK(contains(&r, "\"object_id\":42"));
+            CHECK(contains(&r, "\"subject_rich\":[\"You commented on {file1}\""));
+            dav_response_free(&r);
+        }
 
         /* second comment (id 2); unknown JSON fields are skipped */
         const char *post2 = "{\"actorType\":\"users\",\"verb\":\"comment\","
@@ -6157,7 +6172,24 @@ int main(void) {
             CHECK(contains(&resp, "\"id\":\"all\""));
             CHECK(contains(&resp, "\"id\":\"self\""));
             CHECK(contains(&resp, "\"id\":\"files_favorites\""));
+            CHECK(contains(&resp, "\"id\":\"files_sharing\""));
             dav_response_free(&resp);
+            /* filters listing in the XML form */
+            {
+                dav_request_t xq;
+                dav_request_init(&xq);
+                xq.method = "GET";
+                xq.path = strdup("/ocs/v2.php/apps/activity/api/v2/activity/filters");
+                CHECK(dav_request_set_header(&xq, "OCS-APIRequest", "true") == 0);
+                CHECK(dav_request_set_header(&xq, "X-Alldav-Query", "format=xml") == 0);
+                dav_response_init(&resp);
+                CHECK(dav_nextcloud_dispatch(g_store, &xq, &g_nc, &resp) == DAV_OK);
+                CHECK(resp.status == 200);
+                CHECK(contains(&resp, "<element><id>files_sharing</id>"));
+                CHECK(contains(&resp, "<name>File shares</name>"));
+                dav_response_free(&resp);
+                dav_request_free(&xq);
+            }
             /* unknown filter -> 404 */
             CHECK(nc_req("GET", "/ocs/v2.php/apps/activity/api/v2/activity/bogus", NULL, uj, 2,
                          &resp) == DAV_OK);
@@ -6331,6 +6363,479 @@ int main(void) {
                 dav_response_init(&resp);
                 CHECK(dav_nextcloud_dispatch(g_store, &q, &nouser, &resp) == DAV_OK);
                 CHECK(resp.status == 401);
+                dav_response_free(&resp);
+                dav_request_free(&q);
+            }
+            /* search criteria: term (case-insensitive substring
+             * on the file path), date range, actor; invalid
+             * criteria answer the stock 400 messages */
+            {
+                const struct {
+                    const char *query;
+                    int status;
+                    const char *needle; /* must appear, NULL = none */
+                    const char *absent; /* must not appear, NULL = none */
+                } cases[] = {
+                    /* a one-character term is rejected */
+                    {"search=a", 400, "at least 2 characters", NULL},
+                    {"search=ACTIVITY-MOVED", 200, "activity-moved", NULL},
+                    {"search=activity-moved", 200, "activity-moved", "activity-seed"},
+                    {"search=zz-no-such-file", 304, NULL, NULL},
+                    /* actor narrows to the exact author */
+                    {"actor=alice", 200, "activity-moved", NULL},
+                    {"actor=bob", 304, NULL, NULL},
+                    /* actor over the user column length */
+                    {"actor=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 400,
+                     "at most 64 characters", NULL},
+                    /* inverted range and term over the cap */
+                    {"from=2000000000&to=1000000000", 400, "must not be after its end", NULL},
+                };
+                for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ci++) {
+                    dav_request_init(&q);
+                    q.method = "GET";
+                    q.path = strdup("/ocs/v2.php/apps/activity/api/v2/activity/all");
+                    CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+                    CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+                    CHECK(dav_request_set_header(&q, "X-Alldav-Query", cases[ci].query) == 0);
+                    dav_response_init(&resp);
+                    CHECK(dav_nextcloud_dispatch(g_store, &q, &g_nc, &resp) == DAV_OK);
+                    CHECK(resp.status == cases[ci].status);
+                    if (cases[ci].needle)
+                        CHECK(contains(&resp, cases[ci].needle));
+                    if (cases[ci].absent)
+                        CHECK(!contains(&resp, cases[ci].absent));
+                    dav_response_free(&resp);
+                    dav_request_free(&q);
+                }
+                /* a 256-character term is rejected */
+                char longq[280];
+                memcpy(longq, "search=", 7);
+                memset(longq + 7, 'a', 256);
+                longq[263] = '\0';
+                dav_request_init(&q);
+                q.method = "GET";
+                q.path = strdup("/ocs/v2.php/apps/activity/api/v2/activity/all");
+                CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+                CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+                CHECK(dav_request_set_header(&q, "X-Alldav-Query", longq) == 0);
+                dav_response_init(&resp);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &g_nc, &resp) == DAV_OK);
+                CHECK(resp.status == 400);
+                CHECK(contains(&resp, "at most 255 characters"));
+                dav_response_free(&resp);
+                dav_request_free(&q);
+                /* date range around "now": an inclusive window
+                 * holding today matches; a past window does not.
+                 * Timestamps over the 32-bit cap clamp instead of
+                 * erroring (from=9999999999 alone matches
+                 * nothing, no 400). */
+                {
+                    long now = (long)time(NULL);
+                    char dq[96];
+                    snprintf(dq, sizeof(dq), "from=%ld&to=%ld", now - 3600, now + 3600);
+                    dav_request_init(&q);
+                    q.method = "GET";
+                    q.path = strdup("/ocs/v2.php/apps/activity/api/v2/activity/all");
+                    CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+                    CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+                    CHECK(dav_request_set_header(&q, "X-Alldav-Query", dq) == 0);
+                    dav_response_init(&resp);
+                    CHECK(dav_nextcloud_dispatch(g_store, &q, &g_nc, &resp) == DAV_OK);
+                    CHECK(resp.status == 200);
+                    CHECK(contains(&resp, "activity-moved"));
+                    dav_response_free(&resp);
+                    dav_request_free(&q);
+                    snprintf(dq, sizeof(dq), "from=1000000000&to=1000000100");
+                    dav_request_init(&q);
+                    q.method = "GET";
+                    q.path = strdup("/ocs/v2.php/apps/activity/api/v2/activity/all");
+                    CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+                    CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+                    CHECK(dav_request_set_header(&q, "X-Alldav-Query", dq) == 0);
+                    dav_response_init(&resp);
+                    CHECK(dav_nextcloud_dispatch(g_store, &q, &g_nc, &resp) == DAV_OK);
+                    CHECK(resp.status == 304);
+                    dav_response_free(&resp);
+                    dav_request_free(&q);
+                    dav_request_init(&q);
+                    q.method = "GET";
+                    q.path = strdup("/ocs/v2.php/apps/activity/api/v2/activity/all");
+                    CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+                    CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+                    CHECK(dav_request_set_header(&q, "X-Alldav-Query", "from=9999999999") == 0);
+                    dav_response_init(&resp);
+                    CHECK(dav_nextcloud_dispatch(g_store, &q, &g_nc, &resp) == DAV_OK);
+                    CHECK(resp.status == 304);
+                    dav_response_free(&resp);
+                    dav_request_free(&q);
+                }
+                /* criteria compose with the filter: self+actor=bob
+                 * is empty; by+actor=alice is empty */
+                dav_request_init(&q);
+                q.method = "GET";
+                q.path = strdup("/ocs/v2.php/apps/activity/api/v2/activity/self");
+                CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+                CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+                CHECK(dav_request_set_header(&q, "X-Alldav-Query", "actor=bob") == 0);
+                dav_response_init(&resp);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &g_nc, &resp) == DAV_OK);
+                CHECK(resp.status == 304);
+                dav_response_free(&resp);
+                dav_request_free(&q);
+                dav_request_init(&q);
+                q.method = "GET";
+                q.path = strdup("/ocs/v2.php/apps/activity/api/v2/activity/by");
+                CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+                CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+                CHECK(dav_request_set_header(&q, "X-Alldav-Query", "actor=alice") == 0);
+                dav_response_init(&resp);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &g_nc, &resp) == DAV_OK);
+                CHECK(resp.status == 304);
+                dav_response_free(&resp);
+                dav_request_free(&q);
+                /* Link pagination carries the criteria over */
+                dav_request_init(&q);
+                q.method = "GET";
+                q.path = strdup("/ocs/v2.php/apps/activity/api/v2/activity/all");
+                CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+                CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+                CHECK(dav_request_set_header(&q, "X-Alldav-Query",
+                                             "search=activity&actor=alice&limit=1") == 0);
+                dav_response_init(&resp);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &g_nc, &resp) == DAV_OK);
+                CHECK(resp.status == 200);
+                {
+                    const char *lnk = hdr(&resp, "Link");
+                    CHECK(lnk != NULL);
+                    CHECK(strstr(lnk, "search=activity") != NULL);
+                    CHECK(strstr(lnk, "actor=alice") != NULL);
+                    CHECK(strstr(lnk, "previews=true") == NULL);
+                }
+                dav_response_free(&resp);
+                dav_request_free(&q);
+            }
+            /* previews=true emits real elements: existing text
+             * file -> real mime, icon form, empty source, files
+             * view link; the moved-away path guesses its mime.
+             * An unpaired object_id=0 drops the object
+             * restriction (stock pair rule), so this reads the
+             * whole stream with previews on. */
+            {
+                dav_request_init(&q);
+                q.method = "GET";
+                q.path = strdup("/ocs/v2.php/apps/activity/api/v2/activity/filter");
+                CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+                CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+                CHECK(dav_request_set_header(
+                          &q, "X-Alldav-Query",
+                          "object_type=files&object_id=0&previews=true&limit=200") == 0);
+                dav_response_init(&resp);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &g_nc, &resp) == DAV_OK);
+                CHECK(resp.status == 200);
+                CHECK(contains(&resp, "\"mimeType\":\"text/plain\""));
+                CHECK(contains(&resp, "\"isMimeTypeIcon\":true"));
+                CHECK(contains(&resp, "/index.php/f/"));
+                CHECK(!contains(&resp, "\"previews\":[{\"link\":\"\",\"source\":\"\","
+                                       "\"mimeType\":\"application/octet-stream\""));
+                dav_response_free(&resp);
+                dav_request_free(&q);
+            }
+            /* previews on an image node: real preview route with
+             * the stock 250x250 parameters, the node ETag as the
+             * cache key, and the mime type; a directory row
+             * previews as the "dir" icon form */
+            {
+                CHECK(nc_req("PUT", "/remote.php/dav/files/alice/activity-pic.jpg", "notajpeg",
+                             NULL, 0, &resp) == DAV_OK);
+                dav_response_free(&resp);
+                CHECK(nc_req("MKCOL", "/remote.php/dav/files/alice/activity-dir", NULL, NULL, 0,
+                             &resp) == DAV_OK);
+                dav_response_free(&resp);
+                dav_request_init(&q);
+                q.method = "GET";
+                q.path = strdup("/ocs/v2.php/apps/activity/api/v2/activity/all");
+                CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+                CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+                CHECK(dav_request_set_header(&q, "X-Alldav-Query",
+                                             "search=activity-pic.jpg&previews=true") == 0);
+                dav_response_init(&resp);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &g_nc, &resp) == DAV_OK);
+                CHECK(resp.status == 200);
+                CHECK(
+                    contains(&resp, "/index.php/core/preview?forceIcon=0&a=0&x=250&y=250&fileId="));
+                CHECK(contains(&resp, "&mimeFallback=1"));
+                CHECK(contains(&resp, "\"mimeType\":\"image/jpeg\""));
+                CHECK(contains(&resp, "\"isMimeTypeIcon\":false"));
+                CHECK(contains(&resp, "\"filename\":\"activity-pic.jpg\""));
+                dav_response_free(&resp);
+                dav_request_free(&q);
+                dav_request_init(&q);
+                q.method = "GET";
+                q.path = strdup("/ocs/v2.php/apps/activity/api/v2/activity/all");
+                CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+                CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+                CHECK(dav_request_set_header(&q, "X-Alldav-Query",
+                                             "search=activity-dir&previews=true") == 0);
+                dav_response_init(&resp);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &g_nc, &resp) == DAV_OK);
+                CHECK(resp.status == 200);
+                CHECK(contains(&resp, "\"mimeType\":\"dir\""));
+                CHECK(contains(&resp, "\"isMimeTypeIcon\":true"));
+                dav_response_free(&resp);
+                dav_request_free(&q);
+            }
+            /* an unknown since id in the caller's stream restarts
+             * the feed from the newest row (descending) or the
+             * oldest row (ascending) */
+            {
+                dav_request_init(&q);
+                q.method = "GET";
+                q.path = strdup("/ocs/v2.php/apps/activity/api/v2/activity/all");
+                CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+                CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+                CHECK(dav_request_set_header(&q, "X-Alldav-Query", "since=999999&limit=1") == 0);
+                dav_response_init(&resp);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &g_nc, &resp) == DAV_OK);
+                CHECK(resp.status == 200);
+                /* descending restart reads from the newest row
+                 * (the First-Known header is the ascending
+                 * restart's signal) */
+                CHECK(contains(&resp, "\"activity_id\":"));
+                CHECK(hdr(&resp, "X-Activity-First-Known") == NULL);
+                dav_response_free(&resp);
+                dav_request_free(&q);
+                dav_request_init(&q);
+                q.method = "GET";
+                q.path = strdup("/ocs/v2.php/apps/activity/api/v2/activity/all");
+                CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+                CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+                CHECK(dav_request_set_header(&q, "X-Alldav-Query",
+                                             "since=999999&sort=asc&limit=1") == 0);
+                dav_response_init(&resp);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &g_nc, &resp) == DAV_OK);
+                CHECK(resp.status == 200);
+                CHECK(contains(&resp, "\"type\":\"file_created\""));
+                dav_response_free(&resp);
+                dav_request_free(&q);
+            }
+            /* rows recorded before the verb field existed derive
+             * the rich verb from the type (appended directly to
+             * the store file in the old shape) */
+            {
+                char apath[1024];
+                snprintf(apath, sizeof(apath), "%s/.alldav.d/activity/alice.ndjson", g_dir);
+                FILE *af = fopen(apath, "a");
+                CHECK(af != NULL);
+                fputs("{\"app\":\"files\",\"type\":\"file_changed\",\"user\":\"alice\","
+                      "\"timestamp\":1700000000,\"object_type\":\"files\",\"object_id\":\"0\","
+                      "\"object_name\":\"/legacy-changed.txt\",\"subject\":\"You changed "
+                      "/legacy-changed.txt\",\"message\":\"\"}\n",
+                      af);
+                fputs("{\"app\":\"files\",\"type\":\"file_moved\",\"user\":\"alice\","
+                      "\"timestamp\":1700000001,\"object_type\":\"files\",\"object_id\":\"0\","
+                      "\"object_name\":\"/legacy-moved.txt\",\"subject\":\"You moved "
+                      "/legacy-moved.txt\",\"message\":\"\"}\n",
+                      af);
+                fputs("{\"app\":\"files\",\"type\":\"file_deleted\",\"user\":\"alice\","
+                      "\"timestamp\":1700000002,\"object_type\":\"files\",\"object_id\":\"0\","
+                      "\"object_name\":\"/legacy-deleted.txt\",\"subject\":\"You deleted "
+                      "/legacy-deleted.txt\",\"message\":\"\"}\n",
+                      af);
+                fputs("{\"app\":\"files\",\"type\":\"file_restored\",\"user\":\"alice\","
+                      "\"timestamp\":1700000003,\"object_type\":\"files\",\"object_id\":\"0\","
+                      "\"object_name\":\"/legacy-restored.txt\",\"subject\":\"You restored "
+                      "/legacy-restored.txt\",\"message\":\"\"}\n",
+                      af);
+                fputs("{\"app\":\"files\",\"type\":\"file_created\",\"user\":\"alice\","
+                      "\"timestamp\":1700000004,\"object_type\":\"files\",\"object_id\":\"0\","
+                      "\"object_name\":\"/legacy-created.txt\",\"subject\":\"You created "
+                      "/legacy-created.txt\",\"message\":\"\"}\n",
+                      af);
+                CHECK(fclose(af) == 0);
+                dav_request_init(&q);
+                q.method = "GET";
+                q.path = strdup("/ocs/v2.php/apps/activity/api/v2/activity/all");
+                CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+                CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+                CHECK(dav_request_set_header(&q, "X-Alldav-Query", "search=legacy&limit=200") == 0);
+                dav_response_init(&resp);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &g_nc, &resp) == DAV_OK);
+                CHECK(resp.status == 200);
+                CHECK(contains(&resp, "\"subject_rich\":[\"You changed {file1}\""));
+                CHECK(contains(&resp, "\"subject_rich\":[\"You moved {file1}\""));
+                CHECK(contains(&resp, "\"subject_rich\":[\"You deleted {file1}\""));
+                CHECK(contains(&resp, "\"subject_rich\":[\"You restored {file1}\""));
+                CHECK(contains(&resp, "\"subject_rich\":[\"You created {file1}\""));
+                dav_response_free(&resp);
+                dav_request_free(&q);
+            }
+            /* previews for rows whose object no longer exists
+             * guess the mime type from the path extension (the
+             * stock path fallback) */
+            {
+                static const struct {
+                    const char *path;
+                    const char *mime;
+                } guesses[] = {{"/gone.txt", "text/plain"},
+                               {"/gone.html", "text/html"},
+                               {"/gone.htm", "text/html"},
+                               {"/gone.xml", "application/xml"},
+                               {"/gone.json", "application/json"},
+                               {"/gone.ics", "text/calendar"},
+                               {"/gone.vcf", "text/vcard"},
+                               {"/gone.png", "image/png"},
+                               {"/gone.gif", "image/gif"},
+                               {"/gone.pdf", "application/pdf"},
+                               {"/gone.zip", "application/zip"},
+                               {"/gone.md", "text/markdown"},
+                               {"/gone.css", "text/css"},
+                               {"/gone.js", "application/javascript"},
+                               {"/gone.webp", "image/webp"},
+                               {"/gone.bmp", "image/bmp"},
+                               {"/gone.tif", "image/tiff"},
+                               {"/gone.tiff", "image/tiff"},
+                               {"/gone.heic", "image/heic"},
+                               {"/gone.heif", "image/heif"},
+                               {"/gone.svg", "image/svg+xml"},
+                               {"/gone.mp4", "video/mp4"},
+                               {"/gone.m4v", "video/mp4"},
+                               {"/gone.mov", "video/quicktime"},
+                               {"/gone.webm", "video/webm"},
+                               {"/gone.mkv", "video/x-matroska"},
+                               {"/gone.mp3", "audio/mpeg"},
+                               {"/gone.wav", "audio/x-wav"},
+                               {"/gone.ogg", "audio/ogg"},
+                               {"/gone.unknown", "application/octet-stream"},
+                               {"/gone-noext", "application/octet-stream"}};
+                char apath[1024];
+                snprintf(apath, sizeof(apath), "%s/.alldav.d/activity/alice.ndjson", g_dir);
+                FILE *af = fopen(apath, "a");
+                CHECK(af != NULL);
+                for (size_t gi = 0; gi < sizeof(guesses) / sizeof(guesses[0]); gi++) {
+                    char line[512];
+                    snprintf(line, sizeof(line),
+                             "{\"app\":\"files\",\"type\":\"file_created\",\"user\":\"alice\","
+                             "\"timestamp\":1700000100,\"object_type\":\"files\","
+                             "\"object_id\":\"991100\",\"object_name\":\"%s\","
+                             "\"subject\":\"x\",\"message\":\"\",\"verb\":\"created\"}\n",
+                             guesses[gi].path);
+                    fputs(line, af);
+                }
+                CHECK(fclose(af) == 0);
+                dav_request_init(&q);
+                q.method = "GET";
+                q.path = strdup("/ocs/v2.php/apps/activity/api/v2/activity/all");
+                CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+                CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+                CHECK(dav_request_set_header(&q, "X-Alldav-Query",
+                                             "search=gone&previews=true&limit=200") == 0);
+                dav_response_init(&resp);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &g_nc, &resp) == DAV_OK);
+                CHECK(resp.status == 200);
+                for (size_t gi = 0; gi < sizeof(guesses) / sizeof(guesses[0]); gi++) {
+                    char needle[128];
+                    /* the element carries the guessed mime and
+                     * the icon form with an empty source */
+                    snprintf(needle, sizeof(needle), "\"mimeType\":\"%s\"", guesses[gi].mime);
+                    CHECK(contains(&resp, needle));
+                }
+                CHECK(contains(&resp, "\"isMimeTypeIcon\":true"));
+                CHECK(contains(&resp, "\"source\":\"\""));
+                dav_response_free(&resp);
+                dav_request_free(&q);
+            }
+            /* Link carry-over: the object pair, the previews
+             * flag, and percent-escaped criteria values ride the
+             * next-page link; padded criteria trim before use */
+            {
+                dav_request_init(&q);
+                q.method = "GET";
+                q.path = strdup("/ocs/v2.php/apps/activity/api/v2/activity/filter");
+                CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+                CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+                {
+                    char oq2[256];
+                    snprintf(oq2, sizeof(oq2),
+                             "object_type=files&object_id=%s&previews=true&limit=1", fid_buf);
+                    CHECK(dav_request_set_header(&q, "X-Alldav-Query", oq2) == 0);
+                }
+                dav_response_init(&resp);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &g_nc, &resp) == DAV_OK);
+                CHECK(resp.status == 200);
+                {
+                    const char *lnk = hdr(&resp, "Link");
+                    CHECK(lnk != NULL);
+                    CHECK(strstr(lnk, "object_type=files") != NULL);
+                    CHECK(strstr(lnk, "previews=true") != NULL);
+                }
+                dav_response_free(&resp);
+                dav_request_free(&q);
+                /* a term needing percent escapes in the Link
+                 * (the leading slash of every path), with padded
+                 * criteria trimming first; limit=1 forces a next
+                 * page so the Link is built */
+                dav_request_init(&q);
+                q.method = "GET";
+                q.path = strdup("/ocs/v2.php/apps/activity/api/v2/activity/all");
+                CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+                CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+                CHECK(dav_request_set_header(&q, "X-Alldav-Query",
+                                             "search=+%2Factivity+&actor=+alice+&limit=1") == 0);
+                dav_response_init(&resp);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &g_nc, &resp) == DAV_OK);
+                CHECK(resp.status == 200);
+                {
+                    const char *lnk = hdr(&resp, "Link");
+                    CHECK(lnk != NULL);
+                    CHECK(strstr(lnk, "search=%2Factivity") != NULL);
+                    CHECK(strstr(lnk, "actor=alice") != NULL);
+                }
+                dav_response_free(&resp);
+                dav_request_free(&q);
+                /* limit above the cap clamps to 200 */
+                dav_request_init(&q);
+                q.method = "GET";
+                q.path = strdup("/ocs/v2.php/apps/activity/api/v2/activity/all");
+                CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+                CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+                CHECK(dav_request_set_header(&q, "X-Alldav-Query", "limit=9999") == 0);
+                dav_response_init(&resp);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &g_nc, &resp) == DAV_OK);
+                CHECK(resp.status == 200);
+                dav_response_free(&resp);
+                dav_request_free(&q);
+            }
+            /* files filter narrows to files-app change types;
+             * files_favorites with no favorites set adds no
+             * narrowing beyond the type set (stock parity) */
+            {
+                dav_request_init(&q);
+                q.method = "GET";
+                q.path = strdup("/ocs/v2.php/apps/activity/api/v2/activity/files");
+                CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+                CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+                dav_response_init(&resp);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &g_nc, &resp) == DAV_OK);
+                CHECK(resp.status == 200);
+                /* stock's files filter keeps the change type
+                 * set (created/changed/deleted/restored): the
+                 * created+changed rows for the seed path survive,
+                 * the file_moved row does not */
+                CHECK(contains(&resp, "\"type\":\"file_created\""));
+                CHECK(contains(&resp, "\"type\":\"file_changed\""));
+                CHECK(!contains(&resp, "\"type\":\"file_moved\""));
+                CHECK(!contains(&resp, "\"app\":\"comments\""));
+                dav_response_free(&resp);
+                dav_request_free(&q);
+                dav_request_init(&q);
+                q.method = "GET";
+                q.path = strdup("/ocs/v2.php/apps/activity/api/v2/activity/files_favorites");
+                CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+                CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+                dav_response_init(&resp);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &g_nc, &resp) == DAV_OK);
+                CHECK(resp.status == 200);
+                CHECK(contains(&resp, "\"type\":\"file_created\""));
                 dav_response_free(&resp);
                 dav_request_free(&q);
             }
@@ -10893,6 +11398,43 @@ int main(void) {
             CHECK(pr.status == 200);
             dav_response_free(&pr);
             dav_request_free(&q);
+            /* share lifecycle rows land in the owner's activity
+             * stream (app files_sharing, type shared) and the
+             * files_sharing filter selects them */
+            {
+                dav_request_init(&q);
+                q.method = "GET";
+                q.path = strdup("/ocs/v2.php/apps/activity/api/v2/activity/all");
+                CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+                CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+                CHECK(dav_request_set_header(&q, "X-Alldav-Query", "limit=200") == 0);
+                dav_response_init(&pr);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
+                CHECK(pr.status == 200);
+                CHECK(contains(&pr, "\"app\":\"files_sharing\""));
+                CHECK(contains(&pr, "\"type\":\"shared\""));
+                /* the OCS-created folder link (/pubdir) is "shared";
+                 * the store-API link (/pubfile.txt) removed over
+                 * OCS above is "unshared" */
+                CHECK(contains(&pr, "You shared /pubdir as public link"));
+                CHECK(contains(&pr, "\"subject_rich\":[\"You shared {file1} as public link\""));
+                CHECK(contains(&pr, "You removed public link for /pubfile.txt"));
+                CHECK(contains(&pr, "\"subject_rich\":[\"You removed public link for {file1}\""));
+                dav_response_free(&pr);
+                dav_request_free(&q);
+                dav_request_init(&q);
+                q.method = "GET";
+                q.path = strdup("/ocs/v2.php/apps/activity/api/v2/activity/files_sharing");
+                CHECK(dav_request_set_header(&q, "OCS-APIRequest", "true") == 0);
+                CHECK(dav_request_set_header(&q, "Accept", "application/json") == 0);
+                dav_response_init(&pr);
+                CHECK(dav_nextcloud_dispatch(g_store, &q, &popt, &pr) == DAV_OK);
+                CHECK(pr.status == 200);
+                CHECK(contains(&pr, "\"type\":\"shared\""));
+                CHECK(!contains(&pr, "\"type\":\"file_created\""));
+                dav_response_free(&pr);
+                dav_request_free(&q);
+            }
             dav_request_init(&q);
             q.method = M;
             q.path = strdup(u);

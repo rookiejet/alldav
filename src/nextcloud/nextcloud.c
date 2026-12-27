@@ -1882,11 +1882,24 @@ static nc_route_t nc_discovery_match(const char *root, const char *path, nc_rout
  * write paths call it unconditionally and it no-ops on stores
  * without a filesystem root. */
 static int nc_version_snapshot(dav_store_t *store, const char *store_path);
-/* Activity recorder (defined with the activity handler below);
- * the comment dispatcher records through it too. */
+/* Activity recorders (defined with the activity handler below);
+ * the comment and share dispatchers record through them too. */
 static void nc_activity_note(dav_store_t *store, const dav_nextcloud_options_t *options,
                              const dav_request_t *req, const char *type, const char *store_path,
                              bool changed);
+static void nc_activity_note_comment(dav_store_t *store, const dav_nextcloud_options_t *options,
+                                     const dav_request_t *req, const char *object_id);
+static void nc_activity_note_share(dav_store_t *store, const dav_nextcloud_options_t *options,
+                                   const dav_request_t *req, const char *verb,
+                                   const char *store_path);
+/* The preview id finder is defined with the preview engine
+ * below; the comment activity recorder resolves through it. */
+typedef struct {
+    dav_store_t *store;
+    const char *want_id;
+    char *found; /* malloc'd store path or NULL */
+} nc_preview_find_t;
+static void nc_preview_find_walk(nc_preview_find_t *f, const char *dir, bool at_root);
 static dav_err_t nc_handle_pub_uploads(dav_store_t *store, const dav_nextcloud_options_t *options,
                                        const dav_request_t *req, nc_route_info_t *ri,
                                        dav_response_t *resp);
@@ -5064,10 +5077,10 @@ static dav_err_t nc_handle_comments(dav_store_t *store, const dav_nextcloud_opti
     }
     if (have_id) {
         if (strcmp(method, "DELETE") == 0) {
-            dav_err_t rc = nc_comment_handle_delete(store, ri, resp, user, cid);
-            if (resp->status == 204)
-                nc_activity_note(store, options, req, "file_deleted", ri->comment_object, false);
-            return rc;
+            /* Stock records no activity for comment deletion
+             * (the comments activity listener answers adds
+             * only), so a delete stays silent here. */
+            return nc_comment_handle_delete(store, ri, resp, user, cid);
         }
         if (strcmp(method, "PROPFIND") == 0)
             return nc_comment_handle_propfind_comment(store, req, ri, resp, user, cid);
@@ -5079,8 +5092,8 @@ static dav_err_t nc_handle_comments(dav_store_t *store, const dav_nextcloud_opti
     }
     if (strcmp(method, "POST") == 0) {
         dav_err_t rc = nc_comment_handle_post(store, req, ri, resp, user);
-        if (resp->status == 201)
-            nc_activity_note(store, options, req, "file_changed", ri->comment_object, true);
+        if (resp->status == 201 && strcmp(ri->comment_type, "files") == 0)
+            nc_activity_note_comment(store, options, req, ri->comment_object);
         return rc;
     }
     if (strcmp(method, "REPORT") == 0)
@@ -9159,6 +9172,19 @@ static void nc_share_xml(ad_buf_t *b, const dav_nc_public_link_t *l) {
     (void)ad_buf_append_str(b, "</element>");
 }
 
+/* The affected user for a recorded event: the request principal
+ * in per-user mode, the pinned user on a shared store. The actor
+ * is the same id (alldav records owner-visible writes only). */
+static const char *nc_activity_affected(const dav_nextcloud_options_t *options,
+                                        const dav_request_t *req) {
+    const char *principal = req && req->principal ? req->principal : NULL;
+    const char *pin = options && options->user ? options->user : NULL;
+    const char *affected = principal;
+    if (!(options && options->per_user_files) && pin)
+        affected = pin;
+    return affected && affected[0] ? affected : NULL;
+}
+
 /* Record one files-area write in the owner's activity stream.
  * Best-effort: a store without a filesystem root records nothing.
  * The subject is pre-rendered in the stock shape ("You created
@@ -9169,14 +9195,9 @@ static void nc_activity_note(dav_store_t *store, const dav_nextcloud_options_t *
                              bool changed) {
     if (!store || !store_path || !type)
         return;
-    const char *principal = req && req->principal ? req->principal : NULL;
-    const char *pin = options && options->user ? options->user : NULL;
-    const char *affected = principal;
-    if (!(options && options->per_user_files) && pin)
-        affected = pin;
-    if (!affected || !affected[0])
+    const char *actor = nc_activity_affected(options, req);
+    if (!actor)
         return;
-    const char *actor = affected;
     nc_activity_t ev;
     memset(&ev, 0, sizeof(ev));
     ev.app = "files";
@@ -9184,7 +9205,10 @@ static void nc_activity_note(dav_store_t *store, const dav_nextcloud_options_t *
     ev.user = (char *)actor;
     ev.timestamp = (int64_t)time(NULL);
     ev.object_type = "files";
-    char *id = nc_get_id(store, store_path);
+    /* ensure (mint + persist) rather than look up: on a create
+     * the id sidecar does not exist yet at record time, and
+     * stock rows always carry the file id */
+    char *id = nc_ensure_id(store, store_path);
     ev.object_id = id ? id : "";
     ev.object_name = (char *)store_path;
     const char *verb = changed ? "changed" : "created";
@@ -9199,7 +9223,85 @@ static void nc_activity_note(dav_store_t *store, const dav_nextcloud_options_t *
     ev.subject = subj;
     ev.message = "";
     ev.verb = (char *)verb;
-    (void)nc_activity_record(store, affected, &ev);
+    (void)nc_activity_record(store, actor, &ev);
+    free(id);
+}
+
+/* Record one comment add on a file in the actor's stream (stock
+ * app "comments", type "comments", subject "You commented on
+ * {file}" rendered here as the pre-rendered plain subject; the
+ * stored verb drives the rich form). object_id is the commented
+ * file's oc:id, resolved by a bounded tree walk: the comments
+ * route carries the file id, not a path, and the walk mirrors
+ * the preview route's id lookup. A comment on a file this store
+ * cannot resolve still records, with the unresolved id kept as
+ * the object id and no path. */
+static void nc_activity_note_comment(dav_store_t *store, const dav_nextcloud_options_t *options,
+                                     const dav_request_t *req, const char *object_id) {
+    if (!store || !object_id || !object_id[0])
+        return;
+    const char *actor = nc_activity_affected(options, req);
+    if (!actor)
+        return;
+    nc_preview_find_t f;
+    memset(&f, 0, sizeof(f));
+    f.store = store;
+    f.want_id = object_id;
+    nc_preview_find_walk(&f, "/", true);
+    const char *path = f.found ? f.found : "";
+    nc_activity_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.app = "comments";
+    ev.type = "comments";
+    ev.user = (char *)actor;
+    ev.timestamp = (int64_t)time(NULL);
+    ev.object_type = "files";
+    ev.object_id = (char *)object_id;
+    ev.object_name = (char *)path;
+    char subj[DAV_MAX_PATH + 32];
+    snprintf(subj, sizeof(subj), "You commented on %s", path);
+    ev.subject = subj;
+    ev.message = "";
+    ev.verb = "commented";
+    (void)nc_activity_record(store, actor, &ev);
+    free(f.found);
+}
+
+/* Record one public-link share/unshare in the owner's stream
+ * (stock app "files_sharing", type "shared", subjects "You
+ * shared {file} as public link" / "You removed public link for
+ * {file}"). verb selects the outcome: "shared" creates the
+ * event, "unshared" removes it; anything else records nothing. */
+static void nc_activity_note_share(dav_store_t *store, const dav_nextcloud_options_t *options,
+                                   const dav_request_t *req, const char *verb,
+                                   const char *store_path) {
+    if (!store || !store_path || !verb)
+        return;
+    bool shared = strcmp(verb, "shared") == 0;
+    if (!shared && strcmp(verb, "unshared") != 0)
+        return;
+    const char *actor = nc_activity_affected(options, req);
+    if (!actor)
+        return;
+    nc_activity_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.app = "files_sharing";
+    ev.type = "shared";
+    ev.user = (char *)actor;
+    ev.timestamp = (int64_t)time(NULL);
+    ev.object_type = "files";
+    char *id = nc_ensure_id(store, store_path);
+    ev.object_id = id ? id : "";
+    ev.object_name = (char *)store_path;
+    char subj[DAV_MAX_PATH + 48];
+    if (shared)
+        snprintf(subj, sizeof(subj), "You shared %s as public link", store_path);
+    else
+        snprintf(subj, sizeof(subj), "You removed public link for %s", store_path);
+    ev.subject = subj;
+    ev.message = "";
+    ev.verb = (char *)verb;
+    (void)nc_activity_record(store, actor, &ev);
     free(id);
 }
 
@@ -9243,6 +9345,301 @@ static bool nc_activity_filter_valid(const char *f) {
     return false;
 }
 
+/* Case-insensitive substring test for the search criterion
+ * (ASCII folding; file paths are UTF-8 and the fold only needs
+ * to agree with the stored path bytes for ASCII terms, which is
+ * what clients send). */
+static bool nc_activity_contains_ci(const char *haystack, const char *needle) {
+    size_t nl = strlen(needle);
+    if (nl == 0)
+        return true;
+    for (const char *p = haystack; *p; p++) {
+        size_t i = 0;
+        while (i < nl && p[i] && tolower((unsigned char)p[i]) == tolower((unsigned char)needle[i]))
+            i++;
+        if (i == nl)
+            return true;
+    }
+    return false;
+}
+
+/* Trim ASCII whitespace in place; returns the trimmed start. */
+static char *nc_activity_trim(char *s) {
+    while (*s == ' ' || *s == '\t' || *s == '\r' || *s == '\n')
+        s++;
+    size_t n = strlen(s);
+    while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t' || s[n - 1] == '\r' || s[n - 1] == '\n'))
+        s[--n] = '\0';
+    return s;
+}
+
+/* Character (code point) count of a UTF-8 string for the
+ * criteria length checks; invalid bytes count one per byte so a
+ * malformed term still gets a deterministic length. */
+static size_t nc_activity_cp_len(const char *s) {
+    size_t n = 0;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++)
+        if ((*p & 0xC0) != 0x80)
+            n++;
+    return n;
+}
+
+/* Parse one integer query field. Absent or unparseable reads as
+ * the API default 0 (stock's typed controller parameter does
+ * the same for a non-numeric value). */
+static long nc_activity_long_param(const char *s) {
+    if (!s || !s[0])
+        return 0;
+    char *e = NULL;
+    long v = strtol(s, &e, 10);
+    return e != s ? v : 0;
+}
+
+/* The validated search criteria (search/from/to/actor), mirroring
+ * the stock SearchCriteria rules: trim, empty means unset,
+ * 2..255 characters for the term, timestamps clamp to the
+ * signed 32-bit column range, actor at most 64 characters, and
+ * an inverted date range is a 400. On failure *err carries the
+ * stock message. */
+typedef struct {
+    char *term;   /* malloc'd, NULL when unset */
+    int64_t from; /* 0 = unbounded */
+    int64_t to;   /* 0 = unbounded */
+    char *actor;  /* malloc'd, NULL when unset */
+} nc_activity_criteria_t;
+
+static void nc_activity_criteria_free(nc_activity_criteria_t *c) {
+    free(c->term);
+    free(c->actor);
+    c->term = NULL;
+    c->actor = NULL;
+}
+
+static int nc_activity_criteria_parse(const char *search, long from_v, long to_v, const char *actor,
+                                      nc_activity_criteria_t *out, const char **err) {
+    memset(out, 0, sizeof(*out));
+    *err = NULL;
+    if (search) {
+        char *copy = xstrdup(search);
+        if (!copy)
+            return -1;
+        char *t = nc_activity_trim(copy);
+        if (t[0]) {
+            size_t cl = nc_activity_cp_len(t);
+            if (cl < 2) {
+                free(copy);
+                *err = "Search term must be at least 2 characters long";
+                return 1;
+            }
+            if (cl > 255) {
+                free(copy);
+                *err = "Search term must be at most 255 characters long";
+                return 1;
+            }
+            out->term = xstrdup(t);
+            free(copy);
+            if (!out->term)
+                return -1;
+        } else {
+            free(copy);
+        }
+    }
+    int64_t from = from_v > 0 ? (from_v > 2147483647L ? 2147483647 : from_v) : 0;
+    int64_t to = to_v > 0 ? (to_v > 2147483647L ? 2147483647 : to_v) : 0;
+    if (from > 0 && to > 0 && from > to) {
+        nc_activity_criteria_free(out);
+        *err = "Start of the date range must not be after its end";
+        return 1;
+    }
+    out->from = from;
+    out->to = to;
+    if (actor) {
+        char *copy = xstrdup(actor);
+        if (!copy) {
+            nc_activity_criteria_free(out);
+            return -1;
+        }
+        char *t = nc_activity_trim(copy);
+        if (t[0]) {
+            if (nc_activity_cp_len(t) > 64) {
+                free(copy);
+                nc_activity_criteria_free(out);
+                *err = "Account name must be at most 64 characters long";
+                return 1;
+            }
+            out->actor = xstrdup(t);
+            free(copy);
+            if (!out->actor) {
+                nc_activity_criteria_free(out);
+                return -1;
+            }
+        } else {
+            free(copy);
+        }
+    }
+    return 0;
+}
+
+/* Percent-encode one query value for the Link header (the RFC
+ * 3986 unreserved set passes through; everything else %XX). */
+static void nc_activity_query_escape(ad_buf_t *b, const char *s) {
+    static const char hexd[] = "0123456789ABCDEF";
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++) {
+        unsigned char c = *p;
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '_' || c == '.' || c == '~') {
+            (void)ad_buf_append(b, (const char *)p, 1);
+        } else {
+            char esc[3];
+            esc[0] = '%';
+            esc[1] = hexd[c >> 4];
+            esc[2] = hexd[c & 0xF];
+            (void)ad_buf_append(b, esc, 3);
+        }
+    }
+}
+
+/* Escape a bounded span with the string escaper (for the
+ * unquoted ETag value, whose span may end mid-string). */
+static void nc_activity_json_escape_n(ad_buf_t *b, const char *s, size_t n) {
+    char *tmp = ad_xstrndup(s, n);
+    if (tmp) {
+        (void)nc_json_escape(b, tmp);
+        free(tmp);
+    }
+}
+
+/* One preview element (JSON). Mirrors the stock getPreview
+ * shape on the data this store can answer: an existing regular
+ * node with a previewable content type (image/video/audio,
+ * the nc:has-preview rule) gets the real preview route with
+ * the stock 250x250 parameters and the node's ETag as the
+ * cache key; a collection gets the dir icon placeholder; any
+ * other existing node gets its real mime type with an empty
+ * source; a missing node gets the mime type guessed from the
+ * path extension (the stock path fallback). The link is the
+ * files view route stock builds (/index.php/f/{id}). */
+static void nc_activity_preview_mime_guess(const char *path, char *out, size_t outcap) {
+    const char *dot = strrchr(path, '.');
+    const char *slash = strrchr(path, '/');
+    const char *ct = "application/octet-stream";
+    if (dot && (!slash || dot > slash)) {
+        const char *ext = dot + 1;
+        if (!strcasecmp(ext, "txt"))
+            ct = "text/plain";
+        else if (!strcasecmp(ext, "html") || !strcasecmp(ext, "htm"))
+            ct = "text/html";
+        else if (!strcasecmp(ext, "xml"))
+            ct = "application/xml";
+        else if (!strcasecmp(ext, "json"))
+            ct = "application/json";
+        else if (!strcasecmp(ext, "ics"))
+            ct = "text/calendar";
+        else if (!strcasecmp(ext, "vcf"))
+            ct = "text/vcard";
+        else if (!strcasecmp(ext, "png"))
+            ct = "image/png";
+        else if (!strcasecmp(ext, "jpg") || !strcasecmp(ext, "jpeg"))
+            ct = "image/jpeg";
+        else if (!strcasecmp(ext, "gif"))
+            ct = "image/gif";
+        else if (!strcasecmp(ext, "pdf"))
+            ct = "application/pdf";
+        else if (!strcasecmp(ext, "zip"))
+            ct = "application/zip";
+        else if (!strcasecmp(ext, "md"))
+            ct = "text/markdown";
+        else if (!strcasecmp(ext, "css"))
+            ct = "text/css";
+        else if (!strcasecmp(ext, "js"))
+            ct = "application/javascript";
+        else if (!strcasecmp(ext, "webp"))
+            ct = "image/webp";
+        else if (!strcasecmp(ext, "bmp"))
+            ct = "image/bmp";
+        else if (!strcasecmp(ext, "tif") || !strcasecmp(ext, "tiff"))
+            ct = "image/tiff";
+        else if (!strcasecmp(ext, "heic"))
+            ct = "image/heic";
+        else if (!strcasecmp(ext, "heif"))
+            ct = "image/heif";
+        else if (!strcasecmp(ext, "svg"))
+            ct = "image/svg+xml";
+        else if (!strcasecmp(ext, "mp4") || !strcasecmp(ext, "m4v"))
+            ct = "video/mp4";
+        else if (!strcasecmp(ext, "mov"))
+            ct = "video/quicktime";
+        else if (!strcasecmp(ext, "webm"))
+            ct = "video/webm";
+        else if (!strcasecmp(ext, "mkv"))
+            ct = "video/x-matroska";
+        else if (!strcasecmp(ext, "mp3"))
+            ct = "audio/mpeg";
+        else if (!strcasecmp(ext, "wav"))
+            ct = "audio/x-wav";
+        else if (!strcasecmp(ext, "ogg"))
+            ct = "audio/ogg";
+    }
+    snprintf(out, outcap, "%s", ct);
+}
+
+static void nc_activity_preview_json(ad_buf_t *b, const char *base, dav_store_t *store,
+                                     const nc_activity_t *a) {
+    const char *path = a->object_name ? a->object_name : "";
+    const char *slash = strrchr(path, '/');
+    const char *name = slash ? slash + 1 : path;
+    const char *id = a->object_id && a->object_id[0] ? a->object_id : "0";
+    dav_meta_t meta;
+    dav_meta_init(&meta);
+    bool have_meta = path[0] && store->ops->stat(store, path, &meta) == DAV_OK;
+    char guessed[64];
+    const char *ct = "application/octet-stream";
+    if (have_meta && meta.content_type && meta.content_type[0]) {
+        ct = meta.content_type;
+    } else if (!have_meta) {
+        nc_activity_preview_mime_guess(path, guessed, sizeof(guessed));
+        ct = guessed;
+    }
+    bool is_dir = have_meta && meta.kind == DAV_RES_COLLECTION;
+    bool previewable = have_meta && meta.kind == DAV_RES_FILE &&
+                       (strncmp(ct, "image/", 6) == 0 || strncmp(ct, "video/", 6) == 0 ||
+                        strncmp(ct, "audio/", 6) == 0);
+    (void)ad_buf_append_str(b, "{\"link\":\"");
+    (void)nc_json_escape(b, base);
+    (void)ad_buf_append_str(b, "/index.php/f/");
+    (void)nc_json_escape(b, id);
+    (void)ad_buf_append_str(b, "\",\"source\":\"");
+    if (previewable) {
+        const char *etag = meta.etag ? meta.etag : "";
+        size_t el = strlen(etag);
+        const char *es = etag;
+        size_t en = el;
+        if (el >= 2 && etag[0] == '"' && etag[el - 1] == '"') {
+            es = etag + 1;
+            en = el - 2;
+        }
+        (void)nc_json_escape(b, base);
+        (void)ad_buf_append_str(b, "/index.php/core/preview?forceIcon=0&a=0&x=250&y=250&fileId=");
+        (void)nc_json_escape(b, id);
+        (void)ad_buf_append_str(b, "&c=");
+        nc_activity_json_escape_n(b, es, en);
+        (void)ad_buf_append_str(b, "&mimeFallback=1");
+    }
+    (void)ad_buf_append_str(b, "\",\"mimeType\":\"");
+    if (is_dir)
+        (void)ad_buf_append_str(b, "dir");
+    else
+        (void)nc_json_escape(b, ct);
+    (void)ad_buf_append_str(b, "\",\"isMimeTypeIcon\":");
+    (void)ad_buf_append_str(b, previewable ? "false" : "true");
+    (void)ad_buf_append_str(b, ",\"fileId\":");
+    (void)nc_json_escape(b, id);
+    (void)ad_buf_append_str(b, ",\"view\":\"files\",\"filename\":\"");
+    (void)nc_json_escape(b, name);
+    (void)ad_buf_append_str(b, "\"}");
+    dav_meta_free(&meta);
+}
+
 static dav_err_t nc_handle_activity(dav_store_t *store, const dav_nextcloud_options_t *options,
                                     const dav_request_t *req, nc_route_info_t *ri,
                                     dav_response_t *resp) {
@@ -9284,13 +9681,10 @@ static dav_err_t nc_handle_activity(dav_store_t *store, const dav_nextcloud_opti
         static const struct {
             const char *id;
             const char *name;
-        } flt[] = {{"all", "All activities"},
-                   {"by", "By others"},
-                   {"self", "Your activities"},
-                   {"filter", "Filtered activities"},
-                   {"files", "Files"},
-                   {"files_favorites", "Favorites"},
-                   {NULL, NULL}};
+        } flt[] = {{"all", "All activities"},        {"by", "By others"},
+                   {"self", "Your activities"},      {"filter", "Filtered activities"},
+                   {"files", "File changes"},        {"files_favorites", "Favorites"},
+                   {"files_sharing", "File shares"}, {NULL, NULL}};
         resp->status = 200;
         dav_response_set_header(resp, "Content-Type",
                                 wants_json ? "application/json; charset=utf-8"
@@ -9330,10 +9724,17 @@ static dav_err_t nc_handle_activity(dav_store_t *store, const dav_nextcloud_opti
     long limit = 50;
     bool asc = false;
     bool want_previews = false;
+    char format_param[64];
+    format_param[0] = '\0';
     char obj_type[64];
     obj_type[0] = '\0';
     char obj_id_s[64];
     obj_id_s[0] = '\0';
+    nc_activity_criteria_t criteria;
+    memset(&criteria, 0, sizeof(criteria));
+    int crit_rc = 0;
+    const char *crit_err = NULL;
+    bool obj_filter_active = false;
     {
         nc_form_field_t *fields = NULL;
         size_t nfields = 0;
@@ -9367,12 +9768,46 @@ static dav_err_t nc_handle_activity(dav_store_t *store, const dav_nextcloud_opti
             s = nc_form_get(fields, nfields, "object_id");
             if (s)
                 snprintf(obj_id_s, sizeof(obj_id_s), "%s", s);
+            /* the pair rule is numeric: object_id=0 (or a
+             * non-numeric value, which the typed parameter reads
+             * as 0) leaves the object restriction unset */
+            obj_filter_active =
+                obj_type[0] != '\0' && nc_activity_long_param(obj_id_s[0] ? obj_id_s : NULL) != 0;
+            /* copy out: the field list is freed below, while the
+             * Link build reads this later */
+            {
+                const char *fp = nc_form_get(fields, nfields, "format");
+                if (fp)
+                    snprintf(format_param, sizeof(format_param), "%s", fp);
+            }
+            crit_rc = nc_activity_criteria_parse(
+                nc_form_get(fields, nfields, "search"),
+                nc_activity_long_param(nc_form_get(fields, nfields, "from")),
+                nc_activity_long_param(nc_form_get(fields, nfields, "to")),
+                nc_form_get(fields, nfields, "actor"), &criteria, &crit_err);
         }
         nc_form_free(fields, nfields);
+    }
+    if (crit_rc == 1) {
+        nc_activity_criteria_free(&criteria);
+        nc_ocs_error(resp, wants_json, 400, crit_err ? crit_err : "invalid search criteria");
+        return DAV_OK;
+    }
+    if (crit_rc != 0) {
+        nc_activity_criteria_free(&criteria);
+        nc_ocs_error(resp, wants_json, 500, "internal error");
+        return DAV_OK;
+    }
+    /* stock pairs object_type/object_id: only one half present
+     * drops the object restriction entirely */
+    if (!obj_filter_active) {
+        obj_type[0] = '\0';
+        obj_id_s[0] = '\0';
     }
     nc_activity_t *list = NULL;
     size_t n = 0;
     if (nc_activity_load(store, caller, &list, &n) != 0) {
+        nc_activity_criteria_free(&criteria);
         nc_ocs_error(resp, wants_json, 500, "internal error");
         return DAV_OK;
     }
@@ -9382,17 +9817,50 @@ static dav_err_t nc_handle_activity(dav_store_t *store, const dav_nextcloud_opti
     for (size_t i = 0; i < n; i++) {
         const nc_activity_t *a = &list[i];
         long id = (long)i + 1;
-        if (strcmp(filter, "self") == 0 && strcmp(a->user ? a->user : "", caller) != 0)
+        const char *ausr = a->user ? a->user : "";
+        const char *aapp = a->app ? a->app : "";
+        const char *atype = a->type ? a->type : "";
+        if (strcmp(filter, "self") == 0 && strcmp(ausr, caller) != 0)
             continue;
-        if (strcmp(filter, "by") == 0 && strcmp(a->user ? a->user : "", caller) == 0)
+        if (strcmp(filter, "by") == 0 && strcmp(ausr, caller) == 0)
             continue;
-        if (strcmp(filter, "filter") == 0) {
-            if (obj_type[0] && strcmp(a->object_type ? a->object_type : "", obj_type) != 0)
+        if (obj_filter_active && strcmp(filter, "filter") == 0) {
+            if (strcmp(a->object_type ? a->object_type : "", obj_type) != 0)
                 continue;
-            if (obj_id_s[0] && strcmp(a->object_id ? a->object_id : "", obj_id_s) != 0)
+            if (strcmp(a->object_id ? a->object_id : "", obj_id_s) != 0)
                 continue;
         }
-        if (strcmp(filter, "files") == 0 && strcmp(a->app ? a->app : "", "files") != 0)
+        if (strcmp(filter, "files") == 0) {
+            if (strcmp(aapp, "files") != 0)
+                continue;
+            /* stock FileChanges keeps created/changed/deleted/
+             * restored only (moves surface under "all") */
+            if (strcmp(atype, "file_created") != 0 && strcmp(atype, "file_changed") != 0 &&
+                strcmp(atype, "file_deleted") != 0 && strcmp(atype, "file_restored") != 0)
+                continue;
+        }
+        if (strcmp(filter, "files_sharing") == 0) {
+            if (strcmp(aapp, "files_sharing") != 0 && strcmp(aapp, "files_downloadactivity") != 0)
+                continue;
+            if (strcmp(atype, "shared") != 0 && strcmp(atype, "remote_share") != 0 &&
+                strcmp(atype, "file_downloaded") != 0)
+                continue;
+        }
+        if (strcmp(filter, "files_favorites") == 0) {
+            if (strcmp(aapp, "files") != 0)
+                continue;
+            if (strcmp(atype, "file_created") != 0 && strcmp(atype, "file_changed") != 0 &&
+                strcmp(atype, "file_deleted") != 0 && strcmp(atype, "file_restored") != 0)
+                continue;
+        }
+        if (criteria.actor && strcmp(ausr, criteria.actor) != 0)
+            continue;
+        if (criteria.from > 0 && a->timestamp < criteria.from)
+            continue;
+        if (criteria.to > 0 && a->timestamp > criteria.to)
+            continue;
+        if (criteria.term &&
+            !nc_activity_contains_ci(a->object_name ? a->object_name : "", criteria.term))
             continue;
         if (nidx == capidx) {
             size_t nc2 = capidx ? capidx * 2 : 32;
@@ -9441,6 +9909,7 @@ static dav_err_t nc_handle_activity(dav_store_t *store, const dav_nextcloud_opti
         if (!page) {
             free(idxs);
             nc_activity_list_free(list, n);
+            nc_activity_criteria_free(&criteria);
             nc_ocs_error(resp, wants_json, 500, "internal error");
             return DAV_OK;
         }
@@ -9484,6 +9953,7 @@ static dav_err_t nc_handle_activity(dav_store_t *store, const dav_nextcloud_opti
         free(page);
         free(idxs);
         nc_activity_list_free(list, n);
+        nc_activity_criteria_free(&criteria);
         return DAV_OK;
     }
     resp->status = 200;
@@ -9503,7 +9973,9 @@ static dav_err_t nc_handle_activity(dav_store_t *store, const dav_nextcloud_opti
     if (has_more) {
         /* the Link target is built segment by segment so no single
          * format call can truncate silently: basebuf is DAV_MAX_PATH
-         * bounded and the remaining segments are short */
+         * bounded and the remaining segments are short. The active
+         * criteria ride along so the next page stays narrowed
+         * (stock carries them into the Link parameters). */
         ad_buf_t linkb;
         ad_buf_init(&linkb);
         char num[48];
@@ -9515,14 +9987,34 @@ static dav_err_t nc_handle_activity(dav_store_t *store, const dav_nextcloud_opti
         snprintf(num, sizeof(num), "?since=%ld&limit=%ld&sort=%s", last_given, limit,
                  asc ? "asc" : "desc");
         (void)ad_buf_append_str(&linkb, num);
-        if (obj_type[0]) {
+        if (obj_filter_active) {
             (void)ad_buf_append_str(&linkb, "&object_type=");
-            (void)ad_buf_append_str(&linkb, obj_type);
-            if (obj_id_s[0]) {
-                (void)ad_buf_append_str(&linkb, "&object_id=");
-                (void)ad_buf_append_str(&linkb, obj_id_s);
-            }
+            nc_activity_query_escape(&linkb, obj_type);
+            (void)ad_buf_append_str(&linkb, "&object_id=");
+            nc_activity_query_escape(&linkb, obj_id_s);
         }
+        if (criteria.term) {
+            (void)ad_buf_append_str(&linkb, "&search=");
+            nc_activity_query_escape(&linkb, criteria.term);
+        }
+        if (criteria.from > 0) {
+            snprintf(num, sizeof(num), "&from=%lld", (long long)criteria.from);
+            (void)ad_buf_append_str(&linkb, num);
+        }
+        if (criteria.to > 0) {
+            snprintf(num, sizeof(num), "&to=%lld", (long long)criteria.to);
+            (void)ad_buf_append_str(&linkb, num);
+        }
+        if (criteria.actor) {
+            (void)ad_buf_append_str(&linkb, "&actor=");
+            nc_activity_query_escape(&linkb, criteria.actor);
+        }
+        if (format_param[0]) {
+            (void)ad_buf_append_str(&linkb, "&format=");
+            nc_activity_query_escape(&linkb, format_param);
+        }
+        if (want_previews)
+            (void)ad_buf_append_str(&linkb, "&previews=true");
         (void)ad_buf_append_str(&linkb, ">; rel=\"next\"");
         dav_response_set_header(resp, "Link", linkb.data ? linkb.data : "");
         ad_buf_free(&linkb);
@@ -9545,23 +10037,36 @@ static dav_err_t nc_handle_activity(dav_store_t *store, const dav_nextcloud_opti
              * the rich form when present, so a bare "{file1}"
              * template (or a mismatched key) shows the literal
              * placeholder. Rows recorded before the verb field
-             * existed derive it from the type here. */
-            char rich_tmpl[DAV_MAX_PATH + 64];
+             * existed derive it from the files type here; comment
+             * and share rows carry their verb (commented, shared,
+             * unshared) and render the matching stock sentence. */
+            char rich_tmpl[DAV_MAX_PATH + 96];
             {
-                const char *v = a->verb;
-                if (!v) {
-                    if (a->type && strcmp(a->type, "file_changed") == 0)
-                        v = "changed";
-                    else if (a->type && strcmp(a->type, "file_moved") == 0)
-                        v = "moved";
-                    else if (a->type && strcmp(a->type, "file_deleted") == 0)
-                        v = "deleted";
-                    else if (a->type && strcmp(a->type, "file_restored") == 0)
-                        v = "restored";
-                    else
-                        v = "created";
+                int wn;
+                if (a->verb && strcmp(a->verb, "commented") == 0) {
+                    wn = snprintf(rich_tmpl, sizeof(rich_tmpl), "You commented on {file1}");
+                } else if (a->verb && strcmp(a->verb, "shared") == 0) {
+                    wn =
+                        snprintf(rich_tmpl, sizeof(rich_tmpl), "You shared {file1} as public link");
+                } else if (a->verb && strcmp(a->verb, "unshared") == 0) {
+                    wn = snprintf(rich_tmpl, sizeof(rich_tmpl),
+                                  "You removed public link for {file1}");
+                } else {
+                    const char *v = a->verb;
+                    if (!v) {
+                        if (a->type && strcmp(a->type, "file_changed") == 0)
+                            v = "changed";
+                        else if (a->type && strcmp(a->type, "file_moved") == 0)
+                            v = "moved";
+                        else if (a->type && strcmp(a->type, "file_deleted") == 0)
+                            v = "deleted";
+                        else if (a->type && strcmp(a->type, "file_restored") == 0)
+                            v = "restored";
+                        else
+                            v = "created";
+                    }
+                    wn = snprintf(rich_tmpl, sizeof(rich_tmpl), "You %s {file1}", v);
                 }
-                int wn = snprintf(rich_tmpl, sizeof(rich_tmpl), "You %s {file1}", v);
                 (void)wn;
             }
             if (k)
@@ -9601,16 +10106,15 @@ static dav_err_t nc_handle_activity(dav_store_t *store, const dav_nextcloud_opti
             (void)nc_json_escape(&resp->body, a->object_name ? a->object_name : "");
             (void)ad_buf_append_str(&resp->body, "\"");
             if (want_previews) {
-                (void)ad_buf_append_str(&resp->body,
-                                        ",\"previews\":[{\"link\":\"\",\"source\":\"\","
-                                        "\"mimeType\":\"application/octet-stream\","
-                                        "\"isMimeTypeIcon\":true,\"fileId\":");
-                snprintf(num, sizeof(num), "%s",
-                         a->object_id && a->object_id[0] ? a->object_id : "0");
-                (void)ad_buf_append_str(&resp->body, num);
-                (void)ad_buf_append_str(&resp->body, ",\"view\":\"files\",\"filename\":\"");
-                (void)nc_json_escape(&resp->body, base_name);
-                (void)ad_buf_append_str(&resp->body, "\"}]");
+                /* stock emits a preview element only for file
+                 * objects with a resolvable id; other rows carry
+                 * the empty list */
+                (void)ad_buf_append_str(&resp->body, ",\"previews\":[");
+                if (a->object_type && strcmp(a->object_type, "files") == 0 && a->object_id &&
+                    a->object_id[0] && a->object_name && a->object_name[0]) {
+                    nc_activity_preview_json(&resp->body, basebuf, store, a);
+                }
+                (void)ad_buf_append_str(&resp->body, "]");
             }
             (void)ad_buf_append_str(&resp->body, "}");
         }
@@ -9653,13 +10157,13 @@ static dav_err_t nc_handle_activity(dav_store_t *store, const dav_nextcloud_opti
     free(page);
     free(idxs);
     nc_activity_list_free(list, n);
+    nc_activity_criteria_free(&criteria);
     return DAV_OK;
 }
 
 static dav_err_t nc_handle_shares(dav_store_t *store, const dav_nextcloud_options_t *options,
                                   const dav_request_t *req, nc_route_info_t *ri,
                                   dav_response_t *resp) {
-    (void)store;
     const char *dir = nc_public_dir(options);
     bool wants_json = nc_request_wants_json(req);
     if (!dir) {
@@ -9815,6 +10319,7 @@ static dav_err_t nc_handle_shares(dav_store_t *store, const dav_nextcloud_option
                          "could not create share");
             return DAV_OK;
         }
+        nc_activity_note_share(store, options, req, "shared", norm);
         resp->status = 200;
         dav_response_set_header(resp, "Content-Type",
                                 wants_json ? "application/json; charset=utf-8"
@@ -9901,6 +10406,17 @@ static dav_err_t nc_handle_shares(dav_store_t *store, const dav_nextcloud_option
         return DAV_OK;
     }
     if (strcmp(method, "DELETE") == 0 && id) {
+        /* resolve the grant path first: the revoke below drops
+         * the record the activity row names */
+        char del_path[DAV_MAX_PATH];
+        del_path[0] = '\0';
+        {
+            dav_nc_public_link_t cur;
+            if (dav_nextcloud_public_resolve_id(dir, caller, id, now, &cur) == DAV_NC_PUB_OK) {
+                snprintf(del_path, sizeof(del_path), "%s", cur.path ? cur.path : "");
+                dav_nextcloud_public_link_free(&cur);
+            }
+        }
         int rc = dav_nextcloud_public_revoke(dir, caller, id);
         if (rc == DAV_NC_PUB_ERR_NOTFOUND) {
             nc_ocs_error(resp, wants_json, 404, "share not found");
@@ -9910,6 +10426,8 @@ static dav_err_t nc_handle_shares(dav_store_t *store, const dav_nextcloud_option
             nc_ocs_error(resp, wants_json, 500, "internal error");
             return DAV_OK;
         }
+        if (del_path[0])
+            nc_activity_note_share(store, options, req, "unshared", del_path);
         resp->status = 200;
         dav_response_set_header(resp, "Content-Type",
                                 wants_json ? "application/json; charset=utf-8"
@@ -10634,13 +11152,9 @@ static long nc_preview_cache_evict(const dav_nextcloud_options_t *options, const
 /* Depth-first walk resolving a persisted oc:id to a store path.
  * Compares stored ids only (never mints): a preview for a file
  * nobody has listed yet 404s until a listing mints it, which is
- * the same lifecycle as the id's first observation elsewhere. */
-typedef struct {
-    dav_store_t *store;
-    const char *want_id;
-    char *found; /* malloc'd store path or NULL */
-} nc_preview_find_t;
-
+ * the same lifecycle as the id's first observation elsewhere.
+ * (nc_preview_find_t is declared with the activity recorders
+ * near the top of the file.) */
 static void nc_preview_find_walk(nc_preview_find_t *f, const char *dir, bool at_root) {
     if (f->found)
         return;

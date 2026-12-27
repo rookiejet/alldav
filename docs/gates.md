@@ -321,6 +321,14 @@ visible in gate output, never silent):
   clamp/branch lines), within the documented replay variance
   of this library; the floor stays at its ratcheted value per
   the guard-not-chase policy below.
+  Measured 2026-12-27 after the activity-remainder tranche
+  (search/date/actor criteria, real preview elements,
+  comment/share rows, filter type gates): nextcloud 91.4%
+  (10541/11534 lines), above the 91.3% floor with the floor
+  held; the criteria validation arms, the preview mime-guess
+  table, and the older-format row derivation are driven by
+  the unit activity cases, and the remaining uncovered arms
+  are the NOMEM/NULL guards.
   Measured 2026-12-22 after per-user document roots:
   davcore-fs 89.0% (3101/3485 lines) - the floor was reset to
   the measured value on the enlarged denominator (covered

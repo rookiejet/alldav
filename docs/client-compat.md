@@ -338,13 +338,18 @@ Sec. 11a; dispositions per the definitions above):
 Supported (emitted with covered endpoint behavior):
 
 - `activity.apiv2`: `["filters", "previews", "rich-strings"]`
-  since 2026-12-26, backed by the OCS activity API v2 handler
-  over a per-user on-disk event stream (writes through the
-  files area record created/changed/moved/deleted/restored
-  events; the iOS Details sheet composes its Activity tab only
-  when this block is present). The `search`/`from`/`to`/`actor`
-  parameters stock 33+ accepts are not implemented; the
-  `files_favorites` filter answers the unfiltered stream.
+  backed by the OCS activity API v2 handler over a per-user
+  on-disk event stream (files-area writes record
+  created/changed/moved/deleted/restored events, comment adds
+  record `app=comments` rows, and public-link create/revoke
+  record `app=files_sharing` rows; the iOS Details sheet
+  composes its Activity tab only when this block is present).
+  The stock 33+ `search`/`from`/`to`/`actor` parameters carry
+  the stock validation messages and compose with every filter;
+  `previews=true` emits real preview-route elements for
+  existing previewable nodes. The `files_favorites` filter
+  narrows by type and app like stock's type gate (the
+  favorite-paths join is not implemented).
 - `files.comments`: true since 2026-12-26, backed by the Tier 2
   comments endpoints. Advertising it (with
   `files_sharing.api_enabled` below) is load-bearing beyond the
@@ -828,20 +833,49 @@ recorded the gate). `GET /ocs/v{1,2}.php/apps/activity/api/v2/`
 answers the stock contract from a per-user on-disk event
 stream (`<root>/.alldav.d/activity/<user>.ndjson`): files-area
 writes (PUT create/change, MKCOL, MOVE/COPY, DELETE including
-the trash move-in, comment post/delete) append events at the
-dispatch write hooks, and the handler
-serves filters (`all`/`self`/`by`/`filter` with
-`object_type`+`object_id`, `files`), `since` pagination in
-either sort direction, `X-Activity-Last-Given` /
-`X-Activity-First-Known` / `Link` / `ETag` headers, previews
-shaped (icon placeholders; real preview URLs ride the preview
-route once thumbnails land), and subject/subject_rich in the
-stock file shape. Empty pages answer 304, unknown filters
-404, exactly as stock. Not implemented: the `search` / `from` /
-`to` / `actor` parameters stock 33+ accepts, multi-user
-affected-user streams (single-user deployments record under
-the pin user, which is also the actor the subjects name), and
-non-files events (shares, comments-verbs beyond the generic
-changed marker). The differential oracle's `activity` EXPECTED
-entry now covers only value-level diffs; its tracked scenario
-set has no activity feed yet, so no new entry exists.
+the trash move-in) append events at the dispatch write hooks,
+and the handler serves filters (`all`/`self`/`by`/`filter`
+with `object_type`+`object_id`, `files`), `since` pagination
+in either sort direction, `X-Activity-Last-Given` /
+`X-Activity-First-Known` / `Link` / `ETag` headers,
+subject/subject_rich in the stock file shape, and preview
+elements (icon placeholders for non-previewable nodes; real
+preview-route URLs with the stock 250x250 parameters for
+existing image/video/audio nodes). Empty pages answer 304,
+unknown filters 404, exactly as stock. Not implemented: the
+favorite-paths join behind `files_favorites`,
+multi-user affected-user streams (single-user deployments
+record under the pin user, which is also the actor the
+subjects name), and non-files events beyond comment adds and
+public-link create/revoke. The differential oracle's
+`activity` EXPECTED entry now covers only value-level diffs;
+its tracked scenario set has no activity feed yet, so no new
+entry exists.
+
+Postscript 5 (2026-12-27): the remaining activity surface
+landed. The `search` / `from` / `to` / `actor` parameters
+(stock 33+) validate with the stock messages (term 2-255
+chars, actor at most 64, inverted range 400; timestamps clamp
+to the signed 32-bit column range) and compose with every
+filter, carrying into the `Link` next-page parameters;
+`object_type`/`object_id` pair only when both halves are
+present with a nonzero id, as stock requires. `previews=true`
+emits the stock `getPreview` element shape: existing
+previewable nodes resolve to the real preview route
+(`/index.php/core/preview?forceIcon=0&a=0&x=250&y=250&fileId=..&c=..&mimeFallback=1`)
+with the node's mime type and `isMimeTypeIcon=false`;
+collections answer the `dir` icon form; other existing nodes
+their real mime type with an empty source; missing objects
+the mime type guessed from the path extension. Comment adds
+record stock `app=comments` / `type=comments` rows ("You
+commented on {file}") resolved through the persisted oc:id
+walk, and comment deletes record nothing (stock publishes on
+adds only); public-link creates/revokes over the OCS Sharing
+API record `app=files_sharing` / `type=shared` rows ("You
+shared {file} as public link", "You removed public link for
+{file}"), and the `files_sharing` filter selects the
+`shared` / `remote_share` / `file_downloaded` type set over
+the sharing apps. The `files` filter applies stock's
+change-type set (created/changed/deleted/restored; moves
+surface under `all`), and `files_favorites` applies the same
+type/app gate without the favorite-paths join.
