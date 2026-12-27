@@ -349,7 +349,10 @@ Supported (emitted with covered endpoint behavior):
   `previews=true` emits real preview-route elements for
   existing previewable nodes. The `files_favorites` filter
   narrows by type and app like stock's type gate (the
-  favorite-paths join is not implemented).
+  favorite-paths join is not implemented). The whole feature
+  is gated by `[nextcloud] activity` (default yes): with it
+  off, recording stops, the routes 404, and this block is not
+  advertised.
 - `files.comments`: true since 2026-12-26, backed by the Tier 2
   comments endpoints. Advertising it (with
   `files_sharing.api_enabled` below) is load-bearing beyond the

@@ -270,6 +270,21 @@ value (it is read by every worker thread; mutating it would
 race) - raising the limit beyond the startup value therefore
 needs a restart to take full effect.
 
+## Nextcloud activity journal
+
+`[nextcloud] activity` (default `yes`) controls the per-user
+activity stream behind the OCS activity API v2: file, comment,
+and share events are journaled to
+`{store-root}/.alldav.d/activity/{user}.ndjson` (plus a
+`{user}.meta` count/bytes sidecar) and served with the stock
+filters, criteria, and preview elements. Streams are capped at
+100k rows (the writer keeps the newest half past the cap).
+Set `activity = no` to disable journaling and reads together:
+writes record nothing, the activity routes answer 404, and the
+capabilities document omits the activity block (existing stream
+files are left in place). Standalone/test adapters read
+`ALLDAV_NC_ACTIVITY=0` for the same switch.
+
 ## Full-text search index
 
 `[search]` configures the per-store SQLite FTS5 content index

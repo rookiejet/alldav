@@ -102,7 +102,8 @@ static dav_nextcloud_options_t g_nc_options = {"/remote.php/dav",
                                                0,
                                                0,
                                                NULL,
-                                               NULL};
+                                               NULL,
+                                               false};
 
 static int g_debug;
 /* Debug logging (ALLDAV_DEBUG=1): mirror of the h2o adapter's
@@ -1028,6 +1029,8 @@ int main(int argc, char **argv) {
             g_nc_options.app_password_dir = ap;
         const char *pv = getenv("ALLDAV_NC_PREVIEWS");
         g_nc_options.previews_enabled = !(pv && strcmp(pv, "0") == 0);
+        const char *act = getenv("ALLDAV_NC_ACTIVITY");
+        g_nc_options.activity_disabled = (act && strcmp(act, "0") == 0);
         const char *pvh = getenv("ALLDAV_NC_PREVIEW_HELPER");
         if (pvh && pvh[0])
             g_nc_options.preview_helper = pvh;

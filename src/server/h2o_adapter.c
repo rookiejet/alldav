@@ -63,6 +63,8 @@ int main(int argc, char **argv) {
     opts.nc_options.public_links_dir = (pl && pl[0]) ? pl : NULL;
     const char *pv = getenv("ALLDAV_NC_PREVIEWS");
     opts.nc_options.previews_enabled = !(pv && strcmp(pv, "0") == 0);
+    const char *act = getenv("ALLDAV_NC_ACTIVITY");
+    opts.nc_options.activity_disabled = (act && strcmp(act, "0") == 0);
     const char *pvh = getenv("ALLDAV_NC_PREVIEW_HELPER");
     opts.nc_options.preview_helper = (pvh && pvh[0]) ? pvh : NULL;
     const char *pvm = getenv("ALLDAV_NC_PREVIEW_FFMPEG");

@@ -148,6 +148,16 @@ typedef struct {
      * severity. */
     void (*diag)(void *ud, const char *msg);
     void *diag_ud;
+    /* Activity API v2 journaling + reads kill switch. When true,
+     * no events are recorded (files/comments/shares writes stay
+     * silent), the activity routes do not match (404), and the
+     * activity capability block is not advertised. Zero (the
+     * default, including zero-initialized and pre-existing
+     * positional initializers) means enabled: adapters set it
+     * from configuration ([nextcloud] activity key, default
+     * yes). LAST field: appending here preserves every existing
+     * positional initializer. */
+    bool activity_disabled;
 } dav_nextcloud_options_t;
 
 bool dav_nextcloud_chunk_name(const char *name, long *out);

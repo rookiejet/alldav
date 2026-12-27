@@ -116,6 +116,7 @@ typedef struct {
     const char *nextcloud_public_links_dir; /* [nextcloud] public_links_dir */
     const char *nextcloud_login_flow_dir;   /* [nextcloud] login_flow_dir */
     bool nextcloud_previews;                /* [nextcloud] previews, default yes */
+    bool nextcloud_activity;                /* [nextcloud] activity, default yes */
     const char *nextcloud_preview_helper;   /* [nextcloud] preview_helper */
     long nextcloud_preview_timeout_seconds; /* [nextcloud] preview_timeout_seconds, default 10 */
     long

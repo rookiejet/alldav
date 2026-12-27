@@ -1724,8 +1724,11 @@ static const char *nc_discovery_root(const dav_nextcloud_options_t *opt, char *b
 
 /* Match one discovery endpoint below root. On a hit, fills ri
  * (route + public mount = the matched path) and returns the route.
- * root is "" or "/prefix" with no trailing slash. */
-static nc_route_t nc_discovery_match(const char *root, const char *path, nc_route_info_t *ri) {
+ * root is "" or "/prefix" with no trailing slash. activity_ok
+ * gates the activity routes (disabled activity never matches,
+ * so the handler, filters, and query-stamping all drop out). */
+static nc_route_t nc_discovery_match(const char *root, const char *path, nc_route_info_t *ri,
+                                     bool activity_ok) {
     static const struct {
         const char *suffix;
         nc_route_t route;
@@ -1829,8 +1832,9 @@ static nc_route_t nc_discovery_match(const char *root, const char *path, nc_rout
      * at the root, but authenticated-only like unified search and
      * shares (see dav_nextcloud_is_discovery_request). The bare
      * collection form defaults the filter to "all" (stock's
-     * getDefault route). */
-    {
+     * getDefault route). Disabled activity (options off) never
+     * matches here. */
+    if (activity_ok) {
         static const char a1[] = "/ocs/v1.php/apps/activity/api/v2/activity";
         static const char a2[] = "/ocs/v2.php/apps/activity/api/v2/activity";
         const char *apfx = NULL;
@@ -2099,7 +2103,7 @@ static nc_route_t nc_route_r(const dav_nextcloud_options_t *opt, const dav_reque
          * matched at the root derived from the mount. */
         char rootbuf[DAV_MAX_PATH];
         const char *root = nc_discovery_root(opt, rootbuf, sizeof(rootbuf));
-        nc_route_t dr = nc_discovery_match(root, path, ri);
+        nc_route_t dr = nc_discovery_match(root, path, ri, !(opt && opt->activity_disabled));
         if (dr != NC_ROUTE_NONE)
             return dr;
         /* login flow v2 handshake lives at the discovery root
@@ -2151,7 +2155,7 @@ static nc_route_t nc_route_r(const dav_nextcloud_options_t *opt, const dav_reque
         starts_with(rest, "/ocs/v") >= 0) {
         char rootbuf[DAV_MAX_PATH];
         const char *root = nc_discovery_root(opt, rootbuf, sizeof(rootbuf));
-        nc_route_t dr = nc_discovery_match(root, rest, ri);
+        nc_route_t dr = nc_discovery_match(root, rest, ri, !(opt && opt->activity_disabled));
         if (dr != NC_ROUTE_NONE)
             return dr;
     }
@@ -5569,9 +5573,11 @@ static void nc_discovery_caps_body(ad_buf_t *b, const dav_nextcloud_options_t *o
     /* activity API v2 is implemented (per-user on-disk stream);
      * the iOS Details sheet composes its Activity tab only when
      * this block is present, and NextcloudKit decodes apiv2 as a
-     * string array. */
-    nc_json_obj_open(b, "activity", false);
-    (void)ad_buf_append_str(b, "\"apiv2\":[\"filters\",\"previews\",\"rich-strings\"]}");
+     * string array. Absent when activity journaling is off. */
+    if (!(opt && opt->activity_disabled)) {
+        nc_json_obj_open(b, "activity", false);
+        (void)ad_buf_append_str(b, "\"apiv2\":[\"filters\",\"previews\",\"rich-strings\"]}");
+    }
     nc_json_obj_open(b, "files", false);
     nc_json_field(b, "versioning", "true", true);
     /* comments API is implemented (Tier 2 comments store), and
@@ -5674,11 +5680,15 @@ static void nc_discovery_caps_xml(ad_buf_t *b, const dav_nextcloud_options_t *op
     nc_xml_elem(b, "edition", "");
     nc_xml_elem(b, "productname", nc_productname(opt));
     nc_xml_elem(b, "extendedSupport", "false");
-    (void)ad_buf_append_str(b, "</status></core><activity><apiv2>");
-    nc_xml_elem(b, "element", "filters");
-    nc_xml_elem(b, "element", "previews");
-    nc_xml_elem(b, "element", "rich-strings");
-    (void)ad_buf_append_str(b, "</apiv2></activity><files>");
+    (void)ad_buf_append_str(b, "</status></core>");
+    if (!(opt && opt->activity_disabled)) {
+        (void)ad_buf_append_str(b, "<activity><apiv2>");
+        nc_xml_elem(b, "element", "filters");
+        nc_xml_elem(b, "element", "previews");
+        nc_xml_elem(b, "element", "rich-strings");
+        (void)ad_buf_append_str(b, "</apiv2></activity>");
+    }
+    (void)ad_buf_append_str(b, "<files>");
     nc_xml_elem(b, "versioning", "true");
     nc_xml_elem(b, "comments", "true");
     (void)ad_buf_append_str(b, "</files>");
@@ -5887,7 +5897,8 @@ bool dav_nextcloud_is_discovery_request(const char *path, const dav_nextcloud_op
     const char *root = nc_discovery_root(options, rootbuf, sizeof(rootbuf));
     nc_route_info_t ri;
     memset(&ri, 0, sizeof(ri));
-    nc_route_t route = nc_discovery_match(root, path, &ri);
+    nc_route_t route =
+        nc_discovery_match(root, path, &ri, !(options && options->activity_disabled));
     if (route == NC_ROUTE_NONE)
         return false;
     /* cloud/user is the post-login identity fetch, not anonymous
@@ -9386,7 +9397,7 @@ bool dav_nextcloud_wants_query(const char *path, const dav_nextcloud_options_t *
     const char *root = nc_discovery_root(options, rootbuf, sizeof(rootbuf));
     nc_route_info_t ri;
     memset(&ri, 0, sizeof(ri));
-    nc_route_t r = nc_discovery_match(root, path, &ri);
+    nc_route_t r = nc_discovery_match(root, path, &ri, !options->activity_disabled);
     if (r == NC_ROUTE_USEARCH_LIST || r == NC_ROUTE_USEARCH_SEARCH || r == NC_ROUTE_SHARES ||
         r == NC_ROUTE_ACTIVITY || r == NC_ROUTE_ACTIVITY_FILTERS)
         return true;
@@ -9402,7 +9413,7 @@ bool dav_nextcloud_wants_query(const char *path, const dav_nextcloud_options_t *
         if (rest[0] == '\0')
             rest = "/";
         memset(&ri, 0, sizeof(ri));
-        r = nc_discovery_match(root, rest, &ri);
+        r = nc_discovery_match(root, rest, &ri, !options->activity_disabled);
         if (r == NC_ROUTE_USEARCH_LIST || r == NC_ROUTE_USEARCH_SEARCH || r == NC_ROUTE_SHARES ||
             r == NC_ROUTE_ACTIVITY || r == NC_ROUTE_ACTIVITY_FILTERS)
             return true;
@@ -9560,6 +9571,8 @@ static void nc_activity_note(dav_store_t *store, const dav_nextcloud_options_t *
                              bool changed) {
     if (!store || !store_path || !type)
         return;
+    if (options && options->activity_disabled)
+        return;
     const char *actor = nc_activity_affected(options, req);
     if (!actor)
         return;
@@ -9605,6 +9618,8 @@ static void nc_activity_note_comment(dav_store_t *store, const dav_nextcloud_opt
                                      const dav_request_t *req, const char *object_id) {
     if (!store || !object_id || !object_id[0])
         return;
+    if (options && options->activity_disabled)
+        return;
     const char *actor = nc_activity_affected(options, req);
     if (!actor)
         return;
@@ -9641,6 +9656,8 @@ static void nc_activity_note_share(dav_store_t *store, const dav_nextcloud_optio
                                    const dav_request_t *req, const char *verb,
                                    const char *store_path) {
     if (!store || !store_path || !verb)
+        return;
+    if (options && options->activity_disabled)
         return;
     bool shared = strcmp(verb, "shared") == 0;
     if (!shared && strcmp(verb, "unshared") != 0)

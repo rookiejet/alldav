@@ -46,6 +46,9 @@ mount = /dav
 
 [nextcloud]
 enabled = no
+# Activity journaling (default yes): per-user activity stream +
+# OCS activity API v2. Set to no to disable recording and reads.
+# activity = yes
 # public_links_dir = /var/lib/alldav/public-links
 
 [limits]

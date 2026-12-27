@@ -104,7 +104,12 @@ Sections: `[server]`, `[tls]`, `[auth_ldap]`,
   under it, the `shareType=3` OCS surface at
   `/ocs/v{1,2}.php/apps/files_sharing/api/v1/shares`, and the
   anonymous `/public.php/dav/files/{token}` mount, confined to
-  each grant's root. `previews = yes` (default) serves
+  each grant's root. `activity = yes` (default) records
+  file/comment/share events to the per-user activity stream and
+  serves the OCS activity API v2; `activity = no` disables
+  recording and reads together (routes answer 404 and the
+  activity capability block is omitted; existing stream files
+  are left in place). `previews = yes` (default) serves
   `/index.php/core/preview` thumbnails decoded by the
   `alldavd-preview` helper (sibling of the daemon binary, or
   `preview_helper`); `preview_timeout_seconds` (10),
