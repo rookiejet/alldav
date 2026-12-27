@@ -9160,13 +9160,11 @@ static void nc_activity_note(dav_store_t *store, const dav_nextcloud_options_t *
                              bool changed) {
     if (!store || !store_path || !type)
         return;
-    const char *affected = NULL;
-    if (options && options->per_user_files && req && req->principal)
-        affected = req->principal;
-    else if (options && options->user)
-        affected = options->user;
-    else if (req && req->principal)
-        affected = req->principal;
+    const char *principal = req && req->principal ? req->principal : NULL;
+    const char *pin = options && options->user ? options->user : NULL;
+    const char *affected = principal;
+    if (!(options && options->per_user_files) && pin)
+        affected = pin;
     if (!affected || !affected[0])
         return;
     const char *actor = affected;
@@ -9201,8 +9199,13 @@ static void nc_activity_atom(int64_t epoch, char *out, size_t outcap) {
     struct tm tmv;
     if (!gmtime_r(&t, &tmv))
         tmv = (struct tm){0};
-    snprintf(out, outcap, "%04d-%02d-%02dT%02d:%02d:%02d+00:00", tmv.tm_year + 1900, tmv.tm_mon + 1,
-             tmv.tm_mday, tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
+    int y = tmv.tm_year + 1900;
+    if (y < 0)
+        y = 0;
+    if (y > 9999)
+        y = 9999;
+    snprintf(out, outcap, "%04d-%02d-%02dT%02d:%02d:%02d+00:00", y, tmv.tm_mon + 1, tmv.tm_mday,
+             tmv.tm_hour, tmv.tm_min, tmv.tm_sec);
 }
 
 /* Per-type files-app icon URL on this host (stock serves the
@@ -9326,14 +9329,15 @@ static dav_err_t nc_handle_activity(dav_store_t *store, const dav_nextcloud_opti
         size_t nfields = 0;
         const char *qs = dav_request_header(req, NC_QUERY_HEADER);
         if (qs && qs[0] && nc_form_parse(qs, strlen(qs), &fields, &nfields) == 0) {
-            const char *s;
-            if ((s = nc_form_get(fields, nfields, "since")) != NULL) {
+            const char *s = nc_form_get(fields, nfields, "since");
+            if (s) {
                 char *e = NULL;
                 long v = strtol(s, &e, 10);
                 if (e != s)
                     since = v;
             }
-            if ((s = nc_form_get(fields, nfields, "limit")) != NULL) {
+            s = nc_form_get(fields, nfields, "limit");
+            if (s) {
                 char *e = NULL;
                 long v = strtol(s, &e, 10);
                 if (e != s && v > 0)
@@ -9341,14 +9345,17 @@ static dav_err_t nc_handle_activity(dav_store_t *store, const dav_nextcloud_opti
             }
             if (limit > 200)
                 limit = 200;
-            if ((s = nc_form_get(fields, nfields, "sort")) != NULL && strcmp(s, "asc") == 0)
+            s = nc_form_get(fields, nfields, "sort");
+            if (s && strcmp(s, "asc") == 0)
                 asc = true;
-            if ((s = nc_form_get(fields, nfields, "previews")) != NULL &&
-                (strcmp(s, "true") == 0 || strcmp(s, "1") == 0))
+            s = nc_form_get(fields, nfields, "previews");
+            if (s && (strcmp(s, "true") == 0 || strcmp(s, "1") == 0))
                 want_previews = true;
-            if ((s = nc_form_get(fields, nfields, "object_type")) != NULL)
+            s = nc_form_get(fields, nfields, "object_type");
+            if (s)
                 snprintf(obj_type, sizeof(obj_type), "%s", s);
-            if ((s = nc_form_get(fields, nfields, "object_id")) != NULL)
+            s = nc_form_get(fields, nfields, "object_id");
+            if (s)
                 snprintf(obj_id_s, sizeof(obj_id_s), "%s", s);
         }
         nc_form_free(fields, nfields);
@@ -9484,13 +9491,31 @@ static dav_err_t nc_handle_activity(dav_store_t *store, const dav_nextcloud_opti
         }
     }
     if (has_more) {
-        char linkv[DAV_MAX_PATH + 512];
-        snprintf(linkv, sizeof(linkv),
-                 "<%s/ocs/v%s.php/apps/activity/api/v2/activity/%s?since=%ld&limit=%ld&sort=%s"
-                 "%s%s>; rel=\"next\"",
-                 basebuf, ri->ocs_v2 ? "2" : "1", filter, last_given, limit, asc ? "asc" : "desc",
-                 obj_type[0] ? "&object_type=" : "", obj_type[0] ? obj_type : "");
-        dav_response_set_header(resp, "Link", linkv);
+        /* the Link target is built segment by segment so no single
+         * format call can truncate silently: basebuf is DAV_MAX_PATH
+         * bounded and the remaining segments are short */
+        ad_buf_t linkb;
+        ad_buf_init(&linkb);
+        char num[48];
+        (void)ad_buf_append_str(&linkb, "<");
+        (void)ad_buf_append_str(&linkb, basebuf);
+        (void)ad_buf_append_str(&linkb, ri->ocs_v2 ? "/ocs/v2.php" : "/ocs/v1.php");
+        (void)ad_buf_append_str(&linkb, "/apps/activity/api/v2/activity/");
+        (void)ad_buf_append_str(&linkb, filter);
+        snprintf(num, sizeof(num), "?since=%ld&limit=%ld&sort=%s", last_given, limit,
+                 asc ? "asc" : "desc");
+        (void)ad_buf_append_str(&linkb, num);
+        if (obj_type[0]) {
+            (void)ad_buf_append_str(&linkb, "&object_type=");
+            (void)ad_buf_append_str(&linkb, obj_type);
+            if (obj_id_s[0]) {
+                (void)ad_buf_append_str(&linkb, "&object_id=");
+                (void)ad_buf_append_str(&linkb, obj_id_s);
+            }
+        }
+        (void)ad_buf_append_str(&linkb, ">; rel=\"next\"");
+        dav_response_set_header(resp, "Link", linkb.data ? linkb.data : "");
+        ad_buf_free(&linkb);
     }
     nc_ocs_open(&resp->body, wants_json, 200);
     if (wants_json) {
