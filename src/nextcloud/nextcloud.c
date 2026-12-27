@@ -4477,8 +4477,11 @@ static int nc_activity_record(dav_store_t *store, const char *affected, const nc
             if (keep < 0)
                 keep = 0;
         }
-        if (keep < size)
-            (void)ftruncate(fd, keep);
+        if (keep < size && ftruncate(fd, keep) != 0) {
+            /* truncation failed: the append below still lands at
+             * keep; a stale tail beyond it is dropped by the
+             * next validation */
+        }
         /* an unterminated final valid line (kept whole by the
          * tail walk) needs a newline before the new row */
         bool need_pad = keep > 0;
