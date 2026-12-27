@@ -679,7 +679,8 @@ list (gate exclusions included, since they are also targets).
   the filename/mtime capture-date fallback chain, and the
   live-photo client-written dead-prop echo shipped 2026-12-26
   (oracle-pinned formats, docs/client-compat.md Sec. 11e;
-  live-photo pairing lifecycle sync stays a known gap).
+  live-photo pairing lifecycle sync NOTFIX for now, detail
+  below).
   HEIF/AVIF EXIF extraction shipped 2026-12-26 as a deliberate
   divergence (stock's PHP exif reader cannot parse HEIF
   containers at all; docs/search.md Sec. 6.3). Known
@@ -726,16 +727,63 @@ list (gate exclusions included, since they are also targets).
   quadratic quota-walk regression in Depth:1 listings. No
   Nextcloud numbers (no server available here); regression
   value, not a blocker.
+- **Live-photo pairing lifecycle sync: NOTFIX (2026-12-27,
+  operator decision).** Reference behaviour (stock Nextcloud
+  33, oracle-pinned + upstream sources):
+  - Initial pairing is client-side only: iOS uploads the
+    HEIC/JPEG + MOV pair, then PROPPATCHes
+    `nc:metadata-files-live-photo` (the peer fileid, string
+    metadata, `EDIT_REQ_WRITE_PERMISSION`) onto the files;
+    `FilesPlugin::handleUpdatePropertiesMetadata` stores it and
+    `handleGetProperties` echoes it verbatim. Plain WebDAV/web
+    uploads are never auto-paired, even on stock.
+  - `oc:hidden` is derived server-side at PROPFIND: `true` iff
+    the node carries the live-photo metadata AND its mimetype
+    is `video/quicktime` (the .mov half folds into the image in
+    listings/clients; NextcloudKit `NKFile.hidden` /
+    `livePhotoFile`). Alldav never emits `oc:hidden` today.
+  - Lifecycle sync is server-side (`SyncLivePhotosListener`,
+    server PR #41765 merged 2023-11-30; split for trashbin in
+    PR #44069): rename/move of the image moves the .mov peer to
+    the same basename; direct rename of the .mov is refused
+    unless it lands on the peer's name ("The video part of a
+    live photo need to have the same name as the image");
+    changing the image extension is refused; delete of the
+    image deletes the peer, direct delete of the .mov is
+    refused ("Cannot delete the video part of a live photo");
+    trashbin restore restores the peer (direct restore of the
+    .mov refused); cache-entry removal cascades. Recursion is
+    guarded by pending rename/delete/restore state. Known
+    upstream bug: `pendingRenames`/`pendingDeletion` are not
+    cleared in a `finally` when a peer op fails (server issue
+    #67353, open); alldav should not copy that shape.
+  - Clients: NextcloudKit (`NKFile.livePhotoFile`,
+    `NKProperties.metadatafileslivephoto`, hidden flag) and the
+    iOS app pair on upload and also detect legacy pairs
+    client-side (`isFlaggedAsLivePhotoByServer` fallback), so
+    unflagged pairs still render; the Photos app hides the
+    .mov via `oc:hidden` + metadata (photos issue #344).
+  Alldav today: generic dead-prop echo only (shipped
+  2026-12-26). Missing: `oc:hidden` emission, move/rename sync,
+  delete sync + .mov-delete block, restore sync. To implement
+  when revisited: emit `oc:hidden` in the Nextcloud prop
+  injection (marked + quicktime), then a peer-sync pass at the
+  files-area write hooks mirroring the listener's rules (peer
+  resolved via the stored peer fileid -> oc:id live lookup;
+  same-basename move, extension-change refusal, .mov delete/
+  restore blocks), with finally-style guard cleanup. Until
+  then a moved peer leaves the stored fileid stale and a
+  paired .mov lists as a standalone video.
 - **Performance optimization targets** (surfaced 2026-12-24 from
   the benchmark refresh + latency gate; evidence in
   `docs/benchmarks.md`, ranked):
   1. Depth:1 PROPFIND per-child costs dominate sync latency
      (dispatch median 2.01 ms / gate p95 ~7 ms at 200 members,
-     linear in collection size): batch lock discovery for
-     listings (one lock-domain scan instead of per-child
-     flock+stat probes), then a sizes-only quota subtree walk.
-     Per-child dead-property sidecar opens and ETag SHA-256
-     remain after that (SHA-256 is inherent).
+     linear in collection size). Done since the ranking:
+     lock-snapshot batching (`81ebbec`), sizes-only quota walk,
+     dead-props preload at list time (`efd0279`, 2026-12-27).
+     Remaining per-child cost is the ETag content hash for vdir
+     members (inherent) and XML serialisation.
   2. Preview cache-miss stampede: concurrent misses for one
      file all spawn helpers and race the temp+rename publish.
      A persistent helper with watchdog restart is the phase-3
