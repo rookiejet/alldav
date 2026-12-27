@@ -176,6 +176,7 @@ int main(void) {
     CHECK(!v.tls_enabled);
     CHECK(v.max_body_bytes == (16L << 20));
     CHECK(v.nextcloud_enabled == false);
+    CHECK(v.nextcloud_activity == true); /* default yes */
     CHECK(v.rights_type && strcmp(v.rights_type, "owner_only") == 0);
     ad_config_free(cfg);
     cfg = NULL;
@@ -819,6 +820,7 @@ int main(void) {
                  "[nextcloud]\n"
                  "enabled = yes\n"
                  "user = alice\n"
+                 "activity = no\n"
                  "[limits]\n"
                  "max_body_bytes = 1048576\n"
                  "[log]\n"
@@ -836,6 +838,7 @@ int main(void) {
         CHECK(v.storage_principal_prefix && strcmp(v.storage_principal_prefix, "/cals") == 0);
         CHECK(v.dav_mount && strcmp(v.dav_mount, "/dav") == 0);
         CHECK(v.nextcloud_enabled == true);
+        CHECK(v.nextcloud_activity == false);
         CHECK(v.max_body_bytes == 1048576);
         ad_config_free(cfg);
         cfg = NULL;
