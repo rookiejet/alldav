@@ -6197,7 +6197,12 @@ int main(void) {
             CHECK(contains(&resp, "\"app\":\"files\""));
             CHECK(contains(&resp, "\"user\":\"alice\""));
             CHECK(contains(&resp, "\"object_type\":\"files\""));
-            CHECK(contains(&resp, "\"subject_rich\":[\"{file1}\""));
+            /* rich subject in the stock shape: full sentence with
+             * {file1} inline, parameter keyed file1 (a bare
+             * "{file1}" template renders literally in iOS) */
+            CHECK(contains(&resp, "\"subject_rich\":[\"You moved {file1}\",{\"file1\":{"));
+            CHECK(contains(&resp, "\"subject_rich\":[\"You created {file1}\""));
+            CHECK(!contains(&resp, "\"subject_rich\":[\"{file1}\""));
             dav_response_free(&resp);
             dav_request_free(&q);
             /* since pagination: page of 1, then continue with the

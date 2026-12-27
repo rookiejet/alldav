@@ -3814,6 +3814,8 @@ typedef struct {
     char *object_name; /* store path ("" when unknown) */
     char *subject;     /* plain-text subject, pre-rendered */
     char *message;     /* "" */
+    char *verb;        /* rich-subject verb ("created", ...); NULL on
+                          rows recorded before the field existed */
 } nc_activity_t;
 
 static void nc_activity_free(nc_activity_t *a) {
@@ -3827,6 +3829,7 @@ static void nc_activity_free(nc_activity_t *a) {
     free(a->object_name);
     free(a->subject);
     free(a->message);
+    free(a->verb);
     memset(a, 0, sizeof(*a));
 }
 
@@ -3894,7 +3897,8 @@ static int nc_activity_parse_line(const char *data, size_t len, nc_activity_t *o
             bool known = strcmp(k, "app") == 0 || strcmp(k, "type") == 0 ||
                          strcmp(k, "user") == 0 || strcmp(k, "object_type") == 0 ||
                          strcmp(k, "object_id") == 0 || strcmp(k, "object_name") == 0 ||
-                         strcmp(k, "subject") == 0 || strcmp(k, "message") == 0;
+                         strcmp(k, "subject") == 0 || strcmp(k, "message") == 0 ||
+                         strcmp(k, "verb") == 0;
             if (is_ts) {
                 const char *start = j.p;
                 while (j.p < j.end && *j.p != ',' && *j.p != '}')
@@ -3919,6 +3923,7 @@ static int nc_activity_parse_line(const char *data, size_t len, nc_activity_t *o
                               : strcmp(k, "object_id") == 0   ? &out->object_id
                               : strcmp(k, "object_name") == 0 ? &out->object_name
                               : strcmp(k, "subject") == 0     ? &out->subject
+                              : strcmp(k, "verb") == 0        ? &out->verb
                                                               : &out->message;
                 free(*slot);
                 *slot = nc_comment_take(&val);
@@ -3972,6 +3977,10 @@ static void nc_activity_serialise(ad_buf_t *b, const nc_activity_t *a) {
     (void)nc_json_escape(b, a->subject ? a->subject : "");
     (void)ad_buf_append_str(b, "\",\"message\":\"");
     (void)nc_json_escape(b, a->message ? a->message : "");
+    if (a->verb) {
+        (void)ad_buf_append_str(b, "\",\"verb\":\"");
+        (void)nc_json_escape(b, a->verb);
+    }
     (void)ad_buf_append_str(b, "\"}\n");
 }
 
@@ -9189,6 +9198,7 @@ static void nc_activity_note(dav_store_t *store, const dav_nextcloud_options_t *
     snprintf(subj, sizeof(subj), "You %s %s", verb, store_path);
     ev.subject = subj;
     ev.message = "";
+    ev.verb = (char *)verb;
     (void)nc_activity_record(store, affected, &ev);
     free(id);
 }
@@ -9529,6 +9539,31 @@ static dav_err_t nc_handle_activity(dav_store_t *store, const dav_nextcloud_opti
             nc_activity_icon(basebuf, a, icon, sizeof(icon));
             const char *base_name = a->object_name ? strrchr(a->object_name, '/') : NULL;
             base_name = base_name ? base_name + 1 : (a->object_name ? a->object_name : "");
+            /* rich subject in the stock shape: the template carries
+             * the sentence with {file1} inline, and the parameter
+             * map is keyed by the placeholder name. Clients render
+             * the rich form when present, so a bare "{file1}"
+             * template (or a mismatched key) shows the literal
+             * placeholder. Rows recorded before the verb field
+             * existed derive it from the type here. */
+            char rich_tmpl[DAV_MAX_PATH + 64];
+            {
+                const char *v = a->verb;
+                if (!v) {
+                    if (a->type && strcmp(a->type, "file_changed") == 0)
+                        v = "changed";
+                    else if (a->type && strcmp(a->type, "file_moved") == 0)
+                        v = "moved";
+                    else if (a->type && strcmp(a->type, "file_deleted") == 0)
+                        v = "deleted";
+                    else if (a->type && strcmp(a->type, "file_restored") == 0)
+                        v = "restored";
+                    else
+                        v = "created";
+                }
+                int wn = snprintf(rich_tmpl, sizeof(rich_tmpl), "You %s {file1}", v);
+                (void)wn;
+            }
             if (k)
                 (void)ad_buf_append_str(&resp->body, ",");
             (void)ad_buf_append_str(&resp->body, "{\"activity_id\":");
@@ -9544,9 +9579,9 @@ static dav_err_t nc_handle_activity(dav_store_t *store, const dav_nextcloud_opti
             (void)nc_json_escape(&resp->body, a->user ? a->user : "");
             (void)ad_buf_append_str(&resp->body, "\",\"subject\":\"");
             (void)nc_json_escape(&resp->body, a->subject ? a->subject : "");
-            (void)ad_buf_append_str(&resp->body,
-                                    "\",\"subject_rich\":[\"{file1}\",{\"file\":{\"type\":\"file\","
-                                    "\"id\":");
+            (void)ad_buf_append_str(&resp->body, "\",\"subject_rich\":[\"");
+            (void)nc_json_escape(&resp->body, rich_tmpl);
+            (void)ad_buf_append_str(&resp->body, "\",{\"file1\":{\"type\":\"file\",\"id\":");
             snprintf(num, sizeof(num), "%s", a->object_id && a->object_id[0] ? a->object_id : "0");
             (void)ad_buf_append_str(&resp->body, num);
             (void)ad_buf_append_str(&resp->body, ",\"name\":\"");
