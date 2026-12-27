@@ -246,33 +246,489 @@ static void test_path_edges(void) {
     printf("path edges ok\n");
 }
 
-/* Seeded path-normalization property (docs/property-testing.md
- * C-level candidates): for every generated path, normalize is
- * idempotent (normalize(normalize(p)) == normalize(p)) and never
- * escapes the root (no ".." segment survives, no "//"). The
- * generator draws segments from {".", "..", names, ""} (empty
- * segments produce "//" runs) at depths 1..6, absolute and
- * relative, with a trailing-slash coin flip. Fixed-seed LCG:
- * deterministic across runs and platforms. Rejected inputs must
- * fail with a defined code (-1 invalid, -2 space/stack), never
- * crash or emit partial garbage. */
+/* Seeded PRNG shared by the property tests below (docs/
+ * property-testing.md: the zero-dependency route for the C-level
+ * candidates). Fixed-seed LCG: deterministic across runs and
+ * platforms; a failing draw prints the seed state so the case
+ * reproduces exactly. Each property reseeds before its loop. */
 static uint32_t prop_rng_state;
 static unsigned prop_rng(unsigned mod) {
     prop_rng_state = prop_rng_state * 1664525u + 1013904223u;
     return (prop_rng_state >> 16) % mod;
 }
 
+/* Reference model for ad_path_normalize, written independently
+ * of the implementation (split on '/', stack of kept segments,
+ * "." dropped, ".." pops clamped at the root, output joined with
+ * single slashes). Returns 0 and writes the expected normalised
+ * form, or -1 when the input is outside the model domain (the
+ * generator only feeds model-domain inputs here; the invalid
+ * shapes are covered by the edge tests and the arbitrary-bytes
+ * property below). The trailing-slash and relative-empty rules
+ * mirror the documented contract in include/alldav/util.h. */
+static bool prop_ref_is_dot(const char *s, size_t n) { return n == 1 && s[0] == '.'; }
+static bool prop_ref_is_dotdot(const char *s, size_t n) {
+    return n == 2 && s[0] == '.' && s[1] == '.';
+}
+
+static int prop_ref_normalize(const char *in, char *out, size_t outcap, bool absolute) {
+    size_t len = strlen(in);
+    if (len == 0)
+        return -1;
+    if (absolute != (in[0] == '/'))
+        return -1;
+    /* segment stack as (offset,len) into in via a scratch tokeniser:
+     * walk segments once recording kept ones in a fixed stack */
+    size_t offs[64], lens[64];
+    size_t nseg = 0;
+    bool trailing_slash = len > 1 && in[len - 1] == '/';
+    size_t i = 0;
+    while (i < len) {
+        while (i < len && in[i] == '/')
+            i++;
+        if (i >= len)
+            break;
+        size_t start = i;
+        while (i < len && in[i] != '/')
+            i++;
+        size_t slen = i - start;
+        if (prop_ref_is_dot(in + start, slen))
+            continue;
+        if (prop_ref_is_dotdot(in + start, slen)) {
+            if (nseg > 0)
+                nseg--;
+            continue;
+        }
+        if (nseg >= 64)
+            return -2;
+        offs[nseg] = start;
+        lens[nseg] = slen;
+        nseg++;
+    }
+    size_t o = 0;
+    if (absolute) {
+        if (o + 1 >= outcap)
+            return -2;
+        out[o++] = '/';
+    }
+    for (size_t s = 0; s < nseg; s++) {
+        if (s > 0) {
+            if (o + 1 >= outcap)
+                return -2;
+            out[o++] = '/';
+        }
+        if (o + lens[s] >= outcap)
+            return -2;
+        memcpy(out + o, in + offs[s], lens[s]);
+        o += lens[s];
+    }
+    if (!absolute && nseg == 0) {
+        if (o + 1 >= outcap)
+            return -2;
+        out[o++] = '.';
+    }
+    if (trailing_slash && nseg > 0) {
+        if (o + 1 >= outcap)
+            return -2;
+        out[o++] = '/';
+    }
+    out[o] = '\0';
+    return 0;
+}
+
+/* True when a normalised output is segment-clean: no empty
+ * segment, no "." or ".." segment (a relative "." empty result
+ * is the one allowed exception, tested by the caller), no
+ * backslash, no control byte or DEL, valid UTF-8. The trailing
+ * slash of a collection path is allowed. */
+static bool prop_output_clean(const char *out, bool absolute) {
+    size_t len = strlen(out);
+    if (len == 0)
+        return false;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)out[i];
+        if (c < 0x20 || c == 0x7F || c == '\\')
+            return false;
+    }
+    if (!ad_utf8_valid(out, len))
+        return false;
+    if (absolute && out[0] != '/')
+        return false;
+    if (!absolute && out[0] == '/')
+        return false;
+    const char *p = absolute ? out + 1 : out;
+    if (*p == '\0')
+        return true; /* the absolute root "/" */
+    while (1) {
+        const char *slash = strchr(p, '/');
+        size_t n = slash ? (size_t)(slash - p) : strlen(p);
+        if (n == 0) {
+            /* only legal as the final empty tail after a trailing '/' */
+            return slash != NULL && slash[1] == '\0';
+        }
+        if (prop_ref_is_dot(p, n))
+            return false;
+        if (prop_ref_is_dotdot(p, n))
+            return false;
+        if (!slash)
+            return true;
+        p = slash + 1;
+        if (*p == '\0')
+            return true; /* trailing slash consumed above */
+    }
+}
+
 static void test_path_property(void) {
-    static const char *const segs[] = {".", "..", "a", "bb", "ccc", "x-y_z", ""};
+    static const char *const segs[] = {".",   "..",      "a",   "bb", "ccc", "x-y_z",
+                                       "...", ".hidden", "a.b", ".a", "a.",  ""};
     const unsigned nseg_choices = sizeof(segs) / sizeof(segs[0]);
     prop_rng_state = 0x20261225u;
-    char in[256], once[512], twice[512];
+    char in[256], once[512], twice[512], expect[512];
     for (int iter = 0; iter < 200000; iter++) {
         bool absolute = prop_rng(2) != 0;
         unsigned depth = 1 + prop_rng(6);
+        /* A relative path must not begin with '/': when the
+         * first drawn segment is the empty one, the join would
+         * produce a leading '/' (e.g. "/.a/..."), which is
+         * outside the relative domain -- redraw it as a name. */
+        const char *first = segs[prop_rng(nseg_choices)];
+        if (!absolute && first[0] == '\0')
+            first = "a";
         size_t o = 0;
         if (absolute)
             in[o++] = '/';
+        for (unsigned d = 0; d < depth; d++) {
+            if (d > 0)
+                in[o++] = '/';
+            const char *s = d == 0 ? first : segs[prop_rng(nseg_choices)];
+            size_t sl = strlen(s);
+            memcpy(in + o, s, sl);
+            o += sl;
+        }
+        if (prop_rng(3) == 0 && o + 1 < sizeof(in))
+            in[o++] = '/';
+        in[o] = '\0';
+        /* Generated depth stays far below the 256-segment stack
+         * cap and the output buffer, so a nonzero rc here is a
+         * defect, not a limit hit. */
+        int rc = ad_path_normalize(in, once, sizeof(once), absolute);
+        int rrc = prop_ref_normalize(in, expect, sizeof(expect), absolute);
+        if (rc != 0 || rrc != 0 || strcmp(once, expect) != 0) {
+            fprintf(stderr,
+                    "normalize/model disagree: in=<%s> abs=%d rc=%d rrc=%d once=<%s> "
+                    "expect=<%s> rng=%08x\n",
+                    in, (int)absolute, rc, rrc, rc == 0 ? once : "", rrc == 0 ? expect : "",
+                    prop_rng_state);
+            CHECK(0);
+        }
+        /* Idempotence: a normalised path is a fixed point. */
+        int rc2 = ad_path_normalize(once, twice, sizeof(twice), absolute);
+        if (rc2 != 0 || strcmp(once, twice) != 0) {
+            fprintf(stderr, "not idempotent: in=<%s> once=<%s> twice=<%s> rng=%08x\n", in, once,
+                    rc2 == 0 ? twice : "", prop_rng_state);
+            CHECK(0);
+        }
+        /* Segment-clean output (the relative "." empty result is
+         * the documented exception to the no-dot-segment rule). */
+        if (!(strcmp(once, ".") == 0 && !absolute) && !prop_output_clean(once, absolute)) {
+            fprintf(stderr, "output not clean: in=<%s> once=<%s> abs=%d rng=%08x\n", in, once,
+                    (int)absolute, prop_rng_state);
+            CHECK(0);
+        }
+        /* Absoluteness is preserved. */
+        CHECK(absolute ? (once[0] == '/') : (once[0] != '/'));
+        /* The normalised form's kept segments are a subsequence
+         * of the input's kept (non-dot) segments: ".." pops and
+         * "." drops can only remove, never invent or reorder. */
+        {
+            char kept_in[64][32];
+            size_t nk = 0, i = 0;
+            size_t len = strlen(in);
+            while (i < len) {
+                while (i < len && in[i] == '/')
+                    i++;
+                if (i >= len)
+                    break;
+                size_t st = i;
+                while (i < len && in[i] != '/')
+                    i++;
+                size_t n = i - st;
+                if (prop_ref_is_dot(in + st, n))
+                    continue;
+                if (prop_ref_is_dotdot(in + st, n)) {
+                    if (nk > 0)
+                        nk--;
+                    continue;
+                }
+                CHECK(nk < 64 && n < sizeof(kept_in[0]));
+                memcpy(kept_in[nk], in + st, n);
+                kept_in[nk][n] = '\0';
+                nk++;
+            }
+            size_t no = 0, j = 0;
+            size_t olen = strlen(once);
+            while (j < olen) {
+                while (j < olen && once[j] == '/')
+                    j++;
+                if (j >= olen)
+                    break;
+                size_t st = j;
+                while (j < olen && once[j] != '/')
+                    j++;
+                size_t n = j - st;
+                if (n == 1 && once[st] == '.') {
+                    CHECK(!absolute); /* relative empty result */
+                    continue;
+                }
+                CHECK(no < nk);
+                CHECK(strlen(kept_in[no]) == n && memcmp(kept_in[no], once + st, n) == 0);
+                no++;
+            }
+            CHECK(no == nk);
+        }
+    }
+    printf("path property ok\n");
+}
+
+/* Arbitrary-bytes robustness for the three byte-oriented util
+ * entry points: drawn bytes (biased toward the interesting
+ * alphabet: '/', '%', '.', '\\', controls, UTF-8 lead/continuation
+ * bytes, DEL) must terminate with a defined result, never crash,
+ * and any accepted output must satisfy its decoder's invariants.
+ * ad_utf8_valid agrees with a small independent reference
+ * decoder; ad_uri_decode success implies valid UTF-8 output with
+ * the right length and no control or DEL byte, and every source
+ * '+' survives as '+'; ad_segment_valid is checked against its
+ * documented predicate. */
+static bool prop_ref_utf8_valid(const unsigned char *s, size_t len) {
+    size_t i = 0;
+    while (i < len) {
+        unsigned char c = s[i];
+        uint32_t cp;
+        size_t need;
+        if (c < 0x80) {
+            i++;
+            continue;
+        }
+        if (c >= 0xC2 && c <= 0xDF) {
+            cp = c & 0x1F;
+            need = 1;
+        } else if (c >= 0xE0 && c <= 0xEF) {
+            cp = c & 0x0F;
+            need = 2;
+        } else if (c >= 0xF0 && c <= 0xF4) {
+            cp = c & 0x07;
+            need = 3;
+        } else {
+            return false;
+        }
+        if (i + need >= len)
+            return false;
+        for (size_t k = 1; k <= need; k++) {
+            unsigned char cc = s[i + k];
+            if ((cc & 0xC0) != 0x80)
+                return false;
+            cp = (cp << 6) | (cc & 0x3F);
+        }
+        if (need == 1 && cp < 0x80)
+            return false;
+        if (need == 2 && (cp < 0x800 || (cp >= 0xD800 && cp <= 0xDFFF)))
+            return false;
+        if (need == 3 && (cp < 0x10000 || cp > 0x10FFFF))
+            return false;
+        i += need + 1;
+    }
+    return true;
+}
+
+static unsigned char prop_draw_byte(void) {
+    static const unsigned char interesting[] = {'/',  '%',  '.',  '\\', '+',  'a',  'Z',  '0',
+                                                0x01, 0x1F, 0x7F, 0xC3, 0xA9, 0x80, 0xC0, 0xE2,
+                                                0x82, 0xAC, 0xF0, 0x9F, 0x98, 0xED, 0xA0, 0xF4,
+                                                0x90, 0xFF, 0x00, ' ',  '-',  '_',  '~',  0xB0};
+    unsigned r = prop_rng(100);
+    if (r < 70)
+        return interesting[prop_rng(sizeof(interesting))];
+    return (unsigned char)prop_rng(256);
+}
+
+static void test_bytes_property(void) {
+    prop_rng_state = 0x5eed1234u;
+    unsigned char buf[64];
+    char dec[128];
+    for (int iter = 0; iter < 200000; iter++) {
+        size_t len = prop_rng(33);
+        for (size_t i = 0; i < len; i++)
+            buf[i] = prop_draw_byte();
+        /* UTF-8 validator agrees with the reference decoder. */
+        bool got = ad_utf8_valid((const char *)buf, len);
+        bool want = prop_ref_utf8_valid(buf, len);
+        if (got != want) {
+            fprintf(stderr, "utf8 mismatch len=%zu got=%d want=%d rng=%08x\n", len, (int)got,
+                    (int)want, prop_rng_state);
+            CHECK(0);
+        }
+        /* Segment predicate agrees with its documented rule. */
+        {
+            bool w = len > 0 && buf[0] != '.' && prop_ref_utf8_valid(buf, len);
+            for (size_t i = 0; i < len && w; i++) {
+                unsigned char c = buf[i];
+                if (c == '/' || c == '\\' || c < 0x20 || c == 0x7F)
+                    w = false;
+            }
+            if (ad_segment_valid((const char *)buf, len) != w) {
+                fprintf(stderr, "segment mismatch len=%zu rng=%08x\n", len, prop_rng_state);
+                CHECK(0);
+            }
+        }
+        /* Percent-decoder: defined result; success invariants. */
+        size_t olen = 0xdeadbeefu;
+        int rc = ad_uri_decode((const char *)buf, len, dec, sizeof(dec), &olen);
+        CHECK(rc == 0 || rc == -1 || rc == -2);
+        if (rc == 0) {
+            CHECK(olen == strlen(dec));
+            CHECK(ad_utf8_valid(dec, olen));
+            CHECK(prop_ref_utf8_valid((const unsigned char *)dec, olen));
+            for (size_t i = 0; i < olen; i++) {
+                unsigned char c = (unsigned char)dec[i];
+                CHECK(c != 0 && c >= 0x20 && c != 0x7F);
+            }
+            /* '+' is literal: the count of '+' bytes can only
+             * grow through %2B escapes, never shrink. */
+            size_t plus_in = 0;
+            for (size_t i = 0; i < len; i++)
+                if (buf[i] == '+')
+                    plus_in++;
+            size_t plus_out = 0;
+            for (size_t i = 0; i < olen; i++)
+                if (dec[i] == '+')
+                    plus_out++;
+            CHECK(plus_out >= plus_in);
+            /* Escaped bytes are consumed in triples: olen can
+             * never exceed the source length. */
+            CHECK(olen <= len);
+            /* Re-acceptance: decoding the decoded bytes again
+             * (no escapes left that alter meaning... '%' may now
+             * appear literally) must stay defined. */
+            size_t o2 = 0;
+            int rc2 = ad_uri_decode(dec, olen, dec, sizeof(dec), &o2);
+            CHECK(rc2 == 0 || rc2 == -1 || rc2 == -2);
+        } else if (rc == -2) {
+            /* Capacity refusal is only honest when the input
+             * could have decoded to more than the buffer: a
+             * decoded result is at most len bytes, so with
+             * dstcap > len+1 a -2 must not occur. */
+            CHECK(sizeof(dec) <= len + 1);
+        }
+    }
+    printf("bytes property ok\n");
+}
+
+/* URI round-trip property: draw a decoded string from codepoints
+ * the decoder accepts (printable ASCII plus multi-byte UTF-8,
+ * no '/', no '%', no control), percent-encode every byte, and
+ * assert ad_uri_decode returns the original exactly. The mixed
+ * form (half the bytes escaped, half literal) must decode the
+ * same way. */
+static void test_uri_roundtrip_property(void) {
+    static const char *const pieces[] = {"a",
+                                         "bc",
+                                         "Z",
+                                         "0",
+                                         " ",
+                                         "+",
+                                         "-",
+                                         "_",
+                                         "~",
+                                         "!",
+                                         "@",
+                                         "#",
+                                         "$",
+                                         "^",
+                                         "&",
+                                         "*",
+                                         "(",
+                                         ")",
+                                         ",",
+                                         ";",
+                                         "=",
+                                         ":",
+                                         "\xc3\xa9",
+                                         "\xe2\x82\xac",
+                                         "\xf0\x9f\x98\x80",
+                                         "\xc2\x80"};
+    const unsigned npieces = sizeof(pieces) / sizeof(pieces[0]);
+    static const char hexd[] = "0123456789ABCDEF";
+    prop_rng_state = 0x71a19u;
+    char plain[128], enc[384], mixed[384], dec[128];
+    for (int iter = 0; iter < 100000; iter++) {
+        size_t o = 0;
+        unsigned n = 1 + prop_rng(12);
+        for (unsigned k = 0; k < n; k++) {
+            const char *p = pieces[prop_rng(npieces)];
+            size_t pl = strlen(p);
+            CHECK(o + pl < sizeof(plain));
+            memcpy(plain + o, p, pl);
+            o += pl;
+        }
+        plain[o] = '\0';
+        size_t olen = o;
+        /* full escape form */
+        size_t e = 0;
+        for (size_t i = 0; i < olen; i++) {
+            unsigned char c = (unsigned char)plain[i];
+            enc[e++] = '%';
+            enc[e++] = hexd[c >> 4];
+            enc[e++] = hexd[c & 0xF];
+        }
+        enc[e] = '\0';
+        size_t dlen = 0;
+        int rc = ad_uri_decode(enc, e, dec, sizeof(dec), &dlen);
+        if (rc != 0 || dlen != olen || memcmp(dec, plain, olen) != 0) {
+            fprintf(stderr, "uri round-trip (escaped) failed: plain=<%s> rc=%d rng=%08x\n", plain,
+                    rc, prop_rng_state);
+            CHECK(0);
+        }
+        /* mixed form: escape each byte with a coin flip */
+        e = 0;
+        for (size_t i = 0; i < olen; i++) {
+            unsigned char c = (unsigned char)plain[i];
+            if (prop_rng(2)) {
+                mixed[e++] = '%';
+                mixed[e++] = hexd[c >> 4];
+                mixed[e++] = hexd[c & 0xF];
+            } else {
+                mixed[e++] = (char)c;
+            }
+        }
+        mixed[e] = '\0';
+        rc = ad_uri_decode(mixed, e, dec, sizeof(dec), &dlen);
+        if (rc != 0 || dlen != olen || memcmp(dec, plain, olen) != 0) {
+            fprintf(stderr, "uri round-trip (mixed) failed: plain=<%s> rc=%d rng=%08x\n", plain, rc,
+                    prop_rng_state);
+            CHECK(0);
+        }
+    }
+    printf("uri round-trip property ok\n");
+}
+
+/* Basename property: over every generated normalised path (and
+ * the root forms), ad_path_basename returns the final segment:
+ * its bytes match the path tail, and for a non-root path the
+ * basename itself is a valid segment unless it is "." or ".."
+ * (which never survive normalisation) -- for a normalised path
+ * with a kept final segment, ad_segment_valid must hold unless
+ * the segment starts with '.' (dotfiles are valid basenames
+ * even though segments refuse them). */
+static void test_basename_property(void) {
+    static const char *const segs[] = {"a", "bb", "ccc", ".hidden", "x.txt", "a.b"};
+    const unsigned nseg_choices = sizeof(segs) / sizeof(segs[0]);
+    prop_rng_state = 0xb45e1u;
+    char in[256];
+    for (int iter = 0; iter < 50000; iter++) {
+        unsigned depth = prop_rng(5); /* 0 draws the root alone */
+        size_t o = 0;
+        in[o++] = '/';
         for (unsigned d = 0; d < depth; d++) {
             if (d > 0)
                 in[o++] = '/';
@@ -281,36 +737,32 @@ static void test_path_property(void) {
             memcpy(in + o, s, sl);
             o += sl;
         }
-        if (prop_rng(3) == 0 && o + 1 < sizeof(in))
+        if (prop_rng(3) == 0 && depth > 0 && o + 1 < sizeof(in))
             in[o++] = '/';
         in[o] = '\0';
-        int rc = ad_path_normalize(in, once, sizeof(once), absolute);
-        if (rc != 0) {
-            CHECK(rc == -1 || rc == -2);
+        size_t blen = 0xdeadbeefu;
+        const char *b = ad_path_basename(in, &blen);
+        CHECK(b >= in && b + blen <= in + strlen(in));
+        if (depth == 0) {
+            CHECK(blen == 0 && b[0] == '\0');
             continue;
         }
-        /* Idempotence. */
-        int rc2 = ad_path_normalize(once, twice, sizeof(twice), absolute);
-        CHECK(rc2 == 0);
-        if (strcmp(once, twice) != 0) {
-            fprintf(stderr, "not idempotent: in=%s once=%s twice=%s\n", in, once, twice);
-            CHECK(0);
+        /* the basename is the tail segment of the input */
+        const char *etail = in + (o > 0 && in[o - 1] == '/' ? o - 1 : o);
+        const char *seg_start = etail;
+        while (seg_start > in + 1 && seg_start[-1] != '/')
+            seg_start--;
+        CHECK(b == seg_start);
+        CHECK(blen == (size_t)(etail - seg_start));
+        CHECK(b[blen] == '/' || b[blen] == '\0');
+        /* a kept tail segment is a plausible member name: no
+         * separator or control byte inside it */
+        for (size_t i = 0; i < blen; i++) {
+            unsigned char c = (unsigned char)b[i];
+            CHECK(c != '/' && c != '\\' && c >= 0x20 && c != 0x7F);
         }
-        /* Never escapes: no ".." segment, no "//" run survives. */
-        CHECK(strstr(once, "//") == NULL);
-        const char *p = once;
-        while (*p) {
-            const char *slash = strchr(p, '/');
-            size_t n = slash ? (size_t)(slash - p) : strlen(p);
-            CHECK(!(n == 2 && p[0] == '.' && p[1] == '.'));
-            if (!slash)
-                break;
-            p = slash + 1;
-        }
-        /* Absoluteness is preserved. */
-        CHECK(absolute ? (once[0] == '/') : (once[0] != '/'));
     }
-    printf("path property ok\n");
+    printf("basename property ok\n");
 }
 
 static void test_hex(void) {
@@ -1774,6 +2226,9 @@ int main(void) {
     test_uri_edges();
     test_path_edges();
     test_path_property();
+    test_bytes_property();
+    test_uri_roundtrip_property();
+    test_basename_property();
     test_hex();
     test_buf_edges();
     test_buf_faults();

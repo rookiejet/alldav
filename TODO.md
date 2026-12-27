@@ -390,20 +390,25 @@ list (gate exclusions included, since they are also targets).
   copying, destroying the source mid-operation (`dav.c` now
   refuses ancestor destinations with 403 up front). Details in
   `docs/property-testing.md`.
-- **C-level property candidates.** Path normalization
-  round-trips, XML write/read round-trips, and combined-store
-  routing agreement at the C unit level, per
-  `docs/property-testing.md`. Hegel (the Hypothesis authors'
-  universal engine, C ABI plus Python/C++ frontends, beta at
-  0.x) stays the candidate cross-language engine if the pilot
-  pays off; revisit yearly. Not scheduled.
+- ~~**C-level property candidates.**~~ **done 2026-12-27**:
+  seeded-PRNG property tests in the C unit harnesses
+  (`test_util.c` path/uri/utf8/segment/basename properties with
+  an independent reference model, `test_xml.c` writer/parser
+  round-trips and arbitrary-bytes robustness, `test_dav.c`
+  combined-store routing agreement against a reference
+  predicate). Zero new dependencies; deterministic fixed seeds.
+  Hegel (the Hypothesis authors' universal engine, C ABI plus
+  Python/C++ frontends, beta at 0.x) was re-evaluated at
+  landing and deferred; revisit yearly. See
+  `docs/property-testing.md` (C-level section).
 - **Property/HTTP follow-ups after the 2026-12-22 review**
   (SEARCH `ab815ce`, per-user roots `ab8ef47`): the shared-root
   state model does not model REPORT. Increment (2) shipped
   2026-12-25: `PerUserMachine` (two principals, per-delegate
   models, cross-user `files/{user}` refusal + SEARCH scoping
   rules; see `docs/property-testing.md`). Remaining: (3)
-  C-level path-normalization round-trips (above). Increment (1), the
+  C-level path-normalization round-trips (above) -- shipped
+  2026-12-27 with the other C-level candidates. Increment (1), the
   SEARCH property against the model tree (drawn WHERE/ORDER
   BY/LIMIT over the drawn tree, row set + ordering + pagination
   asserted), **shipped** -- see `docs/search.md` Sec. 9a. Known

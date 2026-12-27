@@ -2,8 +2,11 @@
 
 Status: phases 1-3 landed 2026-12-21 (descriptor-stability in
 the `framing` stage; Hypothesis framing pilot and filesystem
-state model in the `property` stage). Written 2026-12-21 after
-the framing truncation incident (see the `framing` gate stage).
+state model in the `property` stage). C-level candidates landed
+2026-12-27 as seeded-PRNG property tests in the unit harnesses
+(see the C-level section below; Hegel re-evaluated and deferred).
+Written 2026-12-21 after the framing truncation incident (see
+the `framing` gate stage).
 
 ## Why this review exists
 
@@ -186,3 +189,59 @@ Phased, cheapest value first:
 What not to do: adopt Hegel (or anything) as gate infrastructure
 before step 2 prices the simpler option. The framing incident
 argues for breadth of properties, not for a particular engine.
+
+## C-level properties (landed 2026-12-27)
+
+The core/store candidates above landed in the C unit harnesses
+as seeded-PRNG properties (fixed-seed LCG, deterministic across
+runs and platforms, zero new dependencies; a failing draw prints
+the seed state). Hegel was re-evaluated at landing and deferred:
+it is still beta at 0.x with a breaking C ABI, adopting it means
+a new build dependency in both CI jobs, and its shared-corpus
+benefit does not fit our split (the Python property stage is
+HTTP-level framing/state-model; these are pure-function C
+invariants over disjoint input spaces). Revisit yearly.
+
+What landed, by surface:
+
+- **Path normalization** (`tests/unit/test_util.c`): the
+  pre-existing idempotence-only property was strengthened with an
+  independent reference model (split on '/', kept-segment stack,
+  ".." clamped pop) compared byte-for-byte, output-cleanliness
+  invariants (no empty/dotdot segments, no '//', no '\\' or
+  controls, valid UTF-8, absoluteness preserved), and a
+  subsequence check (kept output segments are exactly the input's
+  kept segments in order; normalization removes, never invents
+  or reorders). Companion properties cover the byte-oriented
+  siblings: `ad_utf8_valid` and `ad_segment_valid` against
+  reference decoders/predicates over arbitrary drawn bytes,
+  `ad_uri_decode` success invariants (valid UTF-8 output, right
+  length, '+' never lost, honest capacity refusals) plus a
+  percent-encode/decode round-trip over drawn strings, and
+  `ad_path_basename` tail-segment agreement.
+- **XML write/read round-trips** (`tests/unit/test_xml.c`):
+  generated document trees (elements with attributes and
+  interleaved text runs, drawn from the escapable alphabet)
+  serialised with the writer and parsed back, compared in
+  lockstep against the model including namespace resolution
+  against the declared xmlns map and the parser's text
+  accumulation rule. Arbitrary drawn documents and
+  mutated-valid documents must yield a defined result, and any
+  accepted tree must carry valid UTF-8 throughout and survive
+  re-serialise/re-parse to an identical shape.
+- **Combined-store routing agreement** (`tests/unit/test_dav.c`):
+  generated paths over a fixture carrying two provisioned
+  principals and an fs tree with a colliding bare principal
+  directory; route decisions (fs / vdir / prefix container,
+  including the alias-head ownership rule and the
+  reserved-namespace write refusal) are checked against a
+  reference predicate restated from the documented rules, with
+  backend existence probed directly on each delegate's disk
+  tree so a routing disagreement cannot hide behind a matching
+  status code. Public path identity (the rewrite is the
+  identity on every routed hit) is asserted throughout.
+
+The existing libFuzzer harness (`tests/fuzz/`) continues to
+cover the crash-oracle direction; these properties cover the
+wrong-outcome-under-success direction the crash oracle cannot
+see.

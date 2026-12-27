@@ -2,6 +2,7 @@
 #include "alldav/xml.h"
 #include <assert.h>
 #include <fcntl.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1035,6 +1036,407 @@ static void test_xml_faults(void) {
 }
 #endif
 
+/* ---------------- seeded property tests (item 5) ----------------
+ * Zero-dependency route per docs/property-testing.md: fixed-seed
+ * LCG generators in the C harness asserting round-trip and
+ * agreement invariants over drawn inputs. A failing draw prints
+ * the seed state so the case reproduces exactly. */
+
+static uint32_t xp_rng_state;
+static unsigned xp_rng(unsigned mod) {
+    xp_rng_state = xp_rng_state * 1664525u + 1013904223u;
+    return (xp_rng_state >> 16) % mod;
+}
+
+/* Generated document model: a tree of elements, each with a
+ * qname drawn from a small legal set, up to two attributes with
+ * drawn values, and a random sequence of text runs and child
+ * elements interleaved (text runs concatenate into the parent's
+ * text per the parser's accumulation rule). The test serialises
+ * the model with the writer, parses it back, and walks both
+ * sides in lockstep comparing qname, local, namespace (per a
+ * hand-rolled resolver over the declared xmlns map), attributes
+ * in order, and the concatenated text. Drawn text/attribute
+ * values are built from UTF-8 codepoints the writer+parser
+ * round-trip exactly: printable ASCII (including every byte the
+ * writer escapes) plus multi-byte sequences, tabs and newlines
+ * (raw in text; the writer emits character references in
+ * attributes). CR is excluded: XML line-ending normalisation is
+ * outside both the writer's and this parser's contract. */
+
+typedef struct xp_elem xp_elem_t;
+struct xp_elem {
+    char qname[24];
+    char text[96];
+    struct {
+        char name[24];
+        char value[96];
+    } attrs[2];
+    size_t nattr;
+    xp_elem_t *kids[4];
+    size_t nkids;
+    xp_elem_t *parent;
+};
+
+static xp_elem_t xp_pool[64];
+static size_t xp_npool;
+static const char *const xp_qnames[] = {"a",         "b",    "D:propfind", "prop", "x-item",
+                                        "D:getetag", "ns:e", "e2",         "e-3",  "e_4"};
+static const char *const xp_attr_names[] = {"href", "id", "x:a", "D:kind", "data-v"};
+static const char *const xp_text_pieces[] = {
+    "plain",
+    "a b",
+    "&",
+    "<",
+    ">",
+    "\"",
+    "'",
+    "a&b<c>d",
+    "\t",
+    "\n",
+    "x\ty\n",
+    "]]",
+    "--",
+    "\xc3\xa9",
+    "\xe2\x82\xac",
+    "\xf0\x9f\x98\x80",
+    "trailing ",
+    " leading",
+    "100%",
+    "semi;colon",
+    "eq=ual",
+    "#hash",
+    "&#9;" /* literal: must survive as text, not a ref */
+};
+static const char *const xp_attr_pieces[] = {
+    "plain",    "a b",          "&",       "<",    ">",    "\"", "'", "\t", "\n", "x\"y'z",
+    "\xc3\xa9", "\xe2\x82\xac", "a\tb\nc", "100%", "&#10;"};
+
+static void xp_gen_text(char *dst, size_t cap, const char *const *pieces, size_t npieces) {
+    size_t o = 0;
+    unsigned n = 1 + xp_rng(4);
+    for (unsigned i = 0; i < n; i++) {
+        const char *p = pieces[xp_rng((unsigned)npieces)];
+        size_t pl = strlen(p);
+        CHECK(o + pl < cap);
+        memcpy(dst + o, p, pl);
+        o += pl;
+    }
+    dst[o] = '\0';
+}
+
+static xp_elem_t *xp_gen_elem(unsigned depth, xp_elem_t *parent, unsigned budget) {
+    CHECK(xp_npool < sizeof(xp_pool) / sizeof(xp_pool[0]));
+    xp_elem_t *e = &xp_pool[xp_npool++];
+    memset(e, 0, sizeof(*e));
+    e->parent = parent;
+    const char *q = xp_qnames[xp_rng(sizeof(xp_qnames) / sizeof(xp_qnames[0]))];
+    CHECK(strlen(q) < sizeof(e->qname));
+    strcpy(e->qname, q);
+    e->nattr = xp_rng(3);
+    for (size_t a = 0; a < e->nattr; a++) {
+        const char *an = xp_attr_names[xp_rng(sizeof(xp_attr_names) / sizeof(xp_attr_names[0]))];
+        /* attribute qnames must be distinct (first match wins in
+         * the lookup API, and duplicates are malformed XML) */
+        bool dup = false;
+        for (size_t b = 0; b < a; b++)
+            if (strcmp(e->attrs[b].name, an) == 0)
+                dup = true;
+        if (dup) {
+            e->nattr = a;
+            break;
+        }
+        strcpy(e->attrs[a].name, an);
+        xp_gen_text(e->attrs[a].value, sizeof(e->attrs[a].value), xp_attr_pieces,
+                    sizeof(xp_attr_pieces) / sizeof(xp_attr_pieces[0]));
+    }
+    xp_gen_text(e->text, sizeof(e->text), xp_text_pieces,
+                sizeof(xp_text_pieces) / sizeof(xp_text_pieces[0]));
+    if (depth < 4 && budget > 1) {
+        unsigned nk = xp_rng(3);
+        for (unsigned k = 0; k < nk && e->nkids < 4; k++) {
+            budget--;
+            xp_elem_t *kid = xp_gen_elem(depth + 1, e, budget);
+            if (kid)
+                e->nkids++, e->kids[e->nkids - 1] = kid;
+            if (budget == 0)
+                break;
+        }
+    }
+    return e;
+}
+
+/* Reference namespace resolution over the generated tree: the
+ * document declares xmlns:D and xmlns:ns on the root only;
+ * anything else resolves to "". */
+static const char *xp_model_ns(const xp_elem_t *e) {
+    const char *colon = strchr(e->qname, ':');
+    if (!colon)
+        return "";
+    size_t pl = (size_t)(colon - e->qname);
+    if (pl == 1 && e->qname[0] == 'D')
+        return "DAV:";
+    if (pl == 2 && memcmp(e->qname, "ns", 2) == 0)
+        return "urn:t";
+    return "";
+}
+
+static bool xp_emit(ad_xmlw_t *w, const xp_elem_t *e, bool is_root) {
+    const char *decls[] = {"xmlns:D", "DAV:", "xmlns:ns", "urn:t", NULL};
+    const char *const *attrs = NULL;
+    const char *abuf[12]; /* 2 attrs * 2 + 2 decls * 2 + terminator */
+    size_t na = 0;
+    if (is_root) {
+        for (size_t i = 0; i < e->nattr; i++) {
+            abuf[na++] = e->attrs[i].name;
+            abuf[na++] = e->attrs[i].value;
+        }
+        abuf[na++] = decls[0];
+        abuf[na++] = decls[1];
+        abuf[na++] = decls[2];
+        abuf[na++] = decls[3];
+        abuf[na] = NULL;
+        attrs = abuf;
+    } else if (e->nattr) {
+        for (size_t i = 0; i < e->nattr; i++) {
+            abuf[na++] = e->attrs[i].name;
+            abuf[na++] = e->attrs[i].value;
+        }
+        abuf[na] = NULL;
+        attrs = abuf;
+    }
+    if (ad_xmlw_element_open(w, e->qname, attrs) != 0)
+        return false;
+    if (ad_xmlw_text(w, e->text) != 0)
+        return false;
+    for (size_t k = 0; k < e->nkids; k++)
+        if (!xp_emit(w, e->kids[k], false))
+            return false;
+    return ad_xmlw_element_close(w, e->qname) == 0;
+}
+
+static void xp_compare(const xp_elem_t *e, const ad_xml_node_t *n) {
+    CHECK(n != NULL);
+    if (strcmp(n->qname, e->qname) != 0) {
+        fprintf(stderr, "qname mismatch: model=<%s> parsed=<%s> rng=%08x\n", e->qname, n->qname,
+                xp_rng_state);
+        CHECK(0);
+    }
+    const char *colon = strchr(e->qname, ':');
+    const char *want_local = colon ? colon + 1 : e->qname;
+    CHECK(strcmp(n->local, want_local) == 0);
+    if (strcmp(n->ns_uri, xp_model_ns(e)) != 0) {
+        fprintf(stderr, "ns mismatch on <%s>: model=<%s> parsed=<%s> rng=%08x\n", e->qname,
+                xp_model_ns(e), n->ns_uri, xp_rng_state);
+        CHECK(0);
+    }
+    if (strcmp(ad_xml_text(n), e->text) != 0) {
+        fprintf(stderr, "text mismatch on <%s>: model=<%s> parsed=<%s> rng=%08x\n", e->qname,
+                e->text, ad_xml_text(n), xp_rng_state);
+        CHECK(0);
+    }
+    size_t want_nattr = e->nattr + (e->parent == NULL ? 2 : 0);
+    if (n->nattr != want_nattr) {
+        fprintf(stderr, "nattr mismatch on <%s>: model=%zu parsed=%zu rng=%08x\n", e->qname,
+                want_nattr, n->nattr, xp_rng_state);
+        CHECK(0);
+    }
+    for (size_t a = 0; a < e->nattr; a++) {
+        const char *v = ad_xml_attr(n, e->attrs[a].name);
+        if (!v || strcmp(v, e->attrs[a].value) != 0) {
+            fprintf(stderr, "attr mismatch on <%s> %s: model=<%s> parsed=<%s> rng=%08x\n", e->qname,
+                    e->attrs[a].name, e->attrs[a].value, v ? v : "(null)", xp_rng_state);
+            CHECK(0);
+        }
+    }
+    size_t nk = 0;
+    for (const ad_xml_node_t *c = n->first_child; c; c = c->next_sibling) {
+        CHECK(nk < e->nkids);
+        xp_compare(e->kids[nk], c);
+        nk++;
+    }
+    CHECK(nk == e->nkids);
+}
+
+static void test_xml_roundtrip_property(void) {
+    xp_rng_state = 0x401d1234u;
+    for (int iter = 0; iter < 4000; iter++) {
+        xp_npool = 0;
+        xp_elem_t *root = xp_gen_elem(0, NULL, 24);
+        ad_buf_t b;
+        ad_buf_init(&b);
+        ad_xmlw_t w;
+        ad_xmlw_init(&w, &b);
+        bool ok = xp_emit(&w, root, true) && ad_xmlw_done(&w) == 0;
+        if (!ok) {
+            fprintf(stderr, "writer failed iter=%d rng=%08x\n", iter, xp_rng_state);
+            CHECK(0);
+        }
+        ad_xml_tree_t t;
+        size_t epos = 0;
+        int rc = ad_xml_parse(b.data, b.len, NULL, &t, &epos);
+        if (rc != 0) {
+            fprintf(stderr, "round-trip parse failed rc=%d at %zu: %.*s rng=%08x\n", rc, epos,
+                    (int)(b.len < 400 ? b.len : 400), b.data ? b.data : "", xp_rng_state);
+            CHECK(0);
+        }
+        if (t.nnodes != xp_npool) {
+            fprintf(stderr, "node count mismatch: model=%zu parsed=%zu rng=%08x\n", xp_npool,
+                    t.nnodes, xp_rng_state);
+            CHECK(0);
+        }
+        xp_compare(root, t.root);
+        /* Text of the root round-trips through the lookup helpers too. */
+        CHECK(strcmp(ad_xml_text(t.root), root->text) == 0);
+        ad_xml_free(&t);
+        ad_buf_free(&b);
+    }
+    printf("xml round-trip property ok\n");
+}
+
+/* Arbitrary-bytes robustness: drawn documents must yield a
+ * defined result (0/-1/-2) with no crash, and on success every
+ * node's qname must be a legal drawn-style name, text and
+ * attribute values valid UTF-8, and the tree must re-serialise
+ * through the writer and re-parse to an identical shape (the
+ * tree walk compares structure, qnames, attribute order and
+ * text). Mutated-valid documents (one byte replaced by a drawn
+ * byte) explore the near-valid boundary the same way. */
+static unsigned char xp_draw_byte(void) {
+    static const unsigned char interesting[] = {'<', '>',  '/',  '=',  '"',  '\'', '&',  ';',  '#',
+                                                '!', '?',  '-',  '[',  ']',  'a',  'D',  ':',  'x',
+                                                ' ', '\t', '\n', '\r', 0xC3, 0xA9, 0x80, 0x00, '%',
+                                                '.', '_',  '1',  '}',  '{',  0xF0, 0x9F};
+    unsigned r = xp_rng(100);
+    if (r < 75)
+        return interesting[xp_rng(sizeof(interesting))];
+    return (unsigned char)xp_rng(256);
+}
+
+static void xp_check_tree(const ad_xml_node_t *n, size_t *count) {
+    CHECK(n != NULL);
+    (*count)++;
+    CHECK(n->qname && n->qname[0] != '\0');
+    CHECK(n->local && n->local <= n->qname + strlen(n->qname));
+    CHECK(ad_utf8_valid(n->qname, strlen(n->qname)));
+    CHECK(ad_utf8_valid(n->ns_uri, strlen(n->ns_uri)));
+    CHECK(ad_utf8_valid(ad_xml_text(n), strlen(ad_xml_text(n))));
+    for (size_t a = 0; a < n->nattr; a++) {
+        CHECK(ad_utf8_valid(n->attr_qname[a], strlen(n->attr_qname[a])));
+        CHECK(ad_utf8_valid(n->attr_value[a], strlen(n->attr_value[a])));
+    }
+    for (const ad_xml_node_t *c = n->first_child; c; c = c->next_sibling)
+        xp_check_tree(c, count);
+}
+
+static char *xp_reserialise(const ad_xml_node_t *n, ad_buf_t *out) {
+    const char **attrs = NULL;
+    const char *abuf[16];
+    size_t na = 0;
+    if (n->nattr) {
+        CHECK(n->nattr < sizeof(abuf) / sizeof(abuf[0]) / 2);
+        for (size_t a = 0; a < n->nattr; a++) {
+            abuf[na++] = n->attr_qname[a];
+            abuf[na++] = n->attr_value[a];
+        }
+        abuf[na] = NULL;
+        attrs = abuf;
+    }
+    ad_xmlw_t w;
+    ad_xmlw_init(&w, out);
+    if (ad_xmlw_element_open(&w, n->qname, attrs) != 0)
+        return "open";
+    if (ad_xmlw_text(&w, ad_xml_text(n)) != 0)
+        return "text";
+    for (const ad_xml_node_t *c = n->first_child; c; c = c->next_sibling)
+        if (xp_reserialise(c, out) != NULL)
+            return "kid";
+    if (ad_xmlw_element_close(&w, n->qname) != 0)
+        return "close";
+    return ad_xmlw_done(&w) == 0 ? NULL : "done";
+}
+
+static void xp_compare_trees(const ad_xml_node_t *a, const ad_xml_node_t *b) {
+    CHECK(strcmp(a->qname, b->qname) == 0);
+    CHECK(strcmp(a->local, b->local) == 0);
+    CHECK(strcmp(ad_xml_text(a), ad_xml_text(b)) == 0);
+    CHECK(a->nattr == b->nattr);
+    for (size_t i = 0; i < a->nattr; i++) {
+        CHECK(strcmp(a->attr_qname[i], b->attr_qname[i]) == 0);
+        CHECK(strcmp(a->attr_value[i], b->attr_value[i]) == 0);
+    }
+    const ad_xml_node_t *ca = a->first_child, *cb = b->first_child;
+    while (ca && cb) {
+        xp_compare_trees(ca, cb);
+        ca = ca->next_sibling;
+        cb = cb->next_sibling;
+    }
+    CHECK(ca == NULL && cb == NULL);
+}
+
+static void test_xml_bytes_property(void) {
+    xp_rng_state = 0xb17e5u;
+    char buf[512];
+    for (int iter = 0; iter < 60000; iter++) {
+        size_t len;
+        if (iter % 2 == 0) {
+            /* fully drawn bytes */
+            len = 1 + xp_rng(120);
+            for (size_t i = 0; i < len; i++)
+                buf[i] = (char)xp_draw_byte();
+        } else {
+            /* mutated valid document: take a generated round-trip
+             * document and replace 1-3 bytes with drawn bytes */
+            xp_npool = 0;
+            xp_elem_t *root = xp_gen_elem(0, NULL, 12);
+            ad_buf_t b;
+            ad_buf_init(&b);
+            ad_xmlw_t w;
+            ad_xmlw_init(&w, &b);
+            CHECK(xp_emit(&w, root, true) && ad_xmlw_done(&w) == 0);
+            if (b.len >= sizeof(buf)) {
+                ad_buf_free(&b);
+                continue; /* redraw smaller next iteration */
+            }
+            memcpy(buf, b.data, b.len);
+            len = b.len;
+            ad_buf_free(&b);
+            unsigned nmut = 1 + xp_rng(3);
+            for (unsigned m = 0; m < nmut; m++)
+                buf[xp_rng((unsigned)len)] = (char)xp_draw_byte();
+        }
+        ad_xml_tree_t t;
+        size_t epos = 0;
+        int rc = ad_xml_parse(buf, len, NULL, &t, &epos);
+        CHECK(rc == 0 || rc == -1 || rc == -2);
+        if (rc != 0)
+            continue;
+        size_t count = 0;
+        xp_check_tree(t.root, &count);
+        CHECK(count == t.nnodes);
+        /* re-serialise and re-parse: shape must survive */
+        ad_buf_t out;
+        ad_buf_init(&out);
+        const char *why = xp_reserialise(t.root, &out);
+        if (why) {
+            fprintf(stderr, "re-serialise failed (%s) iter=%d rng=%08x\n", why, iter, xp_rng_state);
+            CHECK(0);
+        }
+        ad_xml_tree_t t2;
+        int rc2 = ad_xml_parse(out.data, out.len, NULL, &t2, NULL);
+        if (rc2 != 0) {
+            fprintf(stderr, "re-parse failed rc=%d iter=%d rng=%08x doc=%.*s\n", rc2, iter,
+                    xp_rng_state, (int)(out.len < 300 ? out.len : 300), out.data ? out.data : "");
+            CHECK(0);
+        }
+        xp_compare_trees(t.root, t2.root);
+        ad_xml_free(&t2);
+        ad_buf_free(&out);
+        ad_xml_free(&t);
+    }
+    printf("xml bytes property ok\n");
+}
+
 int main(void) {
     test_basic();
     test_text_and_refs();
@@ -1051,8 +1453,14 @@ int main(void) {
     test_writer_sticky();
     test_xml_close_edges();
 #if defined(__GLIBC__) && !defined(SFX_SANITIZED)
+    /* The fault ladder caps RLIMIT_AS and depends on allocator
+       chunk classes from earlier tests still being stocked;
+       run it before the property loops (whose allocations churn
+       the bins) so its preconditions hold. */
     test_xml_faults();
 #endif
+    test_xml_roundtrip_property();
+    test_xml_bytes_property();
     printf("test_xml: all ok\n");
     return 0;
 }

@@ -143,6 +143,435 @@ static void put(const char *path, const char *data, int expect_status) {
     dav_response_free(&r);
 }
 
+/* ---------------- routing property (item 5) ----------------
+ * Combined-store route decisions on generated paths agree with a
+ * reference predicate written from the documented routing rules
+ * (include/alldav/dav.h dav_store_open_combined contract and the
+ * reserved-name collision work), and the public path rewrite is
+ * the identity on every routed hit. The fixture has two real
+ * principals (alice with a calendar collection, bob bare) and an
+ * fs tree with a colliding bare alice directory, a plain file,
+ * and a dot-segment-free folder, so every routing branch is
+ * reachable by the generator:
+ *
+ *   - "/{prefix}" and "/{prefix}/"      -> prefix container
+ *   - "/{prefix}/{uid}[/...]" with a provisioned uid (incl. the
+ *     "users/" infix alias)              -> vdir, uid stripped
+ *   - "/{prefix}/{unknown}/..."         -> fs (absent there)
+ *   - "/{uid}/..." alias spellings      -> fs when the fs tree
+ *     carries the alias head, else vdir when provisioned
+ *   - everything else                   -> fs unchanged
+ *
+ * Writes under the canonical prefix that fall through to fs are
+ * refused DAV_ERR_EXISTS (reserved namespace); alias writes are
+ * plain fs writes. The reference predicate below restates these
+ * rules over the fixture's known contents and compares backend
+ * (by stat outcome + public path), write fate, and the prefix
+ * container listing contents. Seeded LCG, as in test_util. */
+
+static uint32_t rp_rng_state;
+static unsigned rp_rng(unsigned mod) {
+    rp_rng_state = rp_rng_state * 1664525u + 1013904223u;
+    return (rp_rng_state >> 16) % mod;
+}
+
+/* Reference uid extraction mirroring the documented segment
+ * rule: 1..255 bytes, ad_segment_valid. Returns length or 0. */
+static size_t rp_uid_segment(const char *p, char *ubuf, const char **rest) {
+    const char *e = strchr(p, '/');
+    size_t n = e ? (size_t)(e - p) : strlen(p);
+    *rest = e ? e : p + n;
+    if (n == 0 || n >= 256 || !ad_segment_valid(p, n))
+        return 0;
+    memcpy(ubuf, p, n);
+    ubuf[n] = '\0';
+    return n;
+}
+
+static bool rp_provisioned(const char *uid) {
+    return strcmp(uid, "alice") == 0 || strcmp(uid, "bob") == 0;
+}
+
+/* Fixture fs tree contents relevant to alias-head ownership. */
+static bool rp_fs_has_head(const char *head) {
+    return strcmp(head, "/alice") == 0 || strcmp(head, "/principals/alice") == 0 ||
+           strcmp(head, "/principals/users/alice") == 0 || strcmp(head, "/principals/bob") == 0;
+}
+
+enum rp_backend { RP_FS, RP_VDIR, RP_CONTAINER };
+
+/* Reference route for an already-normalised absolute path.
+ * *dpath receives the delegate-relative path (malloc'd only for
+ * vdir; caller frees when *strip). */
+static enum rp_backend rp_route(const char *path, const char **dpath, char **strip) {
+    *dpath = path;
+    *strip = NULL;
+    const char *prefix = "/principals";
+    size_t pl = strlen(prefix);
+    if (path[0] != '/' || path[1] == '\0')
+        return RP_FS;
+    if (strncmp(path, prefix, pl) == 0 &&
+        (path[pl] == '\0' || (path[pl] == '/' && path[pl + 1] == '\0')))
+        return RP_CONTAINER;
+    char ubuf[256];
+    const char *rest = NULL;
+    if (strncmp(path, prefix, pl) == 0 && path[pl] == '/') {
+        const char *p = path + pl + 1;
+        if (strncmp(p, "users/", 6) == 0)
+            p += 6;
+        if (rp_uid_segment(p, ubuf, &rest) != 0 && rp_provisioned(ubuf)) {
+            *strip = ad_xstrdup(rest[0] ? rest : "/");
+            *dpath = *strip;
+            return RP_VDIR;
+        }
+        return RP_FS; /* unknown uid under the prefix */
+    }
+    /* legacy aliases */
+    const char *seg1 = path + 1;
+    const char *seg1_end = strchr(seg1, '/');
+    size_t n1 = seg1_end ? (size_t)(seg1_end - seg1) : strlen(seg1);
+    const char *prest = NULL;
+    if (n1 == strlen("principals") && seg1_end && strncmp(seg1, "principals", n1) == 0) {
+        const char *p = seg1_end + 1;
+        if (strncmp(p, "users/", 6) == 0)
+            p += 6;
+        if (rp_uid_segment(p, ubuf, &prest) == 0)
+            return RP_FS;
+    } else if (rp_uid_segment(seg1, ubuf, &prest) == 0) {
+        return RP_FS;
+    }
+    /* alias head owns the subtree when fs carries it */
+    {
+        char head[1400];
+        size_t hl = (size_t)(prest - path);
+        CHECK(hl < sizeof(head));
+        memcpy(head, path, hl);
+        head[hl] = '\0';
+        /* head for the bare shape is "/{uid}"; for the
+         * /principals aliases it is "/principals/{uid}" (or the
+         * users spelling). Trailing-slash alias paths keep the
+         * slash in rest, so head has none -- except the root
+         * alias "/alice/" where head is "/alice". */
+        if (rp_fs_has_head(head))
+            return RP_FS;
+    }
+    if (rp_provisioned(ubuf)) {
+        *strip = ad_xstrdup(prest[0] ? prest : "/");
+        *dpath = *strip;
+        return RP_VDIR;
+    }
+    return RP_FS;
+}
+
+static bool rp_in_reserved(const char *path) {
+    const char *prefix = "/principals";
+    size_t pl = strlen(prefix);
+    return strncmp(path, prefix, pl) == 0 && (path[pl] == '\0' || path[pl] == '/');
+}
+
+static const char *const rp_roots[] = {
+    "",
+    "/hello.txt",
+    "/alice",
+    "/alice/notes.txt",
+    "/alice/sub",
+    "/folder",
+    "/folder/inner.txt",
+    "/bob",
+    "/bob/thing",
+    "/newuser",
+    "/newuser/x",
+    "/principals",
+    "/principals/",
+    "/principals/alice",
+    "/principals/alice/personal",
+    "/principals/alice/personal/e1.ics",
+    "/principals/bob",
+    "/principals/bob/cal",
+    "/principals/newuser",
+    "/principals/newuser/x.txt",
+    "/principals/users/alice",
+    "/principals/users/alice/personal",
+    "/principals/users/bob",
+    "/principalsx",
+    "/principalsx/y",
+    "/princ",
+    "/princ/x",
+};
+static const char *const rp_suffixes[] = {"", "/", "/e1.ics", "/sub", "/x.txt", "/..", "/."};
+
+static void test_combined_routing_property(void) {
+    char ftmpl[] = "/tmp/alldav-rpfs-XXXXXX";
+    char vtmpl[] = "/tmp/alldav-rpvd-XXXXXX";
+    char *fdir = mkdtemp(ftmpl);
+    char *vdir = mkdtemp(vtmpl);
+    CHECK(fdir != NULL && vdir != NULL);
+    char pbuf[1200], cmd[1600];
+    /* fs tree: plain file, colliding bare alice dir, a folder,
+     * and a principals subtree with an alice entry (the alias
+     * head case) -- each seeded through the fs store directly
+     * so no router rules interfere with fixture setup. */
+    dav_err_t err = DAV_OK;
+    dav_store_t *fsd = dav_store_open_fs(fdir, &err);
+    CHECK(fsd != NULL && err == DAV_OK);
+    dav_meta_t wm;
+    dav_meta_init(&wm);
+    CHECK(fsd->ops->write_new(fsd, "/hello.txt", "seed", 4, &wm) == DAV_OK);
+    dav_meta_free(&wm);
+    CHECK(fsd->ops->mkcol(fsd, "/alice") == DAV_OK);
+    CHECK(fsd->ops->mkcol(fsd, "/alice/sub") == DAV_OK);
+    dav_meta_init(&wm);
+    CHECK(fsd->ops->write_new(fsd, "/alice/notes.txt", "fs-alice", 8, &wm) == DAV_OK);
+    dav_meta_free(&wm);
+    CHECK(fsd->ops->mkcol(fsd, "/folder") == DAV_OK);
+    dav_meta_init(&wm);
+    CHECK(fsd->ops->write_new(fsd, "/folder/inner.txt", "inner", 5, &wm) == DAV_OK);
+    dav_meta_free(&wm);
+    CHECK(fsd->ops->mkcol(fsd, "/principals") == DAV_OK);
+    CHECK(fsd->ops->mkcol(fsd, "/principals/alice") == DAV_OK);
+    CHECK(fsd->ops->mkcol(fsd, "/principals/users") == DAV_OK);
+    CHECK(fsd->ops->mkcol(fsd, "/principals/users/alice") == DAV_OK);
+    CHECK(fsd->ops->mkcol(fsd, "/principals/bob") == DAV_OK);
+    dav_store_close(fsd);
+    /* vdir principals: alice with a calendar collection, bob bare */
+    snprintf(cmd, sizeof(cmd), "mkdir -p %s/collection-root/alice/personal %s/collection-root/bob",
+             vdir, vdir);
+    CHECK(system(cmd) == 0);
+    snprintf(pbuf, sizeof(pbuf), "%s/collection-root/alice/personal/.Radicale.props", vdir);
+    FILE *f = fopen(pbuf, "w");
+    CHECK(f != NULL);
+    CHECK(fputs("{\"D:displayname\": \"Personal\", \"tag\": \"VCALENDAR\"}\n", f) >= 0);
+    fclose(f);
+    snprintf(pbuf, sizeof(pbuf), "%s/collection-root/alice/personal/e1.ics", vdir);
+    f = fopen(pbuf, "w");
+    CHECK(f != NULL);
+    CHECK(fputs("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:e1@x\r\n"
+                "DTSTART:20260101T100000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+                f) >= 0);
+    fclose(f);
+
+    dav_store_t *cs = dav_store_open_combined(fdir, vdir, NULL, &err);
+    CHECK(cs != NULL && err == DAV_OK);
+
+    rp_rng_state = 0xc0b1e5u;
+    char path[DAV_MAX_PATH];
+    for (int iter = 0; iter < 30000; iter++) {
+        const char *root = rp_roots[rp_rng(sizeof(rp_roots) / sizeof(rp_roots[0]))];
+        const char *suf = rp_suffixes[rp_rng(sizeof(rp_suffixes) / sizeof(rp_suffixes[0]))];
+        CHECK(strlen(root) + strlen(suf) < sizeof(path));
+        strcpy(path, root);
+        strcat(path, suf);
+        /* normalise through the public entry (also exercises
+         * dav_normalize_path as the router's front door) */
+        char norm[DAV_MAX_PATH];
+        if (dav_normalize_path(path, norm, sizeof(norm)) != 0)
+            continue; /* ".." / "." suffix draws that normalise away are fine;
+                         a failure here would be a defect, but the
+                         generated shapes stay in-domain */
+        const char *dpath = NULL;
+        char *strip = NULL;
+        enum rp_backend want = rp_route(norm, &dpath, &strip);
+        dav_meta_t m;
+        dav_meta_init(&m);
+        dav_err_t rc = cs->ops->stat(cs, norm, &m);
+        /* Public path identity: every success (either backend or
+         * the container) reports the request path unchanged. */
+        if (rc == DAV_OK) {
+            if (!m.path || strcmp(m.path, norm) != 0) {
+                fprintf(stderr, "public path rewritten: req=<%s> got=<%s> backend=%d rng=%08x\n",
+                        norm, m.path ? m.path : "(null)", (int)want, rp_rng_state);
+                CHECK(0);
+            }
+        }
+        dav_meta_free(&m);
+        /* Backend agreement by outcome on the fixture: vdir hits
+         * (provisioned principals, existing delegate entries)
+         * must succeed exactly where the reference says VDIR and
+         * the delegate path exists; the container always succeeds
+         * (collection-root exists); fs routes succeed iff the fs
+         * tree carries the path. Existence on each delegate is
+         * decided by a direct store probe below, not by the
+         * predicate, so a routing disagreement cannot hide. */
+        if (want == RP_CONTAINER) {
+            if (rc != DAV_OK) {
+                fprintf(stderr, "container stat failed: <%s> rc=%d rng=%08x\n", norm, (int)rc,
+                        rp_rng_state);
+                CHECK(0);
+            }
+        } else if (want == RP_VDIR) {
+            /* delegate existence: probe the vdir tree on disk at
+             * the delegate-relative path with trailing slashes
+             * stripped (a trailing-slash request on a regular
+             * file is stat-tolerated by the stores, while the raw
+             * kernel probe with the slash under a file misses);
+             * the routed stat must succeed exactly when that
+             * entry exists. The uid is recovered from the
+             * reference route so the probe names the right
+             * principal tree. */
+            char ruid[256];
+            {
+                const char *u = strstr(norm, "/alice") ? "alice" : "bob";
+                snprintf(ruid, sizeof(ruid), "%s", u);
+            }
+            char dscan[8192];
+            int dwn = snprintf(dscan, sizeof(dscan), "%s/collection-root/%s%s", vdir, ruid,
+                               strcmp(dpath, "/") == 0 ? "" : dpath);
+            CHECK(dwn >= 0 && (size_t)dwn < sizeof(dscan));
+            {
+                size_t dl2 = strlen(dscan);
+                while (dl2 > 1 && dscan[dl2 - 1] == '/')
+                    dscan[--dl2] = '\0';
+            }
+            struct stat st;
+            bool on_disk = stat(dscan, &st) == 0;
+            bool got_ok = rc == DAV_OK;
+            if (got_ok != on_disk) {
+                fprintf(stderr,
+                        "vdir route disagrees with disk: req=<%s> dpath=<%s> rc=%d "
+                        "on_disk=%d probe=<%s> rng=%08x\n",
+                        norm, dpath, (int)rc, (int)on_disk, dscan, rp_rng_state);
+                CHECK(0);
+            }
+            /* the member must read back the vdir bytes, never the
+             * fs collision bytes: the drawn path names the member
+             * iff its delegate-relative tail is /e1.ics AND the
+             * stat just succeeded AND the entry is a regular file
+             * on the vdir tree. (A mid-path e1.ics component names
+             * some other entry, and a collection stat is not a
+             * readable member.) */
+            if (on_disk && S_ISREG(st.st_mode) &&
+                strcmp(dpath + strlen(dpath) - 6, "/e1.ics") == 0) {
+                ad_buf_t content;
+                ad_buf_init(&content);
+                dav_meta_t rm;
+                dav_meta_init(&rm);
+                dav_err_t rrc2 = cs->ops->read_all(cs, norm, &content, &rm);
+                if (rrc2 != DAV_OK || !content.data || strstr(content.data, "UID:e1@x") == NULL) {
+                    fprintf(stderr,
+                            "vdir member read mismatch: req=<%s> dpath=<%s> rc=%d body=<%s> "
+                            "rng=%08x\n",
+                            norm, dpath, (int)rrc2, content.data ? content.data : "(null)",
+                            rp_rng_state);
+                    CHECK(0);
+                }
+                dav_meta_free(&rm);
+                ad_buf_free(&content);
+            }
+        } else {
+            /* FS: success iff the fs tree has the entry. Probe
+             * the raw fs path with a plain stat on disk. */
+            char fscan[8192];
+            int fwn = snprintf(fscan, sizeof(fscan), "%s%s", fdir, norm);
+            CHECK(fwn >= 0 && (size_t)fwn < sizeof(fscan));
+            {
+                size_t fl = strlen(fscan);
+                while (fl > 1 && fscan[fl - 1] == '/')
+                    fscan[--fl] = '\0';
+            }
+            struct stat st;
+            bool on_disk = stat(fscan, &st) == 0;
+            bool got_ok = rc == DAV_OK;
+            if (got_ok != on_disk) {
+                fprintf(stderr,
+                        "fs route disagrees with disk: req=<%s> rc=%d on_disk=%d probe=<%s> "
+                        "rng=%08x\n",
+                        norm, (int)rc, (int)on_disk, fscan, rp_rng_state);
+                CHECK(0);
+            }
+            if (got_ok && strstr(norm, "/alice/notes.txt") != NULL && !rp_in_reserved(norm)) {
+                ad_buf_t content;
+                ad_buf_init(&content);
+                dav_meta_t rm;
+                dav_meta_init(&rm);
+                CHECK(cs->ops->read_all(cs, norm, &content, &rm) == DAV_OK);
+                CHECK(content.data && strcmp(content.data, "fs-alice") == 0);
+                dav_meta_free(&rm);
+                ad_buf_free(&content);
+            }
+        }
+        free(strip);
+        /* Write fate: a fresh name under the canonical prefix
+         * that does not route to a provisioned principal is
+         * refused DAV_ERR_EXISTS; anywhere else the write lands
+         * (and is removed again, leaving the fixture intact). */
+        {
+            char wpath[DAV_MAX_PATH];
+            int wwn = snprintf(wpath, sizeof(wpath), "%s/rpprobe-%u", norm, (unsigned)iter);
+            CHECK(wwn >= 0 && (size_t)wwn < sizeof(wpath));
+            char wnorm[DAV_MAX_PATH];
+            if (dav_normalize_path(wpath, wnorm, sizeof(wnorm)) == 0) {
+                const char *wd = NULL;
+                char *wstrip = NULL;
+                enum rp_backend wb = rp_route(wnorm, &wd, &wstrip);
+                dav_meta_t wm2;
+                dav_meta_init(&wm2);
+                dav_err_t wrc = cs->ops->write_new(cs, wnorm, "probe", 5, &wm2);
+                dav_meta_free(&wm2);
+                bool reserved_refusal = false;
+                if (wrc == DAV_ERR_EXISTS && wb == RP_FS && rp_in_reserved(wnorm))
+                    reserved_refusal = true;
+                if (wrc != DAV_OK && !reserved_refusal) {
+                    /* a write into a nonexistent parent or onto a
+                     * collection legitimately refuses; only the
+                     * reserved-namespace EXISTS is contracted, so
+                     * accept any refusal whose parent does not
+                     * exist on the routed delegate */
+                    if (!(wb == RP_FS && rp_in_reserved(wnorm))) {
+                        /* probe the parent on the fs tree: when
+                         * the parent exists on disk the write
+                         * should have succeeded */
+                        char parent[DAV_MAX_PATH];
+                        strcpy(parent, wnorm);
+                        char *slash = strrchr(parent, '/');
+                        if (slash && slash != parent)
+                            *slash = '\0';
+                        else
+                            strcpy(parent, "/");
+                        char fscan[8192];
+                        int pwn = snprintf(fscan, sizeof(fscan), "%s%s", fdir, parent);
+                        CHECK(pwn >= 0 && (size_t)pwn < sizeof(fscan));
+                        struct stat st;
+                        if (wb == RP_FS && stat(fscan, &st) == 0 && S_ISDIR(st.st_mode)) {
+                            fprintf(stderr,
+                                    "fs write refused under existing parent: <%s> rc=%d "
+                                    "backend=%d rng=%08x\n",
+                                    wnorm, (int)wrc, (int)wb, rp_rng_state);
+                            CHECK(0);
+                        }
+                    }
+                }
+                if (wrc == DAV_OK)
+                    CHECK(cs->ops->remove(cs, wnorm) == DAV_OK);
+                free(wstrip);
+            }
+        }
+    }
+    /* Container listing contents: exactly the provisioned
+     * principals at their canonical paths, no junk. */
+    {
+        dav_meta_t *kids = NULL;
+        size_t nk = 0;
+        CHECK(cs->ops->list(cs, "/principals/", &kids, &nk) == DAV_OK);
+        bool saw_alice = false, saw_bob = false, saw_other = false;
+        for (size_t i = 0; i < nk; i++) {
+            if (kids[i].path && strcmp(kids[i].path, "/principals/alice") == 0)
+                saw_alice = true;
+            else if (kids[i].path && strcmp(kids[i].path, "/principals/bob") == 0)
+                saw_bob = true;
+            else
+                saw_other = true;
+            dav_meta_free(&kids[i]);
+        }
+        free(kids);
+        CHECK(saw_alice && saw_bob && !saw_other);
+    }
+    dav_store_close(cs);
+    snprintf(cmd, sizeof(cmd), "rm -rf '%s' '%s'", fdir, vdir);
+    int rc2 = system(cmd);
+    (void)rc2;
+    printf("combined routing property ok\n");
+}
+
 static void test_combined_store(void) {
     /* Combined fs+vdir routing store (production-daemon
      * multi-principal): plain files on the fs delegate, a
@@ -12083,6 +12512,7 @@ int main(void) {
     CHECK(g_store != NULL && err == DAV_OK);
 
     test_options();
+    test_combined_routing_property();
     test_combined_store();
     test_scheduling();
     test_scheduling_xuser();
