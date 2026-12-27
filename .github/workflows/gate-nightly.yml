@@ -58,8 +58,12 @@ jobs:
       - name: Dispatch micro-benchmarks (informational)
         run: |
           cmake -S . -B build-bench -DCMAKE_BUILD_TYPE=RelWithDebInfo -DALLDAV_BUILD_BENCH=ON >/dev/null
-          cmake --build build-bench -j"$(nproc)" --target bench-dav
+          cmake --build build-bench -j"$(nproc)" --target bench-dav bench-activity
           ./build-bench/bench-dav 2000 | tee bench-results.txt
+          # Activity journal growth curve (informational): reduced
+          # ladder/iterations keep it to seconds; the full
+          # 0..100k ladder is the docs/benchmarks.md baseline run.
+          ./build-bench/bench-activity 100 --sizes 0,1000,10000 | tee -a bench-results.txt
 
       - name: Upload gate logs
         if: always()
