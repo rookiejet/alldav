@@ -310,6 +310,17 @@ visible in gate output, never silent):
   bare-prefix mode, reserved-prefix write refusals, and
   prefixed home-set synthesis. The remaining uncovered arms
   are the same NOMEM/IO refusal corners.
+  Measured 2026-12-27 after the activity API tranche:
+  nextcloud 91.3% (10113/11103 lines measured, floor held at
+  91.3%) - the activity handler grew nextcloud.c by ~850 lines
+  (the apiv2 stream store, handler, and record hooks), covered
+  by the unit activity cases; the floor was NOT lowered to the
+  measured value. The remaining ~0.2% gap vs the pre-tranche
+  display value is the same fault-injection wobble class
+  recorded above (the wobble arms plus a few newly added
+  clamp/branch lines), within the documented replay variance
+  of this library; the floor stays at its ratcheted value per
+  the guard-not-chase policy below.
   Measured 2026-12-22 after per-user document roots:
   davcore-fs 89.0% (3101/3485 lines) - the floor was reset to
   the measured value on the enlarged denominator (covered

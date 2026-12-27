@@ -581,8 +581,8 @@ static void test_combined_store(void) {
     }
     /* listing annotation equivalence: the child carrying the
      * dead prop above stays unannotated (collect reads its
-     * sidecar and surfaces the prop); a sibling without one is
-     * annotated no_dead_props and collects no dead props */
+     * preloaded sidecar and surfaces the prop); a sibling without
+     * one is annotated no_dead_props and collects no dead props */
     {
         dav_meta_t *kids = NULL;
         size_t nk = 0;
@@ -599,6 +599,17 @@ static void test_combined_store(void) {
             if (kids[i].path && strcmp(kids[i].path, "/hello.txt") == 0) {
                 saw_hello = true;
                 CHECK(!kids[i].no_dead_props); /* sidecar exists: unannotated */
+                /* the listing preloads the sidecar: the dead prop
+                 * rides the meta, so collect needs no per-child
+                 * sidecar open */
+                CHECK(kids[i].dead_props_loaded);
+                bool preloaded = false;
+                for (size_t k = 0; k < kids[i].dead_props.nprops; k++)
+                    if (strcmp(kids[i].dead_props.props[k].local, "dead") == 0 &&
+                        kids[i].dead_props.props[k].value &&
+                        strcmp(kids[i].dead_props.props[k].value, "v1") == 0)
+                        preloaded = true;
+                CHECK(preloaded);
                 CHECK(has_dead);
             } else if (!kids[i].no_dead_props) {
                 /* unannotated siblings are allowed (conservative
@@ -608,6 +619,7 @@ static void test_combined_store(void) {
             } else {
                 saw_other = true;
                 CHECK(!has_dead);
+                CHECK(!kids[i].dead_props_loaded);
             }
             dav_props_free(&pl);
             dav_meta_free(&kids[i]);

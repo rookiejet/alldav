@@ -606,6 +606,13 @@ static int cmp_strkey(const void *a, const void *b) {
     return strcmp((const char *)a, *(const char *const *)b);
 }
 
+/* Dead-prop sidecar readers (defined with the sidecar block below;
+ * fs_list's preload uses them). read_lines_at: 1 ENOENT, 0 ok,
+ * -1 error/OOM. fs_props_parse_lines: 0 ok, -1 OOM (callers reset
+ * out). */
+static int read_lines_at(int dirfd, const char *name, char ***lines_out, size_t *n_out);
+static int fs_props_parse_lines(char **lines, size_t n, dav_prop_list_t *out);
+
 static dav_err_t fs_list(dav_store_t *s, const char *path, dav_meta_t **out, size_t *nout) {
     fs_impl_t *im = (fs_impl_t *)s->impl;
     *out = NULL;
@@ -763,16 +770,21 @@ static dav_err_t fs_list(dav_store_t *s, const char *path, dav_meta_t **out, siz
         }
         arr[cnt++] = m;
     }
-    /* Dead-prop annotation: the children's sidecars live in the
-     * sibling .alldav.d directory as "<name>.props". One scan of
-     * that directory annotates every meta (no_dead_props when no
-     * sidecar exists); without the directory, none exist. Any
-     * other failure leaves metas unannotated and collect falls
-     * back to per-child props_get_all. Runs before the sched
-     * injection below (injected metas stay unannotated).
-     * Equivalence: props_get_all answers empty iff the sidecar
-     * is ENOENT (read_lines r==1) - exactly what absence from
-     * this scan proves. */
+    /* Dead-prop annotation + preload: the children's sidecars live
+     * in the sibling .alldav.d directory as "<name>.props". One scan
+     * of that directory annotates every meta (no_dead_props when no
+     * sidecar exists) AND preloads the sidecars that do exist into
+     * the metas (dead_props_loaded), so prop collection needs no
+     * per-child open at all. Without the directory, none exist.
+     * Any other failure (scan OOM, unreadable/torn sidecar) leaves
+     * the affected metas unannotated/unloaded and collect falls
+     * back to per-child props_get_all - the exact previous
+     * behaviour. Runs before the sched injection below (injected
+     * metas stay unannotated).
+     * Equivalence: props_get_all answers empty iff the sidecar is
+     * ENOENT (read_lines r==1) - exactly what absence from this
+     * scan proves; a successfully read sidecar parses through the
+     * same fs_props_parse_lines as fs_props_get_all. */
     if (dir_fd >= 0 && cnt > 0) {
         int adfd = openat(dir_fd, ".alldav.d", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         if (adfd < 0 && errno == ENOENT) {
@@ -783,6 +795,7 @@ static dav_err_t fs_list(dav_store_t *s, const char *path, dav_meta_t **out, siz
             size_t npn = 0, pcap = 0;
             bool oom = false;
             DIR *ad = fdopendir(adfd);
+            int adfd_scan = dup(adfd);
             if (ad) {
                 struct dirent *ae;
                 while (!oom && (ae = readdir(ad)) != NULL) {
@@ -809,6 +822,10 @@ static dav_err_t fs_list(dav_store_t *s, const char *path, dav_meta_t **out, siz
                 closedir(ad); /* closes adfd */
             } else {
                 close(adfd);
+                if (adfd_scan >= 0) {
+                    close(adfd_scan);
+                    adfd_scan = -1;
+                }
             }
             if (!oom) {
                 /* sort + binary search per child */
@@ -831,13 +848,38 @@ static dav_err_t fs_list(dav_store_t *s, const char *path, dav_meta_t **out, siz
                     bool found =
                         npn > 0 && bsearch(want, pnames, npn, sizeof(char *),
                                            (int (*)(const void *, const void *))cmp_strkey) != NULL;
-                    if (!found)
+                    if (!found) {
                         arr[i].no_dead_props = true;
+                        continue;
+                    }
+                    /* sidecar exists: preload it (openat-relative to
+                     * the .alldav.d handle, same parse as
+                     * fs_props_get_all). Any failure leaves the
+                     * meta unloaded for the collect fallback. */
+                    if (adfd_scan < 0)
+                        continue;
+                    char **lines = NULL;
+                    size_t nlines = 0;
+                    if (read_lines_at(adfd_scan, want, &lines, &nlines) != 0)
+                        continue;
+                    dav_prop_list_t pl;
+                    dav_props_init(&pl);
+                    if (fs_props_parse_lines(lines, nlines, &pl) == 0) {
+                        arr[i].dead_props = pl;
+                        arr[i].dead_props_loaded = true;
+                    } else {
+                        dav_props_free(&pl);
+                    }
+                    for (size_t li = 0; li < nlines; li++)
+                        free(lines[li]);
+                    free(lines);
                 }
             }
             for (size_t i = 0; i < npn; i++)
                 free(pnames[i]);
             free(pnames);
+            if (adfd_scan >= 0)
+                close(adfd_scan);
         }
     }
     if (sched_root && dir_fd >= 0) {
@@ -1879,6 +1921,48 @@ static char *collinfo_path_for(fs_impl_t *im, const char *path) {
     return b.data;
 }
 
+/* read_lines_at: read_lines relative to an open directory handle
+ * (the listing's .alldav.d fd): same line grammar, no path walks.
+ * Returns 1 = ENOENT, 0 ok, -1 error/OOM. */
+static int read_lines_at(int dirfd, const char *name, char ***lines_out, size_t *n_out) {
+    *lines_out = NULL;
+    *n_out = 0;
+    int fd = openat(dirfd, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0)
+        return errno == ENOENT ? 1 : -1;
+    FILE *f = fdopen(fd, "r");
+    if (!f) {
+        close(fd);
+        return -1;
+    }
+    char **arr = NULL;
+    size_t n = 0, cap = 0;
+    char *line = NULL;
+    size_t lcap = 0;
+    ssize_t r;
+    while ((r = getline(&line, &lcap, f)) > 0) {
+        while (r > 0 && (line[r - 1] == '\n' || line[r - 1] == '\r'))
+            line[--r] = '\0';
+        if (n == cap) {
+            size_t nc = cap ? cap * 2 : 16;
+            char **na = realloc(arr, nc * sizeof(char *));
+            if (!na) {
+                free(line);
+                fclose(f);
+                return -1;
+            }
+            arr = na;
+            cap = nc;
+        }
+        arr[n++] = strdup(line);
+    }
+    free(line);
+    fclose(f);
+    *lines_out = arr;
+    *n_out = n;
+    return 0;
+}
+
 static int read_lines(const char *path, char ***lines_out, size_t *n_out) {
     *lines_out = NULL;
     *n_out = 0;
@@ -1959,19 +2043,12 @@ static char *escape_prop_value(const char *v) {
     return b.data ? b.data : strdup("");
 }
 
-static dav_err_t fs_props_get_all(dav_store_t *s, const char *path, dav_prop_list_t *out) {
-    fs_impl_t *im = (fs_impl_t *)s->impl;
-    char *pp = props_path_for(im, path);
-    if (!pp)
-        return DAV_ERR_NOMEM;
-    char **lines = NULL;
-    size_t n = 0;
-    int r = read_lines(pp, &lines, &n);
-    free(pp);
-    if (r == 1)
-        return DAV_OK;
-    if (r != 0)
-        return DAV_ERR_IO;
+/* Parse sidecar lines ("ns<TAB>qname<TAB>value", legacy two-field
+ * "qname<TAB>value") into out. Lines without a TAB are skipped.
+ * Shared by fs_props_get_all and the fs_list preload so both read
+ * byte-identical props. Returns 0 ok, -1 on allocation failure
+ * (props already added stay in out; callers free/reset). */
+static int fs_props_parse_lines(char **lines, size_t n, dav_prop_list_t *out) {
     for (size_t i = 0; i < n; i++) {
         char *tab = strchr(lines[i], '\t');
         if (!tab)
@@ -1996,12 +2073,29 @@ static dav_err_t fs_props_get_all(dav_store_t *s, const char *path, dav_prop_lis
         char *v = unescape_prop_value(val);
         if (!v || dav_props_add(out, qname, ns_uri, local, v) != 0) {
             free(v);
-            free_lines(lines, n);
-            return DAV_ERR_NOMEM;
+            return -1;
         }
     }
+    return 0;
+}
+
+/* Read one sidecar by path into out (fs_props_get_all body). */
+static dav_err_t fs_props_get_all(dav_store_t *s, const char *path, dav_prop_list_t *out) {
+    fs_impl_t *im = (fs_impl_t *)s->impl;
+    char *pp = props_path_for(im, path);
+    if (!pp)
+        return DAV_ERR_NOMEM;
+    char **lines = NULL;
+    size_t n = 0;
+    int r = read_lines(pp, &lines, &n);
+    free(pp);
+    if (r == 1)
+        return DAV_OK;
+    if (r != 0)
+        return DAV_ERR_IO;
+    int rc = fs_props_parse_lines(lines, n, out);
     free_lines(lines, n);
-    return DAV_OK;
+    return rc == 0 ? DAV_OK : DAV_ERR_NOMEM;
 }
 
 static dav_err_t fs_props_set(dav_store_t *s, const char *path, const char *qname,

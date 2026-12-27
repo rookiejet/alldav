@@ -360,6 +360,7 @@ void dav_meta_free(dav_meta_t *m) {
     free(m->path);
     free(m->etag);
     free(m->content_type);
+    dav_props_free(&m->dead_props);
     memset(m, 0, sizeof(*m));
 }
 
@@ -1414,38 +1415,55 @@ static int collect_live_props(dav_store_t *store, const char *mount, const dav_m
     return 0;
 }
 
+/* Merge one dead-prop list into the collected output: expanded-name
+ * identity, live wins on (ns,local) (qname alone is not unique - the
+ * same local name can exist in many namespaces, litmus propmanyns).
+ * Returns 0 ok, -1 on allocation failure. */
+static int merge_dead_props(const dav_prop_list_t *dead, dav_prop_list_t *out) {
+    for (size_t i = 0; i < dead->nprops; i++) {
+        const dav_prop_t *d = &dead->props[i];
+        bool ex = false;
+        for (size_t k = 0; k < out->nprops; k++)
+            if (strcmp(out->props[k].ns_uri, d->ns_uri) == 0 &&
+                strcmp(out->props[k].local, d->local) == 0) {
+                ex = true;
+                break;
+            }
+        if (ex)
+            continue; /* live wins */
+        char *v = ad_xstrdup(d->value);
+        if (!v || dav_props_add(out, d->qname, d->ns_uri, d->local, v) != 0) {
+            free(v);
+            return -1;
+        }
+    }
+    return 0;
+}
+
 static int collect_props_impl(dav_store_t *store, const char *mount, const dav_meta_t *meta,
                               dav_prop_list_t *out, dav_quota_memo_t *qmemo) {
     if (collect_live_props(store, mount, meta, out, qmemo) != 0)
         return -1;
+    if (!(store->caps & DAV_CAP_DEAD_PROPS))
+        return 0;
+    /* Listing-preloaded dead props (fs list): the listing already
+     * read this child's sidecar, so collecting is a pure merge -
+     * no per-child open. dead_props_loaded is set only on a
+     * successful load; a torn/unreadable sidecar leaves it unset
+     * and the props_get_all fallback below reproduces the exact
+     * previous behaviour (including the IO-tolerant drop). */
+    if (meta->dead_props_loaded)
+        return merge_dead_props(&meta->dead_props, out);
     /* meta->no_dead_props: the listing that produced this meta
      * already proved the dead-prop sidecar absent (fs sibling
      * scan); skipping props_get_all is then exact, not a guess */
-    if (!meta->no_dead_props && (store->caps & DAV_CAP_DEAD_PROPS) && store->ops->props_get_all) {
+    if (!meta->no_dead_props && store->ops->props_get_all) {
         dav_prop_list_t dead;
         dav_props_init(&dead);
         if (store->ops->props_get_all(store, meta->path, &dead) == 0) {
-            for (size_t i = 0; i < dead.nprops; i++) {
-                dav_prop_t *d = &dead.props[i];
-                dav_prop_t *ex = NULL;
-                /* Expanded-name identity: qname alone is not unique - the
-                   same local name can exist in many namespaces (litmus
-                   propmanyns: 10x {ns}somename). Live wins on (ns,local). */
-                for (size_t k = 0; k < out->nprops; k++)
-                    if (strcmp(out->props[k].ns_uri, d->ns_uri) == 0 &&
-                        strcmp(out->props[k].local, d->local) == 0) {
-                        ex = &out->props[k];
-                        break;
-                    }
-                if (ex)
-                    continue; /* live wins */
-                char *v = ad_xstrdup(d->value);
-                if (!v || dav_props_add(out, d->qname, d->ns_uri, d->local, v) != 0) {
-                    free(v);
-                    dav_props_free(&dead);
-                    return -1;
-                }
-            }
+            int rc = merge_dead_props(&dead, out);
+            dav_props_free(&dead);
+            return rc;
         }
         dav_props_free(&dead);
     }

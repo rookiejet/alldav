@@ -89,6 +89,14 @@ typedef struct {
      * Set only by list implementations that can prove absence
      * (fs sibling-sidecar scan); never set by stat/fill paths. */
     bool no_dead_props;
+    /* Listing-time dead-property contents (fs list only): when
+     * the sibling scan found the sidecar, its parsed props ride
+     * here so collection needs no per-child sidecar open. Owned
+     * by the meta; freed by dav_meta_free. NULL = not loaded by
+     * the listing (unknown, or proven absent above): collect
+     * falls back to props_get_all exactly as before. */
+    dav_prop_list_t dead_props;
+    bool dead_props_loaded;
 } dav_meta_t;
 
 void dav_meta_init(dav_meta_t *m);
