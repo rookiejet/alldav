@@ -106,8 +106,11 @@ const char *ad_path_basename(const char *path, size_t *len);
 /* Fields extracted from a JPEG APP1 or HEIF Exif item segment.
  * `original_epoch`
  * is DateTimeOriginal (EXIF 0x9003, falling back to IFD0 DateTime
- * 0x0132) read as UTC wall clock; OffsetTimeOriginal (0x9011) is
- * not applied, matching stock Nextcloud (see src/util/exif.c).
+ * 0x0132). A valid OffsetTimeOriginal (0x9011) is applied to a
+ * well-formed DateTimeOriginal (UTC = wall clock - offset);
+ * the IFD0 fallback carries no paired offset and is read as
+ * wall clock. This deliberately diverges from stock, which
+ * ignores the offset (see src/util/exif.c).
  * GPS coordinates are signed decimal degrees (S/W negative);
  * altitude is signed metres (ref 1 = below sea level).
  * has_altitude requires a nonzero rational ("0/1" reads as

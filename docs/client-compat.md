@@ -800,3 +800,16 @@ files get true capture stamps and GPS (docs/search.md
 Sec. 6.3). The differential oracle would classify the
 resulting value diffs on HEIC seeds; its tracked seed set
 carries no HEIC file, so no EXPECTED entry exists yet.
+
+Postscript 3 (same day): OffsetTimeOriginal application.
+Alldav now applies a valid `OffsetTimeOriginal` to a
+well-formed `DateTimeOriginal` (UTC = wall clock - offset),
+preferring the true instant over stock's naive UTC reading
+(the 11e capture-date bullet above records the stock
+behavior). Malformed offsets are ignored; the IFD0 DateTime
+fallback stays naive (no paired offset tag). This is the
+second deliberate divergence in this area, taken on the
+same correctness-over-parity basis as HEIF extraction; the
+differential oracle would classify the resulting epoch
+value diffs on offset-carrying seeds (its gps.jpg entry
+already covers the seed-file case).

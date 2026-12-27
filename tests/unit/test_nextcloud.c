@@ -922,7 +922,7 @@ int main(void) {
             CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/media/capture.jpg", NULL, NULL, 0,
                          &resp) == DAV_OK);
             CHECK(resp.status == 207);
-            CHECK(contains(&resp, "metadata-photos-original_date_time>1689429587<"));
+            CHECK(contains(&resp, "metadata-photos-original_date_time>1689422387<"));
             /* GPS dead prop: raw XML fragment, PHP float strings
              * (48deg12'30" / 2deg21'7.5" fixture coordinates) */
             CHECK(contains(&resp, "<latitude>48.208333333333</latitude><longitude>2.3520833333333</"
@@ -939,15 +939,15 @@ int main(void) {
                 "D:from>"
                 "<D:where><D:and>"
                 "<D:gte><D:prop><nc:metadata-photos-original_date_time/></D:prop>"
-                "<D:literal>1689429587</D:literal></D:gte>"
+                "<D:literal>1689422387</D:literal></D:gte>"
                 "<D:lte><D:prop><nc:metadata-photos-original_date_time/></D:prop>"
-                "<D:literal>1689429587</D:literal></D:lte>"
+                "<D:literal>1689422387</D:literal></D:lte>"
                 "</D:and></D:where>"
                 "</D:basicsearch></D:searchrequest>";
             CHECK(nc_req("SEARCH", "/remote.php/dav", cap_q, NULL, 0, &resp) == DAV_OK);
             CHECK(resp.status == 207);
             CHECK(contains(&resp, "capture.jpg"));
-            CHECK(contains(&resp, ">1689429587<"));
+            CHECK(contains(&resp, ">1689422387<"));
             dav_response_free(&resp);
             /* overwrite with non-JPEG bytes clears the EXIF stamp
              * and GPS; the capture-date fallback (stock parity)
@@ -958,7 +958,7 @@ int main(void) {
             dav_response_free(&resp);
             CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/media/capture.jpg", NULL, NULL, 0,
                          &resp) == DAV_OK);
-            CHECK(!contains(&resp, "1689429587"));
+            CHECK(!contains(&resp, "1689422387"));
             CHECK(contains(&resp, "metadata-photos-original_date_time>"));
             CHECK(!contains(&resp, "<latitude>"));
             dav_response_free(&resp);
@@ -973,16 +973,15 @@ int main(void) {
             }
             CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/media/lazy.jpg", NULL, NULL, 0,
                          &resp) == DAV_OK);
-            CHECK(contains(&resp, "metadata-photos-original_date_time>1689429587<"));
+            CHECK(contains(&resp, "metadata-photos-original_date_time>1689422387<"));
             dav_response_free(&resp);
             /* Out-of-band rewrite (same size, fresh mtime): the
              * identity stamp goes stale and collect re-extracts.
              * Mutate one APP1 data byte so the rewrite lands even
              * on coarse-mtime filesystems, then flip the DTO hour
              * 13 -> 14 (TIFF 146+12) for a different epoch. The
-             * embedded +02:00 offset is ignored (stock parity),
-             * so 13:59:47 reads as 1689429587 UTC and 14:59:47
-             * as 1689433187. */
+             * embedded +02:00 offset is applied, so 13:59:47
+             * reads as 1689422387 and 14:59:47 as 1689425987. */
             {
                 unsigned char mut[sizeof(exif_jpg)];
                 memcpy(mut, exif_jpg, sizeof(mut));
@@ -996,8 +995,8 @@ int main(void) {
             }
             CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/media/lazy.jpg", NULL, NULL, 0,
                          &resp) == DAV_OK);
-            CHECK(contains(&resp, "metadata-photos-original_date_time>1689433187<"));
-            CHECK(!contains(&resp, "1689429587"));
+            CHECK(contains(&resp, "metadata-photos-original_date_time>1689425987<"));
+            CHECK(!contains(&resp, "1689422387"));
             dav_response_free(&resp);
             /* Out-of-band rewrite to non-JPEG: collect drops the
              * stale value instead of serving it. */
@@ -1011,7 +1010,7 @@ int main(void) {
             CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/media/lazy.jpg", NULL, NULL, 0,
                          &resp) == DAV_OK);
             /* EXIF stamp and GPS gone; mtime fallback serves */
-            CHECK(!contains(&resp, "1689433187"));
+            CHECK(!contains(&resp, "1689425987"));
             CHECK(contains(&resp, "metadata-photos-original_date_time>"));
             CHECK(!contains(&resp, "<latitude>"));
             dav_response_free(&resp);
@@ -1443,7 +1442,7 @@ int main(void) {
                     CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/media/photo.heic", NULL,
                                  NULL, 0, &resp) == DAV_OK);
                     CHECK(resp.status == 207);
-                    CHECK(contains(&resp, "metadata-photos-original_date_time>1689429587<"));
+                    CHECK(contains(&resp, "metadata-photos-original_date_time>1689422387<"));
                     CHECK(contains(
                         &resp, "<latitude>48.208333333333</latitude><longitude>2.3520833333333</"
                                "longitude>"));
@@ -1459,7 +1458,7 @@ int main(void) {
                     }
                     CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/media/lazy.heic", NULL,
                                  NULL, 0, &resp) == DAV_OK);
-                    CHECK(contains(&resp, "metadata-photos-original_date_time>1689429587<"));
+                    CHECK(contains(&resp, "metadata-photos-original_date_time>1689422387<"));
                     CHECK(contains(&resp, "<latitude>48.208333333333</latitude>"));
                     dav_response_free(&resp);
                     /* overwrite with non-HEIF bytes clears both */
@@ -1469,7 +1468,7 @@ int main(void) {
                     dav_response_free(&resp);
                     CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/media/photo.heic", NULL,
                                  NULL, 0, &resp) == DAV_OK);
-                    CHECK(!contains(&resp, "1689429587"));
+                    CHECK(!contains(&resp, "1689422387"));
                     CHECK(!contains(&resp, "<latitude>"));
                     dav_response_free(&resp);
                 }
@@ -1504,7 +1503,7 @@ int main(void) {
                      * so the stamp comes from lazy extract now */
                     CHECK(nc_req("PROPFIND", "/remote.php/dav/files/alice/media/statfail.jpg", NULL,
                                  NULL, 0, &resp) == DAV_OK);
-                    CHECK(contains(&resp, "metadata-photos-original_date_time>1689429587<"));
+                    CHECK(contains(&resp, "metadata-photos-original_date_time>1689422387<"));
                     dav_response_free(&resp);
                 }
                 /* PUT through a store without props_set: extraction

@@ -471,6 +471,10 @@ with a libheif-valid HEIC carrying an Exif item), so stock
 HEIC files take the filename/mtime fallback with no GPS;
 alldav parses the ISOBMFF Exif item and emits the real
 capture stamp and coordinates instead (step 1, HEIF half).
+**OffsetTimeOriginal application landed 2026-12-26**, also as
+a deliberate divergence (step 1): a valid offset converts
+the wall clock to the true instant instead of stock's naive
+UTC reading.
 
 1. **Parser (landed, JPEG + HEIF halves).** Hand-rolled, no new
    dependency: `ad_exif_parse_jpeg()` in `src/util/exif.c`
@@ -488,13 +492,17 @@ capture stamp and coordinates instead (step 1, HEIF half).
    a well-formed DTO displaces the fallback), signed GPS
    coordinates, altitude (GPSAltitude 0x0006 signed by
    GPSAltitudeRef 0x0005; a zero numerator reads as absent,
-   matching stock), and orientation. The epoch is the DTO wall
-   clock read as UTC: `OffsetTimeOriginal` (0x9011) is
-   deliberately **not** applied, because stock's PHP exif
-   reader surfaces the offset as an uninterpreted tag and its
-   timestamp builder parses the naive datetime (oracle-verified:
-   DTO `2023:07:15 13:59:47 +02:00` yields 1689429587 on stock,
-   the UTC reading). Total by construction: every read is
+   matching stock), and orientation. The epoch applies a
+   valid `OffsetTimeOriginal` (0x9011) from the same ExifIFD
+   when the DTO is well-formed (UTC = wall clock - offset;
+   malformed offsets are ignored, the naive reading stands;
+   the IFD0 fallback has no paired offset and stays naive).
+   This deliberately diverges from stock, whose PHP exif
+   reader surfaces the offset as an uninterpreted tag and
+   whose timestamp builder parses the naive datetime
+   (oracle-verified: DTO `2023:07:15 13:59:47 +02:00` yields
+   1689429587 on stock, the UTC reading; alldav yields
+   1689422387, the true instant). Total by construction: every read is
    bounds-checked, entry counts are clamped to the buffer,
    sub-IFD chains are one level, and malformed input yields
    absent fields, never fabricated ones. Unit fixtures

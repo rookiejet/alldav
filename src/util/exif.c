@@ -8,18 +8,25 @@
  * against the pinned oracle; docs/client-compat.md Sec. 11e).
  * Inside its TIFF stream, the tags the files layer needs:
  *   0x9003 DateTimeOriginal (ExifIFD, ASCII "YYYY:MM:DD HH:MM:SS")
+ *   0x9011 OffsetTimeOriginal (ExifIFD, ASCII "+HH:MM"/"-HH:MM";
+ *          applied to a well-formed DateTimeOriginal only)
  *   0x0132 DateTime (IFD0 fallback for the capture stamp)
  *   GPSLatitudeRef/GPSLatitude, GPSLongitudeRef/GPSLongitude
  *   (GPSIFD, three unsigned rationals each + N/E/S/W ref)
  *   GPSAltitudeRef/GPSAltitude (GPSIFD, BYTE + rational)
  *   0x0112 Orientation (IFD0, SHORT)
  *
- * Capture stamps are read as UTC wall clock: OffsetTimeOriginal
- * is deliberately not applied, matching stock Nextcloud whose
- * PHP exif reader surfaces the offset as an uninterpreted tag
- * and whose timestamp builder parses the naive datetime
- * (verified against stock 33.0.10.1, docs/client-compat.md
- * Sec. 11e).
+ * Capture stamps: a well-formed DateTimeOriginal is converted
+ * to an epoch with a valid OffsetTimeOriginal from the same
+ * ExifIFD applied (the offset is the local zone east of UTC, so
+ * the epoch is wall-clock minus offset). This prefers the
+ * photograph's true instant over stock Nextcloud's behaviour,
+ * which ignores the offset and reads the naive wall clock as
+ * UTC (verified against stock 33.0.10.1, docs/client-compat.md
+ * Sec. 11e) -- a deliberate divergence, like the HEIF parser
+ * above. An IFD0 DateTime fallback has no paired offset tag
+ * in scope and is read as the wall clock it is; a malformed
+ * offset is ignored (the naive reading stands).
  *
  * The parser is total: every read is bounds-checked against the
  * caller's buffer, offsets and counts are validated before use,
@@ -39,6 +46,7 @@
 #define EXIF_TAG_EXIFIFD 0x8769u
 #define EXIF_TAG_GPSIFD 0x8825u
 #define EXIF_TAG_DATETIME_ORIGINAL 0x9003u
+#define EXIF_TAG_OFFSET_TIME_ORIGINAL 0x9011u
 #define EXIF_TAG_GPS_LAT_REF 0x0001u
 #define EXIF_TAG_GPS_LAT 0x0002u
 #define EXIF_TAG_GPS_LON_REF 0x0003u
@@ -160,6 +168,7 @@ static uint32_t ex_ptr_value(const exif_tiff_t *t, const exif_entry_t *e) {
 typedef struct {
     char datetime[20];
     bool datetime_is_original; /* ExifIFD DateTimeOriginal won over IFD0 */
+    char offset[8];            /* OffsetTimeOriginal: pairs with DTO only */
     char lat_ref;
     char lon_ref;
     uint32_t lat_num[3], lat_den[3], lon_num[3], lon_den[3];
@@ -238,6 +247,25 @@ static bool ex_valid_datetime(const char *s) {
     return mo >= 1 && mo <= 12 && d >= 1 && d <= 31 && h <= 23 && mi <= 59 && se <= 60;
 }
 
+/* "+HH:MM" / "-HH:MM" exactly, sane ranges. */
+static bool ex_valid_offset(const char *s) {
+    if (!s || strlen(s) != 6)
+        return false;
+    if (s[0] != '+' && s[0] != '-')
+        return false;
+    if (s[3] != ':')
+        return false;
+    for (size_t i = 1; i < 6; i++) {
+        if (i == 3)
+            continue;
+        if (s[i] < '0' || s[i] > '9')
+            return false;
+    }
+    unsigned h = (unsigned)(s[1] - '0') * 10u + (unsigned)(s[2] - '0');
+    unsigned m = (unsigned)(s[4] - '0') * 10u + (unsigned)(s[5] - '0');
+    return h <= 23 && m <= 59;
+}
+
 static void ex_collect_exif(void *ud, const exif_tiff_t *t, const exif_entry_t *e) {
     exif_collect_t *c = ud;
     const unsigned char *p = NULL;
@@ -254,6 +282,9 @@ static void ex_collect_exif(void *ud, const exif_tiff_t *t, const exif_entry_t *
             memcpy(c->datetime, tmp, sizeof(tmp));
             c->datetime_is_original = true;
         }
+    } else if (e->tag == EXIF_TAG_OFFSET_TIME_ORIGINAL && e->type == TIFF_ASCII &&
+               ex_entry_bytes(t, e, &p, &n)) {
+        ex_copy_ascii(c->offset, sizeof(c->offset), p, n);
     }
 }
 
@@ -328,7 +359,12 @@ static int64_t ex_days_from_civil(int y, unsigned m, unsigned d) {
     return (int64_t)era * 146097 + (int64_t)doe - 719468;
 }
 
-static bool ex_parse_datetime(const char *s, int64_t *epoch_out) {
+/* Wall-clock datetime to epoch. `offset` (OffsetTimeOriginal,
+ * "+HH:MM"/"-HH:MM", already shape-checked by the caller to be
+ * exactly six chars) is applied when valid: the offset names
+ * the local zone east of UTC, so UTC = wall - offset. NULL or
+ * malformed offsets leave the naive UTC reading. */
+static bool ex_parse_datetime(const char *s, const char *offset, int64_t *epoch_out) {
     if (!ex_valid_datetime(s))
         return false;
     int year = (s[0] - '0') * 1000 + (s[1] - '0') * 100 + (s[2] - '0') * 10 + (s[3] - '0');
@@ -337,9 +373,15 @@ static bool ex_parse_datetime(const char *s, int64_t *epoch_out) {
     unsigned h = (unsigned)(s[11] - '0') * 10u + (unsigned)(s[12] - '0');
     unsigned mi = (unsigned)(s[14] - '0') * 10u + (unsigned)(s[15] - '0');
     unsigned se = (unsigned)(s[17] - '0') * 10u + (unsigned)(s[18] - '0');
-    /* Wall clock read as UTC (stock parity; see file header). */
-    *epoch_out = ex_days_from_civil(year, mo, d) * 86400 + (int64_t)h * 3600 + (int64_t)mi * 60 +
-                 (int64_t)se;
+    int64_t epoch = ex_days_from_civil(year, mo, d) * 86400 + (int64_t)h * 3600 + (int64_t)mi * 60 +
+                    (int64_t)se;
+    if (offset && ex_valid_offset(offset)) {
+        long zh = (long)(offset[1] - '0') * 10 + (offset[2] - '0');
+        long zm = (long)(offset[4] - '0') * 10 + (offset[5] - '0');
+        long zoff = zh * 3600 + zm * 60;
+        epoch -= offset[0] == '-' ? -zoff : zoff;
+    }
+    *epoch_out = epoch;
     return true;
 }
 
@@ -381,7 +423,11 @@ static int ex_parse_tiff(const unsigned char *tiff, size_t tiff_len, ad_exif_t *
         ex_walk_ifd(&t, c.gps_ifd, ex_collect_gps, &c);
 
     out->orientation = c.orientation;
-    if (c.datetime[0] && ex_parse_datetime(c.datetime, &out->original_epoch)) {
+    /* OffsetTimeOriginal pairs with DateTimeOriginal only; the
+     * IFD0 DateTime fallback has no offset tag in scope and is
+     * read as the wall clock it is. */
+    const char *use_offset = (c.datetime_is_original && c.offset[0]) ? c.offset : NULL;
+    if (c.datetime[0] && ex_parse_datetime(c.datetime, use_offset, &out->original_epoch)) {
         out->has_original = true;
     }
     if (c.have_lat && c.lat_ref && c.have_lon && c.lon_ref) {

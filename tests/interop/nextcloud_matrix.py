@@ -1273,8 +1273,10 @@ def run_adapter(label, binary, port, workdir):
                   f"{p} omitted creationdate never matches gte 0")
         # EXIF capture date (Sec. 6.3): a JPEG carrying
         # DateTimeOriginal 2023:07:15 13:59:47 +02:00 extracts to
-        # the bare-epoch dead prop on PUT (offset not applied,
-        # stock parity: wall clock read as UTC = 1689429587);
+        # the bare-epoch dead prop on PUT (OffsetTimeOriginal
+        # applied: wall clock minus 2h = 1689422387 -- a
+        # deliberate divergence from stock, which reads the
+        # naive wall clock as UTC);
         # the prop is defined on PROPFIND and a capture-date
         # SEARCH clause matches it. GPS coordinates persist as
         # the metadata-photos-gps raw-XML dead prop (PHP float
@@ -1292,7 +1294,7 @@ def run_adapter(label, binary, port, workdir):
         st, hd2, body = req(port, "PROPFIND", f"{NC}/files/{USER}/media/capture.jpg",
                             headers={"Depth": "0"})
         text_ex = body.decode("utf-8", "replace")
-        check(prop_text(text_ex, "metadata-photos-original_date_time") == "1689429587",
+        check(prop_text(text_ex, "metadata-photos-original_date_time") == "1689422387",
               f"{p} EXIF original_date_time on PROPFIND "
               f"(got {prop_text(text_ex, 'original_date_time')!r})")
         check("<nc:metadata-photos-gps><latitude>48.208333333333</latitude>"
@@ -1313,7 +1315,7 @@ def run_adapter(label, binary, port, workdir):
         st, hd2, body = req(port, "PROPFIND", f"{NC}/files/{USER}/media/capture.heic",
                             headers={"Depth": "0"})
         text_ex = body.decode("utf-8", "replace")
-        check(prop_text(text_ex, "metadata-photos-original_date_time") == "1689429587",
+        check(prop_text(text_ex, "metadata-photos-original_date_time") == "1689422387",
               f"{p} HEIF original_date_time on PROPFIND "
               f"(got {prop_text(text_ex, 'original_date_time')!r})")
         check("<latitude>48.208333333333</latitude><longitude>2.3520833333333</longitude>"
@@ -1338,7 +1340,7 @@ def run_adapter(label, binary, port, workdir):
                 '</D:basicsearch></D:searchrequest>'
             ).encode()
 
-        st, hd2, body = req(port, "SEARCH", NC, _capture_q(1689429587, 1689429587),
+        st, hd2, body = req(port, "SEARCH", NC, _capture_q(1689422387, 1689422387),
                             {"Content-Type": "application/xml"})
         check(st == 207 and b"capture.jpg" in body,
               f"{p} capture-date SEARCH matches EXIF stamp (got {st})")
@@ -1357,7 +1359,7 @@ def run_adapter(label, binary, port, workdir):
         # original_date_time again (stock parity), with a value
         # that is not the EXIF epoch.
         _odt_after = prop_text(text_ex, "metadata-photos-original_date_time")
-        check(_odt_after not in (None, "", "1689429587"),
+        check(_odt_after not in (None, "", "1689422387"),
               f"{p} EXIF stamp cleared on overwrite, mtime fallback serves "
               f"(got {_odt_after!r})")
         check("<latitude>" not in text_ex,

@@ -690,25 +690,26 @@ static void test_exif(void) {
     unsigned char jpg[1024];
     ad_exif_t ex;
 
-    /* LE, +02:00: offset not applied (stock parity); wall clock
-       2023:07:15 13:59:47 read as UTC = epoch 1689429587 */
+    /* LE, +02:00: OffsetTimeOriginal applied; wall clock
+       2023:07:15 13:59:47 at UTC+2 = epoch 1689422387 */
     size_t n = build_exif_fixture(true, "2023:07:15 13:59:47", "+02:00", "2001:02:03 04:05:06", 6,
                                   false, jpg, sizeof(jpg));
     CHECK(n > 0);
     CHECK(ad_exif_parse_jpeg(jpg, n, &ex) == 0);
-    CHECK(ex.has_original && ex.original_epoch == 1689429587LL);
+    CHECK(ex.has_original && ex.original_epoch == 1689422387LL);
     CHECK(ex.has_altitude && near(ex.altitude, 42.5));
     CHECK(ex.has_gps);
     CHECK(near(ex.latitude, 48.0 + 12.0 / 60.0 + 30.0 / 3600.0));
     CHECK(near(ex.longitude, 2.0 + 21.0 / 60.0 + 7.5 / 3600.0));
     CHECK(ex.orientation == 6);
 
-    /* BE, -05:30, S/W: offset ignored, same UTC wall clock */
+    /* BE, -05:30, S/W: negative offset applied (+5:30 to
+       reach UTC): epoch 1689449387 */
     n = build_exif_fixture(false, "2023:07:15 13:59:47", "-05:30", "2001:02:03 04:05:06", 1, true,
                            jpg, sizeof(jpg));
     CHECK(n > 0);
     CHECK(ad_exif_parse_jpeg(jpg, n, &ex) == 0);
-    CHECK(ex.has_original && ex.original_epoch == 1689429587LL);
+    CHECK(ex.has_original && ex.original_epoch == 1689449387LL);
     CHECK(ex.has_altitude && near(ex.altitude, 42.5));
     CHECK(ex.has_gps && ex.latitude < 0 && ex.longitude < 0);
     CHECK(near(ex.latitude, -(48.0 + 12.0 / 60.0 + 30.0 / 3600.0)));
@@ -851,17 +852,32 @@ static void test_exif(void) {
             CHECK(mex.has_original && mex.original_epoch == 981173106LL);
         }
 
-        /* Offset strings never shift the stamp (stock parity):
-           valid, malformed, and extreme offsets all read the
-           DTO as UTC. */
-        static const char *const any_offsets[] = {"X02:00", "+02X00", "+24:00",
-                                                  "+02:00", "-11:30", "+14:00"};
+        /* Offset handling: valid offsets shift the stamp to
+           the true instant (wall - offset); malformed or
+           out-of-range offsets are ignored and the naive UTC
+           reading stands. */
+        static const struct {
+            const char *off;
+            int64_t epoch;
+        } any_offsets[] = {
+            {"X02:00", 1689429587LL}, /* bad sign: ignored */
+            {"+02X00", 1689429587LL}, /* bad colon position: ignored */
+            {"+0X:00", 1689429587LL}, /* bad hour digit: ignored */
+            {"+02:0X", 1689429587LL}, /* bad minute digit: ignored */
+            {"+24:00", 1689429587LL}, /* hour out of range: ignored */
+            {"+02:60", 1689429587LL}, /* minute out of range: ignored */
+            {"+02:00", 1689422387LL}, /* -2h */
+            {"-05:30", 1689449387LL}, /* +5:30 */
+            {"-11:30", 1689470987LL}, /* +11:30 */
+            {"+14:00", 1689379187LL}, /* -14h */
+            {"+00:00", 1689429587LL}, /* zero: naive reading */
+        };
         for (size_t i = 0; i < sizeof(any_offsets) / sizeof(any_offsets[0]); i++) {
-            mn = build_exif_fixture(true, "2023:07:15 13:59:47", any_offsets[i],
+            mn = build_exif_fixture(true, "2023:07:15 13:59:47", any_offsets[i].off,
                                     "2001:02:03 04:05:06", 6, false, mjpg, sizeof(mjpg));
             CHECK(mn > 0);
             CHECK(ad_exif_parse_jpeg(mjpg, mn, &mex) == 0);
-            CHECK(mex.has_original && mex.original_epoch == 1689429587LL);
+            CHECK(mex.has_original && mex.original_epoch == any_offsets[i].epoch);
         }
 
         /* Standalone markers (RST0) before APP1 are skipped. */
@@ -872,7 +888,7 @@ static void test_exif(void) {
         mjpg[2] = 0xff;
         mjpg[3] = 0xd0;
         CHECK(ad_exif_parse_jpeg(mjpg, mn + 2, &mex) == 0);
-        CHECK(mex.has_original && mex.original_epoch == 1689429587LL);
+        CHECK(mex.has_original && mex.original_epoch == 1689422387LL);
 
         /* Segment length below minimum, and length past the buffer. */
         mn = build_exif_fixture(true, "2023:07:15 13:59:47", "+02:00", "2001:02:03 04:05:06", 6,
@@ -995,7 +1011,7 @@ static void test_exif(void) {
         printf("exif malformed ok\n");
     }
 
-    /* Bad offset string: DTO read as UTC (no offset applied). */
+    /* Bad offset string: ignored, DTO read as UTC wall clock. */
     n = build_exif_fixture(true, "2020:12:31 23:59:59", "XX:XX", "2001:02:03 04:05:06", 1, false,
                            jpg, sizeof(jpg));
     CHECK(n > 0);
@@ -1089,7 +1105,8 @@ static const unsigned char heif_fixture[] = {
 static void test_exif_heif(void) {
     ad_exif_t ex;
     CHECK(ad_exif_parse_heif(heif_fixture, sizeof(heif_fixture), &ex) == 0);
-    CHECK(ex.has_original && ex.original_epoch == 1689429587LL);
+    /* fixture TIFF carries +02:00: offset applied like JPEG */
+    CHECK(ex.has_original && ex.original_epoch == 1689422387LL);
     CHECK(ex.has_gps);
     CHECK(near(ex.latitude, 48.0 + 12.0 / 60.0 + 30.0 / 3600.0));
     CHECK(near(ex.longitude, 2.0 + 21.0 / 60.0 + 7.5 / 3600.0));
@@ -1416,7 +1433,7 @@ static void test_exif_heif_variants(void) {
     /* baseline v0/v2/v0, no prefix */
     n = hx_build(&h, &base);
     CHECK(ad_exif_parse_heif(h.b, n, &ex) == 0);
-    CHECK(ex.has_original && ex.original_epoch == 1689429587LL && ex.has_gps);
+    CHECK(ex.has_original && ex.original_epoch == 1689422387LL && ex.has_gps);
 
     /* iloc v1 + construction_method + extent_index(2) */
     {
