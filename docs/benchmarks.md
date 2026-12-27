@@ -135,6 +135,57 @@ comparisons against Radicale are measured below with the same
 harness; no Nextcloud server is available on this host, so no
 Nextcloud numbers are claimed.
 
+## Activity journal cost (measured 2026-12-27)
+
+`tests/bench/bench_activity.c` (target `bench-activity`, same
+`-DALLDAV_BUILD_BENCH=ON` build) drives the real
+`dav_nextcloud_dispatch()` files route against a temp fs store
+whose per-user NDJSON activity stream is pre-seeded with N valid
+rows, timing one recorded event per PUT (plus reads). The control
+case is the same 1 KiB PUT at the bare DAV mount, which records
+nothing. Host: AMD Ryzen 7 9700X under WSL2, RelWithDebInfo,
+200 iterations per case, medians.
+
+| Stream rows | bare_put | nc_put_new | nc_put_over | nc_put_delete | act_read |
+|---|---|---|---|---|---|
+| 0 | 0.025 ms | 0.29 ms | 0.83 ms | 2.39 ms | 0.87 ms |
+| 1,000 | 0.021 ms | 1.93 ms | 2.46 ms | 5.53 ms | 1.86 ms |
+| 10,000 | 0.022 ms | 16.35 ms | 17.25 ms | 34.50 ms | 10.60 ms |
+| 100,000 | 0.022 ms | 172.60 ms | 174.22 ms | 348.07 ms | 102.47 ms |
+
+Findings:
+
+- The recorder is **linear in stream size with a large
+  constant**: ~1.7 µs per row per append (16 ms at 10k rows,
+  173 ms at 100k). `nc_put_delete` records two events and costs
+  almost exactly twice one append at every size, confirming the
+  append leg (not the file write) dominates.
+- The cost is **parsing, not I/O**: `nc_activity_record()` runs
+  two full passes over the stream per event (a validating
+  pre-load outside the lock, then a torn-tail re-scan under it),
+  and each pass materialises every field of every row via
+  `nc_activity_parse_line()` (~10 heap copies per row). A raw
+  re-read of 100k rows costs ~2 ms; the append leg itself
+  (open + flock + write + fsync) is ~4 µs. The 0-row NC delta
+  (~0.27 ms) is fixed wrapper overhead (version snapshot hook,
+  put-post processing, id mint) plus the recorder's constant
+  terms.
+- Reads have the same shape: `act_read` loads and parses the
+  whole stream per query (~1 µs/row), so a 100k-row stream
+  makes one activity page fetch cost ~100 ms.
+- There is **no retention bound**: the stream grows without
+  limit, so this curve is the steady-state trajectory of any
+  busy account, not a corner case. At prod's current scale
+  (single-digit rows) the overhead is invisible; it becomes
+  the dominant write cost somewhere between 1k and 10k rows.
+
+Fix direction (not yet applied): make append O(1) with a
+`{count, byte_offset}` sidecar under the same flock (tail-only
+validation instead of two full parses, drop the per-event
+`fsync`), and bound retention so the read load stays flat.
+Re-run this harness after the change; the acceptance shape is
+a flat curve across the row ladder.
+
 ## Latency gate (push gate, since 2026-12-24)
 
 `tests/interop/latency_gate.py` is the hard gate for the
